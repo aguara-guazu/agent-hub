@@ -1,5 +1,6 @@
+import { once } from 'node:events'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PolicySnapshot } from '@agenthub/shared'
@@ -129,23 +130,42 @@ it.each(['claude_code','codex_cli','gemini_cli'] as const)('no registra hooks de
 it.skipIf(process.platform !== 'win32').each([false, true])('espera Electron y conserva stdin, stdout, stderr y el código 2 (encoded=%s)', async encoded => {
   const { hookCommand } = await import('./memory-hooks.js')
   const { createRequire } = await import('node:module')
-  const { spawnSync } = await import('node:child_process')
+  const { spawn } = await import('node:child_process')
   const electron: string = createRequire(import.meta.url)('electron')
   const fixture = join(home, "bloqueo d'ejemplo.cjs")
+  const trace = join(home, 'progress')
   writeFileSync(fixture, `
-    const input = require('node:fs').readFileSync(0, 'utf8')
-    // Like the Codex quota probe, this helper may outlive the hook deadline.
-    require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 12000)'],
-      { stdio: 'ignore', detached: true }).unref()
-    setTimeout(() => { console.log(input); console.error('rewake'); process.exitCode = 2 }, 150)
+    const fs = require('node:fs')
+    const mark = step => fs.appendFileSync(${JSON.stringify(trace)}, step + '\\n')
+    mark('started')
+    const chunks = []
+    process.stdin.on('data', chunk => chunks.push(chunk))
+    process.stdin.on('end', () => {
+      mark('stdin closed')
+      // The detached quota probe may outlive the hook deadline.
+      require('node:child_process').spawn(${JSON.stringify(process.execPath)}, ['-e', 'setTimeout(() => {}, 12000)'],
+        { stdio: 'ignore', detached: true }).unref()
+      setTimeout(() => process.stdout.write(Buffer.concat(chunks), () => {
+        process.stderr.write('rewake', () => { mark('exit 2'); process.exit(2) })
+      }), 150)
+    })
   `)
   const command = hookCommand(electron, [fixture], encoded)
   const args = encoded ? command.split(' ').slice(1) : ['-NoProfile', '-NonInteractive', '-Command', command]
-  const result = spawnSync('powershell.exe', args, { input: 'hook payload', encoding: 'utf8', timeout: 10000 })
-  expect(result.error).toBeUndefined()
-  expect(result.stdout.trim()).toBe('hook payload')
-  expect(result.stderr.trim()).toBe('rewake')
-  expect(result.status).toBe(2)
+  const wrapper = spawn('powershell.exe', args, { windowsHide: true })
+  let stdout = '', stderr = ''
+  wrapper.stdout.on('data', chunk => { stdout += chunk })
+  wrapper.stderr.on('data', chunk => { stderr += chunk })
+  const closed = once(wrapper, 'close')
+  const deadline = setTimeout(() => wrapper.kill(), 10000)
+  try {
+    wrapper.stdin.end('hook payload')
+    const [code] = await closed
+    const progress = existsSync(trace) ? readFileSync(trace, 'utf8') : 'child did not start'
+    expect(code, `${progress} | stdout=${stdout} | stderr=${stderr}`).toBe(2)
+    expect(stdout).toBe('hook payload')
+    expect(stderr).toBe('rewake')
+  } finally { clearTimeout(deadline) }
 }, 120000)
 
 it('reactiva Watch al habilitar Agentes de nuevo y mantiene el hook de notas durante el ciclo', () => {
