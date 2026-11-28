@@ -30,6 +30,7 @@ function windowsInvocation(command: string, args: string[], forwardArgs = false)
   const quote = String.raw`{ '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }`
   return [
     "$ErrorActionPreference='Stop'",
+    "$ProgressPreference='SilentlyContinue'",
     "$env:ELECTRON_RUN_AS_NODE='1'",
     `$argv = ((${words}) | ForEach-Object ${quote}) -join ' '`,
     '$start = New-Object System.Diagnostics.ProcessStartInfo',
@@ -48,8 +49,8 @@ function windowsInvocation(command: string, args: string[], forwardArgs = false)
     'if ($start.RedirectStandardInput) { try { [Console]::OpenStandardInput().CopyTo($child.StandardInput.BaseStream) } catch [System.IO.IOException] {} finally { $child.StandardInput.Close() } }',
     // Only the hook owns this exit code. A detached quota probe can outlive it.
     '$child.WaitForExit()',
-    'if ($out) { $out.Wait() }',
-    'if ($err) { $err.Wait() }',
+    'if ($start.RedirectStandardOutput) { $out.Wait() }',
+    'if ($start.RedirectStandardError) { $err.Wait() }',
     'exit $child.ExitCode',
   ].join('; ')
 }
@@ -63,7 +64,7 @@ export function hookCommand(command: string, args: string[], encoded: boolean): 
   if (!WINDOWS) return `ELECTRON_RUN_AS_NODE=1 ${[command, ...args].map(shellWord).join(' ')}`
   const script = windowsInvocation(command, args)
   if (!encoded) return script
-  return `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`
+  return `powershell.exe -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`
 }
 
 export function planMemoryHooks(snapshot: Snapshot, endpoint: GatewayEndpoint, home: string): [FileChange[], DriftItem[]] {

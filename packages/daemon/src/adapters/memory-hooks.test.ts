@@ -134,6 +134,7 @@ it.skipIf(process.platform !== 'win32').each([false, true])('espera Electron y c
   const electron: string = createRequire(import.meta.url)('electron')
   const fixture = join(home, "bloqueo d'ejemplo.cjs")
   const trace = join(home, 'progress')
+  const helperPid = join(home, 'helper.pid')
   writeFileSync(fixture, `
     const fs = require('node:fs')
     const mark = step => fs.appendFileSync(${JSON.stringify(trace)}, step + '\\n')
@@ -143,8 +144,10 @@ it.skipIf(process.platform !== 'win32').each([false, true])('espera Electron y c
     process.stdin.on('end', () => {
       mark('stdin closed')
       // The detached quota probe may outlive the hook deadline.
-      require('node:child_process').spawn(${JSON.stringify(process.execPath)}, ['-e', 'setTimeout(() => {}, 12000)'],
-        { stdio: 'ignore', detached: true }).unref()
+      const helper = require('node:child_process').spawn(${JSON.stringify(process.execPath)}, ['-e', 'setTimeout(() => {}, 20000)'],
+        { stdio: 'ignore', detached: true })
+      fs.writeFileSync(${JSON.stringify(helperPid)}, String(helper.pid))
+      helper.unref()
       setTimeout(() => process.stdout.write(Buffer.concat(chunks), () => {
         process.stderr.write('rewake', () => { mark('exit 2'); process.exit(2) })
       }), 150)
@@ -156,11 +159,15 @@ it.skipIf(process.platform !== 'win32').each([false, true])('espera Electron y c
   let stdout = '', stderr = ''
   wrapper.stdout.on('data', chunk => { stdout += chunk })
   wrapper.stderr.on('data', chunk => { stderr += chunk })
+  const exited = once(wrapper, 'exit')
   const closed = once(wrapper, 'close')
   const deadline = setTimeout(() => wrapper.kill(), 10000)
   try {
     wrapper.stdin.end('hook payload')
-    const [code] = await closed
+    const [code] = await exited
+    // The wrapper must finish even when a helper still holds inherited Windows handles.
+    if (existsSync(helperPid)) process.kill(Number(readFileSync(helperPid, 'utf8')))
+    await closed
     const progress = existsSync(trace) ? readFileSync(trace, 'utf8') : 'child did not start'
     expect(code, `${progress} | stdout=${stdout} | stderr=${stderr}`).toBe(2)
     expect(stdout).toBe('hook payload')
