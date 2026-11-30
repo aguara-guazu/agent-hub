@@ -673,8 +673,11 @@ export class HubTeamRuntime implements TeamOrca {
       const launching = this.launching.has(memberId)
       const state = launching ? "starting" : generationOwned ? String(owned!.state) : runtime?.state ?? "unowned"
       const terminal = ["failed", "stopped"].includes(state)
+      // The first event of a launch writes the runtime: a member without one that this boot does not own was never started,
+      // so there is no process to prove. Unreadable or foreign metadata is not that case and still establishes nothing.
+      const neverLaunched = (row.runtime === null || row.runtime === undefined) && !owned
       const proofComplete = generationOwned ? (state !== "unknown" && state !== "failed") || this.manager.exitConfirmed(memberId)
-        : launching || terminal || Boolean(incident)
+        : launching || terminal || Boolean(incident) || neverLaunched
       members.push({ member_id: memberId, plan_id: String(row.plan_id), session_id: row.session_id ? String(row.session_id) : null,
         ordinal: Number(row.ordinal), generation, ...(typeof owned?.pid === "number" ? { pid: owned.pid } : typeof runtime?.pid === "number" ? { pid: runtime.pid } : {}),
         state, owned: generationOwned || launching, live: liveIds.has(memberId) || launching,

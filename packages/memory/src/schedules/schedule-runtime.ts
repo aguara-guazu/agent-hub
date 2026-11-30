@@ -645,6 +645,19 @@ export class ScheduleRuntime {
     // stored in another format never matches, so such a process stays unverified and is neither signalled nor resumed. A member without that
     // identity (launched before it was persisted) is judged by its worktree: no process working inside it is recorded as already exited, any
     // process there leaves it unverified, and a platform that cannot list working directories leaves a plain restart note.
+    // Incidents of earlier restarts that record no exit are observed again first, and nothing is signalled for them: a free pid, or a worktree
+    // with no holder when no pid was persisted, settles the incident as already exited. Any other reading leaves the row as it was.
+    for (const member of await this.store.fleetMembersUnproven()) {
+      let holders: number[] | undefined
+      if (member.pid) {
+        if (await processes.inspect(member.pid).catch(() => undefined) !== null) continue
+      } else {
+        holders = member.cwd && processes.cwdHolders ? await processes.cwdHolders(member.cwd).catch(() => undefined) : undefined
+        if (!holders || holders.length) continue
+      }
+      await this.store.settleFleetExit({ member_id: member.id, generation: member.generation, boot_id: this.bootId,
+        detail: { previous_action: member.action, ...(holders ? { evidence: "worktree_cwd_scan", holders: 0 } : {}) } })
+    }
     for (const member of await this.store.fleetMembersToReconcile()) {
       let owned: 'terminated' | 'already_exited' | 'unverified_left_running' | 'termination_unknown' | 'none' = 'none', holders: number[] | undefined
       if (member.pid) owned = await this.terminateOwned([{ pid: member.pid, started: member.process_started, group: true }], processes)
