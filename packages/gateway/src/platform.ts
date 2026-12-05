@@ -1,7 +1,8 @@
 import { spawnSync, type ChildProcess } from 'node:child_process'
 import { rename } from 'node:fs/promises'
-import { renameSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, realpathSync, renameSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -37,6 +38,44 @@ export function childEnv(...layers: Array<Record<string, string | undefined> | u
   for (const [key, value] of Object.entries(process.env)) if (!PRIVATE_ENV.test(key)) apply(key, value)
   for (const layer of layers) for (const [key, value] of Object.entries(layer ?? {})) apply(key, value)
   return env
+}
+
+/** Rust target of the Windows build, as the npm package of Codex names its folders. */
+const CODEX_WINDOWS_TARGETS: Record<string, string> = { x64: 'x86_64-pc-windows-msvc', arm64: 'aarch64-pc-windows-msvc' }
+
+/**
+ * Native binary that npm's Codex launcher (`@openai/codex/bin/codex.js`) would start on Windows, with the
+ * variables the launcher adds to its environment.
+ *
+ * The launcher starts `codex.exe` with inherited stdio and without `windowsHide`. Run by a process that has no
+ * console (the desktop app's runtime), Windows then gives `codex.exe` a console of its own, and its window stays
+ * on screen while Codex runs, whatever options the launcher itself was started with. Starting the binary directly
+ * leaves `windowsHide` to the caller and removes one process per run.
+ *
+ * Undefined when `script` is not that launcher or its package has a layout this does not know: the caller then
+ * runs the script as before.
+ */
+export function codexNativeLaunch(script: string, env: Record<string, string | undefined> = process.env,
+  arch: string = process.arch, windows = WINDOWS): { command: string; env: Record<string, string> } | undefined {
+  const target = CODEX_WINDOWS_TARGETS[arch]
+  if (!windows || !target || basename(script) !== 'codex.js') return undefined
+  try {
+    const pkg = realpathSync(join(dirname(script), '..'))
+    if (JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')).name !== '@openai/codex') return undefined
+    // Current releases install the binary as an optional per-platform package; older ones bundle every target.
+    const roots = [join(pkg, 'vendor')]
+    try { roots.unshift(join(dirname(createRequire(join(pkg, 'bin', 'codex.js')).resolve(`@openai/codex-win32-${arch}/package.json`)), 'vendor')) } catch { /* bundled layout */ }
+    for (const root of roots) for (const folder of ['bin', 'codex']) {
+      const command = join(root, target, folder, 'codex.exe')
+      if (!existsSync(command)) continue
+      // Only the bundled layout needs its tools (rg) on PATH; the current binary finds them next to itself.
+      const tools = join(root, target, 'path')
+      const pathKey = Object.keys(env).filter(key => key.toUpperCase() === 'PATH').sort()[0]
+      return { command, env: { CODEX_MANAGED_BY_NPM: '1', CODEX_MANAGED_PACKAGE_ROOT: pkg,
+        ...(existsSync(tools) ? { PATH: [tools, ...(pathKey ? [env[pathKey]!] : [])].filter(Boolean).join(';') } : {}) } }
+    }
+  } catch { /* unreadable installation: keep the launcher */ }
+  return undefined
 }
 
 type Killable = Pick<ChildProcess, 'pid' | 'kill' | 'exitCode' | 'signalCode'>

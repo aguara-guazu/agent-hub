@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { UsageNotices, usageWakeText } from './usage-notices.js'
 import { inspectNativeProcess, isStableProcessStart } from '@agenthub/gateway'
+import { codexNativeLaunch } from '@agenthub/gateway/platform'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { findExtractionCli } from '../cli-extraction.js'
@@ -47,10 +48,12 @@ export class LocalChatRuntime {
     const binary = findExtractionCli('codex_cli')
     if (!binary) throw new Error('Codex CLI no está instalado')
     // No shell and no incoming message body in the command. Keep the existing CLI's approvals intact.
-    const js = binary.endsWith('.js')
+    // npm's Codex launcher opens a console window for codex.exe on Windows: run the binary it would start, hidden.
+    const native = codexNativeLaunch(binary)
+    const js = !native && binary.endsWith('.js')
     try {
-      await exec(js ? process.execPath : binary, [...(js ? [binary] : []),'queue','--thread',nativeId,'--message',text],
-        { timeout: 15000, maxBuffer: 65536, windowsHide: true, env: { ...process.env, ...(js ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
+      await exec(native?.command ?? (js ? process.execPath : binary), [...(js ? [binary] : []),'queue','--thread',nativeId,'--message',text],
+        { timeout: 15000, maxBuffer: 65536, windowsHide: true, env: { ...process.env, ...native?.env, ...(js ? { ELECTRON_RUN_AS_NODE: '1' } : {}) } })
     } catch {
       // Without a native rejection receipt, even a timeout may follow acceptance. Never replay it blindly.
       throw Object.assign(new Error('Entrega de codex queue sin confirmar'),{retryable:false})

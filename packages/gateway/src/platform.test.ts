@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { expect, it, afterEach, vi } from 'vitest'
-import { secretFilePath, childEnv, renameRetry, killTree } from './platform.js'
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
+import { secretFilePath, childEnv, renameRetry, killTree, codexNativeLaunch } from './platform.js'
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -33,6 +33,52 @@ it('reemplaza un archivo existente sin dejar la versión anterior', async () => 
     await renameRetry(from, to)
     expect(await readFile(to, 'utf8')).toBe('new')
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+/** An npm prefix with the Codex package; `files` are created relative to node_modules/@openai. */
+async function codexInstall(files: string[], name = '@openai/codex') {
+  const prefix = await realpath(await mkdtemp(join(tmpdir(), 'codex npm-'))), scope = join(prefix, 'node_modules', '@openai')
+  for (const file of ['codex/bin/codex.js', ...files]) {
+    await mkdir(join(scope, file, '..'), { recursive: true })
+    await writeFile(join(scope, file), file.endsWith('.json') ? '{}' : '')
+  }
+  await writeFile(join(scope, 'codex', 'package.json'), JSON.stringify({ name, bin: { codex: 'bin/codex.js' } }))
+  return { prefix, scope, script: join(scope, 'codex', 'bin', 'codex.js') }
+}
+it('inicia el binario del paquete por plataforma de Codex en lugar del lanzador npm, que abre una consola en Windows', async () => {
+  const { prefix, scope, script } = await codexInstall(['codex-win32-x64/package.json', 'codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe',
+    'codex-win32-arm64/package.json', 'codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe'])
+  try {
+    expect(codexNativeLaunch(script, { Path: 'C:\\bin' }, 'x64', true)).toEqual({
+      command: join(scope, 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
+      env: { CODEX_MANAGED_BY_NPM: '1', CODEX_MANAGED_PACKAGE_ROOT: join(scope, 'codex') } })
+    expect(codexNativeLaunch(script, {}, 'arm64', true)?.command).toBe(join(scope, 'codex-win32-arm64', 'vendor', 'aarch64-pc-windows-msvc', 'bin', 'codex.exe'))
+    // Elsewhere the launcher replaces itself with the binary and no console is involved.
+    expect(codexNativeLaunch(script, {}, 'x64', false)).toBeUndefined()
+    expect(codexNativeLaunch(script, {}, 'ia32', true)).toBeUndefined()
+  } finally { await rm(prefix, { recursive: true, force: true }) }
+})
+it('admite el paquete de Codex que incluye todos los binarios y agrega sus herramientas al PATH como el lanzador', async () => {
+  const { prefix, scope, script } = await codexInstall(['codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe', 'codex/vendor/x86_64-pc-windows-msvc/path/rg.exe'])
+  try {
+    const target = join(scope, 'codex', 'vendor', 'x86_64-pc-windows-msvc')
+    expect(codexNativeLaunch(script, { Path: 'C:\\bin;C:\\tools' }, 'x64', true)).toEqual({ command: join(target, 'codex', 'codex.exe'),
+      env: { CODEX_MANAGED_BY_NPM: '1', CODEX_MANAGED_PACKAGE_ROOT: join(scope, 'codex'), PATH: `${join(target, 'path')};C:\\bin;C:\\tools` } })
+    // Node gives the child the first of PATH/Path in sort order; the same one is extended.
+    expect(codexNativeLaunch(script, { Path: 'C:\\ignored', PATH: 'C:\\bin' }, 'x64', true)?.env.PATH).toBe(`${join(target, 'path')};C:\\bin`)
+    expect(codexNativeLaunch(script, {}, 'x64', true)?.env.PATH).toBe(join(target, 'path'))
+  } finally { await rm(prefix, { recursive: true, force: true }) }
+})
+it('conserva el lanzador cuando no es el de Codex o su instalación no trae el binario esperado', async () => {
+  const other = await codexInstall(['codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe'], 'otro-paquete')
+  const incomplete = await codexInstall(['codex/vendor/x86_64-pc-windows-msvc/README.md'])
+  try {
+    expect(codexNativeLaunch(other.script, {}, 'x64', true)).toBeUndefined()
+    expect(codexNativeLaunch(incomplete.script, {}, 'x64', true)).toBeUndefined()
+    expect(codexNativeLaunch(join(incomplete.scope, 'codex', 'bin', 'missing', 'codex.js'), {}, 'x64', true)).toBeUndefined()
+    expect(codexNativeLaunch(join(incomplete.scope, 'codex', 'package.json'), {}, 'x64', true)).toBeUndefined()
+    expect(codexNativeLaunch('C:\\Program Files\\codex\\codex.exe', {}, 'x64', true)).toBeUndefined()
+  } finally { await Promise.all([other, incomplete].map(install => rm(install.prefix, { recursive: true, force: true }))) }
 })
 
 it.runIf(process.platform === 'win32')('termina el proceso y su descendiente en Windows', async () => {
