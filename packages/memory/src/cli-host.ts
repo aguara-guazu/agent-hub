@@ -3,19 +3,21 @@ import { spawn } from 'node:child_process'
 import { writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createInterface } from 'node:readline'
-import { childEnv, killTree } from '@agenthub/gateway/platform'
+import { childEnv, codexNativeLaunch, killTree } from '@agenthub/gateway/platform'
 
 const windows = process.platform === 'win32'
 const executable = process.argv[2]!
-const isScript = /\.(?:m?js|cjs)$/.test(executable)
+// npm's Codex launcher opens a console window for codex.exe on Windows: its binary runs here as any native CLI.
+const native = codexNativeLaunch(executable)
+const isScript = !native && /\.(?:m?js|cjs)$/.test(executable)
 // The parent asks for the CLI's pid on an extra pipe only when it must record the process (scheduled synthesis); it reads the birth time itself.
 const controlFd = Number(process.env.AGENTHUB_CONTROL_FD)
 delete process.env.AGENTHUB_CONTROL_FD
 // Scripts run on process.execPath and need ELECTRON_RUN_AS_NODE; a native CLI would pass it on to any Electron app it opens.
-const child = spawn(isScript ? process.execPath : executable,
+const child = spawn(isScript ? process.execPath : native?.command ?? executable,
   isScript ? process.argv.slice(2) : process.argv.slice(3), {
     stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !windows, env: isScript ? process.env :
-      childEnv({ AGENTHUB_RESIDENT_TURN: process.env.AGENTHUB_RESIDENT_TURN === '1' ? '1' : undefined }),
+      childEnv({ AGENTHUB_RESIDENT_TURN: process.env.AGENTHUB_RESIDENT_TURN === '1' ? '1' : undefined }, native?.env),
   })
 if (Number.isInteger(controlFd) && controlFd > 2 && child.pid) try { writeSync(controlFd, JSON.stringify({ cli_pid: child.pid }) + '\n') } catch { /* the parent does not listen */ }
 // Windows locks a process's current directory: the run folder stays removable while this host (or a taskkill it starts) lives.

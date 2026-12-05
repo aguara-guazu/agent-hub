@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { codexNativeLaunch } from '@agenthub/gateway/platform'
 
 type Packet = Record<string, any>
 export type PermissionPrompt = (params: Packet) => Promise<Packet>
@@ -27,7 +28,10 @@ export class ChatProtocol {
     this.streamReady = new Promise((resolve,reject)=>{this.init={resolve,reject}})
     // ACP does not use the stream handshake; still observe rejection on spawn failure.
     void this.streamReady.catch(()=>{})
-    this.child=spawn(command,args,{cwd,env,stdio:'pipe',windowsHide:true})
+    // npm's Codex launcher opens a console window for codex.exe on Windows: start the binary it would start, hidden.
+    const native=args[0]?codexNativeLaunch(args[0],env):undefined
+    this.child=native?spawn(native.command,args.slice(1),{cwd,env:{...env,...native.env},stdio:'pipe',windowsHide:true})
+      :spawn(command,args,{cwd,env,stdio:'pipe',windowsHide:true})
     this.child.stdin.on('error',error=>this.fail(error))
     this.child.stderr.on('data',chunk=>output(String(chunk)))
     const lines=createInterface({input:this.child.stdout})
