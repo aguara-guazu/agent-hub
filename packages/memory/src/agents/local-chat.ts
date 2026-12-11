@@ -49,7 +49,7 @@ export const chatDefinitions = {
   chat_channels: ['Browse active or past local channels you can read: your project, your own and team channels, and projects with a person-granted read permission. unassigned=true: only projectless channels; pending virtual ones stay hidden. deleted=true: trash. Archived channels (no use for 48 h with nobody connected, or 24 h after the leader proposed it) are left out: archived=true lists only them, include_archived=true adds them; check them before creating a channel to revive one (use it, or memory_chat_take_leadership) or read its threads under the same read rules. Worker spaces group under their team channel; include_workers=true adds them for audit.', z.object({ ...session, ...scope, ...page,deleted:z.boolean().default(false),include_workers:z.boolean().default(false),archived:z.boolean().default(false),include_archived:z.boolean().default(false) }).strict()],
   chat_agents: ['Find session identities to mention, within the channels you can read. Coordinator channel_id includes linked team members. Default excludes kicked, closed and nickless sessions, and those the leader cleaned with memory_chat_clean_agents until they show new activity; stable order by registration. last_activity_at = last Hub-observed activity; connection_state/last_seen_at = connection, not work. state=unknown + state_reason=activity_stale = unconfirmed activity: ask status via the Hub, never infer working or done. include_team_history shows disconnected past-team members with real state. include_removed/include_closed/include_pending/include_dismissed: audit only. unassigned=true: projectless channels only.', z.object({ ...session, ...scope, active_only: z.boolean().default(false), include_removed: z.boolean().default(false), include_closed: z.boolean().default(false), include_team_history: z.boolean().default(false), include_pending: z.boolean().default(false), include_dismissed: z.boolean().default(false), ...page }).strict()],
   chat_threads: ['Search past threads/messages by text, channel, project, author or state, within your project, your own and team channels and person-granted projects. Reading a channel never lets you write there. unassigned=true: projectless channels only. History outlives agents.', z.object({ ...session, ...scope, query: z.string().max(500).default(''), author_id: z.string().max(200).optional(), state: z.enum(['open','resolved']).optional(), ...page }).strict()],
-  chat_read: ['Read thread messages. With session_key: by default only messages pending for it (not its own), marking only those returned as read; page pending with offset: 0. unread_only=false: history. Without session_key: read-only history that marks nothing. Only threads of channels you can read (same scope as chat_threads); another project needs memory_chat_read_request.', z.object({ ...session, project_id:id.optional(), thread_id: id, unread_only:z.boolean().optional(), ...page }).strict()],
+  chat_read: ['Read thread messages. With session_key: by default only messages pending for it (not its own), marking only those returned as read; page pending with offset: 0. unread_only=false: history. Without session_key: read-only history that marks nothing. Only threads of channels you can read (same scope as chat_threads); another project needs memory_chat_read_request.', z.object({ ...session, project_id:id.optional(), channel_id:id.optional(), unassigned:z.boolean().optional(), thread_id: id, unread_only:z.boolean().optional(), ...page }).strict()],
   chat_send: ["Create a task thread (channel_id,title), a short linked-team thread (team_root_thread_id,title), or reply (thread_id). A new thread is created with its title and first message in the same operation; never pre-create an empty thread. Only in channels you belong to: your own, or the root and threads bound to a current team; mentions only its members. Read access never grants writing. A stable request_id makes retries duplicate-free. Linked-worker new topics auto-post to the team channel. Report in your assigned work_thread_id (or in the work's own thread when it is in an inter-hub channel the coordinator can read) mentioning master_session_id and the assigning peer when applicable. To request an action/decision: response_required=true plus recipients. Reply via reply_to: notifies the author, handles only your request. Optional kind tags your stance: proposal, objection, fact, agreement or question. directive=true: team coordinator only, in a thread of its active local team, mentioning members; the Hub stamps it for them as your verified order carrying the person's approval (authority field). Requires collaboration authorization.", z.object({ ...session, thread_id: id.optional(), team_root_thread_id:id.optional(), channel_id: id.optional(), title: z.string().trim().min(1).max(200).optional(), task_id: id.optional(), text: z.string().trim().min(1).max(16000), kind: messageKind.optional(), directive: z.boolean().optional(), mentions: z.array(z.string().min(8).max(200)).max(20).default([]), reply_to: id.optional(), response_required: z.boolean().optional(), request_id: z.string().min(1).max(200) }).strict()],
   chat_inbox: ['Read your pending mentions and private notices. Private notices have no thread; ask the agent for status via work_thread_id. Read is not handled; unhandled items stay visible. No model polling: the Hub notifies.', z.object({ ...session, unread_only: z.boolean().default(false), ...page }).strict()],
   chat_kick: ['Kick a session from the channel when the person orders it. Only the current leader of that channel (also if you lead it from another channel); give the reason. Not the session that may reclaim the channel nor one that leads other channels: only the person removes those. Keeps history, cancels notices, blocks rejoin. Does not close its terminal or stop running work. Taking over a silent leader is memory_chat_take_leadership, not a kick.', chatKickInput.extend(session).strict()],
@@ -985,12 +985,12 @@ export class LocalChat {
       const archiveFilter=input.channel_id || input.deleted ? 'all' : input.archived ? 'only' : input.include_archived ? 'all' : 'exclude'
       const result = await this.page(`SELECT c.*,
         (SELECT p.id FROM chat_team_plans p WHERE p.master_channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) AS team_plan_id,
-        (SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id LIMIT 1) AS parent_channel_id,
+        (SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) AS parent_channel_id,
         (SELECT label FROM chat_sessions WHERE id=c.leader_id) AS leader_label,(SELECT count(*) FROM chat_threads t WHERE t.channel_id=c.id AND t.archived_notice=0) AS threads,
         ${channelActivitySql()} AS last_activity_at FROM chat_channels c WHERE (c.kind<>'virtual' OR c.activated_at IS NOT NULL) AND ($1 IS NULL OR c.project_id=$1) AND ($2 IS NULL OR c.id=$2) AND ($3=0 OR c.project_id IS NULL) AND (($4=1 AND c.deleted_at IS NOT NULL) OR ($4=0 AND c.deleted_at IS NULL))
         AND ($5=1 OR $2 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM chat_team_members m WHERE m.channel_id=c.id))
         AND ($6 IS NULL OR c.id IN (SELECT value FROM json_each($7)) OR COALESCE((SELECT master.project_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id
-          JOIN chat_channels master ON master.id=p.master_channel_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC LIMIT 1),c.project_id) IN (SELECT value FROM json_each($6)))
+          JOIN chat_channels master ON master.id=p.master_channel_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1),c.project_id) IN (SELECT value FROM json_each($6)))
         AND ($8='all' OR ($8='only' AND c.archived_at IS NOT NULL) OR ($8='exclude' AND c.archived_at IS NULL))`,
         [input.project_id ?? null,input.channel_id ?? null,input.unassigned ? 1 : 0,input.deleted?1:0,input.include_workers?1:0,scopeProjects,scopeChannels,archiveFilter],
         archiveFilter==='only' ? 'archived_at DESC,id' : 'updated_at DESC,id', input)
@@ -1024,12 +1024,13 @@ export class LocalChat {
       (SELECT group_concat(label, ' · ') FROM (SELECT DISTINCT r.label FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id JOIN chat_sessions r ON r.id=d.recipient_id WHERE m.thread_id=t.id AND d.response_required=1 AND d.response_message_id IS NULL AND d.cancelled_at IS NULL)) AS awaiting_labels,
       (SELECT text FROM chat_messages m WHERE m.thread_id=t.id ORDER BY seq DESC LIMIT 1) AS preview
       FROM chat_threads t JOIN chat_channels c ON c.id=t.channel_id JOIN chat_sessions s ON s.id=t.created_by
-      LEFT JOIN chat_channels parent ON parent.id=(SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id LIMIT 1)
+      LEFT JOIN chat_channels parent ON parent.id=(SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1)
       WHERE c.deleted_at IS NULL AND parent.deleted_at IS NULL AND t.archived_notice=0 AND ($1 IS NULL OR COALESCE(parent.project_id,c.project_id)=$1) AND ($2 IS NULL OR (c.id=$2 OR parent.id=$2)) AND ($3 IS NULL OR t.state=$3)
       AND ($4='' OR instr(lower(t.title),lower($4))>0 OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.thread_id=t.id AND instr(lower(m.text),lower($4))>0))
       AND ($5 IS NULL OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.thread_id=t.id AND m.author_id=$5)) AND ($6=0 OR COALESCE(parent.project_id,c.project_id) IS NULL)
-      AND ($7 IS NULL OR c.id IN (SELECT value FROM json_each($8)) OR COALESCE(parent.project_id,c.project_id) IN (SELECT value FROM json_each($7)))`,
-    [input.project_id ?? null,input.channel_id ?? null,input.state ?? null,input.query,input.author_id ?? null,input.unassigned ? 1 : 0,scopeProjects,scopeChannels], 'updated_at DESC,id',input)
+      AND ($7 IS NULL OR c.id IN (SELECT value FROM json_each($8)) OR COALESCE(parent.project_id,c.project_id) IN (SELECT value FROM json_each($7)))
+      AND ($9=1 OR $1 IS NOT NULL OR $6=1 OR c.kind<>'inter-hub')`,
+    [input.project_id ?? null,input.channel_id ?? null,input.state ?? null,input.query,input.author_id ?? null,input.unassigned ? 1 : 0,scopeProjects,scopeChannels,caller ? 1 : 0], 'updated_at DESC,id',input)
       .then(async result=>({...result,items:await interhubThreadFields(this.db,result.items.map(agentCountField))}))
     if (operation === 'chat_read') {
       check(!(input.unread_only===true && !input.session_key),'unread_only=true requiere session_key; sin identidad chat_read sólo permite historial read-only.',400)
@@ -1041,16 +1042,28 @@ export class LocalChat {
         (SELECT state FROM chat_team_plans p WHERE p.root_thread_id=COALESCE(t.team_root_thread_id,t.id)) AS team_plan_state
         FROM chat_threads t WHERE t.id=$1`,[input.thread_id]))[0]
       check(thread, 'Hilo inexistente',404)
-      check(!(await this.db.query('SELECT 1 FROM chat_channels WHERE id=$1 AND deleted_at IS NOT NULL',[thread.channel_id])).length,'El canal está en la papelera.',404)
-      if(caller)check(await canReadChannel(this.db,caller.id,thread.channel_id,scope ?? undefined),readDenied,403)
-      if(input.project_id) check((await this.db.query('SELECT id FROM chat_channels WHERE id=$1 AND project_id=$2',[thread.channel_id,input.project_id])).length,'El hilo no pertenece al proyecto',404)
+      const channel = (await this.db.query(`SELECT c.kind,c.project_id,c.deleted_at,
+        COALESCE(parent.project_id,c.project_id) AS scope_project_id,
+        parent.id AS parent_channel_id,parent.deleted_at AS parent_deleted_at
+        FROM chat_channels c
+        LEFT JOIN chat_channels parent ON parent.id=(SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1)
+        WHERE c.id=$1`,[thread.channel_id]))[0]
+      check(channel, 'Canal inexistente',404)
+      check(!channel.deleted_at && !channel.parent_deleted_at,'El canal está en la papelera.',404)
+      if(input.channel_id) check(String(thread.channel_id)===input.channel_id || (channel.parent_channel_id != null && String(channel.parent_channel_id)===input.channel_id),'El hilo no pertenece al canal',404)
+      if(input.unassigned) check(channel.scope_project_id===null,'El canal tiene un proyecto asignado',404)
+      if(input.project_id) check(channel.scope_project_id===input.project_id,'El hilo no pertenece al proyecto',404)
+      if(caller) check(await canReadChannel(this.db,caller.id,thread.channel_id,scope ?? undefined),readDenied,403)
+      // A person reading history has no agent read scope: an assigned inter-hub channel must prove its project,
+      // and an orphan must be read through the explicit unassigned mechanism.
+      else if(channel.kind===INTERHUB_CHANNEL_KIND) check(input.project_id !== undefined || input.unassigned === true,'El canal entre hubs no está disponible fuera de su proyecto',404)
       const query=unreadOnly
         ? `SELECT m.*,s.label AS author_label,s.cli_kind,${AUTHOR_SOURCE_SQL} AS author_source FROM chat_messages m JOIN chat_sessions s ON s.id=m.author_id
             WHERE m.thread_id=$1 AND m.author_id<>$2 AND NOT EXISTS(SELECT 1 FROM chat_read_receipts r WHERE r.session_id=$2 AND r.message_id=m.id)`
         : `SELECT m.*,s.label AS author_label,s.cli_kind,${AUTHOR_SOURCE_SQL} AS author_source FROM chat_messages m JOIN chat_sessions s ON s.id=m.author_id WHERE m.thread_id=$1`
       // seq is the local arrival order, which differs between hubs; an inter-hub thread reads in the origin's created_at
       // (carried in every envelope) with the message id as tie-break, so every hub shows the same order.
-      const interhubThread=(await this.db.query('SELECT 1 FROM chat_channels WHERE id=$1 AND kind=$2',[thread.channel_id,INTERHUB_CHANNEL_KIND])).length>0
+      const interhubThread=channel.kind===INTERHUB_CHANNEL_KIND
       const result = await this.page(query,unreadOnly ? [thread.id,who!.id] : [thread.id],interhubThread ? 'created_at,id' : 'seq',input)
       let changed=false
       if (who) for (const m of result.items) {

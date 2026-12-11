@@ -45,8 +45,9 @@ export function CollaborationBoard({ project }: { project: MemoryEntity }) {
   const local = all.filter(item => !isInterhub(item))
   const shared = sharing ? all.filter(isInterhub) : []
   const items = [...local, ...shared]
-  const orphanSelected = unassigned.find(item => item.id === params.channel)
-  const listed = items.find(item => item.id === params.channel) ?? orphanSelected
+  const assignedSelected = items.find(item => item.id === params.channel)
+  const orphanSelected = assignedSelected ? undefined : unassigned.find(item => item.id === params.channel)
+  const listed = assignedSelected ?? orphanSelected
   // Un canal que no está en la lista activa (archivado o fuera de la primera página) se busca por id: esa consulta ignora el filtro de archivo.
   const lookingUp = Boolean(params.channel) && Boolean(channels.data) && !listed
   const lookup = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, channel_id: params.channel, limit: 1, offset: 0 }, lookingUp)
@@ -229,7 +230,7 @@ function ChannelColumns({ projectId, channel, unassigned, state, threadId, onSta
   const format = useFormat()
   const [limit, setLimit] = useState(THREAD_PAGE)
   const [deleting, setDeleting] = useState(false)
-  const scope = { ...(unassigned ? {} : { project_id: projectId }), channel_id: channel.id }
+  const scope = { channel_id: channel.id, ...(unassigned ? { unassigned: true } : { project_id: projectId }) }
   const threads = useMemory<Page<BoardThread>>("chat_threads", { ...scope, query: "", state, limit, offset: 0 })
   const other = useMemory<Page<BoardThread>>("chat_threads", { ...scope, query: "", state: state === "open" ? "resolved" : "open", limit: 1, offset: 0 })
   const shared = isInterhub(channel)
@@ -351,7 +352,7 @@ function ChannelColumns({ projectId, channel, unassigned, state, threadId, onSta
 
     {selected && (
       <section className="collab-thread" aria-label={t("collaboration.board.threadLabel")}>
-        <ThreadView key={selected} threadId={selected} channel={channel} onClose={closeThread} />
+        <ThreadView key={selected} threadId={selected} channel={channel} projectId={projectId} unassigned={unassigned} onClose={closeThread} />
       </section>
     )}
 

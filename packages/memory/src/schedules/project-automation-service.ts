@@ -108,7 +108,7 @@ export class ProjectAutomationService {
 
   /** Open channels of the project the person could have authorized; the internal automation channels are never candidates. */
   private async candidates(projectId: string) {
-    return await this.db.query("SELECT id,name FROM chat_channels WHERE project_id=$1 AND closed_at IS NULL AND scope_key NOT LIKE 'automation:%' ORDER BY name,id", [projectId]) as Array<{ id: string; name: string }>
+    return await this.db.query("SELECT id,name FROM chat_channels WHERE project_id=$1 AND closed_at IS NULL AND scope_key NOT LIKE 'automation:%' AND kind<>'inter-hub' ORDER BY name,id", [projectId]) as Array<{ id: string; name: string }>
   }
 
   async view(projectId: string): Promise<ProjectAutomationView> {
@@ -117,14 +117,14 @@ export class ProjectAutomationService {
     const versions = await this.db.query('SELECT version,document,digest,approval_source,instruction,created_at,revoked_at FROM project_delegations WHERE project_id=$1 ORDER BY version DESC LIMIT 10', [projectId])
     const current = automation?.enabled ? versions.find(row => row.version === automation.delegation_version && !row.revoked_at) : undefined
     const stored = current ? asObject(current.document) as StoredDelegation : undefined
-    const channel = automation?.channel_id ? ((await this.db.query('SELECT id,name FROM chat_channels WHERE id=$1 AND closed_at IS NULL', [automation.channel_id]))[0] as { id: string; name: string } | undefined) ?? null : null
+    const channel = automation?.channel_id ? ((await this.db.query("SELECT id,name FROM chat_channels WHERE id=$1 AND project_id=$2 AND closed_at IS NULL AND scope_key NOT LIKE 'automation:%' AND kind<>'inter-hub'", [automation.channel_id, projectId]))[0] as { id: string; name: string } | undefined) ?? null : null
     const { repositories: snapshots, channel: authorized, ...rest } = stored ?? ({} as StoredDelegation)
     const repositories = await this.repositories(projectId)
     return {
       project_id: projectId, enabled: Boolean(current),
       delegation: current && stored ? { version: current.version, digest: current.digest, approval_source: current.approval_source, instruction: current.instruction ?? null, created_at: current.created_at, revoked_at: null,
         document: { ...rest, repository_ids: snapshots.map(entry => entry.repo_id) } as DelegationDocument } : null,
-      channel: current ? channel : null, automation_channel: authorized ?? null,
+      channel: current ? channel : null, automation_channel: channel ? authorized ?? null : null,
       channel_candidates: await this.candidates(projectId),
       coordinator: !current ? 'disabled' : authorized && channel && automation?.coordinator_session_id ? 'ready' : 'no_channel',
       repositories,
@@ -142,7 +142,7 @@ export class ProjectAutomationService {
       channelId = session && !session.closed_at && !session.removed_at ? String(session.channel_id) : null
     }
     if (!channelId) return null
-    const open = (await this.db.query("SELECT id FROM chat_channels WHERE id=$1 AND project_id=$2 AND closed_at IS NULL AND scope_key NOT LIKE 'automation:%'", [channelId, projectId]))[0]
+    const open = (await this.db.query("SELECT id FROM chat_channels WHERE id=$1 AND project_id=$2 AND closed_at IS NULL AND scope_key NOT LIKE 'automation:%' AND kind<>'inter-hub'", [channelId, projectId]))[0]
     // A person choosing a channel that is not the project's gets an error; an agent sitting in an unrelated channel simply activates without coordinator.
     if (!open && principal.kind === 'human') fail(422, 'channel_not_authorized', 'El canal elegido no está autorizado para este proyecto.', { field: "channel_id" })
     return open ? channelId : null

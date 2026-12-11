@@ -768,7 +768,7 @@ export class TeamOrchestration {
       check(row?.enabled && !row.revoked_at,'El proyecto no tiene una delegación vigente.',409)
       const delegation=asObject(row.document) as StoredDelegation
       check(delegation.channel,'La delegación no autoriza un canal de automatización; sin él no hay coordinador ni planes derivados.',409)
-      const source=row.channel_id?(await sql.query('SELECT * FROM chat_channels WHERE id=$1 AND closed_at IS NULL',[row.channel_id]))[0]:undefined
+      const source=row.channel_id?(await sql.query("SELECT * FROM chat_channels WHERE id=$1 AND closed_at IS NULL AND kind<>'inter-hub'",[row.channel_id]))[0]:undefined
       check(source && source.project_id===projectId,'El canal autorizado del proyecto no está disponible.',409)
       const scope=`automation:${projectId}`
       const existing=(await sql.query('SELECT id,closed_at,leader_id FROM chat_channels WHERE scope_key=$1',[scope]))[0]
