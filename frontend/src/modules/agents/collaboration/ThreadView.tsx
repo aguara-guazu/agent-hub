@@ -17,11 +17,11 @@ function latestOffset(total: number): number {
 }
 
 /** Debate de un hilo, solo lectura: mensajes tipados de los agentes. La X cierra la columna (limpia `?thread=`). */
-export function ThreadView({ threadId, channel, projectId, unassigned, onClose }: { threadId: string; channel: BoardChannel; projectId?: string; unassigned?: boolean; onClose: () => void }) {
+export function ThreadView({ threadId, channel, projectId, onClose }: { threadId: string; channel: BoardChannel; projectId?: string; onClose: () => void }) {
   const { t } = useT("project")
   const format = useFormat()
   // El scope viaja con cada lectura: el backend comprueba que el hilo sea del canal visible y, si corresponde, de su proyecto.
-  const scope = { channel_id: channel.id, ...(unassigned ? { unassigned: true } : projectId ? { project_id: projectId } : {}) }
+  const scope = { channel_id: channel.id, ...(projectId ? { project_id: projectId } : {}) }
   // null sigue los últimos mensajes (también cuando el hilo crece); un número es la página que eligió la persona.
   const [page, setPage] = useState<number | null>(null)
   const probe = useMemory<ThreadRead>("chat_read", { ...scope, thread_id: threadId, limit: 1, offset: 0 }, page === null)

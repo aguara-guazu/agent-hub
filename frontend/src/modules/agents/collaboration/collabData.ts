@@ -18,6 +18,7 @@ export type ArchiveCause = "inactive" | "proposed"
 export interface BoardChannel extends Channel {
   description?: string | null
   hub_count?: number
+  hubs?: { id: string; name: string | null; is_local: boolean }[]
   project_unlink_reason?: InterhubProjectUnlinkReason | null
   /** Solo los escribe el barrido del Hub; un canal archivado sale de la lista por defecto de chat_channels. */
   archived_at?: string | null

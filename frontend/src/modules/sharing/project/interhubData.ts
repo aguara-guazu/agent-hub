@@ -39,12 +39,12 @@ export function useInterhubOrphans() {
 }
 
 /** Hubs y agentes del canal, con el hub propio primero y el líder de cada hub al comienzo de su lista. */
-export function useInterhubRoster(channelId: string, enabled = true) {
+export function useInterhubRoster(channelId: string, projectId: string, enabled = true) {
   const sharing = useModules().data?.sharing !== false
   return useQuery({
-    queryKey: ["interhub-roster", channelId],
-    queryFn: ({ signal }) => api.get<InterhubRoster>(`/memory/interhub/channels/${encodeURIComponent(channelId)}/roster`, signal),
-    enabled: enabled && sharing,
+    queryKey: ["interhub-roster", channelId, projectId],
+    queryFn: ({ signal }) => api.get<InterhubRoster>(`/memory/interhub/channels/${encodeURIComponent(channelId)}/roster?project_id=${encodeURIComponent(projectId)}`, signal),
+    enabled: enabled && sharing && Boolean(projectId),
     refetchInterval: MEMORY_REFRESH_MS,
     refetchIntervalInBackground: false,
   })

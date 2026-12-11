@@ -46,9 +46,10 @@ export const chatDefinitions = {
   chat_close_channel: ['Close a channel you lead on explicit person request (channel_id; default: your session channel). Leader only. Keeps history, blocks new joins.', z.object({ ...session, channel_id:id.optional() }).strict()],
   chat_delete_channel: ['Trash your own channel on explicit person request. Leader only (the person deletes others in the UI). Closes sessions, cancels its teams, revokes deliveries; the Hub tries to stop its workers and reports uncertain stops. Keeps files/worktrees. History leaves search; the person can restore from trash.',chatDeleteChannelInput.extend(session).strict()],
   chat_set_nick: ['Pick and register your nickname (2–40 chars); if taken, pick another. Unlocks collaboration context. Changes only your session; keeps identity and history.', z.object({ ...session, nickname }).strict()],
-  chat_channels: ['Browse active or past local channels you can read: your project, your own and team channels, and projects with a person-granted read permission. unassigned=true: only projectless channels; pending virtual ones stay hidden. deleted=true: trash. Archived channels (no use for 48 h with nobody connected, or 24 h after the leader proposed it) are left out: archived=true lists only them, include_archived=true adds them; check them before creating a channel to revive one (use it, or memory_chat_take_leadership) or read its threads under the same read rules. Worker spaces group under their team channel; include_workers=true adds them for audit.', z.object({ ...session, ...scope, ...page,deleted:z.boolean().default(false),include_workers:z.boolean().default(false),archived:z.boolean().default(false),include_archived:z.boolean().default(false) }).strict()],
+  chat_channels: ['Browse active or past local channels you can read: your project, your own and team channels, and projects with a person-granted read permission. unassigned=true: only projectless channels; pending virtual ones stay hidden. deleted=true: trash. Archived channels (no use for 48 h with nobody connected, or 24 h after the leader proposed it) are left out: archived=true lists only them, include_archived=true adds them; check them before creating a channel to revive one (use it, or memory_chat_take_leadership) or read its threads under the same read rules. Worker spaces group under their team channel; include_workers=true adds them for audit.', z.object({ ...session, ...scope, ...page,deleted:z.boolean().default(false),include_workers:z.boolean().default(false),include_interhub:z.boolean().default(true),archived:z.boolean().default(false),include_archived:z.boolean().default(false) }).strict()],
   chat_agents: ['Find session identities to mention, within the channels you can read. Coordinator channel_id includes linked team members. Default excludes kicked, closed and nickless sessions, and those the leader cleaned with memory_chat_clean_agents until they show new activity; stable order by registration. last_activity_at = last Hub-observed activity; connection_state/last_seen_at = connection, not work. state=unknown + state_reason=activity_stale = unconfirmed activity: ask status via the Hub, never infer working or done. include_team_history shows disconnected past-team members with real state. include_removed/include_closed/include_pending/include_dismissed: audit only. unassigned=true: projectless channels only.', z.object({ ...session, ...scope, active_only: z.boolean().default(false), include_removed: z.boolean().default(false), include_closed: z.boolean().default(false), include_team_history: z.boolean().default(false), include_pending: z.boolean().default(false), include_dismissed: z.boolean().default(false), ...page }).strict()],
   chat_threads: ['Search past threads/messages by text, channel, project, author or state, within your project, your own and team channels and person-granted projects. Reading a channel never lets you write there. unassigned=true: projectless channels only. History outlives agents.', z.object({ ...session, ...scope, query: z.string().max(500).default(''), author_id: z.string().max(200).optional(), state: z.enum(['open','resolved']).optional(), ...page }).strict()],
+  chat_resolve_target: ['Resolve the minimal project/channel target of a collaboration link. Returns null when the channel has no project, is an unassigned inter-hub channel, or is unavailable; no names, members or messages.', z.object({ channel_id:id.optional(), thread_id:id.optional() }).strict()],
   chat_read: ['Read thread messages. With session_key: by default only messages pending for it (not its own), marking only those returned as read; page pending with offset: 0. unread_only=false: history. Without session_key: read-only history that marks nothing. Only threads of channels you can read (same scope as chat_threads); another project needs memory_chat_read_request.', z.object({ ...session, project_id:id.optional(), channel_id:id.optional(), unassigned:z.boolean().optional(), thread_id: id, unread_only:z.boolean().optional(), ...page }).strict()],
   chat_send: ["Create a task thread (channel_id,title), a short linked-team thread (team_root_thread_id,title), or reply (thread_id). A new thread is created with its title and first message in the same operation; never pre-create an empty thread. Only in channels you belong to: your own, or the root and threads bound to a current team; mentions only its members. Read access never grants writing. A stable request_id makes retries duplicate-free. Linked-worker new topics auto-post to the team channel. Report in your assigned work_thread_id (or in the work's own thread when it is in an inter-hub channel the coordinator can read) mentioning master_session_id and the assigning peer when applicable. To request an action/decision: response_required=true plus recipients. Reply via reply_to: notifies the author, handles only your request. Optional kind tags your stance: proposal, objection, fact, agreement or question. directive=true: team coordinator only, in a thread of its active local team, mentioning members; the Hub stamps it for them as your verified order carrying the person's approval (authority field). Requires collaboration authorization.", z.object({ ...session, thread_id: id.optional(), team_root_thread_id:id.optional(), channel_id: id.optional(), title: z.string().trim().min(1).max(200).optional(), task_id: id.optional(), text: z.string().trim().min(1).max(16000), kind: messageKind.optional(), directive: z.boolean().optional(), mentions: z.array(z.string().min(8).max(200)).max(20).default([]), reply_to: id.optional(), response_required: z.boolean().optional(), request_id: z.string().min(1).max(200) }).strict()],
   chat_inbox: ['Read your pending mentions and private notices. Private notices have no thread; ask the agent for status via work_thread_id. Read is not handled; unhandled items stay visible. No model polling: the Hub notifies.', z.object({ ...session, unread_only: z.boolean().default(false), ...page }).strict()],
@@ -987,14 +988,45 @@ export class LocalChat {
         (SELECT p.id FROM chat_team_plans p WHERE p.master_channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) AS team_plan_id,
         (SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1) AS parent_channel_id,
         (SELECT label FROM chat_sessions WHERE id=c.leader_id) AS leader_label,(SELECT count(*) FROM chat_threads t WHERE t.channel_id=c.id AND t.archived_notice=0) AS threads,
-        ${channelActivitySql()} AS last_activity_at FROM chat_channels c WHERE (c.kind<>'virtual' OR c.activated_at IS NOT NULL) AND ($1 IS NULL OR c.project_id=$1) AND ($2 IS NULL OR c.id=$2) AND ($3=0 OR c.project_id IS NULL) AND (($4=1 AND c.deleted_at IS NOT NULL) OR ($4=0 AND c.deleted_at IS NULL))
+        i.project_unlink_reason,
+        ${channelActivitySql()} AS last_activity_at FROM chat_channels c
+        LEFT JOIN interhub_channels i ON i.channel_id=c.id
+        WHERE (c.kind<>'virtual' OR c.activated_at IS NOT NULL) AND ($1 IS NULL OR c.project_id=$1) AND ($2 IS NULL OR c.id=$2) AND ($3=0 OR c.project_id IS NULL) AND (($4=1 AND c.deleted_at IS NOT NULL) OR ($4=0 AND c.deleted_at IS NULL))
         AND ($5=1 OR $2 IS NOT NULL OR NOT EXISTS(SELECT 1 FROM chat_team_members m WHERE m.channel_id=c.id))
         AND ($6 IS NULL OR c.id IN (SELECT value FROM json_each($7)) OR COALESCE((SELECT master.project_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id
           JOIN chat_channels master ON master.id=p.master_channel_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1),c.project_id) IN (SELECT value FROM json_each($6)))
-        AND ($8='all' OR ($8='only' AND c.archived_at IS NOT NULL) OR ($8='exclude' AND c.archived_at IS NULL))`,
-        [input.project_id ?? null,input.channel_id ?? null,input.unassigned ? 1 : 0,input.deleted?1:0,input.include_workers?1:0,scopeProjects,scopeChannels,archiveFilter],
+        AND ($8='all' OR ($8='only' AND c.archived_at IS NOT NULL) OR ($8='exclude' AND c.archived_at IS NULL))
+        AND ($9=1 OR c.kind<>'inter-hub' OR (c.kind='inter-hub' AND c.project_id IS NOT NULL AND $1 IS NOT NULL AND c.project_id=$1))
+        AND ($10=1 OR c.kind<>'inter-hub')`,
+        [input.project_id ?? null,input.channel_id ?? null,input.unassigned ? 1 : 0,input.deleted?1:0,input.include_workers?1:0,scopeProjects,scopeChannels,archiveFilter,caller ? 1 : 0,input.include_interhub?1:0],
         archiveFilter==='only' ? 'archived_at DESC,id' : 'updated_at DESC,id', input)
-      return { ...result,items:await interhubChannelFields(this.db,await Promise.all(result.items.map(async c=>({...c,read_only:await this.channelReadOnly(c)})))) }
+      const rows: Record<string,any>[] = await Promise.all((result.items as Record<string,any>[]).map(async c=>({...c,read_only:await this.channelReadOnly(c)})))
+      const enriched: Record<string,any>[] = await interhubChannelFields(this.db,rows)
+      const orphanIds = enriched.filter(c=>c.kind===INTERHUB_CHANNEL_KIND && !c.project_id).map(c=>String(c.id))
+      const orphanHubs = new Map<string,{id:string;name:string|null;is_local:boolean}[]>()
+      if (orphanIds.length) {
+        const [hubRows, local] = await Promise.all([
+          this.db.query("SELECT channel_id,hub_id,peer_identity FROM interhub_members WHERE removed_at IS NULL AND channel_id IN (SELECT value FROM json_each($1)) ORDER BY joined_at,hub_id", [JSON.stringify(orphanIds)]),
+          this.localHub().catch(()=>null),
+        ])
+        for (const row of hubRows) {
+          const channelId = String(row.channel_id)
+          const localId = local?.id ?? null
+          const localName = local?.name ?? null
+          let name: string|null = null
+          try {
+            const identity = typeof row.peer_identity === "string" ? JSON.parse(row.peer_identity) : row.peer_identity
+            name = typeof identity?.name === "string" && identity.name.trim() ? String(identity.name) : null
+          } catch { /* A malformed peer identity does not expose its raw value. */ }
+          const hub = { id: String(row.hub_id), name: row.hub_id === localId ? localName : name, is_local: row.hub_id === localId }
+          orphanHubs.set(channelId, [...(orphanHubs.get(channelId) ?? []), hub])
+        }
+      }
+      return { ...result,items:enriched.map(c=>c.kind===INTERHUB_CHANNEL_KIND && !c.project_id ? {
+        id:c.id,channel_id:c.id,name:c.name,kind:c.kind,project_id:null,hub_count:c.hub_count ?? 0,
+        hubs:orphanHubs.get(String(c.id)) ?? [],archived_at:c.archived_at ?? null,closed_at:c.closed_at ?? null,
+        project_unlink_reason:c.project_unlink_reason ?? null,read_only:true,
+      } : c) }
     }
     if (operation === 'chat_agents') {
       const result = await this.page(`SELECT s.*,CASE WHEN c.leader_id=s.id THEN 'leader' ELSE 'member' END AS role,
@@ -1029,9 +1061,26 @@ export class LocalChat {
       AND ($4='' OR instr(lower(t.title),lower($4))>0 OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.thread_id=t.id AND instr(lower(m.text),lower($4))>0))
       AND ($5 IS NULL OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.thread_id=t.id AND m.author_id=$5)) AND ($6=0 OR COALESCE(parent.project_id,c.project_id) IS NULL)
       AND ($7 IS NULL OR c.id IN (SELECT value FROM json_each($8)) OR COALESCE(parent.project_id,c.project_id) IN (SELECT value FROM json_each($7)))
-      AND ($9=1 OR $1 IS NOT NULL OR $6=1 OR c.kind<>'inter-hub')`,
+      AND (c.kind<>'inter-hub' OR COALESCE(parent.project_id,c.project_id) IS NOT NULL)
+      AND ($9=1 OR c.kind<>'inter-hub' OR ($1 IS NOT NULL AND COALESCE(parent.project_id,c.project_id)=$1))`,
     [input.project_id ?? null,input.channel_id ?? null,input.state ?? null,input.query,input.author_id ?? null,input.unassigned ? 1 : 0,scopeProjects,scopeChannels,caller ? 1 : 0], 'updated_at DESC,id',input)
       .then(async result=>({...result,items:await interhubThreadFields(this.db,result.items.map(agentCountField))}))
+    if (operation === "chat_resolve_target") {
+      check(input.channel_id || input.thread_id, "Falta el canal o el hilo", 400)
+      const parent = `(SELECT p.master_channel_id FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id WHERE m.channel_id=c.id ORDER BY p.created_at DESC,p.id DESC LIMIT 1)`
+      const row = input.thread_id
+        ? (await this.db.query(`SELECT c.id AS channel_id,c.kind,c.deleted_at,parent.deleted_at AS parent_deleted_at,
+            COALESCE(parent.project_id,c.project_id) AS scope_project_id,parent.id AS parent_channel_id
+            FROM chat_threads t JOIN chat_channels c ON c.id=t.channel_id
+            LEFT JOIN chat_channels parent ON parent.id=${parent} WHERE t.id=$1`, [input.thread_id]))[0]
+        : (await this.db.query(`SELECT c.id AS channel_id,c.kind,c.deleted_at,parent.deleted_at AS parent_deleted_at,
+            COALESCE(parent.project_id,c.project_id) AS scope_project_id,parent.id AS parent_channel_id
+            FROM chat_channels c LEFT JOIN chat_channels parent ON parent.id=${parent} WHERE c.id=$1`, [input.channel_id]))[0]
+      if (!row || row.deleted_at || row.parent_deleted_at) return null
+      if (input.channel_id && input.thread_id && String(row.channel_id) !== input.channel_id && (row.parent_channel_id == null || String(row.parent_channel_id) !== input.channel_id)) return null
+      if (!row.scope_project_id) return null
+      return { channel_id: String(row.channel_id), project_id: String(row.scope_project_id), kind: String(row.kind) }
+    }
     if (operation === 'chat_read') {
       check(!(input.unread_only===true && !input.session_key),'unread_only=true requiere session_key; sin identidad chat_read sólo permite historial read-only.',400)
       // A routing key is the explicit reader identity. Native/UI reads without it remain historical and never write receipts.
@@ -1053,10 +1102,11 @@ export class LocalChat {
       if(input.channel_id) check(String(thread.channel_id)===input.channel_id || (channel.parent_channel_id != null && String(channel.parent_channel_id)===input.channel_id),'El hilo no pertenece al canal',404)
       if(input.unassigned) check(channel.scope_project_id===null,'El canal tiene un proyecto asignado',404)
       if(input.project_id) check(channel.scope_project_id===input.project_id,'El hilo no pertenece al proyecto',404)
+      // An orphan inter-hub channel keeps only assignment metadata: its history opens after a project is assigned.
+      if(channel.kind===INTERHUB_CHANNEL_KIND) check(channel.scope_project_id!==null,"El canal entre hubs no está disponible hasta que tenga un proyecto.",404)
       if(caller) check(await canReadChannel(this.db,caller.id,thread.channel_id,scope ?? undefined),readDenied,403)
-      // A person reading history has no agent read scope: an assigned inter-hub channel must prove its project,
-      // and an orphan must be read through the explicit unassigned mechanism.
-      else if(channel.kind===INTERHUB_CHANNEL_KIND) check(input.project_id !== undefined || input.unassigned === true,'El canal entre hubs no está disponible fuera de su proyecto',404)
+      // A person reading an assigned inter-hub history must prove the owning project; agents keep canReadChannel.
+      else if(channel.kind===INTERHUB_CHANNEL_KIND) check(input.project_id !== undefined,"El canal entre hubs no está disponible fuera de su proyecto",404)
       const query=unreadOnly
         ? `SELECT m.*,s.label AS author_label,s.cli_kind,${AUTHOR_SOURCE_SQL} AS author_source FROM chat_messages m JOIN chat_sessions s ON s.id=m.author_id
             WHERE m.thread_id=$1 AND m.author_id<>$2 AND NOT EXISTS(SELECT 1 FROM chat_read_receipts r WHERE r.session_id=$2 AND r.message_id=m.id)`

@@ -314,8 +314,10 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
      * Remote hubs: sessions announced by signed presence plus the leader of their signed membership. The role is always
      * derived from the hub's leader_session_id, so each hub shows at most one leader.
      */
-    async roster(channelId): Promise<InterhubRoster | null> {
-      if (!await interhubChannel(channelId)) return null
+    async roster(channelId, projectId?): Promise<InterhubRoster | null> {
+      const channel = await interhubChannel(channelId)
+      if (!channel) return null
+      if (projectId !== undefined && await channelProjectId(db, channelId) !== projectId) return null
       const local = await localIdentity()
       const members = await db.query("SELECT hub_id,peer_identity,leader_session_id,leader_label FROM interhub_members WHERE channel_id=$1 AND removed_at IS NULL ORDER BY hub_id=$2 DESC,joined_at,hub_id", [channelId, local.id])
       const hubs: InterhubRosterHub[] = []

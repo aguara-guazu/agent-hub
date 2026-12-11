@@ -1,10 +1,13 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { accessSync, constants, statSync } from 'node:fs'
 import { inspectNativeProcess } from '@agenthub/gateway'
-import { isAbsolute } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
+import { hubLog } from "../report.js"
 import { FleetActivityBuffer, unavailableActivity, type FleetActivity } from './fleet-activity.js'
 import type { AdmissionGate } from "../admission-gate.js"
 import { isKiroV3Session, KIRO_V3_ACP_ARGS, KIRO_V3_AUTOPILOT_OPTION, KIRO_V3_EFFORT_OPTION, KIRO_V3_MODEL_OPTION, kiroConfigOption, kiroV3ConfigUpdate } from "../kiro-v3.js"
+import { parseCliVersion } from "./resume-capabilities.js"
 
 export type FleetState = 'starting' | 'busy' | 'idle' | 'stopped' | 'failed' | 'unknown' | 'waiting_input'
 export interface FleetStart {
@@ -71,6 +74,38 @@ const CODEX_STARTUP_TIMEOUT_MS = 90_000
 type Packet = Record<string, any>
 const codexCause = (error: Packet | null | undefined): FleetErrorCause | undefined => error?.codexErrorInfo === 'usageLimitExceeded' ? 'quota_exhausted' : undefined
 type Pending = { resolve: (value: Packet) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
+
+/** Resolves the executable exactly as the child spawn will, for failure diagnostics only. */
+function executableFile(path: string): boolean {
+  try { accessSync(path, constants.X_OK); return statSync(path).isFile() } catch { return false }
+}
+
+function resolveExecutable(command: string, env: NodeJS.ProcessEnv): string | undefined {
+  const windows = process.platform === "win32"
+  const extensions = windows ? (env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean) : [""]
+  const names = windows && !extensions.some(extension => command.toLowerCase().endsWith(extension.toLowerCase()))
+    ? extensions.map(extension => command + extension)
+    : [command]
+  if (isAbsolute(command)) return names.find(executableFile)
+  for (const raw of (env.PATH ?? env.Path ?? "").split(delimiter)) {
+    const directory = raw.replace(/^"|"$/g, "")
+    if (!directory) continue
+    const found = names.map(name => join(directory, name)).find(executableFile)
+    if (found) return found
+  }
+  return undefined
+}
+
+/** Version is best-effort: an absent or unresponsive binary must not hide the phase that failed. */
+function executableVersion(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  return new Promise(resolve => {
+    const done = (error: Error | null, stdout: string) => resolve(error ? undefined : parseCliVersion(stdout))
+    const options = { env, timeout: 5_000, windowsHide: true, encoding: "utf8" as const }
+    if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(path)) {
+      execFile(env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${path}" --version`], { ...options, windowsVerbatimArguments: true }, done)
+    } else execFile(path, ["--version"], options, done)
+  })
+}
 type PendingQuestion = {
   value: FleetPendingQuestion
   rpcId: string | number
@@ -104,7 +139,7 @@ type Session = {
   kiroStartupOptions?: Map<string, unknown[]>
 }
 
-/** Owns only children launched by this manager. Nothing is written to directory or to a log. */
+/** Owns only children launched by this manager. Prompts, transcripts and CLI output are never logged; only structured launch failures are. */
 export class FleetProcessManager {
   private sessions = new Map<string, Session>()
   private closing = false
@@ -564,15 +599,38 @@ export class FleetProcessManager {
     })
     try {
       if (input.cli === 'codex_cli') {
+        const handshakeStarted = Date.now()
         const startupTimeout = this.options.requestTimeoutMs ?? CODEX_STARTUP_TIMEOUT_MS
-        await this.request(s, 'initialize', { clientInfo: { name: 'agent-hub-fleet', version: '1' }, capabilities: { experimentalApi: false } }, startupTimeout)
-        this.write(s, { method: 'initialized' })
-        // thread/fork documents threadId, lastTurnId, excludeTurns and ephemeral only; model and sandbox are applied by turn/start.
-        const result = await this.request(s, input.fork ? 'thread/fork' : input.resume_id ? 'thread/resume' : 'thread/start', input.fork
-          ? { threadId: input.resume_id, excludeTurns: true }
-          : { cwd: input.cwd, model: input.model, approvalPolicy: 'never', sandbox: 'danger-full-access', ...(input.resume_id ? { threadId: input.resume_id } : {}) }, startupTimeout)
-        if (typeof result.thread?.id !== 'string' || !result.thread.id || (input.fork ? result.thread.id === input.resume_id : input.resume_id && result.thread.id !== input.resume_id)) throw new Error('fleet_session_mismatch')
-        s.status.native_id = result.thread.id
+        const deadline = handshakeStarted + startupTimeout
+        const remaining = () => startupTimeout === 0 ? 0 : Math.max(1, deadline - Date.now())
+        let phase = "initialize"
+        let phaseStarted = handshakeStarted
+        try {
+          await this.request(s, "initialize", { clientInfo: { name: "agent-hub-fleet", version: "1" }, capabilities: { experimentalApi: false } }, remaining())
+          this.write(s, { method: "initialized" })
+          // thread/fork documents threadId, lastTurnId, excludeTurns and ephemeral only; model and sandbox are applied by turn/start.
+          phase = input.fork ? "thread/fork" : input.resume_id ? "thread/resume" : "thread/start"
+          phaseStarted = Date.now()
+          const result = await this.request(s, phase, input.fork
+            ? { threadId: input.resume_id, excludeTurns: true }
+            : { cwd: input.cwd, model: input.model, approvalPolicy: "never", sandbox: "danger-full-access", ...(input.resume_id ? { threadId: input.resume_id } : {}) }, remaining())
+          if (typeof result.thread?.id !== "string" || !result.thread.id || (input.fork ? result.thread.id === input.resume_id : input.resume_id && result.thread.id !== input.resume_id)) throw new Error("fleet_session_mismatch")
+          s.status.native_id = result.thread.id
+        } catch (error) {
+          const code = error instanceof Error && /^fleet_[a-z_]+$/.test(error.message) ? error.message : "fleet_start_failed"
+          const binaryPath = resolveExecutable("codex", env)
+          const binaryVersion = binaryPath ? await executableVersion(binaryPath, env) : undefined
+          hubLog(this.directory).event("fleet", "codex_handshake_failed", {
+            member_id: s.status.id,
+            phase,
+            phase_duration_ms: Date.now() - phaseStarted,
+            handshake_duration_ms: Date.now() - handshakeStarted,
+            error_code: code,
+            binary_path: binaryPath ?? null,
+            binary_version: binaryVersion ?? null,
+          })
+          throw error
+        }
         await this.submit(s, input.prompt)
       } else if (input.cli === 'kiro') {
         const init = await this.request(s, 'initialize', { protocolVersion: 1,

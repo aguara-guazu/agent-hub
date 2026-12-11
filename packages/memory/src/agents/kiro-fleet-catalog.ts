@@ -54,7 +54,7 @@ export class KiroFleetCatalog {
     }, (error: unknown) => {
       const failure = error instanceof MemoryError && error.code && Object.hasOwn(messages, error.code) ? error : kiroFleetDiscoveryError(undefined, "")
       if (failure.transient && previous) {
-        const stale = { ...previous, detail: "Kiro CLI no pudo actualizar el catálogo. Se muestran los últimos modelos que informó." }
+        const stale = { ...previous, detail: `Kiro CLI no pudo actualizar el catálogo. Se muestran los últimos modelos que informó (consulta: ${previous.checked_at}).` }
         if (this.pending === request) {
           this.current = stale
           this.retryAfter = Date.now() + refreshBackoffMs
