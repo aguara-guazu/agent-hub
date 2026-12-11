@@ -66,6 +66,8 @@ export interface FleetProcessOptions {
   admission?: AdmissionGate
 }
 const FORK_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** Codex's first thread may finish account and workspace setup before answering; turn RPCs keep the shorter timeout. */
+const CODEX_STARTUP_TIMEOUT_MS = 90_000
 type Packet = Record<string, any>
 const codexCause = (error: Packet | null | undefined): FleetErrorCause | undefined => error?.codexErrorInfo === 'usageLimitExceeded' ? 'quota_exhausted' : undefined
 type Pending = { resolve: (value: Packet) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -562,12 +564,13 @@ export class FleetProcessManager {
     })
     try {
       if (input.cli === 'codex_cli') {
-        await this.request(s, 'initialize', { clientInfo: { name: 'agent-hub-fleet', version: '1' }, capabilities: { experimentalApi: false } })
+        const startupTimeout = this.options.requestTimeoutMs ?? CODEX_STARTUP_TIMEOUT_MS
+        await this.request(s, 'initialize', { clientInfo: { name: 'agent-hub-fleet', version: '1' }, capabilities: { experimentalApi: false } }, startupTimeout)
         this.write(s, { method: 'initialized' })
         // thread/fork documents threadId, lastTurnId, excludeTurns and ephemeral only; model and sandbox are applied by turn/start.
         const result = await this.request(s, input.fork ? 'thread/fork' : input.resume_id ? 'thread/resume' : 'thread/start', input.fork
           ? { threadId: input.resume_id, excludeTurns: true }
-          : { cwd: input.cwd, model: input.model, approvalPolicy: 'never', sandbox: 'danger-full-access', ...(input.resume_id ? { threadId: input.resume_id } : {}) })
+          : { cwd: input.cwd, model: input.model, approvalPolicy: 'never', sandbox: 'danger-full-access', ...(input.resume_id ? { threadId: input.resume_id } : {}) }, startupTimeout)
         if (typeof result.thread?.id !== 'string' || !result.thread.id || (input.fork ? result.thread.id === input.resume_id : input.resume_id && result.thread.id !== input.resume_id)) throw new Error('fleet_session_mismatch')
         s.status.native_id = result.thread.id
         await this.submit(s, input.prompt)
