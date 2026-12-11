@@ -168,6 +168,20 @@ export class ScheduleStore implements PublicStateSink, ArtifactAuthorityReader {
        FROM chat_team_members m WHERE m.runtime IS NOT NULL AND m.runtime->>'state' IN ('starting','busy','idle','waiting_input','failed','unknown')
        AND NOT EXISTS(SELECT 1 FROM process_incidents i WHERE i.subject_kind='fleet_member' AND i.subject_id=m.id AND i.generation IS m.runtime->>'generation' AND i.cause='hub_restart')`)
   }
+  /** Members whose restart incident for their current generation records no exit: the process may have ended since that observation. */
+  async fleetMembersUnproven() {
+    return this.db.query<{ id: string; generation: string | null; action: string; pid: number | null; cwd: string | null }>(
+      `SELECT m.id,m.runtime->>'generation' AS generation,i.action,CAST(m.runtime->>'pid' AS INTEGER) AS pid,m.runtime->>'cwd' AS cwd
+       FROM chat_team_members m JOIN process_incidents i ON i.subject_kind='fleet_member' AND i.subject_id=m.id AND i.generation IS m.runtime->>'generation' AND i.cause='hub_restart'
+       WHERE m.runtime IS NOT NULL AND m.runtime->>'state' IN ('starting','busy','idle','waiting_input','failed','unknown')
+       AND i.action IN ('unverified_left_running','termination_unknown','none')`)
+  }
+  /** Replaces an unproven restart observation with an exit observed later; a row that already records an exit is never rewritten. */
+  async settleFleetExit(input: { member_id: string; generation: string | null; boot_id: string; detail: Record<string, unknown> }) {
+    await this.db.query(`UPDATE process_incidents SET action='already_exited',observed_at=$3,boot_id=$4,detail=json_patch(detail,$5)
+      WHERE subject_kind='fleet_member' AND subject_id=$1 AND generation IS $2 AND cause='hub_restart' AND action IN ('unverified_left_running','termination_unknown','none')`,
+    [input.member_id, input.generation, isoNow(), input.boot_id, json(input.detail)])
+  }
   async failedPhaseCount(runId: string): Promise<number> {
     return Number((await this.db.query<{ n: number }>("SELECT count(DISTINCT generation) AS n FROM schedule_run_phases WHERE run_id=$1 AND state='failed'", [runId]))[0]!.n)
   }

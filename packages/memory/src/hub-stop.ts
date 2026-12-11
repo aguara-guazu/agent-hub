@@ -451,6 +451,23 @@ export class HubStopCoordinator {
         if (legacy.error === undefined && legacy.count > 0) this.log(stop.id, "legacy_gateways_ignored", { count: legacy.count })
       } catch { /* Diagnostic only. */ }
     }
+    // Exit evidence for a member this boot does not own is only written by the restart reconciliation: no leader action can
+    // make such a stop ready, so it neither takes a backup nor notifies anyone and is left to its deadline.
+    if (stop.reason === "update") {
+      const unproven = ((await this.deps.fleet?.coordinatedSnapshot())?.members ?? []).filter(member => !member.owned && !member.proof_complete)
+      if (unproven.length) {
+        await this.deps.db.transaction(async sql => {
+          await sql.query("UPDATE hub_stops SET last_error_code='fleet_ownership_unknown',last_error_detail='No se pudo probar la propiedad o salida de todos los procesos de la flota.',updated_at=now() WHERE id=$1", [stop.id])
+          await this.event(sql, stop.id, "blocked", { error_code: "fleet_ownership_unknown", members: unproven.map(member => member.member_id) })
+        })
+        this.log(stop.id, "blocked", { error_code: "fleet_ownership_unknown", members: unproven.length })
+        return
+      }
+      // A pass that found the fleet proven supersedes the block an earlier pass of this same stop recorded.
+      if (stop.last_error_code === "fleet_ownership_unknown") {
+        await this.deps.db.query("UPDATE hub_stops SET last_error_code=NULL,last_error_detail=NULL,updated_at=now() WHERE id=$1 AND last_error_code='fleet_ownership_unknown'", [stop.id])
+      }
+    }
     if (!stop.backup_id) {
       try {
         const backup = await this.deps.backup()
@@ -468,6 +485,8 @@ export class HubStopCoordinator {
         return
       }
     }
+    // The backup can outlast the deadline (a suspended machine): advance() postpones this stop, so nobody is asked to act on it.
+    if (stop.reason === "update" && this.now() >= Date.parse(stop.deadline_at)) return
     const snapshot = await this.deps.fleet?.coordinatedSnapshot()
     const livePlanIds = [...new Set((snapshot?.members ?? []).filter(member => member.live).map(member => member.plan_id))]
     await this.deps.db.transaction(async sql => {
@@ -492,21 +511,14 @@ export class HubStopCoordinator {
           required ? null : "leader_closed_or_removed"])
         if (!required) await this.event(sql, stop.id, "coordinator_exempt", { plan_id: plan.plan_id, session_id: plan.created_by, reason: "leader_closed_or_removed" })
       }
-      const coordinators = await sql.query("SELECT session_id FROM hub_stop_targets WHERE stop_id=$1 AND target_kind='coordinator'", [stop.id])
-      const excluded = coordinators.map(row => String(row.session_id))
-      const tui = await sql.query(`SELECT s.id,s.channel_id FROM chat_sessions s WHERE s.cli_kind IN ('claude_code','codex_cli')
-        AND s.closed_at IS NULL AND s.removed_at IS NULL AND s.capability<>'hub_fleet'
-        AND NOT EXISTS(SELECT 1 FROM chat_team_members m WHERE m.session_id=s.id)`)
-      for (const session of tui.filter(row => !excluded.includes(String(row.id)))) {
-        await sql.query(`INSERT OR IGNORE INTO hub_stop_targets(id,stop_id,plan_id,session_id,target_kind,required,authority_generation)
-          VALUES($1,$2,NULL,$3,'informative_tui',0,$4)`, [randomUUID(), stop.id, session.id, JSON.stringify([session.id, session.channel_id])])
-      }
+      // Only coordinators of plans with live members are targets: every notice wakes its recipient, and a session with
+      // nothing to stop or confirm has no action to take on a Hub restart.
       const pending = Number((await sql.query("SELECT count(*) AS n FROM hub_stop_targets WHERE stop_id=$1 AND required=1 AND confirmed_at IS NULL AND invalidated_at IS NULL", [stop.id]))[0]?.n ?? 0)
       const next = pending ? "waiting_confirmations" : "waiting_members"
       const targets = await sql.query("SELECT target.*,s.channel_id FROM hub_stop_targets target JOIN chat_sessions s ON s.id=target.session_id WHERE target.stop_id=$1 AND target.notified_at IS NULL", [stop.id])
       for (const target of targets) await this.notice(sql, stop, target, "stop_requested", next)
       await sql.query("UPDATE hub_stops SET state=$2,updated_at=now() WHERE id=$1 AND state IN ('requested','notifying')", [stop.id, next])
-      await this.event(sql, stop.id, "notified", { required: plans.filter(plan => !plan.leader_closed && !plan.leader_removed).length, informative: tui.length, next })
+      await this.event(sql, stop.id, "notified", { required: plans.filter(plan => !plan.leader_closed && !plan.leader_removed).length, next })
     })
     this.deps.chat.events.emit("change")
     this.log(stop.id, "notified", { plans: livePlanIds.length })
@@ -575,7 +587,7 @@ export class HubStopCoordinator {
         ? `El cierre ${stop.id} entró en los 15 minutos finales de gracia. Ordená la parada de los miembros pendientes; al vencer se hará un cierre forzado ordenado.`
         : required
           ? `Agent Hub necesita ${stop.reason === "update" ? "reiniciarse para una actualización" : "cerrarse"}. Pedí a cada agente que llegue a un punto seguro, reporte y pare; podés usar memory_team_control action=interrupt o action=stop para reducir trabajo. Después confirmá con memory_hub_stop_confirm(session_key, stop_id=${stop.id}). MCP seguirá disponible hasta que todos estén parados.`
-          : `Agent Hub prepara ${stop.reason === "update" ? "un reinicio por actualización" : "un cierre"}. Esta sesión TUI recibe el aviso pero no bloquea ni necesita confirmar.`
+          : `Agent Hub prepara ${stop.reason === "update" ? "un reinicio por actualización" : "un cierre"}. Esta sesión recibe el aviso pero no bloquea ni necesita confirmar.`
     const turn = `${cause}:${stop.id}:${target.session_id}:${noticeKey}`
     const payload = JSON.stringify({ stop_id: stop.id, reason: stop.reason, state: payloadState, deadline_at: stop.deadline_at, force_at: stop.force_at, required })
     const inserted = await sql.query(`INSERT OR IGNORE INTO chat_status_notices(id,session_id,turn_id,cause,channel_id,team_id,recipient_id,work_thread_id,text,payload)
