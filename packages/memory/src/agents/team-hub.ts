@@ -382,6 +382,12 @@ export class HubTeamRuntime implements TeamOrca {
         ...(member.profile ? { isolate_connectors: true } : {}) }, { admitted: true })
       await this.verifyLaunchEnabled(id)
       if (!['busy', 'idle', 'waiting_input'].includes(result.state)) {
+        if (result.error_code === "fleet_kiro_auth_required") {
+          throw new MemoryError(409, "Iniciá sesión en Kiro CLI antes de volver a lanzar el agente.")
+        }
+        if (result.error_code === "fleet_kiro_model_catalog_timeout") {
+          throw new MemoryError(503, "Kiro CLI no informó los modelos de la sesión a tiempo. Volvé a intentar el lanzamiento.", true)
+        }
         throw new MemoryError(503, 'El agente del Hub no confirmó la entrega inicial. Inspeccioná su estado antes de volver a lanzar.')
       }
       const runtime = await this.status(id)

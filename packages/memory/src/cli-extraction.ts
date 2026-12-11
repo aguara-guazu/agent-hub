@@ -9,7 +9,7 @@ import { inspectNativeProcess } from '@agenthub/gateway'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { check, MemoryError } from './contracts.js'
 import { effortLevels, kiroEfforts } from './reasoning.js'
-import { KIRO_V3_ACP_ARGS, kiroV3Models } from './kiro-v3.js'
+import { KiroFleetCatalog, kiroFleetDiscoveryError } from "./agents/kiro-fleet-catalog.js"
 
 export const extractionClis = ['claude_code', 'codex_cli', 'kiro'] as const
 export type ExtractionCli = typeof extractionClis[number]
@@ -42,6 +42,19 @@ function nativeModelLimits(model: any): { context_window_tokens?: number; rate_m
     ...(Number.isSafeInteger(context) && context > 0 ? { context_window_tokens: context } : {}),
     ...(Number.isFinite(multiplier) && multiplier > 0 ? { rate_multiplier: multiplier } : {}),
   }
+}
+
+function parseKiroModelList(output: string): CliModel[] {
+  const data = JSON.parse(output)
+  check(Array.isArray(data.models), "Actualizá Kiro CLI para consultar sus modelos.", 409)
+  return data.models.map((model: any): CliModel => ({
+    id: model.model_id,
+    name: model.model_name ?? model.model_id,
+    ...nativeModelDescription(model),
+    ...nativeModelLimits(model),
+    reasoning_efforts: Array.isArray(model.supported_effort_levels) ? effortLevels(model.supported_effort_levels) : kiroEfforts(model.model_id),
+    reasoning_efforts_source: Array.isArray(model.supported_effort_levels) ? "native" : "fallback",
+  }))
 }
 
 /** Native installers and npm entrypoints, including GUI launches without a shell PATH. */
@@ -132,6 +145,12 @@ export class CliExtractionRuntime {
   private operations = new Set<Promise<unknown>>()
   private closing = false
   private swept = false
+  private readonly kiroFleetCatalog = new KiroFleetCatalog(
+    (executable, args, input, events) => this.workspace(cwd =>
+      this.run("kiro", args, cwd, input, undefined, events?.(cwd), this.options.discoveryMs ?? 8_000, undefined, executable)),
+    parseKiroModelList,
+    validCliModel,
+  )
   constructor(private directory: string, private options: Options = {}) {}
   private kiroApiKey(): string | undefined { return (this.options.kiroApiKey?.() || process.env.KIRO_API_KEY)?.trim() || undefined }
   async close() {
@@ -155,10 +174,11 @@ export class CliExtractionRuntime {
   }
 
   private async run(provider: ExtractionCli, args: string[], cwd: string, input: string | undefined, signal?: AbortSignal,
-    onEvent?: (event: any, send: (value: unknown) => void, done: () => void) => void, timeoutMs = this.options.requestMs ?? 180_000, onSpawn?: SpawnReport): Promise<string> {
+    onEvent?: (event: any, send: (value: unknown) => void, done: () => void) => void, timeoutMs = this.options.requestMs ?? 180_000,
+    onSpawn?: SpawnReport, kiroFleetExecutable?: string): Promise<string> {
     signal?.throwIfAborted()
     if (this.closing && !args.includes('--delete-session')) throw new DOMException('El runtime se está cerrando.', 'AbortError')
-    const executable = (this.options.executable ?? findExtractionCli)(provider)
+    const executable = kiroFleetExecutable ?? (this.options.executable ?? findExtractionCli)(provider)
     check(executable, `No se encontró ${cliLabels[provider]}. Instalá la CLI e iniciá sesión para procesar reuniones.`, 409)
     const lifetime = new AbortController()
     this.active.add(lifetime)
@@ -167,7 +187,8 @@ export class CliExtractionRuntime {
     // Only the Kiro child receives this secret, never argv, stdin, output or other CLIs.
     const env = childEnv({ ELECTRON_RUN_AS_NODE: '1', NO_COLOR: '1',
       // Documented switch that keeps claude.ai account connectors out of the process (https://code.claude.com/docs/en/mcp).
-      ...(provider === 'claude_code' ? { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' } : {}), ...(onSpawn ? { AGENTHUB_CONTROL_FD: '3' } : {}), KIRO_API_KEY: provider === 'kiro' ? this.kiroApiKey() : undefined },
+      ...(provider === 'claude_code' ? { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' } : {}), ...(onSpawn ? { AGENTHUB_CONTROL_FD: '3' } : {}),
+      KIRO_API_KEY: kiroFleetExecutable ? process.env.KIRO_API_KEY : provider === 'kiro' ? this.kiroApiKey() : undefined },
       // Session markers from a parent assistant are not authentication and must not attach a new run to it.
       Object.fromEntries(['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE'].map(key => [key, undefined])),
       provider === 'claude_code' && args.includes('--effort') ? { CLAUDE_CODE_EFFORT_LEVEL: undefined } : undefined)
@@ -193,7 +214,9 @@ export class CliExtractionRuntime {
           settled = true
           clearTimeout(force); combined.removeEventListener('abort', abort)
           if (problem) reject(problem)
-          else if (code !== 0 && !discoveryDone) reject(failure(provider, stderr + stdout))
+          else if (code !== 0 && !discoveryDone) reject(kiroFleetExecutable
+            ? kiroFleetDiscoveryError(undefined, stderr + stdout)
+            : failure(provider, stderr + stdout))
           else resolve(stdout)
         }
         const send = (value: unknown) => child.stdin?.write(JSON.stringify({ stdin: JSON.stringify(value) + '\n' }) + '\n')
@@ -237,13 +260,7 @@ export class CliExtractionRuntime {
         const timeout = this.options.discoveryMs ?? 30_000
         if (provider === 'kiro') {
           const output = await this.run(provider, ['chat', '--list-models', '--format', 'json'], cwd, '', undefined, undefined, timeout)
-          const data = JSON.parse(output)
-          check(Array.isArray(data.models), 'Actualizá Kiro CLI para consultar sus modelos.', 409)
-          for (const model of data.models) models.push({ id: model.model_id, name: model.model_name ?? model.model_id,
-            ...nativeModelDescription(model),
-            ...nativeModelLimits(model),
-            reasoning_efforts: Array.isArray(model.supported_effort_levels) ? effortLevels(model.supported_effort_levels) : kiroEfforts(model.model_id),
-            reasoning_efforts_source: Array.isArray(model.supported_effort_levels) ? 'native' : 'fallback' })
+          models.push(...parseKiroModelList(output))
         } else if (provider === 'claude_code') {
           const args = [...claudeArgs]; args[args.indexOf('json')] = 'stream-json'
           await this.run(provider, [...args, '--input-format', 'stream-json', '--verbose'], cwd, undefined, undefined, (event, _send, done) => {
@@ -286,35 +303,10 @@ export class CliExtractionRuntime {
     }
   }
 
-  /**
-   * Models a Hub fleet member can launch with. Fleet members of Kiro run on its v3 engine, whose catalog differs from
-   * `chat --list-models` (the engine used for extraction): it is read from the configOptions of a new ACP session.
-   */
-  async fleetStatus(provider: ExtractionCli): Promise<CliStatus> {
-    if (provider !== 'kiro') return this.status(provider)
-    const metadata = () => ({ checked_at: new Date().toISOString(), source: 'native' as const })
-    if (!(this.options.executable ?? findExtractionCli)(provider)) return { installed: false, models: [], ...metadata(), detail: `Instalá ${cliLabels[provider]} e iniciá sesión desde su terminal.` }
-    try {
-      const models = await this.workspace(async cwd => {
-        const models: CliModel[] = []
-        await this.run(provider, [...KIRO_V3_ACP_ARGS], cwd, undefined, undefined, (event, send, done) => {
-          if (event.id === 0 && !event.method) {
-            check(!event.error, 'Kiro CLI no inició su motor v3. Actualizá la CLI y revisá su sesión.', 409)
-            send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd, mcpServers: [] } })
-            return
-          }
-          if (event.id !== 1 || event.method) return
-          check(!event.error, 'Kiro CLI no abrió una sesión de su motor v3. Revisá su sesión.', 409)
-          models.push(...kiroV3Models(event.result?.configOptions))
-          check(models.length > 0, 'Kiro CLI no informó los modelos de su motor v3. Actualizá la CLI.', 409)
-          done()
-        }, this.options.discoveryMs ?? 30_000)
-        return [...new Map(models.filter(m => validCliModel(m.id)).map(m => [m.id, m])).values()]
-      })
-      return { installed: true, models, ...metadata(), detail: 'La lista proviene del motor v3 de Kiro CLI, el que usan los agentes del Hub. Probá el modelo para verificar el acceso de tu cuenta.' }
-    } catch (error) {
-      return { installed: true, models: [], ...metadata(), detail: error instanceof MemoryError ? error.message : 'No se pudieron consultar los modelos del motor v3 de Kiro CLI. Actualizá la CLI y revisá su sesión.' }
-    }
+  fleetStatus(provider: ExtractionCli): Promise<CliStatus> {
+    return provider === "kiro"
+      ? this.kiroFleetCatalog.status((this.options.executable ?? findExtractionCli)(provider))
+      : this.status(provider)
   }
 
   async test(provider: ExtractionCli, model: string, signal?: AbortSignal, effort = '') {

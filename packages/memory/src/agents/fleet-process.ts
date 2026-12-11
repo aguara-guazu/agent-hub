@@ -4,7 +4,7 @@ import { inspectNativeProcess } from '@agenthub/gateway'
 import { isAbsolute } from 'node:path'
 import { FleetActivityBuffer, unavailableActivity, type FleetActivity } from './fleet-activity.js'
 import type { AdmissionGate } from "../admission-gate.js"
-import { isKiroV3Session, KIRO_V3_ACP_ARGS, KIRO_V3_AUTOPILOT_OPTION, KIRO_V3_EFFORT_OPTION, KIRO_V3_MODEL_OPTION, kiroConfigOption } from '../kiro-v3.js'
+import { isKiroV3Session, KIRO_V3_ACP_ARGS, KIRO_V3_AUTOPILOT_OPTION, KIRO_V3_EFFORT_OPTION, KIRO_V3_MODEL_OPTION, kiroConfigOption, kiroV3ConfigUpdate } from "../kiro-v3.js"
 
 export type FleetState = 'starting' | 'busy' | 'idle' | 'stopped' | 'failed' | 'unknown' | 'waiting_input'
 export interface FleetStart {
@@ -99,6 +99,7 @@ type Session = {
   /** v3 Kiro sessions leave tool trust to the client: the fleet answers its own session's prompts as --trust-all-tools would. */
   kiroTrustAll?: boolean
   kiroInfoSeq?: number
+  kiroStartupOptions?: Map<string, unknown[]>
 }
 
 /** Owns only children launched by this manager. Nothing is written to directory or to a log. */
@@ -281,7 +282,7 @@ export class FleetProcessManager {
       const pending = s.pending.get(packet.id)
       if (!pending) return
       clearTimeout(pending.timer); s.pending.delete(packet.id)
-      if (packet.error) pending.reject(new Error('fleet_rpc_error'))
+      if (packet.error) pending.reject(new Error(s.kiroTrustAll && packet.error.code === -32000 ? "fleet_kiro_auth_required" : "fleet_rpc_error"))
       else pending.resolve(packet.result ?? {})
       return
     }
@@ -299,6 +300,13 @@ export class FleetProcessManager {
       // ACP reserves "_" methods for optional extensions; anything else was not advertised by this client.
       if (typeof packet.method !== 'string' || !packet.method.startsWith('_')) this.fail(s, 'fleet_unexpected_server_request')
       return
+    }
+    if (s.kiroStartupOptions) {
+      const update = kiroV3ConfigUpdate(packet)
+      if (update && kiroConfigOption(update.configOptions, KIRO_V3_MODEL_OPTION)?.options.length) {
+        s.kiroStartupOptions.set(update.sessionId, update.configOptions)
+        if (update.sessionId === s.status.native_id) s.ready?.resolve()
+      }
     }
     if (packet.method !== 'session/update' || !s.status.native_id || packet.params?.sessionId !== s.status.native_id) return
     this.observeAcp(s, packet.params.update)
@@ -568,12 +576,17 @@ export class FleetProcessManager {
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'agent-hub-fleet', version: '1' } })
         if (input.resume_id && !init.agentCapabilities?.loadSession) throw new Error('fleet_resume_unsupported')
         // The CLI's own MCP configuration (including the Hub) applies; the fleet adds no servers.
+        if (kiroV3) s.kiroStartupOptions = new Map()
         const result = await this.request(s, input.resume_id ? 'session/load' : 'session/new',
           { cwd: input.cwd, mcpServers: [], ...(input.resume_id ? { sessionId: input.resume_id } : {}) }, 60_000)
         const session = input.resume_id ?? result.sessionId
         if (typeof session !== 'string' || !session) throw new Error('fleet_session_mismatch')
         s.status.native_id = session
-        if (kiroV3) await this.configureKiroV3(s, result.configOptions, input.model, input.effort)
+        if (kiroV3) {
+          const options = await this.waitForKiroOptions(s, session, result.configOptions)
+          delete s.kiroStartupOptions
+          await this.configureKiroV3(s, options, input.model, input.effort)
+        }
         this.submitAcp(s, input.prompt)
       } else {
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -584,6 +597,7 @@ export class FleetProcessManager {
         try { this.writeClaude(s, input.prompt); await ready } finally { clearTimeout(timer); s.ready = undefined }
       }
     } catch (error) {
+      delete s.kiroStartupOptions
       const code = error instanceof Error && /^fleet_[a-z_]+$/.test(error.message) ? error.message : 'fleet_start_failed'
       this.fail(s, code)
     }
@@ -614,6 +628,25 @@ export class FleetProcessManager {
         else if (['completed', 'interrupted'].includes(response.turn.status)) this.receive(s, { method: 'turn/completed', params: { threadId: s.status.native_id, turn: response.turn } })
       }
     } finally { s.submitting = false }
+  }
+  private async waitForKiroOptions(s: Session, sessionId: string, initial: unknown): Promise<unknown> {
+    const published = s.kiroStartupOptions?.get(sessionId)
+    if (published) return published
+    if (kiroConfigOption(initial, KIRO_V3_MODEL_OPTION)?.options.length) return initial
+    if (!this.live(s)) throw new Error("fleet_process_unavailable")
+
+    // Kiro can publish the model selector in a notification before or after session/new.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await new Promise<void>((resolve, reject) => {
+        s.ready = { resolve, reject }
+        timer = setTimeout(() => reject(new Error("fleet_kiro_model_catalog_timeout")), this.options.requestTimeoutMs ?? 8_000)
+      })
+      return s.kiroStartupOptions?.get(sessionId)
+    } finally {
+      clearTimeout(timer)
+      s.ready = undefined
+    }
   }
   /**
    * The v3 engine takes model and effort as session settings. Each value must be one the session offers (Kiro accepts
