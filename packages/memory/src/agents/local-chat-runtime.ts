@@ -211,9 +211,12 @@ export class LocalChatRuntime {
     const sessions = await this.chat.db.query(`SELECT s.* FROM chat_sessions s JOIN chat_channels c ON c.id=s.channel_id
       WHERE s.nickname IS NOT NULL AND s.capability IN ('codex_queue','hub_fleet') AND (s.capability='hub_fleet' OR s.native_id IS NOT NULL) AND (s.state='idle' OR s.capability='hub_fleet' OR (s.state='busy' AND s.cli_kind='codex_cli')) AND s.closed_at IS NULL AND c.closed_at IS NULL
       AND (c.kind<>'virtual' OR c.activated_at IS NOT NULL OR EXISTS(SELECT 1 FROM chat_channels led WHERE led.leader_id=s.id AND led.closed_at IS NULL))
-      AND (EXISTS(SELECT 1 FROM chat_deliveries d WHERE d.recipient_id=s.id AND d.read_at IS NULL AND d.notified_at IS NULL AND d.cancelled_at IS NULL AND d.next_attempt_at<=now() AND d.attempts<5)
-        OR EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.handled_at IS NULL AND n.cancelled_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5) OR EXISTS(SELECT 1 FROM usage_quota_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5))
-      ORDER BY EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.cause='delivery_stalled' AND n.handled_at IS NULL AND n.cancelled_at IS NULL)`)
+      AND (EXISTS(SELECT 1 FROM chat_deliveries d WHERE d.recipient_id=s.id AND d.read_at IS NULL AND d.notified_at IS NULL AND d.cancelled_at IS NULL AND d.next_attempt_at<=now() AND d.attempts<5
+        AND ($1=1 OR EXISTS(SELECT 1 FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id WHERE m.id=d.message_id AND c.kind<>'inter-hub')))
+        OR EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.handled_at IS NULL AND n.cancelled_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5
+          AND ($1=1 OR n.channel_id IS NULL OR n.channel_id NOT IN (SELECT id FROM chat_channels WHERE kind='inter-hub'))) OR EXISTS(SELECT 1 FROM usage_quota_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5))
+      ORDER BY EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.cause='delivery_stalled' AND n.handled_at IS NULL AND n.cancelled_at IS NULL)`,
+      [this.chat.sharingActive()?1:0])
     for (const s of sessions) {
       if (this.stopped) return
       if (!this.enabled(s.agent_id) || this.held(String(s.id),"deliveries")) continue
@@ -319,11 +322,13 @@ export class LocalChatRuntime {
     return this.chat.db.transaction(async()=>{
       await this.chat.cancelInvalidTurnAlerts()
       const mentions=await this.chat.db.query(`UPDATE chat_deliveries SET attempts=attempts+1,next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||min(300,30*(attempts+1))||' seconds')
-      WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND cancelled_at IS NULL AND EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=$1 AND s.closed_at IS NULL AND s.removed_at IS NULL AND (s.state='idle' OR $3=1 OR ($2=1 AND s.state='busy' AND s.cli_kind='codex_cli'))) AND attempts<5 AND next_attempt_at<=now() RETURNING message_id`,[sid,midTurn?1:0,managerApproved?1:0])
+      WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND cancelled_at IS NULL AND EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=$1 AND s.closed_at IS NULL AND s.removed_at IS NULL AND (s.state='idle' OR $3=1 OR ($2=1 AND s.state='busy' AND s.cli_kind='codex_cli'))) AND attempts<5 AND next_attempt_at<=now()
+      AND ($4=1 OR EXISTS(SELECT 1 FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id WHERE m.id=chat_deliveries.message_id AND c.kind<>'inter-hub')) RETURNING message_id`,[sid,midTurn?1:0,managerApproved?1:0,this.chat.sharingActive()?1:0])
       const notices=await this.chat.db.query(`UPDATE chat_status_notices SET attempts=attempts+1,next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||min(300,30*(attempts+1))||' seconds')
         WHERE recipient_id=$1 AND read_at IS NULL AND handled_at IS NULL AND cancelled_at IS NULL AND notified_at IS NULL
         AND EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=$1 AND s.closed_at IS NULL AND s.removed_at IS NULL AND (s.state='idle' OR $3=1 OR ($2=1 AND s.state='busy' AND s.cli_kind='codex_cli')))
-        AND attempts<5 AND next_attempt_at<=now() RETURNING id AS message_id`,[sid,midTurn?1:0,managerApproved?1:0])
+        AND attempts<5 AND next_attempt_at<=now()
+        AND ($4=1 OR channel_id IS NULL OR channel_id NOT IN (SELECT id FROM chat_channels WHERE kind='inter-hub')) RETURNING id AS message_id`,[sid,midTurn?1:0,managerApproved?1:0,this.chat.sharingActive()?1:0])
       return [...mentions.map(d=>({message_id:String(d.message_id),kind:'mention'})),...notices.map(d=>({message_id:String(d.message_id),kind:'status_notice'}))]
     })
   }

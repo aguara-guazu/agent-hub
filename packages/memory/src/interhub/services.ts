@@ -49,6 +49,7 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
   const chat = new InterhubChat(store, {
     hubs: async channelId => (await network.listHubs(channelId)).map(hub => ({ id: String(hub.id), name: String(hub.name), is_local: Boolean(hub.is_local), connection: hub.connection === "online" ? "online" : "offline" })),
     localHubId,
+    sharingActive: () => options.enabled?.() !== false,
     // Signs and appends to the event log every member pulls from; with a transport it is also announced to connected members.
     // origin_agent_id is the signed author receivers match against the payload; escalation events are hub-level.
     publish: async (channelId, payload: InterhubChatPayload) => {
