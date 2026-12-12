@@ -108,7 +108,7 @@ export class MemoryOperations {
       beforeProjectDelete: id => this.schedules?.beforeProjectDelete(id),
       changed: () => { this.chat.events.emit('change') },
     }
-    this.chat = new LocalChat(store)
+    this.chat = new LocalChat(store, 60_000, id => this.moduleEnabled(id))
     this.interhubTools = new InterhubTools(this.chat, () => this.interhub)
     this.chat.interhubSweep = async () => { if (this.sharingEnabled()) await this.interhub.sweepEscalations() }
     this.usage = new UsageQuotas(store.db)

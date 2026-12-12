@@ -55,7 +55,7 @@ const identityName = (value: unknown) => {
 }
 
 /** Active hubs of the channel with the local one flagged; removed hubs do not count as evidence. */
-async function channelHubs(db: Sql, channelId: string, localHubId: string) {
+export async function channelHubs(db: Sql, channelId: string, localHubId: string) {
   const rows = await db.query("SELECT hub_id,peer_identity FROM interhub_members WHERE channel_id=$1 AND removed_at IS NULL ORDER BY joined_at,hub_id", [channelId])
   return rows.map(row => ({ id: String(row.hub_id), name: identityName(row.peer_identity), is_local: row.hub_id === localHubId }))
 }
