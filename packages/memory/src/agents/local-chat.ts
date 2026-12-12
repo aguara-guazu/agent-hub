@@ -889,9 +889,11 @@ export class LocalChat {
       `hub_signal=${runtime.hub_signal ?? "none"}`,
       `stderr_category=${runtime.stderr_category ?? "none"}`,
       `recovery_state=${runtime.recovery_state ?? "none"}`,
+      `recovery_instruction_state=${runtime.recovery_instruction_state ?? "none"}`,
     ].join(", ")
     const authRequired=runtime.error_code==="fleet_kiro_auth_required" || runtime.error_code==="fleet_kiro_auth_required_load"
     const recoveryPending=authRequired || ["auth_required_load","load_failed","recovery_instruction_failed"].includes(runtime.recovery_state)
+      || ["pending","in_progress","rejected","uncertain"].includes(runtime.recovery_instruction_state)
     const action=runtime.recovery_state==="resume_unsupported"
       ? " Kiro no anunció loadSession. team_control start sólo reintenta la misma sesión; no se abrirá otra. Usá clear únicamente para reemplazarla de forma explícita."
       : authRequired

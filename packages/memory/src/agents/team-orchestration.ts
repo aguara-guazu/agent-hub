@@ -64,7 +64,8 @@ const identifier = z.string().uuid()
 const revision = z.union([z.string().regex(/^[a-f0-9]{40,64}$/i),z.literal('virtual')])
 const kiroRecoveryPending = (runtime: Record<string, any> | undefined) => runtime?.cli === "kiro" && (
   runtime.error_code === "fleet_kiro_auth_required" || runtime.error_code === "fleet_kiro_auth_required_load"
-  || ["auth_required_mid_turn", "auth_required_load", "load_failed", "resume_unsupported", "recovery_instruction_failed"].includes(runtime.recovery_state ?? ""))
+  || ["auth_required_mid_turn", "auth_required_load", "load_failed", "resume_unsupported", "recovery_instruction_failed"].includes(runtime.recovery_state ?? "")
+  || ["pending", "in_progress", "rejected", "uncertain"].includes(runtime.recovery_instruction_state ?? ""))
 const cli = z.enum(['kiro','claude_code','codex_cli'])
 const member = z.object({
   worktree_name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
