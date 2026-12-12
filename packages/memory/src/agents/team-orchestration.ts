@@ -1204,6 +1204,28 @@ export class TeamOrchestration {
         await this.checkQuota([item],who)
         if(plan.delegation_project_id)await this.assertDerivedLaunchable(plan)
         item=await load()
+        // Kiro can fail mid-turn after an auth error. `start` recovers that same native session without repeating the prompt;
+        // the session, work state and pending deliveries stay intact. A silent replacement is never an auth recovery.
+        if(effectiveAction==='start' && item.runtime?.cli==='kiro' && item.runtime?.error_code==='fleet_kiro_auth_required') {
+          check(this.orca.resumeMember,'El backend no permite reanudar la sesión de Kiro.',409)
+          let receipt:Awaited<ReturnType<NonNullable<TeamOrca['resumeMember']>>>
+          try {
+            receipt=await this.orca.resumeMember(item.id,{prompt:'',pool_key:''})
+          } catch(error) {
+            const failure=error as {error_code?:unknown;recovery_state?:unknown}
+            await this.event(this.db,plan.id,item.id,'control',who.id,who.channel_id,plan.root_thread_id,{
+              action:'start',recovery:'kiro_auth_recovery',outcome:'failed',
+              ...(typeof failure?.error_code==='string'?{error_code:failure.error_code}:{}),
+              ...(typeof failure?.recovery_state==='string'?{recovery_state:failure.recovery_state}:{}),
+            })
+            throw error
+          }
+          await this.event(this.db,plan.id,item.id,'control',who.id,who.channel_id,plan.root_thread_id,{
+            action:'start',recovery:'kiro_auth_recovery',outcome:'resumed_same_session',
+            native_id:receipt.runtime?.native_id ?? item.runtime.native_id,prompt_outcome:receipt.prompt_outcome,
+          })
+          return this.view(plan.id,who)
+        }
         const exitRecorded=async()=>{
           const generation=item.runtime?.generation ?? null
           return generation!==null && Boolean((await this.db.query(`SELECT 1 FROM process_incidents WHERE subject_kind='fleet_member' AND subject_id=$1 AND generation=$2

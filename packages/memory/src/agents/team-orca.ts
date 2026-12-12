@@ -38,6 +38,8 @@ export interface TeamOrca {
   baseRevision?(parent: TeamWorkspace, revision: string): Promise<string>
   create(parent: TeamWorkspace, name: string, baseRevision?: string): Promise<TeamWorkspace>
   launch(workspace: TeamWorkspace, member: TeamLaunchMember): Promise<TeamLaunchReceipt>
+  /** Same-session recovery when the runtime can prove the previous process exited and the CLI supports it. */
+  resumeMember?(handle: string, request: { prompt: string; pool_key: string }): Promise<TeamLaunchReceipt>
 }
 
 /** A durable operation identifier is safe to retain for inspection; raw CLI output is not. */

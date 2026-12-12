@@ -875,13 +875,26 @@ export class LocalChat {
     const runtime=typeof c.runtime==="string"?JSON.parse(c.runtime):c.runtime
     const generation=runtime?.generation
     if(typeof generation!=="string")return
+    const diagnostics=[
+      `error_code=${runtime.error_code ?? "none"}`,
+      `phase=${runtime.phase ?? "unknown"}`,
+      `acp_error_code=${runtime.acp_error_code ?? "none"}`,
+      `exit_code=${runtime.exit_code ?? "none"}`,
+      `exit_signal=${runtime.exit_signal ?? "none"}`,
+      `hub_signal=${runtime.hub_signal ?? "none"}`,
+      `stderr_category=${runtime.stderr_category ?? "none"}`,
+    ].join(", ")
+    const authRequired=runtime.error_code==="fleet_kiro_auth_required"
+    const action=authRequired
+      ? " Kiro authentication failed: verificá la autenticación de Kiro (CLI login/credentials), then relaunch with team_control start; it resumes the same native session without repeating the prompt."
+      : " Relaunch it with team_control start using the current generation from team_status, then re-check pending requests in its work thread."
     await this.db.transaction(async sql=>{
       const route=await this.turnAlertRoute(sql,{session_id:c.session_id,channel_id:c.channel_id,team_id:c.team_id})
       if(!route)return
       if((await sql.query("SELECT 1 FROM chat_status_notices WHERE session_id=$1 AND turn_id=$2 LIMIT 1",[c.session_id,`liveness:${generation}`])).length)return
       await sql.query("UPDATE chat_status_notices SET cancelled_at=now(),error='Superado por aviso de liveness' WHERE session_id=$1 AND recipient_id=$2 AND cause<>'liveness' AND handled_at IS NULL AND cancelled_at IS NULL",[c.session_id,route.recipient.id])
       await sql.query("UPDATE chat_status_notices SET cancelled_at=now(),error='Superado por liveness de una generación posterior' WHERE session_id=$1 AND recipient_id=$2 AND cause='liveness' AND turn_id<>$3 AND handled_at IS NULL AND cancelled_at IS NULL",[c.session_id,route.recipient.id,`liveness:${generation}`])
-      const text=`${c.label} is not reachable: ${reason==="hub_restart"?"the Hub restarted and no longer owns its process":reason==="unowned"?"the Hub no longer controls the current process; cause unconfirmed":"its process exited or failed"} (runtime ${runtime.state}, since ${runtime.updated_at}). Mentions to it will not be delivered. Relaunch it with team_control start using the current generation from team_status, then re-check pending requests in its work thread. This notice replaces pending response_due and delivery_stalled notices for this worker: after relaunching, re-check every request and mention to it that is still pending. A registered wait does not cover a lost process. Never read its terminal, output, logs or transcript. Private notice, not a thread.`
+      const text=`${c.label} is not reachable: ${reason==="hub_restart"?"the Hub restarted and no longer owns its process":reason==="unowned"?"the Hub no longer controls the current process; cause unconfirmed":"its process exited or failed"} (runtime ${runtime.state}, since ${runtime.updated_at}; ${diagnostics}).${action} Mentions to it will not be delivered. This notice replaces pending response_due and delivery_stalled notices for this worker: after relaunching, re-check every request and mention to it that is still pending. A registered wait does not cover a lost process. Never read its terminal, output, logs or transcript. Private notice, not a thread.`
       await sql.query(`INSERT INTO chat_status_notices(id,session_id,turn_id,cause,channel_id,team_id,recipient_id,work_thread_id,text,created_at)
         VALUES($1,$2,$3,'liveness',$4,$5,$6,$7,$8,$9)`,[randomUUID(),c.session_id,`liveness:${generation}`,c.channel_id,c.team_id,route.recipient.id,c.work_thread_id,text,new Date(now).toISOString()])
     })
