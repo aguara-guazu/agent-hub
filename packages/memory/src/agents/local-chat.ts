@@ -883,11 +883,17 @@ export class LocalChat {
       `exit_signal=${runtime.exit_signal ?? "none"}`,
       `hub_signal=${runtime.hub_signal ?? "none"}`,
       `stderr_category=${runtime.stderr_category ?? "none"}`,
+      `recovery_state=${runtime.recovery_state ?? "none"}`,
     ].join(", ")
-    const authRequired=runtime.error_code==="fleet_kiro_auth_required"
-    const action=authRequired
-      ? " Kiro authentication failed: verificá la autenticación de Kiro (CLI login/credentials), then relaunch with team_control start; it resumes the same native session without repeating the prompt."
-      : " Relaunch it with team_control start using the current generation from team_status, then re-check pending requests in its work thread."
+    const authRequired=runtime.error_code==="fleet_kiro_auth_required" || runtime.error_code==="fleet_kiro_auth_required_load"
+    const recoveryPending=authRequired || ["auth_required_load","load_failed","recovery_instruction_failed"].includes(runtime.recovery_state)
+    const action=runtime.recovery_state==="resume_unsupported"
+      ? " Kiro no anunció loadSession. team_control start sólo reintenta la misma sesión; no se abrirá otra. Usá clear únicamente para reemplazarla de forma explícita."
+      : authRequired
+        ? " Kiro authentication failed: verificá la autenticación de Kiro (CLI login/credentials), then relaunch with team_control start; it retries the same native session without repeating the prompt."
+        : recoveryPending
+          ? " Kiro no pudo cargar la sesión: verificá la autenticación de Kiro y reintentá team_control start; la sesión se conserva y clear es el único reemplazo explícito."
+          : " Relaunch it with team_control start using the current generation from team_status, then re-check pending requests in its work thread."
     await this.db.transaction(async sql=>{
       const route=await this.turnAlertRoute(sql,{session_id:c.session_id,channel_id:c.channel_id,team_id:c.team_id})
       if(!route)return

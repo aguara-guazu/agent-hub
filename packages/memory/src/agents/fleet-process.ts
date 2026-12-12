@@ -22,6 +22,10 @@ export interface FleetStart {
   fork?: boolean
   /** Resume a Kiro native session without sending a new prompt; pending deliveries stay in the Hub. */
   resume_only?: boolean
+  /** Effective launcher environment; binary resolution must use this same env. */
+  env?: NodeJS.ProcessEnv
+  /** Effective launcher path resolved once by the caller; used for both launch and diagnostics. */
+  binary_path?: string
   /** Starts a Claude child without the connectors of the user's claude.ai account; set for members that run derived, approved plans. */
   isolate_connectors?: boolean
 }
@@ -71,12 +75,20 @@ export interface FleetStatus {
   hub_signal_at?: string
   binary_path?: string
   binary_version?: string
-  recovery_state?: 'auth_required_mid_turn' | 'resumed_same_session' | 'resume_unsupported'
+  recovery_state?: 'auth_required_mid_turn' | 'auth_required_load' | 'load_failed' | 'resumed_same_session' | 'resume_unsupported' | 'recovery_instruction_failed'
+  /** One recovery instruction has been delivered for this generation. */
+  recovery_instruction_sent?: boolean
+  /** Durable final event already written for this generation. */
+  final_logged_at?: string
   questions?: FleetPendingQuestion[]
 }
 export type FleetEvent = FleetStatus
+export type FleetLauncherOptions = SpawnOptionsWithoutStdio & {
+  /** Effective launcher path; production uses it while the command name stays stable for adapters. */
+  binaryPath?: string
+}
 export interface FleetProcessOptions {
-  launcher?: (command: string, args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams
+  launcher?: (command: string, args: string[], options: FleetLauncherOptions) => ChildProcessWithoutNullStreams
   onEvent?: (event: FleetEvent) => void | Promise<void>
   requestTimeoutMs?: number
   shutdownTimeoutMs?: number
@@ -99,7 +111,7 @@ function executableFile(path: string): boolean {
   try { accessSync(path, constants.X_OK); return statSync(path).isFile() } catch { return false }
 }
 
-function resolveExecutable(command: string, env: NodeJS.ProcessEnv): string | undefined {
+export function resolveExecutable(command: string, env: NodeJS.ProcessEnv): string | undefined {
   const windows = process.platform === "win32"
   const extensions = windows ? (env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean) : [""]
   const names = windows && !extensions.some(extension => command.toLowerCase().endsWith(extension.toLowerCase()))
@@ -173,7 +185,10 @@ type Session = {
   kiroStartupOptions?: Map<string, unknown[]>
   /** Resolved at launch; diagnostics must not re-resolve a different PATH later. */
   binaryPath?: string | undefined
-  binaryVersion?: string | undefined
+  binaryVersion?: Promise<string | undefined> | undefined
+  /** Exit evidence is published once, after the version probe resolves. */
+  exitObserved?: boolean
+  exitCompletion?: Promise<void>
 }
 
 /** Owns only children launched by this manager. Prompts, transcripts and CLI output are never logged; only structured launch failures are. */
@@ -263,25 +278,36 @@ export class FleetProcessManager {
     s.pending.clear()
     s.ready?.reject(new Error(code)); s.ready = undefined
   }
-  /** Records process exit evidence once per generation and publishes it with the failure fields. */
-  private observeExit(s: Session, code: number | null, signal: NodeJS.Signals | null) {
-    const first = !s.status.exit_at
-    s.exited = true
-    if (first) {
-      s.status.exit_at = new Date().toISOString()
-      s.status.exit_code = code
-      s.status.exit_signal = signal
-    }
-    const wasFailed = s.status.state === 'failed'
-    if (!s.stopping && !wasFailed) this.fail(s, 'fleet_process_exited')
-    // A failure published before the child exited carries no exit evidence; republish it once with the captured result.
-    if (first && wasFailed) this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
+  /** Records child exit evidence once per generation, then publishes the durable final snapshot. */
+  private observeExit(s: Session, code: number | null, signal: NodeJS.Signals | null): Promise<void> {
+    if (s.exitCompletion) return s.exitCompletion
+    s.exitObserved = true
+    s.exitCompletion = (async () => {
+      const first = !s.status.exit_at
+      s.exited = true
+      if (first) {
+        s.status.exit_at = new Date().toISOString()
+        s.status.exit_code = code
+        s.status.exit_signal = signal
+      }
+      const wasFailed = s.status.state === 'failed'
+      if (!s.stopping && !wasFailed) this.fail(s, 'fleet_process_exited')
+      if (s.binaryVersion) {
+        const version = await s.binaryVersion
+        if (version) s.status.binary_version = version
+      }
+      // The final generation snapshot carries exit, signal and binary version even when failure preceded the exit.
+      if (first) this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
+      await s.eventQueue
+    })()
+    return s.exitCompletion
   }
   private fail(s: Session, code: string, cause?: FleetErrorCause) {
     if (this.sessions.get(s.status.id) !== s || s.stopping || s.status.state === 'failed') return
     this.clearQuestions(s)
     s.status.failed_at = new Date().toISOString()
     if (code === "fleet_kiro_auth_required") s.status.recovery_state = "auth_required_mid_turn"
+    else if (code === "fleet_kiro_auth_required_load") s.status.recovery_state = "auth_required_load"
     this.publish(s, 'failed', code, cause)
     this.rejectPending(s, code)
     void this.terminate(s)
@@ -374,7 +400,8 @@ export class FleetProcessManager {
       clearTimeout(pending.timer); s.pending.delete(packet.id)
       if (packet.error) {
         if (typeof packet.error.code === "number") s.status.acp_error_code = packet.error.code
-        pending.reject(new Error(s.kiroTrustAll && packet.error.code === -32000 ? "fleet_kiro_auth_required" : "fleet_rpc_error"))
+        const authCode = s.status.phase === "session/load" ? "fleet_kiro_auth_required_load" : "fleet_kiro_auth_required"
+        pending.reject(new Error(s.kiroTrustAll && packet.error.code === -32000 ? authCode : "fleet_rpc_error"))
       } else pending.resolve(packet.result ?? {})
       return
     }
@@ -607,21 +634,25 @@ export class FleetProcessManager {
       : kiroV3 ? [...KIRO_V3_ACP_ARGS]
       : input.cli === 'kiro' ? ['acp', '--model', input.model, ...(input.effort ? ['--effort', input.effort] : []), '--trust-all-tools']
       : ['app-server', '--listen', 'stdio://']
-    const env = { ...process.env }
+    const env = { ...(input.env ?? process.env) }
     for (const key of Object.keys(env)) if (/^(AGENTHUB_|ORCA_|ELECTRON_RUN_AS_NODE$|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$|CODEX_THREAD_ID$)/i.test(key)) delete env[key]
     if (input.isolate_connectors && input.cli === 'claude_code') env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
-    const launcher = this.options.launcher ?? ((command, argv, options) => spawn(command, argv, { ...options, stdio: 'pipe' }))
+    const launcher = this.options.launcher ?? ((command, argv, { binaryPath, ...options }) => spawn(binaryPath ?? command, argv, { ...options, stdio: 'pipe' }))
     const command = input.cli === 'claude_code' ? 'claude' : input.cli === 'kiro' ? 'kiro-cli' : 'codex'
-    const child = launcher(command, args, { cwd: input.cwd, env, detached: process.platform !== 'win32', windowsHide: true })
-    const binaryPath = this.options.binaryPath ?? resolveExecutable(command, env)
+    // Resolve once with the effective launcher environment; the production launcher uses this same path.
+    const binaryPath = input.binary_path ?? this.options.binaryPath ?? resolveExecutable(command, env)
+    const child = launcher(command, args, { cwd: input.cwd, env, detached: process.platform !== 'win32', windowsHide: true, ...(binaryPath ? { binaryPath } : {}) })
     const status: FleetStatus = { id: input.id, cli: input.cli, cwd: input.cwd, model: input.model, state: 'starting',
       started_at: new Date().toISOString(), ...(binaryPath ? { binary_path: binaryPath } : {}),
+      ...(input.resume_id ? { native_id: input.resume_id } : {}),
       ...(input.effort ? { effort: input.effort } : {}), ...(typeof child.pid === 'number' ? { pid: child.pid } : {}) }
     let closed!: () => void
     const s: Session = { status, activity: new FleetActivityBuffer(input.prompt), acpSegment: 0, child, closed: new Promise(resolve => { closed = resolve }), exited: false, stopping: false, seq: 0,
-      pending: new Map(), questions: new Map(), expectedNative, forkOf: input.fork ? input.resume_id : undefined, ready: undefined, submitting: false, completedTurns: new Set(), eventQueue: Promise.resolve(), cleanup: undefined, kiroTrustAll: kiroV3, binaryPath }
+      pending: new Map(), questions: new Map(), expectedNative, forkOf: input.fork ? input.resume_id : undefined, ready: undefined, submitting: false, completedTurns: new Set(), eventQueue: Promise.resolve(), cleanup: undefined, kiroTrustAll: kiroV3, binaryPath,
+      binaryVersion: binaryPath ? executableVersion(binaryPath, env) : undefined }
     this.sessions.set(input.id, s)
     this.publish(s, 'starting')
+    if (s.binaryVersion) void s.binaryVersion.then(version => { if (version && this.sessions.get(input.id) === s) s.status.binary_version = version })
     // Read after the first event so no listener is missed; the next published state carries it.
     if (typeof child.pid === 'number') void inspectNativeProcess(child.pid).then(live => { if (live && this.sessions.get(input.id) === s) s.status.process_started = live.started }).catch(() => {})
     child.stdin.on('error', () => this.fail(s, 'fleet_stdin_failed'))
@@ -649,13 +680,14 @@ export class FleetProcessManager {
       }
       if (buffer.length > 8_388_608) this.fail(s, 'fleet_protocol_packet_too_large')
     })
-    child.once('error', () => { this.fail(s, 'fleet_spawn_failed'); this.observeExit(s, null, null); closed() })
-    child.once('exit', (code, signal) => { this.observeExit(s, code, signal) })
+    child.once('error', () => { this.fail(s, 'fleet_spawn_failed'); void this.observeExit(s, null, null).finally(closed) })
+    child.once('exit', (code, signal) => { void this.observeExit(s, code, signal) })
     child.once('close', () => {
-      this.observeExit(s, null, null)
-      buffer = ''; closed()
-      this.settleLateExit(s)
-      this.rejectPending(s, 'fleet_process_exited')
+      void this.observeExit(s, null, null).finally(() => {
+        buffer = ''; closed()
+        this.settleLateExit(s)
+        this.rejectPending(s, 'fleet_process_exited')
+      })
     })
     try {
       if (input.cli === 'codex_cli') {
@@ -716,7 +748,7 @@ export class FleetProcessManager {
         }
         if (input.resume_only) {
           s.status.recovery_state = "resumed_same_session"
-          this.publish(s, 'idle')
+          this.publish(s, "idle")
         } else this.submitAcp(s, input.prompt)
       } else {
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -729,7 +761,8 @@ export class FleetProcessManager {
     } catch (error) {
       delete s.kiroStartupOptions
       const code = error instanceof Error && /^fleet_[a-z_]+$/.test(error.message) ? error.message : 'fleet_start_failed'
-      if (code === 'fleet_resume_unsupported') s.status.recovery_state = 'resume_unsupported'
+      if (code === "fleet_resume_unsupported") s.status.recovery_state = "resume_unsupported"
+      else if (input.resume_only) s.status.recovery_state = "load_failed"
       this.fail(s, code)
     }
     if (s.stopping && s.cleanup) await s.cleanup
@@ -844,6 +877,25 @@ export class FleetProcessManager {
     await s.eventQueue
     return this.snapshot(s.status)
   }
+  /** Delivers the one recovery instruction of a resumed Kiro generation; no other prompt is replayed. */
+  async sendRecoveryInstruction(id: string, text: string): Promise<FleetStatus> {
+    const s = this.sessions.get(id)
+    if (!s || !this.live(s) || s.status.state !== 'idle') throw new Error('fleet_not_idle')
+    if (s.status.recovery_instruction_sent) return this.snapshot(s.status)
+    s.status.recovery_instruction_sent = true
+    try {
+      const result = await this.send(id, text)
+      if (!['busy', 'idle', 'waiting_input'].includes(result.state)) {
+        s.status.recovery_state = 'recovery_instruction_failed'
+        this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
+        throw new Error('fleet_recovery_instruction_failed')
+      }
+      return result
+    } catch (error) {
+      s.status.recovery_instruction_sent = false
+      throw error
+    }
+  }
   async send(id: string, text: string): Promise<FleetStatus> {
     const s = this.sessions.get(id)
     if (!s || !this.live(s) || s.status.state !== 'idle' || s.submitting) throw new Error('fleet_not_idle')
@@ -872,17 +924,28 @@ export class FleetProcessManager {
     return this.snapshot(s.status)
   }
   private signal(s: Session, signal: NodeJS.Signals) {
-    // A process that already exited was not signalled by the Hub; its exit evidence is the exit event.
-    if (!s.child.pid || s.exited) return
-    // Keep the first Hub-requested signal: the TERM/KILL escalation must not hide what caused the exit.
-    if (!s.status.hub_signal) {
-      s.status.hub_signal = signal
-      s.status.hub_signal_at = new Date().toISOString()
+    const pid = s.child.pid
+    if (!pid) return
+    const record = (value: string) => {
+      // Keep the first Hub-requested signal: the TERM/KILL escalation must not hide what caused the exit.
+      if (!s.status.hub_signal) {
+        s.status.hub_signal = value
+        s.status.hub_signal_at = new Date().toISOString()
+      }
     }
+    if (process.platform === "win32") {
+      // Windows always executes a forced tree kill, independently of the requested POSIX signal.
+      record("taskkill /T /F")
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 1_000, windowsHide: true }, () => {})
+      return
+    }
+    // The group may still exist after its leader exited; descendants must be cleaned even when the child is gone.
     try {
-      if (process.platform !== 'win32') process.kill(-s.child.pid, signal)
-      else if (!s.exited) execFile('taskkill', ['/PID', String(s.child.pid), '/T', '/F'], { timeout: 1_000, windowsHide: true }, () => {})
-    } catch { /* An already exited owned process/group needs no action. */ }
+      process.kill(-pid, signal)
+      record(signal)
+    } catch {
+      // No owned process group remains. Child exit evidence is recorded separately by observeExit.
+    }
   }
   private terminate(s: Session): Promise<void> {
     if (s.cleanup) return s.cleanup

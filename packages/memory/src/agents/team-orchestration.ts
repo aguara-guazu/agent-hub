@@ -62,6 +62,9 @@ const asObject = (value: unknown) => typeof value === 'string' ? JSON.parse(valu
 const session = { session_key: z.string().min(32).max(200).optional() }
 const identifier = z.string().uuid()
 const revision = z.union([z.string().regex(/^[a-f0-9]{40,64}$/i),z.literal('virtual')])
+const kiroRecoveryPending = (runtime: Record<string, any> | undefined) => runtime?.cli === "kiro" && (
+  runtime.error_code === "fleet_kiro_auth_required" || runtime.error_code === "fleet_kiro_auth_required_load"
+  || ["auth_required_mid_turn", "auth_required_load", "load_failed", "resume_unsupported", "recovery_instruction_failed"].includes(runtime.recovery_state ?? ""))
 const cli = z.enum(['kiro','claude_code','codex_cli'])
 const member = z.object({
   worktree_name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
@@ -1204,24 +1207,23 @@ export class TeamOrchestration {
         await this.checkQuota([item],who)
         if(plan.delegation_project_id)await this.assertDerivedLaunchable(plan)
         item=await load()
-        // Kiro can fail mid-turn after an auth error. `start` recovers that same native session without repeating the prompt;
-        // the session, work state and pending deliveries stay intact. A silent replacement is never an auth recovery.
-        if(effectiveAction==='start' && item.runtime?.cli==='kiro' && item.runtime?.error_code==='fleet_kiro_auth_required') {
-          check(this.orca.resumeMember,'El backend no permite reanudar la sesión de Kiro.',409)
+        // Kiro auth recovery is a pending state, not a failed launch: keep identity, work and deliveries until a valid retry or clear.
+        if(effectiveAction==="start" && kiroRecoveryPending(item.runtime)) {
+          check(this.orca.resumeMember,"El backend no permite reanudar la sesión de Kiro.",409)
           let receipt:Awaited<ReturnType<NonNullable<TeamOrca['resumeMember']>>>
           try {
-            receipt=await this.orca.resumeMember(item.id,{prompt:'',pool_key:''})
+            receipt=await this.orca.resumeMember(item.id,{prompt:"",pool_key:""})
           } catch(error) {
             const failure=error as {error_code?:unknown;recovery_state?:unknown}
-            await this.event(this.db,plan.id,item.id,'control',who.id,who.channel_id,plan.root_thread_id,{
-              action:'start',recovery:'kiro_auth_recovery',outcome:'failed',
-              ...(typeof failure?.error_code==='string'?{error_code:failure.error_code}:{}),
-              ...(typeof failure?.recovery_state==='string'?{recovery_state:failure.recovery_state}:{}),
+            await this.event(this.db,plan.id,item.id,"control",who.id,who.channel_id,plan.root_thread_id,{
+              action:"start",recovery:"kiro_auth_recovery",outcome:"failed",
+              ...(typeof failure?.error_code==="string"?{error_code:failure.error_code}:{}),
+              ...(typeof failure?.recovery_state==="string"?{recovery_state:failure.recovery_state}:{}),
             })
             throw error
           }
-          await this.event(this.db,plan.id,item.id,'control',who.id,who.channel_id,plan.root_thread_id,{
-            action:'start',recovery:'kiro_auth_recovery',outcome:'resumed_same_session',
+          await this.event(this.db,plan.id,item.id,"control",who.id,who.channel_id,plan.root_thread_id,{
+            action:"start",recovery:"kiro_auth_recovery",outcome:"resumed_same_session",
             native_id:receipt.runtime?.native_id ?? item.runtime.native_id,prompt_outcome:receipt.prompt_outcome,
           })
           return this.view(plan.id,who)
