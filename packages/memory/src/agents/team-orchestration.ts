@@ -1103,14 +1103,20 @@ export class TeamOrchestration {
       await sql.query("INSERT OR IGNORE INTO chat_deliveries(message_id,recipient_id,response_required) VALUES($1,$2,$3)",[row.message_id,sessionId,row.response_required])
       await sql.query("UPDATE chat_deliveries SET error=$3 WHERE message_id=$1 AND recipient_id=$2",[row.message_id,row.recipient_id,"Transferida a la nueva conversación del worker"])
     }
-    const work=await sql.query(`SELECT work_id,thread_id,status,waiting_for,summary,report_message_id,updated_at FROM chat_work_state
-      WHERE session_id IN (SELECT value FROM json_each($1)) ORDER BY updated_at DESC LIMIT 3`,[ids])
+    const work=await sql.query(`SELECT w.work_id,w.thread_id,w.status,w.waiting_for,w.summary,w.report_message_id,w.updated_at FROM chat_work_state w
+      JOIN chat_threads t ON t.id=w.thread_id JOIN chat_channels c ON c.id=t.channel_id
+      WHERE w.session_id IN (SELECT value FROM json_each($1)) AND ($2=1 OR c.kind<>'inter-hub')
+      ORDER BY w.updated_at DESC LIMIT 3`,[ids,this.chat.sharingActive()?1:0])
     const pending=await sql.query(`SELECT m.id AS message_id,m.thread_id,COALESCE(s.nickname,s.label) AS author,m.created_at,d.response_required,
       substr(replace(m.text,char(10),' '),1,200) AS excerpt FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
+      JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
       LEFT JOIN chat_sessions s ON s.id=m.author_id WHERE d.recipient_id=$1 AND d.handled_at IS NULL AND d.cancelled_at IS NULL
-      ORDER BY m.created_at LIMIT $2`,[sessionId,CARRY_OVER_LIMIT])
+      AND ($3=1 OR c.kind<>'inter-hub')
+      ORDER BY m.created_at LIMIT $2`,[sessionId,CARRY_OVER_LIMIT,this.chat.sharingActive()?1:0])
     const last=(await sql.query(`SELECT m.id AS message_id,m.created_at,COALESCE(s.nickname,s.label) AS author,substr(replace(m.text,char(10),' '),1,200) AS excerpt
-      FROM chat_messages m LEFT JOIN chat_sessions s ON s.id=m.author_id WHERE m.thread_id=$1 ORDER BY m.seq DESC LIMIT 1`,[member.work_thread_id]))[0] ?? null
+      FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
+      LEFT JOIN chat_sessions s ON s.id=m.author_id WHERE m.thread_id=$1 AND ($2=1 OR c.kind<>'inter-hub')
+      ORDER BY m.seq DESC LIMIT 1`,[member.work_thread_id,this.chat.sharingActive()?1:0]))[0] ?? null
     return {previous_work:work,last_message_in_work_thread:last,pending_messages:pending.map(row=>({...row,response_required:Boolean(row.response_required)}))}
   }
   private authorization(plan:Record<string,any>) {

@@ -226,8 +226,15 @@ export class LocalChatRuntime {
       const probed=s.capability==='hub_fleet' ? await this.bounded(`readiness:${s.id}`,"fleet_readiness",()=>this.fleetReadiness(s),String(s.id)) : undefined
       if (probed===TIMED_OUT || probed===FAILED || probed==='busy' || this.stopped) continue
       const readiness=probed
-      const deliveries = await this.claim(s.id,true,readiness!==undefined)
+      let deliveries = await this.claim(s.id,true,readiness!==undefined)
       const quota=new UsageNotices(this.chat),notices=await quota.claim(s.id)
+      // Sharing may have changed while quota was claimed: re-check the destination before dispatch.
+      const visible=await this.chat.visibleDeliveries(String(s.id),deliveries)
+      if(visible.length!==deliveries.length) {
+        const keep=new Set(visible)
+        await this.releaseHidden(String(s.id),deliveries.filter(d=>!keep.has(d)))
+        deliveries=visible
+      }
       if (!deliveries.length && !notices.length) continue
       try {
         if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) continue
@@ -307,6 +314,14 @@ export class LocalChatRuntime {
     }
     for(const n of notices)await this.chat.db.query('UPDATE usage_quota_notices SET attempts=MAX(attempts-1,0) WHERE id=$1 AND recipient_id=$2 AND notified_at IS NULL AND read_at IS NULL',[n.id,sid])
   }
+  /** A destination that became hidden after the claim must not consume an attempt or block local deliveries. */
+  private async releaseHidden(sid:string,deliveries:{message_id:string;kind:string}[]) {
+    for(const d of deliveries) {
+      const table=d.kind==='status_notice'?'chat_status_notices':'chat_deliveries',column=d.kind==='status_notice'?'id':'message_id'
+      await this.chat.db.query(`UPDATE ${table} SET attempts=MAX(attempts-1,0),next_attempt_at=now(),error=NULL
+        WHERE recipient_id=$1 AND ${column}=$2 AND notified_at IS NULL AND read_at IS NULL AND cancelled_at IS NULL`,[sid,d.message_id])
+    }
+  }
   private async dispatch(session:Record<string,any>,text:string) {
     if(session.capability==='hub_fleet') {
       if(!await this.fleet?.wake(String(session.id),text))throw new Error('El Hub no controla esta sesión')
@@ -373,8 +388,14 @@ export class LocalChatRuntime {
               if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) return { closed:true, messages:[] }
               return {messages:[],bootstrap:true,context:teamBootstrap}
             }
-            const deliveries = await this.claim(sid)
+            let deliveries = await this.claim(sid)
             const quota=new UsageNotices(this.chat),notices=await quota.claim(sid)
+            const visible=await this.chat.visibleDeliveries(sid,deliveries)
+            if(visible.length!==deliveries.length) {
+              const keep=new Set(visible)
+              await this.releaseHidden(sid,deliveries.filter(d=>!keep.has(d)))
+              deliveries=visible
+            }
             if (deliveries.length || notices.length) {
               if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) return { closed:true, messages:[] }
               const ids = deliveries.map(d=>String(d.message_id)); await this.notified(sid,ids)

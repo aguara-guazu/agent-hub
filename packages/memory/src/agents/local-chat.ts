@@ -147,6 +147,12 @@ export class LocalChat {
   get db() { return this.store.db }
   /** Effective module state: the client cannot re-enable inter-hub rows while sharing is off. */
   sharingActive() { return this.moduleEnabled("sharing") && this.moduleEnabled("memory") }
+  /** Inter-hub destinations are hidden while sharing is off; local and private-notice destinations stay visible. */
+  async destinationVisible(channelId:string|null|undefined, sql:Sql=this.db):Promise<boolean> {
+    if(!channelId || this.sharingActive()) return true
+    const channel=(await sql.query('SELECT kind FROM chat_channels WHERE id=$1',[channelId]))[0]
+    return channel?.kind!==INTERHUB_CHANNEL_KIND
+  }
   /** Blocks operations whose destination is an inter-hub channel while sharing is off. */
   private async assertDestinationSharing(channelId:string, sql:Sql=this.db) {
     const channel=(await sql.query('SELECT kind FROM chat_channels WHERE id=$1',[channelId]))[0]
@@ -525,7 +531,12 @@ export class LocalChat {
   }
   /** Agent-facing enrollment never reveals the channel, peers, tasks or messages before naming. */
   enrollmentView(result: Record<string,any>): any {
-    if (!result.session?.needs_nickname) return result
+    // Defense in depth for callers that assembled a summary elsewhere: hidden destinations never reach hooks or chat_join.
+    const pending=Array.isArray(result.pending) ? result.pending
+      .filter((item:any)=>!item.channel_kind || item.channel_kind!==INTERHUB_CHANNEL_KIND || this.sharingActive())
+      .map((item:any)=>({message_id:item.message_id,thread_id:item.thread_id,created_at:item.created_at})) : result.pending
+    const projected=Array.isArray(result.pending)?{...result,pending}:result
+    if (!result.session?.needs_nickname) return projected
     return {session:{id:result.session.id,needs_nickname:true},
       ...(result.session_key ? {session_key:result.session_key}:{}),
       registration_required:true, next_action:'memory_chat_set_nick'}
@@ -672,12 +683,32 @@ export class LocalChat {
   async pending(sid: string) {
     await this.cancelInvalidTurnAlerts()
     return this.db.query(`SELECT * FROM (
-      SELECT d.message_id,m.thread_id,m.created_at FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
+      SELECT d.message_id,m.thread_id,m.created_at,t.channel_id,c.kind AS channel_kind FROM chat_deliveries d
+       JOIN chat_messages m ON m.id=d.message_id JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
        WHERE d.recipient_id=$1 AND d.read_at IS NULL AND d.cancelled_at IS NULL
+       AND ($2=1 OR c.kind<>'inter-hub')
       UNION ALL
-      SELECT id AS message_id,NULL AS thread_id,created_at FROM chat_status_notices
+      SELECT id AS message_id,NULL AS thread_id,created_at,channel_id,
+       (SELECT kind FROM chat_channels WHERE id=channel_id) AS channel_kind FROM chat_status_notices
        WHERE recipient_id=$1 AND read_at IS NULL AND handled_at IS NULL AND cancelled_at IS NULL
-      ) ORDER BY created_at,message_id LIMIT 100`,[sid])
+       AND ($2=1 OR channel_id IS NULL OR channel_id NOT IN (SELECT id FROM chat_channels WHERE kind='inter-hub'))
+      ) ORDER BY created_at,message_id LIMIT 100`,[sid,this.sharingActive()?1:0])
+  }
+
+  /** Deliveries whose destination is visible under the current sharing state; hidden rows remain durable. */
+  async visibleDeliveries<T extends {message_id:string;kind:string}>(sid:string,deliveries:T[]):Promise<T[]> {
+    if(this.sharingActive() || !deliveries.length)return deliveries
+    const mentions=deliveries.filter(d=>d.kind==='mention').map(d=>d.message_id)
+    const notices=deliveries.filter(d=>d.kind==='status_notice').map(d=>d.message_id)
+    const hidden=new Set<string>()
+    if(mentions.length)for(const row of await this.db.query(`SELECT d.message_id AS id FROM chat_deliveries d
+      JOIN chat_messages m ON m.id=d.message_id JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
+      WHERE d.recipient_id=$1 AND d.message_id IN (SELECT value FROM json_each($2)) AND c.kind='inter-hub'`,[sid,JSON.stringify(mentions)]))
+      hidden.add(`mention:${row.id}`)
+    if(notices.length)for(const row of await this.db.query(`SELECT id FROM chat_status_notices
+      WHERE recipient_id=$1 AND id IN (SELECT value FROM json_each($2)) AND channel_id IN (SELECT id FROM chat_channels WHERE kind='inter-hub')`,[sid,JSON.stringify(notices)]))
+      hidden.add(`status_notice:${row.id}`)
+    return deliveries.filter(d=>!hidden.has(`${d.kind}:${d.message_id}`))
   }
 
   /** Hook events are evidence of a turn boundary, not proof of task completion. */
@@ -1262,10 +1293,19 @@ export class LocalChat {
     }
     await this.db.query('UPDATE chat_sessions SET last_seen_at=now(),lease_until=$2 WHERE id=$1 AND closed_at IS NULL',[who.id,new Date(Date.now()+90000).toISOString()])
     if (operation === 'chat_ack') {
-      check(!(await this.db.query('SELECT 1 FROM chat_deliveries WHERE message_id=$1 AND recipient_id=$2 AND response_required=1 AND response_message_id IS NULL AND cancelled_at IS NULL',[input.message_id,who.id])).length,'Reply in this thread with reply_to before marking the request handled; if blocked, reply with the concrete reason.',409)
-      const rows = await this.db.query('UPDATE chat_deliveries SET read_at=COALESCE(read_at,now()),handled_at=COALESCE(handled_at,now()) WHERE message_id=$1 AND recipient_id=$2 AND cancelled_at IS NULL RETURNING *',[input.message_id,who.id])
+      const sharing=this.sharingActive()?1:0
+      check(!(await this.db.query(`SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
+        JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
+        WHERE d.message_id=$1 AND d.recipient_id=$2 AND d.response_required=1 AND d.response_message_id IS NULL AND d.cancelled_at IS NULL
+        AND ($3=1 OR c.kind<>'inter-hub')`,[input.message_id,who.id,sharing])).length,'Reply in this thread with reply_to before marking the request handled; if blocked, reply with the concrete reason.',409)
+      const rows = await this.db.query(`UPDATE chat_deliveries SET read_at=COALESCE(read_at,now()),handled_at=COALESCE(handled_at,now())
+        WHERE message_id=$1 AND recipient_id=$2 AND cancelled_at IS NULL
+        AND ($3=1 OR EXISTS(SELECT 1 FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
+          WHERE m.id=chat_deliveries.message_id AND c.kind<>'inter-hub')) RETURNING *`,[input.message_id,who.id,sharing])
       if(rows.length)return rows[0]
-      const notices=await this.db.query('UPDATE chat_status_notices SET read_at=COALESCE(read_at,now()),handled_at=COALESCE(handled_at,now()) WHERE id=$1 AND recipient_id=$2 RETURNING id,handled_at',[input.message_id,who.id])
+      const notices=await this.db.query(`UPDATE chat_status_notices SET read_at=COALESCE(read_at,now()),handled_at=COALESCE(handled_at,now())
+        WHERE id=$1 AND recipient_id=$2
+        AND ($3=1 OR channel_id IS NULL OR channel_id NOT IN (SELECT id FROM chat_channels WHERE kind='inter-hub')) RETURNING id,handled_at`,[input.message_id,who.id,sharing])
       check(notices.length, 'La mención o aviso no está destinado a esta sesión',403); return notices[0]
     }
     if (operation === 'chat_resolve') {
@@ -1303,6 +1343,9 @@ export class LocalChat {
       const prior = (await sql.query('SELECT * FROM chat_messages WHERE author_id=$1 AND request_id=$2',[who.id,input.request_id]))[0]
       if (prior) {
         check(prior.request_hash===requestHash, 'request_id ya usado con otro mensaje',409)
+        const priorThread=(await sql.query('SELECT channel_id FROM chat_threads WHERE id=$1',[prior.thread_id]))[0]
+        check(priorThread,'Hilo inexistente',404)
+        await this.assertDestinationSharing(priorThread.channel_id,sql)
         await this.recordTurnChat(sql,who.id,prior,receipt,true)
         return prior
       }
