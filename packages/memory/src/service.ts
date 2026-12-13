@@ -118,7 +118,7 @@ export class MemoryService {
   private initializing: Promise<NonNullable<MemoryService['current']>> | null = null
   private admissionDb: MemoryDatabase | null = null
   private jobs: MemoryJobLoop | null = null
-  private markSharingDirty: (() => void) | undefined
+  private sharingChanged: (() => void) | undefined
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,
     readonly jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private orchestrationOwner = false, private collaborationEnabled: () => boolean = () => true,
     private automation: ScheduleAutomation = { enabled: () => true }, private startupTransaction?: string,
@@ -146,6 +146,7 @@ export class MemoryService {
     this.jobs.start()
   }
   kickJobs() { this.jobs?.kick() }
+  markSharingDirty() { this.sharingChanged?.() }
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
@@ -185,13 +186,14 @@ export class MemoryService {
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
-    const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.markSharingDirty?.() })
+    const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.sharingChanged?.() })
     const snapshots = new SnapshotStore(this.directory, this.vault, { store, hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0" })
     this.admissionDb = db
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
       { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled)
-    this.markSharingDirty = () => operations.sharing.markDirty()
+    this.sharingChanged = () => operations.sharing.markDirty()
+    operations.jobsChanged = () => this.jobs?.kick()
     operations.moduleEnabled = id => this.moduleEnabled(id)
     operations.networkGate = () => !this.vault.read("p2p-reconcile-pending")
     operations.admission = this.admission

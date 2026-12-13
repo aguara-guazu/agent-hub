@@ -1098,4 +1098,50 @@ ALTER TABLE schedule_runs ADD COLUMN new_skip_reason TEXT CHECK(
 UPDATE schedule_runs SET new_skip_reason=skip_reason WHERE skip_reason IS NOT NULL;
 ALTER TABLE schedule_runs DROP COLUMN skip_reason;
 ALTER TABLE schedule_runs RENAME COLUMN new_skip_reason TO skip_reason;
-`, assistantMigration, portfolioMigration, archiveMigration + assistantArchiveMigration + scheduleArchiveMigration, notificationMigration + availabilityMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit]
+`, assistantMigration, portfolioMigration, archiveMigration + assistantArchiveMigration + scheduleArchiveMigration, notificationMigration + availabilityMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit, String.raw`
+-- F2: event-driven hints for embedding discovery. Content hashes remain the authority, so a hint is harmless
+-- if a write already produced an up-to-date embedding. Startup reconciliation fills the hints for older rows.
+-- Rollback: DROP TRIGGER entities_index_dirty_insert; DROP TRIGGER entities_index_dirty_update;
+-- DROP TRIGGER fragments_index_dirty_insert; DROP TRIGGER fragments_index_dirty_update;
+-- DROP TRIGGER versions_index_dirty_insert; DROP TRIGGER sources_index_dirty_current;
+-- DROP TRIGGER sources_index_dirty_active; DROP TABLE version_index_dirty; DROP TABLE entity_index_dirty;
+-- then delete this version from schema_versions.
+CREATE TABLE entity_index_dirty (
+ entity_id TEXT PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+ changed_at TIMESTAMP NOT NULL DEFAULT ${NOW});
+CREATE TABLE version_index_dirty (
+ version_id TEXT PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,
+ changed_at TIMESTAMP NOT NULL DEFAULT ${NOW});
+CREATE TRIGGER entities_index_dirty_insert AFTER INSERT ON entities BEGIN
+ INSERT INTO entity_index_dirty(entity_id) VALUES(NEW.id)
+ ON CONFLICT(entity_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TRIGGER entities_index_dirty_update AFTER UPDATE OF title,data ON entities
+WHEN OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data BEGIN
+ INSERT INTO entity_index_dirty(entity_id) VALUES(NEW.id)
+ ON CONFLICT(entity_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TRIGGER fragments_index_dirty_insert AFTER INSERT ON fragments BEGIN
+ INSERT INTO version_index_dirty(version_id) VALUES(NEW.version_id)
+ ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TRIGGER fragments_index_dirty_update AFTER UPDATE OF text,version_id ON fragments
+WHEN OLD.text IS NOT NEW.text OR OLD.version_id IS NOT NEW.version_id BEGIN
+ INSERT INTO version_index_dirty(version_id) VALUES(NEW.version_id)
+ ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TRIGGER versions_index_dirty_insert AFTER INSERT ON versions BEGIN
+ INSERT INTO version_index_dirty(version_id) VALUES(NEW.id)
+ ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TRIGGER sources_index_dirty_current AFTER UPDATE OF current_version_id ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.current_version_id IS NOT NEW.current_version_id BEGIN
+ INSERT INTO version_index_dirty(version_id) VALUES(NEW.current_version_id)
+ ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+CREATE TRIGGER sources_index_dirty_active AFTER UPDATE OF status ON sources
+WHEN NEW.status='active' AND NEW.current_version_id IS NOT NULL BEGIN
+ INSERT INTO version_index_dirty(version_id) VALUES(NEW.current_version_id)
+ ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+`]

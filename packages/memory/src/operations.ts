@@ -48,6 +48,11 @@ const definitions = {
 
 // MCP requires an object at the root, including for discriminated unions (which Zod emits as oneOf).
 const scopedReads = new Set<string>([...projectReadOperations, ...sharingReadOperations, ...transcriptionReadOperations, ...projectAutomationReadOperations, ...scheduleReadOperations])
+// Writes that can make a queued job claimable without going through MemoryStore.enqueue.
+const JOB_WAKE_OPERATIONS = new Set([
+  'save_connector', 'sync_sources', 'sync_connector', 'repair_google',
+  'retry_job', 'cancel_job', 'reprocess', 'rebuild_embeddings', 'process_files',
+])
 export const memoryTools = Object.entries(definitions).map(([name, [description, schema]]) => {
   const inputSchema = { ...z.toJSONSchema(schema), type: 'object' } as Record<string, any>
   if (scopedReads.has(name)) inputSchema.properties = { ...inputSchema.properties,
@@ -65,6 +70,8 @@ export class MemoryOperations {
   private readonly projects: ProjectServices
   private readonly connections: ConnectionOperations
   moduleEnabled: ModuleEnabled = () => true
+  /** Set by the service to wake the in-process job loop after scheduling writes. */
+  jobsChanged: () => void = () => {}
   readonly usage: UsageQuotas
   readonly usageNotices: UsageNotices
   readonly chat: LocalChat
@@ -157,9 +164,11 @@ export class MemoryOperations {
     if (operation === 'save_task' && (raw as { jira?: unknown } | null)?.jira) required.push('connections')
     const disabled = required.find(id => !this.moduleEnabled(id))
     if (disabled) throw new MemoryError(409, 'El módulo «' + moduleDefinition(disabled).label + '» está desactivado en Ajustes', false, 'module_disabled')
-    if (scopedReads.has(operation))
-      return projectReadScope(this.store.db, operation, raw, actor !== 'mcp', input => this.dispatch(operation, input, actor, agent, signal))
-    return this.dispatch(operation, raw, actor, agent, signal)
+    const result = scopedReads.has(operation)
+      ? await projectReadScope(this.store.db, operation, raw, actor !== 'mcp', input => this.dispatch(operation, input, actor, agent, signal))
+      : await this.dispatch(operation, raw, actor, agent, signal)
+    if (JOB_WAKE_OPERATIONS.has(operation)) this.jobsChanged()
+    return result
   }
 
   private async dispatch(operation: string, raw: unknown, actor: string, agent?: AgentContext, signal?: AbortSignal): Promise<any> {

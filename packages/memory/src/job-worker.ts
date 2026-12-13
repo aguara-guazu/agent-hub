@@ -5,6 +5,7 @@ import { migrateLegacyMemory, migrationDue, needsMigration } from './legacy-post
 const MAX_PARALLEL_JOBS = 10
 const FULL_RECONCILE_MS = 10 * 60_000
 const MIN_WAIT_MS = 1_000
+const SHARING_JOB_KINDS = new Set(['process', 'describe_source', 'tidy_memory', 'dedupe_people', 'sync', 'gmail', 'google_document', 'google_repair', 'media', 'recording'])
 
 export class MemoryJobLoop {
   private readonly controller = new AbortController()
@@ -81,6 +82,7 @@ export class MemoryJobLoop {
             this.running.delete(task)
             // A finished job may have created sources, entities or connector cursors that need discovery.
             this.wakeRequested = true
+            if (SHARING_JOB_KINDS.has(String(job.kind)) && !job.payload?.index_only) this.service.markSharingDirty()
             this.wake?.()
           })
           this.running.add(task)

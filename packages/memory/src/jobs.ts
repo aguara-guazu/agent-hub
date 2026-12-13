@@ -44,7 +44,7 @@ export class JobRunner {
   async schedule(): Promise<number | null> {
     // The core publishes a closed barrier in settings; a worker must not enqueue or mutate work while it is active.
     const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
-    if (gate && Number(gate.until ?? 0) > Date.now()) return null
+    if (gate && Number(gate.until ?? 0) > Date.now()) return Number(gate.until)
     // An expired lease of another owner means that worker died mid-job (native crash, kill). Without the attempts cap a job
     // that aborts the process is claimed again on every restart and takes the other running jobs down with it.
     // Leases of this worker also expire across a macOS sleep; those jobs are still running here and renew on the next heartbeat.
@@ -65,9 +65,12 @@ export class JobRunner {
     return next
   }
 
-  /** Next instant at which a queued job becomes claimable; discovery and completion events cover the rest. */
+  /** Next instant at which a queued job of an enabled module becomes claimable; events cover earlier changes. */
   async nextJobAt(): Promise<number | null> {
-    const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(available_at) AS at FROM jobs WHERE state IN ('queued','waiting')"))[0]
+    if (!this.moduleEnabled('memory')) return null
+    const blocked = appModules.filter(module => !this.moduleEnabled(module.id)).flatMap(module => [...module.jobs] as string[])
+    const row = (await this.store.db.query<{ at: string | null }>(`SELECT MIN(available_at) AS at FROM jobs
+      WHERE state IN ('queued','waiting') AND kind NOT IN (SELECT value FROM json_each($1))`, [JSON.stringify(blocked)]))[0]
     return row?.at ? Date.parse(row.at) : null
   }
 
