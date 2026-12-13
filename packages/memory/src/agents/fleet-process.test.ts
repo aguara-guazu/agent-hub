@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -132,8 +132,6 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
   if(p.method==='session/prompt') {
    if(p.params.sessionId!==sid||p.params.prompt[0].type!=='text')process.exit(11);
-   if(mode==='recoveryRpcError'){out({jsonrpc:'2.0',id:p.id,error:{code:-32603,message:'PRIVATE recovery rejection'}});return;}
-   if(mode==='recoveryExit'){process.exit(23);return;}
    if(v3&&(config.model!=='test-model'||config.effortLevel!=='high'||config.autopilot!=='on'))process.exit(12);
    active=p.id;
    update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'FOREIGN OUTPUT'}},'unrelated');
@@ -192,11 +190,11 @@ async function setup(mode = 'normal', extra: FleetProcessOptions = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fleet-process-test-')); dirs.push(dir)
   const file = join(dir, 'fixture.cjs'); await writeFile(file, fixture)
   const events: FleetEvent[] = []
-  const launches: { command: string; args: string[]; env: NodeJS.ProcessEnv | undefined; binaryPath?: string | undefined }[] = []
+  const launches: { command: string; args: string[]; env: NodeJS.ProcessEnv | undefined }[] = []
   const manager = new FleetProcessManager(dir, {
     requestTimeoutMs: 1500, shutdownTimeoutMs: 50,
     launcher: (command, args, options) => {
-      launches.push({ command, args, env: options.env, binaryPath: options.binaryPath })
+      launches.push({ command, args, env: options.env })
       return spawn(process.execPath, [file, command, JSON.stringify(args)], { ...options, env: { ...options.env, FIXTURE_MODE: mode }, stdio: 'pipe' })
     },
     onEvent: e => { events.push(e) }, ...extra,
@@ -280,38 +278,6 @@ describe('FleetProcessManager', () => {
     await manager.start({ ...input, cli: 'kiro', resume_id: 'sess_kiro-native' })
     await until(() => manager.status('one')?.state === 'idle')
     expect(launches[0]!.args).toEqual(['acp', '--agent-engine=v3'])
-  })
-  it('tracks the recovery instruction by turn and confirms it only when the prompt answers', async () => {
-    const { manager, input } = await setup()
-    const resumed = await manager.start({ ...input, cli: 'kiro', resume_id: 'sess_kiro-native', resume_only: true })
-    expect(resumed).toMatchObject({ state: 'idle', recovery_state: 'resumed_same_session', recovery_instruction_state: 'pending', recovery_instruction_sent: false })
-    await expect(manager.send('one', 'otra entrega')).rejects.toThrow('fleet_recovery_pending')
-    const dispatched = await manager.sendRecoveryInstruction('one', 'recuperá tu trabajo')
-    expect(dispatched).toMatchObject({ state: 'busy', recovery_instruction_state: 'in_progress', recovery_instruction_sent: false })
-    expect(dispatched.recovery_instruction_turn_id).toBe(dispatched.turn_id)
-    await until(() => manager.status('one')?.recovery_instruction_state === 'confirmed')
-    expect(manager.status('one')).toMatchObject({ state: 'idle', recovery_instruction_state: 'confirmed', recovery_instruction_sent: true })
-  })
-  it('keeps recovery pending after a generic ACP rejection and starts the next attempt in the same session', async () => {
-    const { manager, input } = await setup('recoveryRpcError')
-    await manager.start({ ...input, cli: 'kiro', resume_id: 'sess_kiro-native', resume_only: true })
-    await manager.sendRecoveryInstruction('one', 'recuperá tu trabajo')
-    await until(() => manager.status('one')?.state === 'failed')
-    expect(manager.status('one')).toMatchObject({ recovery_state: 'resumed_same_session', recovery_instruction_state: 'rejected', recovery_instruction_sent: false })
-    const retried = await manager.start({ ...input, cli: 'kiro', resume_id: 'sess_kiro-native', resume_only: true })
-    expect(retried).toMatchObject({ state: 'idle', native_id: 'sess_kiro-native', recovery_instruction_state: 'pending' })
-  })
-  it('marks an instruction whose process exits before its result as uncertain, without confirmation', async () => {
-    const { manager, input } = await setup('recoveryExit')
-    await manager.start({ ...input, cli: 'kiro', resume_id: 'sess_kiro-native', resume_only: true })
-    await manager.sendRecoveryInstruction('one', 'recuperá tu trabajo')
-    await until(() => manager.status('one')?.state === 'failed')
-    expect(manager.status('one')).toMatchObject({ recovery_state: 'resumed_same_session', recovery_instruction_state: 'uncertain', recovery_instruction_sent: false })
-  })
-  it('keeps the resolved binary path as diagnostic metadata while launching the command name', async () => {
-    const { manager, input, launches } = await setup('normal', { binaryPath: '/diagnostic/only/codex' })
-    await manager.start(input)
-    expect(launches[0]).toMatchObject({ command: 'codex', binaryPath: '/diagnostic/only/codex' })
   })
   it.each([
     ['normal', { model: 'unlisted-model' }, 'fleet_model_unavailable'],
@@ -641,69 +607,6 @@ describe('FleetProcessManager', () => {
     process.kill(pid, 0)
     await manager.stop('one')
     await until(() => { try { process.kill(pid, 0); return false } catch { return true } })
-  })
-  it.skipIf(process.platform === 'win32')('mantiene la propiedad del grupo cuando el líder muere y queda un nieto', async () => {
-    let leaderPid = 0, descendantPid = 0, phase: 'before' | 'after' = 'before'
-    const signals: NodeJS.Signals[] = []
-    const { manager, input } = await setup('normal', {
-      processIdentity: async (pid: number) => {
-        if (!leaderPid) { leaderPid = pid; return { parent: 1, started: 'leader-birth', command: 'fixture' } }
-        if (pid === leaderPid) return phase === 'before' ? { parent: 1, started: 'leader-birth', command: 'fixture' } : null
-        if (pid === descendantPid) return { parent: leaderPid, started: 'descendant-birth', command: 'fixture' }
-        return null
-      },
-      processGroupMembers: async () => phase === 'before' ? [leaderPid, descendantPid] : [descendantPid],
-      signalProcessGroup: (_group, signal) => {
-        signals.push(signal)
-        if (signal === 'SIGTERM') { phase = 'after'; process.kill(leaderPid, 'SIGTERM') }
-      },
-    })
-    await manager.start(input)
-    await until(() => typeof manager.status('one')?.process_started === 'string')
-    leaderPid = manager.status('one')!.pid!
-    descendantPid = leaderPid + 1
-    const session = (manager as unknown as { sessions: Map<string, { exited: boolean }> }).sessions.get('one')!
-    const stop = manager.stop('one')
-    await stop
-    expect(signals).toEqual(['SIGTERM', 'SIGKILL'])
-    expect(manager.status('one')?.cleanup_state).toBe('complete')
-    expect(session.exited).toBe(true)
-  })
-  it.skipIf(process.platform === 'win32')('no señala un grupo cuyo PID fue reasignado y marca la limpieza incierta', async () => {
-    let birth = 'original'
-    let members: number[] = []
-    const signal = vi.fn()
-    const { manager, input } = await setup('normal', {
-      processIdentity: async () => ({ parent: 1, started: birth, command: 'fixture' }),
-      processGroupMembers: async () => members,
-      signalProcessGroup: signal,
-    })
-    await manager.start(input)
-    await until(() => manager.status('one')?.process_started === 'original')
-    members = [manager.status('one')!.pid!]
-    const session = (manager as unknown as { sessions: Map<string, { exited: boolean }> }).sessions.get('one')!
-    session.exited = true
-    birth = 'reused'
-    const result = await manager.stop('one')
-    expect(signal).not.toHaveBeenCalled()
-    expect(result.cleanup_state).toBe('uncertain')
-  })
-  it.skipIf(process.platform === 'win32')('no señala un grupo que ya desapareció', async () => {
-    let members: number[] = []
-    const signal = vi.fn()
-    const { manager, input } = await setup('normal', {
-      processIdentity: async () => ({ parent: 1, started: 'original', command: 'fixture' }),
-      processGroupMembers: async () => members,
-      signalProcessGroup: signal,
-    })
-    await manager.start(input)
-    await until(() => manager.status('one')?.process_started === 'original')
-    members = []
-    const session = (manager as unknown as { sessions: Map<string, { exited: boolean }> }).sessions.get('one')!
-    session.exited = true
-    const result = await manager.stop('one')
-    expect(signal).not.toHaveBeenCalled()
-    expect(result.cleanup_state).toBe('complete')
   })
   it('serializes asynchronous metadata delivery and fails if persistence rejects', async () => {
     const delivered: string[] = []

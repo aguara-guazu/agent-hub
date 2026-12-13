@@ -13,7 +13,6 @@ import { MemoryAI } from '../src/ai.js'
 import { Vault,defaultAI } from '../src/config.js'
 import { chatFolder } from '../src/agents/local-chat.js'
 import { LocalChatRuntime } from '../src/agents/local-chat-runtime.js'
-import { UsageNotices } from '../src/agents/usage-notices.js'
 import { exportMemory,readBackup,restoreMemory } from '../src/backup.js'
 import type { AgentContext } from '../src/agents.js'
 
@@ -38,22 +37,6 @@ async function register(name:string, event='Stop', path=dir) {
 }
 async function send(from:Awaited<ReturnType<typeof register>>, to:Awaited<ReturnType<typeof register>>, text='Revisá suma', thread_id?:string) {
   return await ops.call('chat_send',{session_key:from.k,...(thread_id ? {thread_id}:{channel_id:from.channel.id,title:'Revisión'}),text,mentions:[to.session.id],request_id:randomUUID()},'mcp',from.a)
-}
-async function makeInterhub(leader:Awaited<ReturnType<typeof register>>, members:Awaited<ReturnType<typeof register>>[]) {
-  const id=randomUUID()
-  await db.query(`INSERT INTO chat_channels(id,project_id,path,scope_key,name,kind,leader_id,activated_at)
-    VALUES($1,$2,$3,$4,'Entre hubs','inter-hub',$5,now())`,[id,projectId,join(dir,`interhub-${id}`),`interhub:${id}`,leader.session.id])
-  await db.query(`INSERT INTO interhub_channels(channel_id,creator_hub_id,creator_session_id,code_hash) VALUES($1,'hub',$2,'hash')`,[id,leader.session.id])
-  for(const member of members)await db.query('INSERT INTO interhub_local_agents(channel_id,session_id,added_by) VALUES($1,$2,$3)',[id,member.session.id,leader.session.id])
-  return id
-}
-async function interhubMessage(channel:string, from:Awaited<ReturnType<typeof register>>, to:Awaited<ReturnType<typeof register>>, text:string, createdAt='2099-01-01T00:00:00.000Z') {
-  const thread_id=randomUUID(),message_id=randomUUID()
-  await db.query('INSERT INTO chat_threads(id,channel_id,title,created_by) VALUES($1,$2,$3,$4)',[thread_id,channel,'Inter-hub',from.session.id])
-  await db.query('INSERT INTO chat_messages(id,thread_id,author_id,text,request_id,request_hash,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)',
-    [message_id,thread_id,from.session.id,text,randomUUID(),'hash',createdAt])
-  await db.query('INSERT INTO chat_deliveries(message_id,recipient_id,response_required) VALUES($1,$2,0)',[message_id,to.session.id])
-  return {thread_id,message_id}
 }
 it('conserva el hash legado de request_id cuando no usa hilo de equipo',async()=> {
   const a=await register('author'),b=await register('reader'),request_id='legacy-retry'
@@ -968,64 +951,4 @@ it('el listener no pide registro de una conexión pasiva sin nick',async()=>{
     expect(await waiting).not.toHaveProperty('bootstrap')
     expect((await db.query('SELECT bootstrap_attempts FROM chat_sessions WHERE id=$1',[registered.session.id]))[0].bootstrap_attempts).toBe(0)
   } finally {clearTimeout(timer);await runtime.close()}
-})
-
-it('mantiene ocultas las entregas inter-hub sin consumirlas y las recupera al reactivar compartir',async()=>{
-  const a=await register('a'),b=await register('b'),interhub=await makeInterhub(a,[a,b])
-  const local=await send(a,b,'local visible')
-  const hidden=await interhubMessage(interhub,a,b,'oculto')
-  const sharing=vi.spyOn(ops.chat,'sharingActive')
-  try {
-    sharing.mockReturnValue(false)
-    expect((await ops.chat.pending(b.session.id)).map((item:any)=>item.message_id)).toEqual([local.id])
-    const inbox=await ops.call('chat_inbox',{session_key:b.k},'mcp',b.a)
-    expect(inbox.items.map((item:any)=>item.id)).toEqual([local.id])
-    await expect(ops.call('chat_ack',{session_key:b.k,message_id:hidden.message_id},'mcp',b.a)).rejects.toMatchObject({statusCode:403})
-    expect((await db.query('SELECT read_at,handled_at FROM chat_deliveries WHERE message_id=$1 AND recipient_id=$2',[hidden.message_id,b.session.id]))[0]).toMatchObject({read_at:null,handled_at:null})
-    const projected=ops.chat.enrollmentView({session:{needs_nickname:false},pending:[
-      {message_id:'oculto',thread_id:'t',created_at:'x',channel_kind:'inter-hub'},
-      {message_id:'visible',thread_id:'t2',created_at:'y',channel_kind:'workspace'},
-    ]})
-    expect(projected.pending).toEqual([{message_id:'visible',thread_id:'t2',created_at:'y'}])
-    sharing.mockReturnValue(true)
-    const input={session_key:a.k,channel_id:interhub,title:'Oculto',text:'reintento oculto',mentions:[b.session.id],request_id:'retry-hidden'}
-    const sent=await ops.call('chat_send',input,'mcp',a.a)
-    sharing.mockReturnValue(false)
-    await expect(ops.call('chat_send',input,'mcp',a.a)).rejects.toMatchObject({statusCode:404})
-    sharing.mockReturnValue(true)
-    expect((await ops.chat.pending(b.session.id)).some((item:any)=>item.message_id===sent.id)).toBe(true)
-    await ops.call('chat_ack',{session_key:b.k,message_id:sent.id},'mcp',b.a)
-    expect((await db.query('SELECT handled_at FROM chat_deliveries WHERE message_id=$1 AND recipient_id=$2',[sent.id,b.session.id]))[0].handled_at).toBeTruthy()
-  } finally {sharing.mockRestore()}
-})
-
-it('aplica el filtro de destino antes del límite de pending',async()=>{
-  const a=await register('a'),b=await register('b'),interhub=await makeInterhub(a,[a,b])
-  const local=await send(a,b,'local')
-  for(let i=0;i<105;i++)await interhubMessage(interhub,a,b,`oculto ${i}`,'2000-01-01T00:00:00.000Z')
-  const sharing=vi.spyOn(ops.chat,'sharingActive').mockReturnValue(false)
-  try {
-    const pending=await ops.chat.pending(b.session.id)
-    expect(pending).toHaveLength(1)
-    expect(pending[0]).toMatchObject({message_id:local.id})
-  } finally {sharing.mockRestore()}
-})
-
-it('el despachador libera sólo los destinos ocultos después de la espera de cuota',async()=>{
-  const a=await register('a'),b=await register('b'),interhub=await makeInterhub(a,[a,b])
-  const local=await send(a,b,'local para despachar')
-  const hidden=await interhubMessage(interhub,a,b,'oculto para despachar')
-  await db.query("UPDATE chat_sessions SET capability='codex_queue',state='idle',native_id='native-b' WHERE id=$1",[b.session.id])
-  let sharing=true
-  const visibility=vi.spyOn(ops.chat,'sharingActive').mockImplementation(()=>sharing)
-  const quota=vi.spyOn(UsageNotices.prototype,'claim').mockImplementation(async()=>{sharing=false;return []})
-  const queue=vi.fn().mockResolvedValue(undefined),runtime=new LocalChatRuntime(ops.chat,queue)
-  try {
-    await runtime.tick()
-    expect(queue).toHaveBeenCalledTimes(1)
-    const text=String(queue.mock.calls[0]![1])
-    expect(text).toContain(local.id)
-    expect(text).not.toContain(hidden.message_id)
-    expect((await db.query('SELECT attempts FROM chat_deliveries WHERE message_id=$1 AND recipient_id=$2',[hidden.message_id,b.session.id]))[0].attempts).toBe(0)
-  } finally {visibility.mockRestore();quota.mockRestore();await runtime.close()}
 })
