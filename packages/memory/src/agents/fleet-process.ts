@@ -190,9 +190,7 @@ type Session = {
   kiroStartupOptions?: Map<string, unknown[]>
   /** Resolved at launch; diagnostics must not re-resolve a different PATH later. */
   binaryPath?: string | undefined
-  binaryVersion?: Promise<string | undefined> | undefined
-  /** Exit evidence is published once, after the version probe resolves. */
-  exitObserved?: boolean
+  /** Exit evidence is published once; close waits only for its own persisted event. */
   exitCompletion?: Promise<void>
 }
 
@@ -286,7 +284,6 @@ export class FleetProcessManager {
   /** Records child exit evidence once per generation, then publishes the durable final snapshot. */
   private observeExit(s: Session, code: number | null, signal: NodeJS.Signals | null): Promise<void> {
     if (s.exitCompletion) return s.exitCompletion
-    s.exitObserved = true
     s.exitCompletion = (async () => {
       const first = !s.status.exit_at
       s.exited = true
@@ -297,11 +294,7 @@ export class FleetProcessManager {
       }
       const wasFailed = s.status.state === 'failed'
       if (!s.stopping && !wasFailed) this.fail(s, 'fleet_process_exited')
-      if (s.binaryVersion) {
-        const version = await s.binaryVersion
-        if (version) s.status.binary_version = version
-      }
-      // The final generation snapshot carries exit, signal and binary version even when failure preceded the exit.
+      // The final generation snapshot carries exit and signal even when failure preceded the exit.
       if (first) this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
       await s.eventQueue
     })()
@@ -653,11 +646,9 @@ export class FleetProcessManager {
       ...(input.effort ? { effort: input.effort } : {}), ...(typeof child.pid === 'number' ? { pid: child.pid } : {}) }
     let closed!: () => void
     const s: Session = { status, activity: new FleetActivityBuffer(input.prompt), acpSegment: 0, child, closed: new Promise(resolve => { closed = resolve }), exited: false, stopping: false, seq: 0,
-      pending: new Map(), questions: new Map(), expectedNative, forkOf: input.fork ? input.resume_id : undefined, ready: undefined, submitting: false, completedTurns: new Set(), eventQueue: Promise.resolve(), cleanup: undefined, kiroTrustAll: kiroV3, binaryPath,
-      binaryVersion: binaryPath ? executableVersion(binaryPath, env) : undefined }
+      pending: new Map(), questions: new Map(), expectedNative, forkOf: input.fork ? input.resume_id : undefined, ready: undefined, submitting: false, completedTurns: new Set(), eventQueue: Promise.resolve(), cleanup: undefined, kiroTrustAll: kiroV3, binaryPath }
     this.sessions.set(input.id, s)
     this.publish(s, 'starting')
-    if (s.binaryVersion) void s.binaryVersion.then(version => { if (version && this.sessions.get(input.id) === s) s.status.binary_version = version })
     // Read after the first event so no listener is missed; the next published state carries it.
     if (typeof child.pid === 'number') void inspectNativeProcess(child.pid).then(live => { if (live && this.sessions.get(input.id) === s) s.status.process_started = live.started }).catch(() => {})
     child.stdin.on('error', () => this.fail(s, 'fleet_stdin_failed'))
