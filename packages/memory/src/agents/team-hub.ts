@@ -14,7 +14,7 @@ import { planResume, type OriginObservation, type ResumeOrigin, type ResumePlan 
 import { projectForPath } from '../agents.js'
 import { sessionStatus, virtualFolder, type LocalChat } from './local-chat.js'
 import type { TeamOrca, TeamWorkspace, TeamLaunchReceipt, TeamLaunchMember } from './team-orca.js'
-import { FleetProcessManager, recoveryInstructionReserved, type FleetEvent, type FleetProcessOptions, type FleetStatus, type FleetPendingQuestion, type FleetQuestionAnswers } from './fleet-process.js'
+import { FleetProcessManager, type FleetEvent, type FleetProcessOptions, type FleetStatus, type FleetPendingQuestion, type FleetQuestionAnswers } from './fleet-process.js'
 import { recordLink } from "./usage-consumption/links.js"
 import { ConsumptionStore } from "./usage-consumption/store.js"
 import { parseKiroSessionInfo } from "@agenthub/shared"
@@ -90,7 +90,6 @@ type ManagedChat = LocalChat & {
 }
 const encode = (path: string) => Buffer.from(path, 'utf8').toString('base64url')
 const safeId = (id: string) => typeof id === 'string' && id.length > 0 && id.length <= 4000 && !/[\x00-\x1f\x7f]/.test(id)
-const RECOVERY_INSTRUCTION = "[Agent Hub] Recuperación de sesión. Revisá tu trabajo registrado con memory_chat_work_list, tus entregas pendientes con memory_chat_inbox y los efectos que ya hiciste. No repitas el prompt anterior ni actives esperas explícitas. Reportá el estado en tu work_thread_id."
 const revision = (head: string) => /^[0-9a-f]{40,64}$/i.test(head)
 
 /** Local Hub-owned worktrees and background children. No terminal, transcript or foreign PID interface. */
@@ -501,22 +500,7 @@ export class HubTeamRuntime implements TeamOrca {
       }
       const status = await this.status(handle)
       check(status, 'El Hub no confirmó los metadatos del agente reanudado.', 503)
-      let promptOutcome = plan?.reason === 'kiro_auth_recovery' ? 'resumed_without_prompt' : 'input-accepted'
-      if (plan?.reason === 'kiro_auth_recovery' && status.recovery_instruction_state === 'pending') {
-        const sessionId = 'sessionId' in evaluated ? evaluated.sessionId : undefined
-        const work = sessionId ? await this.chat.db.query("SELECT status,waiting_for FROM chat_work_state WHERE session_id=$1 AND status<>'completed'", [sessionId]) : []
-        const waiting = work.length > 0 && work.every((item:Record<string,any>) => item.status === 'waiting' && ['human','permission','schedule','agent','tool'].includes(item.waiting_for))
-        if (waiting) {
-          // The work is explicitly waiting on someone/something else; do not spend a recovery turn or disturb the wait.
-          promptOutcome = 'recovery_waiting'
-        } else {
-          await this.manager.sendRecoveryInstruction(handle, RECOVERY_INSTRUCTION)
-          promptOutcome = 'recovery_instruction_pending'
-        }
-      }
-      const recovered = await this.status(handle)
-      check(recovered, 'El Hub no confirmó la entrega de la recuperación.', 503)
-      return { handle, kind: 'hub_process', prompt_outcome: promptOutcome, runtime: recovered, continuity: plan! }
+      return { handle, kind: 'hub_process', prompt_outcome: plan?.reason === 'kiro_auth_recovery' ? 'resumed_without_prompt' : 'input-accepted', runtime: status, continuity: plan! }
     } catch (error) {
       if (!attempted) throw error
       const failure = error instanceof MemoryError ? error : new MemoryError(503, 'El Hub no confirmó la reanudación del agente. Inspecciona su estado antes de reintentar.')
@@ -672,7 +656,6 @@ export class HubTeamRuntime implements TeamOrca {
       const runtime = this.runtime(member.runtime)
       const owned = this.manager.status(handle)
       if (!runtime || !owned || this.generations.get(handle) !== runtime.generation) continue
-      if (recoveryInstructionReserved(owned)) return 'busy'
       if (owned.state === 'idle') return 'idle'
       if (owned.state === 'busy') return this.manager.supportsMidTurn(handle) ? 'mid_turn' : 'busy'
       return owned.state === 'starting' || owned.state === 'waiting_input' ? 'busy' : 'unowned'
@@ -689,9 +672,8 @@ export class HubTeamRuntime implements TeamOrca {
     }
     return undefined
   }
-  private accepting(handle: string, status: FleetStatus | undefined): boolean {
-    if (!status || recoveryInstructionReserved(status)) return false
-    return status.state === 'idle' || (status.state === 'busy' && this.manager.supportsMidTurn(handle))
+  private accepting(handle: string, state: string | undefined): boolean {
+    return state === 'idle' || (state === 'busy' && this.manager.supportsMidTurn(handle))
   }
   /** retryLater marks a transient state: the dispatcher must not spend a delivery attempt on it. Stopped or failed processes do consume attempts. */
   private notReady(state: string | undefined): MemoryError {
@@ -708,11 +690,11 @@ export class HubTeamRuntime implements TeamOrca {
       const owned = this.manager.status(handle)
       if (!runtime || !owned || this.generations.get(handle) !== runtime.generation) continue
       this.requireEnabled()
-      if (!this.accepting(handle, owned)) throw this.notReady(owned.state)
+      if (!this.accepting(handle, owned.state)) throw this.notReady(owned.state)
       await this.assertAuthorized(handle, sessionId)
       // The authorization query yields; another control action may have taken the process since the first check.
       const current = this.manager.status(handle)
-      if (!current || !this.accepting(handle, current)) throw this.notReady(current?.state)
+      if (!current || !this.accepting(handle, current.state)) throw this.notReady(current?.state)
       let result: FleetStatus
       try { result = await this.send(handle, text) } catch (error) {
         if (error instanceof Error && error.message === 'fleet_not_idle') throw this.notReady('busy')
@@ -728,7 +710,6 @@ export class HubTeamRuntime implements TeamOrca {
     this.requireNotStopping()
     check(text.length > 0 && text.length <= 24_000 && !text.includes('\0'), 'Instrucción inválida.', 400)
     const current = this.manager.status(handle)
-    if (current && recoveryInstructionReserved(current)) throw this.notReady('busy')
     if (current?.state === 'busy' && this.manager.supportsMidTurn(handle)) return this.manager.enqueue(handle, text)
     return this.manager.send(handle, text)
   }

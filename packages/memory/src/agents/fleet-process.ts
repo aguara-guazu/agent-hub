@@ -1,7 +1,7 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants, statSync } from "node:fs"
-import { inspectNativeProcess, type NativeProcess } from '@agenthub/gateway'
+import { inspectNativeProcess } from '@agenthub/gateway'
 import { delimiter, isAbsolute, join } from "node:path"
 import { hubLog } from "../report.js"
 import { FleetActivityBuffer, unavailableActivity, type FleetActivity } from './fleet-activity.js'
@@ -10,8 +10,6 @@ import { isKiroV3Session, KIRO_V3_ACP_ARGS, KIRO_V3_AUTOPILOT_OPTION, KIRO_V3_EF
 import { parseCliVersion } from "./resume-capabilities.js"
 
 export type FleetState = 'starting' | 'busy' | 'idle' | 'stopped' | 'failed' | 'unknown' | 'waiting_input'
-export type FleetRecoveryInstructionState = 'pending' | 'in_progress' | 'confirmed' | 'rejected' | 'uncertain'
-export interface FleetCleanupAttempt { signal:string; result:'sent'|'absent'|'unverified'|'failed'; at:string }
 export interface FleetStart {
   id: string
   cli: 'claude_code' | 'codex_cli' | 'kiro'
@@ -78,16 +76,13 @@ export interface FleetStatus {
   binary_path?: string
   binary_version?: string
   recovery_state?: 'auth_required_mid_turn' | 'auth_required_load' | 'load_failed' | 'resumed_same_session' | 'resume_unsupported' | 'recovery_instruction_failed'
-  /** One recovery instruction has been delivered and confirmed for this generation. */
+  /** Historical recovery diagnostics retained so persisted rows remain recoverable; they are not delivery reservations. */
   recovery_instruction_sent?: boolean
-  /** Recovery dispatch state for this generation; only 'confirmed' sets recovery_instruction_sent. */
-  recovery_instruction_state?: FleetRecoveryInstructionState
-  /** Turn reserved for the recovery instruction, so another delivery cannot take it. */
+  recovery_instruction_state?: 'pending' | 'in_progress' | 'confirmed' | 'rejected' | 'uncertain'
   recovery_instruction_turn_id?: string
   /** Outcome of owned-process cleanup. Absent while it has not run; never 'complete' when identity was uncertain. */
   cleanup_state?: 'complete' | 'uncertain'
   cleanup_error?: string
-  cleanup_attempts?: FleetCleanupAttempt[]
   /** Durable final event already written for this generation. */
   final_logged_at?: string
   questions?: FleetPendingQuestion[]
@@ -97,10 +92,6 @@ export type FleetLauncherOptions = SpawnOptionsWithoutStdio & {
   /** Diagnostic path only; production launchers must execute the command argument to preserve OS launcher semantics. */
   binaryPath?: string
 }
-/** True while a recovery instruction owns the generation and normal deliveries must wait. */
-export function recoveryInstructionReserved(status: Pick<FleetStatus,'recovery_instruction_state'> | undefined): boolean {
-  return status?.recovery_instruction_state !== undefined && status.recovery_instruction_state !== 'confirmed'
-}
 export interface FleetProcessOptions {
   launcher?: (command: string, args: string[], options: FleetLauncherOptions) => ChildProcessWithoutNullStreams
   onEvent?: (event: FleetEvent) => void | Promise<void>
@@ -108,11 +99,6 @@ export interface FleetProcessOptions {
   shutdownTimeoutMs?: number
   /** Effective CLI launcher path for diagnostics; production resolves it from the child env. */
   binaryPath?: string
-  /** Process inspection/control seams for verification tests; production uses native process inspection. */
-  processIdentity?: (pid: number) => Promise<NativeProcess | null | undefined>
-  processGroupMembers?: (pgid: number) => Promise<number[] | undefined>
-  signalProcessGroup?: (pgid: number, signal: NodeJS.Signals) => void
-  killProcessTree?: (pid: number) => Promise<boolean>
   /** Side observer of a Kiro session's `session_info_update` during a turn. It must never throw into the protocol. */
   onKiroSessionInfo?: (info: { id: string; native_id: string; model: string; update: Packet; seq: number; at: string }) => void
   /** Closed during a silent update: launches and resumes are refused at the outer edge (HubTeamRuntime). */
@@ -144,24 +130,6 @@ export function resolveExecutable(command: string, env: NodeJS.ProcessEnv): stri
     if (found) return found
   }
   return undefined
-}
-
-/** Lists PIDs in a POSIX process group. undefined means the group could not be inspected. */
-function processGroupMembers(pgid:number):Promise<number[]|undefined> {
-  if(process.platform==='win32')return Promise.resolve(undefined)
-  return new Promise(resolve=>{
-    execFile('ps',['-eo','pid=,pgid='],{timeout:1000,maxBuffer:1024*1024,env:{...process.env,LC_ALL:'C'}},(error,stdout)=>{
-      if(error)return resolve(undefined)
-      const members=String(stdout).split('\n').map(line=>/^\s*(\d+)\s+(\d+)\s*$/.exec(line)).filter((match):match is RegExpExecArray=>Boolean(match))
-        .filter(match=>Number(match[2])===pgid).map(match=>Number(match[1])).filter(pid=>Number.isSafeInteger(pid)&&pid>0)
-      resolve(members)
-    })
-  })
-}
-function killProcessTree(pid:number):Promise<boolean> {
-  return new Promise(resolve=>{
-    execFile('taskkill',['/PID',String(pid),'/T','/F'],{timeout:5_000,windowsHide:true},error=>resolve(!error))
-  })
 }
 
 /** Version is best-effort: an absent or unresponsive binary must not hide the phase that failed. */
@@ -223,8 +191,6 @@ type Session = {
   /** Resolved at launch; diagnostics must not re-resolve a different PATH later. */
   binaryPath?: string | undefined
   binaryVersion?: Promise<string | undefined> | undefined
-  /** Birth identities observed for members of the owned process group, retained until cleanup finishes. */
-  processIdentities: Map<number,string>
   /** Exit evidence is published once, after the version probe resolves. */
   exitObserved?: boolean
   exitCompletion?: Promise<void>
@@ -688,18 +654,12 @@ export class FleetProcessManager {
     let closed!: () => void
     const s: Session = { status, activity: new FleetActivityBuffer(input.prompt), acpSegment: 0, child, closed: new Promise(resolve => { closed = resolve }), exited: false, stopping: false, seq: 0,
       pending: new Map(), questions: new Map(), expectedNative, forkOf: input.fork ? input.resume_id : undefined, ready: undefined, submitting: false, completedTurns: new Set(), eventQueue: Promise.resolve(), cleanup: undefined, kiroTrustAll: kiroV3, binaryPath,
-      binaryVersion: binaryPath ? executableVersion(binaryPath, env) : undefined, processIdentities: new Map() }
+      binaryVersion: binaryPath ? executableVersion(binaryPath, env) : undefined }
     this.sessions.set(input.id, s)
     this.publish(s, 'starting')
     if (s.binaryVersion) void s.binaryVersion.then(version => { if (version && this.sessions.get(input.id) === s) s.status.binary_version = version })
     // Read after the first event so no listener is missed; the next published state carries it.
-    const inspect = this.options.processIdentity ?? inspectNativeProcess
-    if (typeof child.pid === 'number') void inspect(child.pid).then(live => {
-      if (live && this.sessions.get(input.id) === s) {
-        s.status.process_started = live.started
-        s.processIdentities.set(child.pid!, live.started)
-      }
-    }).catch(() => {})
+    if (typeof child.pid === 'number') void inspectNativeProcess(child.pid).then(live => { if (live && this.sessions.get(input.id) === s) s.status.process_started = live.started }).catch(() => {})
     child.stdin.on('error', () => this.fail(s, 'fleet_stdin_failed'))
     child.stderr.on("data", (chunk: Buffer | string) => {
       const category = stderrCategory(String(chunk))
@@ -793,9 +753,6 @@ export class FleetProcessManager {
         }
         if (input.resume_only) {
           s.status.recovery_state = "resumed_same_session"
-          s.status.recovery_instruction_state = "pending"
-          s.status.recovery_instruction_sent = false
-          delete s.status.recovery_instruction_turn_id
           this.publish(s, "idle")
         } else this.submitAcp(s, input.prompt)
       } else {
@@ -880,9 +837,9 @@ export class FleetProcessManager {
     if (kiroConfigOption(options, KIRO_V3_AUTOPILOT_OPTION)?.options.some(item => item.value === 'on')) await set(KIRO_V3_AUTOPILOT_OPTION, 'on', 'fleet_config_rejected')
   }
   /** The prompt RPC stays open for the whole turn; only its reply can mark the worker idle. */
-  private submitAcp(s: Session, text: string, turn?: string) {
-    const turnId = turn ?? randomUUID()
-    this.setTurn(s, turnId)
+  private submitAcp(s: Session, text: string) {
+    const turn = randomUUID()
+    this.setTurn(s, turn)
     setPhase(s, "session/prompt")
     s.acpSegment = 0
     s.activity.add('user', text)
@@ -890,27 +847,12 @@ export class FleetProcessManager {
       { sessionId: s.status.native_id, prompt: [{ type: 'text', text }], ...(s.kiroTrustAll ? { _meta: { kiro: { contextBreakdown: 'summary' } } } : {}) }, 0)
     this.publish(s, 'busy')
     reply.then(result => {
-      if (!this.live(s) || s.status.turn_id !== turnId) return
-      const recovery = s.status.recovery_instruction_state === 'in_progress' && s.status.recovery_instruction_turn_id === turnId
-      if (recovery) {
-        s.status.recovery_instruction_state = 'confirmed'
-        s.status.recovery_instruction_sent = true
-      }
+      if (!this.live(s) || s.status.turn_id !== turn) return
       delete s.status.turn_id
       if (['end_turn', 'cancelled', 'max_tokens', 'max_turn_requests'].includes(result.stopReason)) this.publish(s, 'idle')
       else this.fail(s, 'fleet_turn_failed')
     }, error => {
-      if (s.status.turn_id !== turnId) return
-      const code = error instanceof Error && /^fleet_[a-z_]+$/.test(error.message) ? error.message : 'fleet_turn_failed'
-      const recovery = s.status.recovery_instruction_state === 'in_progress' && s.status.recovery_instruction_turn_id === turnId
-      const alreadyFailed = s.status.state === 'failed'
-      if (recovery) {
-        // An explicit RPC rejection is known; a lost reply or process exit is uncertain and must be reconciled.
-        s.status.recovery_instruction_state = ['fleet_rpc_error', 'fleet_kiro_auth_required'].includes(code) ? 'rejected' : 'uncertain'
-        s.status.recovery_instruction_sent = false
-      }
-      this.fail(s, code)
-      if (recovery && alreadyFailed) this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
+      if (s.status.turn_id === turn) this.fail(s, error instanceof Error && /^fleet_[a-z_]+$/.test(error.message) ? error.message : 'fleet_turn_failed')
     })
   }
   supportsMidTurn(id: string): boolean {
@@ -940,52 +882,16 @@ export class FleetProcessManager {
     await s.eventQueue
     return this.snapshot(s.status)
   }
-  /** Delivers the one recovery instruction of a resumed Kiro generation; no other prompt is replayed. */
-  async sendRecoveryInstruction(id: string, text: string): Promise<FleetStatus> {
-    const s = this.sessions.get(id)
-    if (!s || !this.live(s) || s.status.state !== 'idle') throw new Error('fleet_not_idle')
-    if (s.status.recovery_instruction_state === 'confirmed' || s.status.recovery_instruction_sent) return this.snapshot(s.status)
-    const current = s.status.recovery_instruction_state
-    if (current !== 'pending') throw new Error(current === 'in_progress' ? 'fleet_recovery_in_progress' : 'fleet_recovery_unconfirmed')
-    const turn = randomUUID()
-    s.status.recovery_instruction_turn_id = turn
-    s.status.recovery_instruction_state = 'in_progress'
-    s.status.recovery_instruction_sent = false
-    // Persist the reservation before the prompt can open its turn; normal deliveries are blocked until confirmation.
-    this.publish(s, 'idle')
-    await s.eventQueue
-    let result: FleetStatus
-    try {
-      result = await this.sendNow(s, text, turn)
-    } catch (error) {
-      const code = error instanceof Error ? error.message : 'fleet_recovery_instruction_failed'
-      s.status.recovery_instruction_state = ['fleet_not_idle', 'fleet_process_unavailable', 'fleet_recovery_pending'].includes(code) ? 'rejected' : 'uncertain'
-      s.status.recovery_instruction_sent = false
-      this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
-      throw Object.assign(error instanceof Error ? error : new Error(code), { recovery_state: s.status.recovery_state, error_code: s.status.error_code })
-    }
-    if (!['busy', 'idle', 'waiting_input'].includes(result.state)) {
-      s.status.recovery_instruction_state = 'uncertain'
-      s.status.recovery_instruction_sent = false
-      this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
-      throw Object.assign(new Error('fleet_recovery_instruction_failed'), { recovery_state: s.status.recovery_state, error_code: result.error_code })
-    }
-    return result
-  }
-  private async sendNow(s: Session, text: string, turn?: string): Promise<FleetStatus> {
-    try {
-      if (s.status.cli === 'codex_cli') await this.submit(s, text)
-      else if (s.status.cli === 'kiro') this.submitAcp(s, text, turn)
-      else { this.writeClaude(s, text); this.publish(s, 'busy') }
-    } catch { this.fail(s, 'fleet_send_failed') }
-    await s.eventQueue
-    return this.snapshot(s.status)
-  }
   async send(id: string, text: string): Promise<FleetStatus> {
     const s = this.sessions.get(id)
-    if (!s || !this.live(s) || s.status.state !== 'idle' || s.submitting) throw new Error('fleet_not_idle')
-    if (recoveryInstructionReserved(s.status)) throw new Error('fleet_recovery_pending')
-    return this.sendNow(s, text)
+    if (!s || !this.live(s) || s.status.state !== "idle" || s.submitting) throw new Error("fleet_not_idle")
+    try {
+      if (s.status.cli === "codex_cli") await this.submit(s, text)
+      else if (s.status.cli === "kiro") this.submitAcp(s, text)
+      else { this.writeClaude(s, text); this.publish(s, "busy") }
+    } catch { this.fail(s, "fleet_send_failed") }
+    await s.eventQueue
+    return this.snapshot(s.status)
   }
   async interrupt(id: string): Promise<FleetStatus> {
     const s = this.sessions.get(id)
@@ -1003,61 +909,10 @@ export class FleetProcessManager {
     await s.eventQueue
     return this.snapshot(s.status)
   }
-  private recordCleanup(s:Session,signal:NodeJS.Signals,result:FleetCleanupAttempt['result']) {
-    s.status.cleanup_attempts=[...(s.status.cleanup_attempts ?? []),{signal,result,at:new Date().toISOString()}].slice(-20)
-    try {
-      hubLog(this.directory).event('fleet','process_cleanup',{member_id:s.status.id,pid:s.child.pid ?? null,signal,result})
-    } catch { /* Diagnostics must not break process cleanup. */ }
-  }
-  /**
-   * Verifies the process group still belongs to this generation before a signal is sent.
-   * A recorded birth identity (or the still-live direct child handle) must be present in the group;
-   * otherwise a reused PGID could direct the signal at an unrelated process tree.
-   */
-  private async verifyOwnedGroup(s:Session):Promise<'verified'|'absent'|'unverified'> {
-    const pid=s.child.pid
-    if(!pid)return 'absent'
-    const inspect=this.options.processIdentity ?? inspectNativeProcess
-    const groupMembers=this.options.processGroupMembers ?? processGroupMembers
-    let knownAlive=false
-    const verifiedPids=new Set<number>()
-    for(const [member,started] of [...s.processIdentities]) {
-      const live=await inspect(member)
-      if(live && live.started===started) { knownAlive=true; verifiedPids.add(member) }
-      else s.processIdentities.delete(member)
-    }
-    let direct=false
-    if(!s.exited) {
-      const live=await inspect(pid)
-      if(live===undefined) { direct=true; knownAlive=true; verifiedPids.add(pid) }
-      else if(live && (!s.status.process_started || live.started===s.status.process_started)) {
-        s.status.process_started=live.started
-        s.processIdentities.set(pid,live.started)
-        verifiedPids.add(pid)
-        knownAlive=true
-        direct=true
-      }
-    }
-    if(!knownAlive) {
-      const members=await groupMembers(pid)
-      return members && members.length===0 ? 'absent' : 'unverified'
-    }
-    const members=await groupMembers(pid)
-    // Without enumeration only the still-live direct child proves membership in its own process group.
-    if(!members) return direct ? 'verified' : 'unverified'
-    if(!members.length) return 'absent'
-    if(!members.some(member=>verifiedPids.has(member))) return 'unverified'
-    // Record every observable member now so a later phase can still prove ownership after the leader exits.
-    for(const member of members) {
-      if(s.processIdentities.has(member))continue
-      const live=await inspect(member)
-      if(live)s.processIdentities.set(member,live.started)
-    }
-    return 'verified'
-  }
-  private async signal(s: Session, signal: NodeJS.Signals):Promise<'sent'|'absent'|'unverified'> {
+  private async signal(s: Session, signal: NodeJS.Signals): Promise<"sent" | "absent" | "unverified"> {
     const pid = s.child.pid
-    if (!pid) return 'absent'
+    // A process that already exited was not signalled by the Hub; its exit evidence is the exit event.
+    if (!pid || s.exited) return "absent"
     const record = (value: string) => {
       // Keep the first Hub-requested signal: the TERM/KILL escalation must not hide what caused the exit.
       if (!s.status.hub_signal) {
@@ -1066,70 +921,45 @@ export class FleetProcessManager {
       }
     }
     if (process.platform === "win32") {
-      const inspect=this.options.processIdentity ?? inspectNativeProcess
-      let verified=false
-      if(!s.exited) {
-        const live=await inspect(pid)
-        if(live===undefined) verified=true
-        else if(live && (!s.status.process_started || live.started===s.status.process_started)) {
-          s.status.process_started=live.started
-          s.processIdentities.set(pid,live.started)
-          verified=true
-        }
-      } else if(s.status.process_started) {
-        const live=await inspect(pid)
-        verified=Boolean(live && live.started===s.status.process_started)
-      }
-      if(!verified) {
-        this.recordCleanup(s,signal,'unverified')
-        return 'unverified'
-      }
-      // Windows always executes a forced tree kill, independently of the requested POSIX signal.
-      const killed=await (this.options.killProcessTree ?? killProcessTree)(pid)
-      this.recordCleanup(s,signal,killed?'sent':'failed')
-      if(!killed)return 'unverified'
+      const killed = await new Promise<boolean>(resolve => {
+        execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 1_000, windowsHide: true }, error => resolve(!error))
+      })
+      if (!killed) return "unverified"
       record("taskkill /T /F")
-      return 'sent'
-    }
-    const verified=await this.verifyOwnedGroup(s)
-    if(verified!=='verified') {
-      this.recordCleanup(s,signal,verified)
-      return verified
+      return "sent"
     }
     try {
-      ;(this.options.signalProcessGroup ?? ((group:number,sig:NodeJS.Signals)=>process.kill(-group,sig)))(pid,signal)
-      this.recordCleanup(s,signal,'sent')
+      process.kill(-pid, signal)
       record(signal)
-      return 'sent'
+      return "sent"
     } catch {
-      // No owned process group remains. Child exit evidence is recorded separately by observeExit.
-      this.recordCleanup(s,signal,'absent')
-      return 'absent'
+      // The signal did not reach an owned process group. Child exit evidence is recorded separately by observeExit.
+      return "absent"
     }
   }
   private terminate(s: Session): Promise<void> {
     if (s.cleanup) return s.cleanup
     s.cleanup = (async () => {
       s.stopping = true
-      this.rejectPending(s, 'fleet_process_stopped')
+      this.rejectPending(s, "fleet_process_stopped")
       s.child.stdin.destroy()
-      const term=await this.signal(s, 'SIGTERM')
+      const term = await this.signal(s, "SIGTERM")
       const delay = this.options.shutdownTimeoutMs ?? 1_000
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         await Promise.race([s.closed, new Promise<void>(resolve => { timer = setTimeout(resolve, delay) })])
       } finally { clearTimeout(timer) }
-      // Also reap descendants if the group leader exited before its children.
-      const kill=await this.signal(s, 'SIGKILL')
+      // The direct child's exit ends ownership; descendants left behind need the F3 supervisor.
+      const kill = await this.signal(s, "SIGKILL")
       try {
         await Promise.race([s.closed, new Promise<void>(resolve => { timer = setTimeout(resolve, delay) })])
       } finally { clearTimeout(timer) }
       s.child.stdout.destroy(); s.child.stderr.destroy()
-      const uncertain=term==='unverified' || kill==='unverified'
-      s.status.cleanup_state=uncertain?'uncertain':'complete'
-      if(uncertain) {
-        s.status.cleanup_error='fleet_process_identity_unverified'
-        if(s.status.state==='failed')this.publish(s,s.status.state,s.status.error_code,s.status.error_cause)
+      const uncertain = term === "unverified" || kill === "unverified"
+      s.status.cleanup_state = uncertain ? "uncertain" : "complete"
+      if (uncertain) {
+        s.status.cleanup_error = "fleet_process_identity_unverified"
+        if (s.status.state === "failed") this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
       } else delete s.status.cleanup_error
     })()
     return s.cleanup
