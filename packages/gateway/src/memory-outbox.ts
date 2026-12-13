@@ -40,6 +40,19 @@ export class MemoryOutbox {
     await renameRetry(temp, path).catch(async (error: unknown) => { await rm(temp, { force: true }); throw error })
   }
   async pending(): Promise<number> { return (await readdir(this.directory).catch(() => [])).filter(n => /^[\da-f-]{36}\.json$/.test(n)).length }
+  /** Earliest retry time of a queued delivery, or null when the outbox is empty. */
+  async nextAvailable(): Promise<number | null> {
+    const names = (await readdir(this.directory).catch(() => [])).filter(n => /^[\da-f-]{36}\.json$/.test(n))
+    let next: number | null = null
+    for (const name of names) {
+      try {
+        const entry = JSON.parse(await readFile(join(this.directory, name), 'utf8')) as Entry
+        const at = Number(entry.available_at) || 0
+        next = next === null ? at : Math.min(next, at)
+      } catch { /* A malformed entry is left for the drain's error path. */ }
+    }
+    return next
+  }
   async has(id: string): Promise<boolean> { return readFile(join(this.directory, `${id}.json`)).then(() => true, () => false) }
   flush(view: () => SnapshotView, pool: ConnectionPool): Promise<void> {
     this.running ??= this.drain(view, pool).finally(() => { this.running = undefined })

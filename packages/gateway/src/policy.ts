@@ -10,7 +10,7 @@
  * para que el modelo lea el motivo y pueda explicarlo.
  */
 
-import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import type { PolicySnapshot } from '@agenthub/shared'
 import { argsDigest as sharedArgsDigest } from '@agenthub/shared'
@@ -379,6 +379,7 @@ export class PolicyStore {
 export class DiskPolicyStore extends PolicyStore {
   private readonly path: string
   private lastContent = ''
+  private lastStamp = ''
   private watcher: FSWatcher | null = null
   private refreshTimer: ReturnType<typeof setInterval> | null = null
 
@@ -395,9 +396,18 @@ export class DiskPolicyStore extends PolicyStore {
   /** Relee el archivo. Devuelve `true` si cambio el hash. Nunca lanza: degrada. */
   reload(): boolean {
     if (!existsSync(this.path)) return false
+    let stamp: string
+    try {
+      const stat = statSync(this.path)
+      stamp = `${stat.mtimeMs}:${stat.size}:${stat.ino}`
+      if (stamp === this.lastStamp) return false
+    } catch {
+      return false
+    }
     let raw: string
     try {
       raw = readFileSync(this.path, 'utf-8')
+      this.lastStamp = stamp
       if (raw === this.lastContent) return false
     } catch {
       // Modo degradado: se conserva el ultimo snapshot valido.
@@ -425,8 +435,8 @@ export class DiskPolicyStore extends PolicyStore {
   watch(): void {
     if (this.refreshTimer !== null) return
     this.attachWatcher()
-    // Filesystem events can be coalesced or missed during watcher startup on macOS.
-    this.refreshTimer = setInterval(() => { this.reload(); this.attachWatcher() }, 500)
+    // Filesystem events can be coalesced or missed during watcher startup on macOS; stat keeps the fallback cheap.
+    this.refreshTimer = setInterval(() => { this.reload(); this.attachWatcher() }, 1000)
     this.refreshTimer.unref()
   }
 

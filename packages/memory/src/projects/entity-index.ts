@@ -14,8 +14,8 @@ const FULL_CHECK_MS = 10 * 60_000
 let lastFullCheck = 0
 
 /** Discovers writes from the UI, MCP, extraction and imports without depending on their write path. */
-export async function scheduleEntityIndex(store: MemoryStore, config: AIConfig) {
-  if (!config.embeddings_enabled) return
+export async function scheduleEntityIndex(store: MemoryStore, config: AIConfig): Promise<number | null> {
+  if (!config.embeddings_enabled) return null
   const key = `entity-index:${config.embedding_model}`
   const recent = await store.db.query(`SELECT 1 FROM jobs WHERE dedupe_key=$1 AND
     (state IN ('queued','running','waiting') OR (state IN ('failed','cancelled') AND updated_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes'))) LIMIT 1`, [key])
@@ -31,7 +31,7 @@ export async function scheduleEntityIndex(store: MemoryStore, config: AIConfig) 
       AND (j.state IN ('queued','running','waiting') OR (j.state IN ('failed','cancelled') AND j.updated_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes'))))
     ORDER BY s.synced_at LIMIT 8`, [config.embedding_model])
   for (const source of sources) await store.enqueue('process', { version_id: source.id, index_only: true }, `process:${source.id}`)
-
+  return lastFullCheck + FULL_CHECK_MS
 }
 
 export async function indexEntities(store: MemoryStore, ai: MemoryAI, config: AIConfig, signal: AbortSignal,

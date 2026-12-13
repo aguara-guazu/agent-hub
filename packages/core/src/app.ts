@@ -169,6 +169,14 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   const db = new Database(settings.databasePath)
   runMigrations(db, settings.databasePath)
   const store = new Store(db)
+  const snapshotCache = new Map<string, PolicySnapshot>()
+  const cachedSnapshot = (agentId: string): PolicySnapshot => {
+    const cached = snapshotCache.get(agentId)
+    if (cached) return cached
+    const snapshot = computeSnapshot(store, agentId)
+    snapshotCache.set(agentId, snapshot)
+    return snapshot
+  }
   const bus = new InvalidationBus()
   // Credenciales OAuth de los MCP servers: archivos 0600 fuera de la base.
   const oauthStore = new OAuthStore(settings.oauthDir)
@@ -176,7 +184,10 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   store.onServerPurged = (serverId) => oauthStore.delete(serverId)
   const purgeDeleted = (): void => {
     const purged = store.purgeDeleted(new Date(Date.now() - DELETE_RETENTION_MS).toISOString())
-    if (purged.servers || purged.skills) console.error(`[catalog] purga de borrados: ${purged.servers} servers, ${purged.skills} skills`)
+    if (purged.servers || purged.skills) {
+      snapshotCache.clear()
+      console.error(`[catalog] purga de borrados: ${purged.servers} servers, ${purged.skills} skills`)
+    }
   }
   purgeDeleted()
   const purgeTimer = setInterval(purgeDeleted, DELETE_PURGE_INTERVAL_MS)
@@ -341,13 +352,13 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       jiraMcp: createJiraTaskReader(store, owner.id, jiraPool, oauthStore),
       notionRead: notionReader(store, owner.id, jiraPool, oauthStore),
       residentReadTools: provider => assistantReadTools(store, owner.id, hostname(), provider, baseUrl),
-      usageAgentEnabled: agentId => !!store.agent(agentId) && computeSnapshot(store,agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='usage_status')),
-      chatAgentEnabled: agentId => !!store.agent(agentId) && computeSnapshot(store,agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='chat_join') && s.tools.some(t=>t.name==='chat_inbox')),
+      usageAgentEnabled: agentId => !!store.agent(agentId) && cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='usage_status')),
+      chatAgentEnabled: agentId => !!store.agent(agentId) && cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='chat_join') && s.tools.some(t=>t.name==='chat_inbox')),
       authorizeUsageAgent: async (request, agentId) => {
         const principal=currentDaemon(request),agent=store.agent(agentId)
         if(!agent || principal.user.id!==owner.id || agent.machine_id!==principal.machine.id || (principal.agent && principal.agent.id!==agentId))
           throw new HttpError(403,'El cliente no pertenece a este daemon local')
-        if(!computeSnapshot(store,agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='usage_status')))
+        if(!cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='usage_status')))
           throw new HttpError(403,'La consulta de cuotas está deshabilitada para este cliente')
         return {cli_kind:agent.cli_kind}
       },
@@ -355,7 +366,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
         const principal = currentDaemon(request), agent = store.agent(agentId)
         if (!agent || principal.user.id !== owner.id || agent.machine_id !== principal.machine.id || (principal.agent && principal.agent.id !== agentId))
           throw new HttpError(403, 'La sesión no pertenece a este daemon local')
-        if (!computeSnapshot(store,agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='chat_join')))
+        if (!cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='chat_join')))
           throw new HttpError(403, 'La colaboración local está deshabilitada para este agente')
         return { cli_kind: agent.cli_kind }
       },
@@ -374,6 +385,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     registerModuleSettings(fastify, store, async request => {
       if ((await currentUser(request)).id !== owner.id) throw new HttpError(403, 'Los módulos pertenecen al dueño local del Hub')
     }, async id => {
+      snapshotCache.clear()
       publishPolicyChange(bus, store, 'user', owner.id)
       await memory.modulesChanged(id)
     })
@@ -390,6 +402,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
         throw new HttpError(422, 'Se requiere enabled booleano')
       store.setSetting(COLLABORATION_ENABLED_SETTING, input.enabled ? '1' : '0')
       if (!input.enabled) await memory.service.suspendFleet()
+      snapshotCache.clear()
       publishPolicyChange(bus, store, 'user', owner.id)
       return { enabled: collaborationEnabled(store) }
     })
@@ -407,6 +420,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       if (invalid) throw new HttpError(422, `Ajuste inválido: ${invalid}`)
       // A switch change takes effect now: the runtime cancels what has not started and stops what runs.
       if ('automations_enabled' in input) {
+        snapshotCache.clear()
         publishPolicyChange(bus, store, 'user', owner.id)
         await memory.service.kickSchedules()
       }
@@ -446,6 +460,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       store.setSetting('memory_catalog_installed', '1')
       store.setSetting(MEMORY_CATALOG_SERVER_SETTING, server.id)
       registerMemorySkill()
+      snapshotCache.clear()
       publishPolicyChange(bus, store, 'user', owner.id)
     }
     // Skills de fábrica de la memoria: mismas reglas de actualización que `agent-hub`
@@ -461,6 +476,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     ]
     const registerMemorySkill = () => { for (const entry of factorySkills) applyFactorySkill(store, owner, entry.key, entry.skill) }
     registerCatalog()
+    snapshotCache.clear()
   } else {
     fastify.get('/api/modules', { preHandler: async request => { await currentUser(request) } }, async () => ({ ...moduleStates(enabled), can_manage: false }))
   }
@@ -468,6 +484,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   const notifyAfterCommit = (scope: 'agent' | 'user', scopeId: string): void => {
     // node:sqlite escribe en modo autocommit fuera de una transacción explícita, así que
     // para cuando llegamos acá el cambio ya está en disco: sólo hay que avisar.
+    snapshotCache.clear()
     publishPolicyChange(bus, store, scope, scopeId)
   }
   const probeRetry = new ProbeRetryScheduler({
@@ -689,7 +706,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     const matrix = buildMatrix(store, user)
     const clients = store.agentsOfUser(user.id).map(({ agent, machine }) => {
       const sync = db.get('SELECT snapshot_hash, synced_at FROM local_client_sync WHERE agent_id = ?', agent.id)
-      const snapshot = computeSnapshot(store, agent.id)
+      const snapshot = cachedSnapshot(agent.id)
       const pending = pendingRestartFor(agent, machine, snapshot)
       return { ...serializeAgent(agent, machine), config_path: agent.config_path,
         synced_at: sync?.synced_at ?? null,
@@ -709,7 +726,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     const out: PendingRestart[] = []
     for (const { agent, machine } of store.agentsOfUser(user.id)) {
       if (hotReload(agent.cli_kind) || !agent.last_listed_hash) continue
-      const pending = pendingRestartFor(agent, machine, computeSnapshot(store, agent.id))
+      const pending = pendingRestartFor(agent, machine, cachedSnapshot(agent.id))
       if (pending !== null) out.push(pending)
     }
     return out
@@ -750,11 +767,13 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     return { exposed: decision.exposed, source: decision.source, detail: decision.detail }
   })
 
-  fastify.get('/api/policy/snapshot/:agentId', async (request) => {
+  fastify.get('/api/policy/snapshot/:agentId', async (request, reply) => {
     const user = await currentUserOrDaemon(request)
     const { agentId } = request.params as { agentId: string }
+    const { known_hash: knownHash } = (request.query ?? {}) as { known_hash?: string }
     ownedAgent(user, agentId)
-    const snapshot = computeSnapshot(store, agentId)
+    const snapshot = cachedSnapshot(agentId)
+    if (knownHash && knownHash === snapshot.snapshot_hash) return reply.code(304).send()
     // El gateway lista con este snapshot y reporta su hash: guardarlo permite comparar
     // después lo que la app vio con lo vigente.
     store.storeSnapshot(agentId, snapshot.snapshot_hash, snapshot)
@@ -860,7 +879,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     const agent = agentOfMachine(daemon, agentId)
     const budgetMs = Math.min(Number.parseInt(wait ?? '0', 10) || 0, settings.syncLongPollSeconds) * 1000
 
-    let payload = computeSnapshot(store, agent.id)
+    let payload = cachedSnapshot(agent.id)
     if (knownHash && budgetMs > 0 && payload.snapshot_hash === knownHash) {
       const subscription = bus.subscribe(agentScopeKeys(store, agent.id))
       try {
@@ -871,7 +890,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
           const changed = await subscription.wait(remaining)
           if (!changed) break
           subscription.clear()
-          payload = computeSnapshot(store, agent.id)
+          payload = cachedSnapshot(agent.id)
         }
       } finally {
         bus.unsubscribe(subscription)

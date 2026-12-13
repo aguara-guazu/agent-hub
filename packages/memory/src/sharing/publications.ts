@@ -10,6 +10,9 @@ const versionContent = (p: Publication) => { const { facts: _facts, processing_k
 const factKey = (f: Publication['facts'][number]) => digest({ text: f.text.trim().replace(/\s+/g, ' '), category: f.category, evidence: [...f.evidence].sort((a, b) => a - b) })
 const inputHash = (p: Publication) => digest({ ...content(p), facts: [...p.facts].sort((a, b) => factKey(a).localeCompare(factKey(b))) })
 export class SharedPublications extends SharedEvents {
+  private dirty = true
+  markDirty() { this.dirty = true }
+  consumeDirty() { const dirty = this.dirty; this.dirty = false; return dirty }
   /** Scan all project sources in bounded, fair batches, including connector/worker writes.
    * Persist the local input separately from received heads so unchanged local copies
    * never overwrite remote changes or implicitly resolve concurrent versions. */

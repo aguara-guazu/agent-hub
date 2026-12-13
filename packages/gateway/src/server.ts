@@ -212,7 +212,7 @@ export class GatewayServer {
   private memoryUsed = false
   private workFolder: Promise<string | null> | undefined
   private readonly outbox: MemoryOutbox | undefined
-  private deliveryTimer: ReturnType<typeof setInterval> | undefined
+  private deliveryTimer: ReturnType<typeof setTimeout> | undefined
   private deliveryWatcher: FSWatcher | undefined
   private readonly memorySessions = new Map<string, Record<string, unknown>>()
 
@@ -262,14 +262,12 @@ export class GatewayServer {
     this.connected = true
     if (this.outbox) {
       this.deliveryWatcher = await this.outbox.watch(() => { void this.flushMemory().catch(() => undefined) })
-      this.deliveryTimer = setInterval(() => { void this.flushMemory().catch(() => undefined) }, 5000)
-      this.deliveryTimer.unref()
       void this.flushMemory().catch(() => undefined)
     }
   }
 
   async close(): Promise<void> {
-    clearInterval(this.deliveryTimer)
+    clearTimeout(this.deliveryTimer)
     this.deliveryWatcher?.close()
     try {
       if (this.memoryUsed) await this.endMemorySession()
@@ -300,9 +298,28 @@ export class GatewayServer {
   }
 
   async flushMemory(): Promise<void> {
+    const outbox = this.outbox
+    if (!outbox) return
+    const next = await outbox.nextAvailable()
+    if (next === null) return
+    if (next > Date.now()) { this.scheduleDelivery(next - Date.now()); return }
     this.store.refresh()
     await this.refreshPolicy?.()
-    await this.outbox?.flush(() => this.store.current, this.pool)
+    try { await outbox.flush(() => this.store.current, this.pool) }
+    finally { this.scheduleDelivery() }
+  }
+
+  /** Wake only for a real delivery or its retry deadline; an empty outbox needs no timer. */
+  private scheduleDelivery(delayMs?: number) {
+    clearTimeout(this.deliveryTimer)
+    const outbox = this.outbox
+    if (!outbox) return
+    const arm = (ms: number) => {
+      this.deliveryTimer = setTimeout(() => { void this.flushMemory().catch(() => undefined) }, Math.max(0, ms))
+      this.deliveryTimer.unref?.()
+    }
+    if (delayMs !== undefined) { arm(delayMs); return }
+    void outbox.nextAvailable().then(next => { if (next !== null) arm(next - Date.now()) }).catch(() => undefined)
   }
 
   private async memoryMeta(view: SnapshotView, native?: NativeSession): Promise<Record<string, unknown>> {

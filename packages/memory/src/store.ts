@@ -109,7 +109,9 @@ export async function inheritFactProjects(sql: Sql, sourceEntityId: string, proj
 }
 
 export class MemoryStore {
-  constructor(readonly db: MemoryDatabase, readonly directory: string) {}
+  constructor(readonly db: MemoryDatabase, readonly directory: string, private readonly onChange?: () => void) {}
+
+  private changed() { this.onChange?.() }
 
   async create(raw: unknown, actor = 'user', transaction?: Sql): Promise<Entity> {
     const input = parse(entityInput, raw)
@@ -127,7 +129,9 @@ export class MemoryStore {
       await audit(sql, row.id, "created", actor, null, input.assigned_project_override ? { ...row, assigned_project_override: input.assigned_project_override } : row)
       return row
     }
-    return transaction ? run(transaction) : this.db.transaction(run)
+    const row = transaction ? await run(transaction) : await this.db.transaction(run)
+    this.changed()
+    return row
   }
 
   async update(entityId: string, raw: unknown, actor = 'user'): Promise<Entity> {
@@ -187,7 +191,7 @@ export class MemoryStore {
       }
       await audit(sql, entityId, 'updated', actor, old, row)
       return row
-    })
+    }).then(row => { this.changed(); return row })
   }
 
   /** `unassigned` keeps sources, notes and facts that belong to no project; projects, companies, people and collections are excluded from that scope. `include: ["summary"]` adds `summary` (EntitySummary) to each item. */
@@ -299,7 +303,9 @@ export class MemoryStore {
       await audit(sql, input.from_id, 'linked', actor, null, input)
       return row
     }
-    return transaction ? run(transaction) : this.db.transaction(run)
+    const row = transaction ? await run(transaction) : await this.db.transaction(run)
+    this.changed()
+    return row
   }
 
   async unlink(linkId: string, actor = 'user') {
@@ -426,7 +432,7 @@ export class MemoryStore {
         await this.enqueue('describe_source', { version_id: versionId }, `describe:${versionId}`, sql)
       }
       return { entity_id: source.entity_id as string, source_id: source.id as string, version_id: versionId, duplicate: false, fragments: parts.length }
-    })
+    }).then(result => { this.changed(); return result })
   }
 
   /** Versions stored before content keys get theirs from the original on first comparison, so an unchanged source does not get a new version. */
@@ -572,6 +578,7 @@ export class MemoryStore {
   async enqueue(kind: string, payload: unknown, key: string, sql: Sql = this.db) {
     const row = (await sql.query(`INSERT INTO jobs(id,kind,payload,dedupe_key) VALUES($1,$2,$3,$4)
       ON CONFLICT(dedupe_key) WHERE state IN ('queued','running','waiting') DO UPDATE SET dedupe_key=excluded.dedupe_key RETURNING *`, [randomUUID(), kind, JSON.stringify(payload), key]))[0]!
+    this.changed()
     return row
   }
 }

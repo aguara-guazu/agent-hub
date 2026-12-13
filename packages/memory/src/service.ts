@@ -24,6 +24,7 @@ import { CliExtractionRuntime, extractionClis, isExtractionCli, validCliModel } 
 import { TeamCatalog } from './agents/team-catalog.js'
 import { HubTeamRuntime } from './agents/team-hub.js'
 import { JobRunner } from './jobs.js'
+import { MemoryJobLoop } from './job-worker.js'
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
 import { databaseFile, migrationState, needsMigration } from './legacy-postgres.js'
@@ -116,6 +117,8 @@ export class MemoryService {
   private current: { db: MemoryDatabase; store: MemoryStore; snapshots: SnapshotStore; ai: MemoryAI; operations: MemoryOperations; runner: JobRunner; network: SharedNetwork; hints: UpdateHints; stop: HubStopCoordinator; schedules?: { store: ScheduleStore; admin: ScheduleAdmin; runtime: ScheduleRuntime; attention: () => AttentionReaders } } | null = null
   private initializing: Promise<NonNullable<MemoryService['current']>> | null = null
   private admissionDb: MemoryDatabase | null = null
+  private jobs: MemoryJobLoop | null = null
+  private markSharingDirty: (() => void) | undefined
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,
     readonly jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private orchestrationOwner = false, private collaborationEnabled: () => boolean = () => true,
     private automation: ScheduleAutomation = { enabled: () => true }, private startupTransaction?: string,
@@ -137,6 +140,12 @@ export class MemoryService {
     this.initializing ??= this.initialize().finally(() => { this.initializing = null })
     return this.initializing
   }
+  /** Starts the in-process job loop; the old worker child duplicated MemoryService and its SQLite writer. */
+  startJobs() {
+    this.jobs ??= new MemoryJobLoop(this, this.directory)
+    this.jobs.start()
+  }
+  kickJobs() { this.jobs?.kick() }
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
@@ -176,12 +185,13 @@ export class MemoryService {
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
-    const store = new MemoryStore(db, this.directory)
+    const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.markSharingDirty?.() })
     const snapshots = new SnapshotStore(this.directory, this.vault, { store, hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0" })
     this.admissionDb = db
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
       { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled)
+    this.markSharingDirty = () => operations.sharing.markDirty()
     operations.moduleEnabled = id => this.moduleEnabled(id)
     operations.networkGate = () => !this.vault.read("p2p-reconcile-pending")
     operations.admission = this.admission
@@ -250,7 +260,7 @@ export class MemoryService {
   }
   /** Runs the action dispatcher now, right after a decision was consumed, unless it is already running. */
   async kickActions() { (await this.get()).schedules?.runtime.kickPeriodic(ACTION_TICK) }
-  refreshWorkerModules() { this.current?.runner.refreshModules() }
+  refreshWorkerModules() { this.current?.runner.refreshModules(); this.jobs?.kick() }
   /** False while a restored P2P log waits for sequence and gap reconciliation. */
   networkAllowed(): boolean { return this.current?.operations.sharingEnabled() ?? false }
   private async reconcileRestoredNetwork() {
@@ -358,6 +368,7 @@ export class MemoryService {
     const db = this.admissionDb ?? (await this.get()).db
     if (state) await db.query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [ADMISSION_SETTING, JSON.stringify(state)])
     else await db.query("DELETE FROM settings WHERE key=$1", [ADMISSION_SETTING])
+    this.jobs?.kick()
   }
   /**
    * Work a stop would lose or repeat, outside the MCP path. Conservative on purpose: every `running` job counts (a lease can
@@ -431,6 +442,7 @@ export class MemoryService {
     return !!status && ['starting','busy','idle','waiting_input'].includes(status.state ?? '')
   }
   async close() {
+    this.jobs?.stop()
     if (this.orchestrationOwner) hubLog(this.directory).event("service", "stop", { pid: process.pid })
     this.defaults.stop()
     await this.initializing?.catch(() => {})
@@ -450,6 +462,7 @@ export class MemoryService {
     await step(() => this.cliExtraction.close())
     await step(() => this.openCode.close())
     await step(() => this.defaults.idle())
+    await step(() => this.jobs?.stop())
     const current = this.current
     this.current = null
     if (current) {

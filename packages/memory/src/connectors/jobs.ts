@@ -15,7 +15,7 @@ import { syncJira } from './jira.js'
 const GMAIL_POLL_SECONDS = 120
 const GMAIL_RETRY_SECONDS = 1800
 
-export async function scheduleImports(store: MemoryStore, google: GoogleAuth) {
+export async function scheduleImports(store: MemoryStore, google: GoogleAuth): Promise<number | null> {
   const due = await store.db.query<Connector>(`SELECT c.* FROM connectors c WHERE c.enabled=1
     AND (c.last_success_at IS NULL OR c.last_success_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||c.interval_minutes||' minutes'))
     AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.kind='sync' AND j.payload->>'connector_id'=c.id AND j.payload->>'since' IS NULL
@@ -28,6 +28,30 @@ export async function scheduleImports(store: MemoryStore, google: GoogleAuth) {
   for (const connector of mailboxes) if (google.granted(connector.id, GMAIL_SCOPE)) await store.enqueue('gmail', { connector_id: connector.id }, `gmail:${connector.id}`)
   await store.db.query(`DELETE FROM jobs WHERE kind='gmail' AND state='completed' AND COALESCE(progress->>'imported',0)=0
     AND updated_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')`)
+  return nextImportAt(store, google)
+}
+
+/** Next connector or Gmail poll due time; active jobs wake the loop on completion instead. */
+export async function nextImportAt(store: MemoryStore, google: GoogleAuth): Promise<number | null> {
+  let next: number | null = null
+  const consider = (at: number) => { next = next === null ? at : Math.min(next, at) }
+  const connectors = await store.db.query<Connector>(`SELECT * FROM connectors WHERE enabled=1`)
+  for (const connector of connectors) {
+    const lastSync = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
+      WHERE kind='sync' AND payload->>'connector_id'=$1 AND payload->>'since' IS NULL ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
+    if (!lastSync || !['queued', 'running', 'waiting'].includes(lastSync.state)) {
+      consider(lastSync ? Date.parse(lastSync.updated_at) + Number(connector.interval_minutes) * 60_000 : 0)
+    }
+    if (connector.provider !== 'google') continue
+    const gmail = connector.config?.gmail_enabled
+    if (gmail === 0 || gmail === 'false' || !google.granted(connector.id, GMAIL_SCOPE)) continue
+    const lastGmail = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
+      WHERE kind='gmail' AND payload->>'connector_id'=$1 ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
+    if (lastGmail && ['queued', 'running', 'waiting'].includes(lastGmail.state)) continue
+    const seconds = lastGmail?.state === 'completed' ? GMAIL_POLL_SECONDS : GMAIL_RETRY_SECONDS
+    consider(lastGmail ? Date.parse(lastGmail.updated_at) + seconds * 1000 : 0)
+  }
+  return next
 }
 
 export async function runConnectorJob(

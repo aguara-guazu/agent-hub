@@ -41,10 +41,10 @@ export class JobRunner {
   constructor(private store: MemoryStore, private ai: MemoryAI, private vault: Vault, private google: GoogleAuth,
     private settings: () => Promise<AIConfig>, private fetcher: typeof fetch = fetch, private media?: MediaRuntime, private moduleEnabled: ModuleEnabled = () => true) {}
 
-  async schedule(): Promise<void> {
+  async schedule(): Promise<number | null> {
     // The core publishes a closed barrier in settings; a worker must not enqueue or mutate work while it is active.
     const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
-    if (gate && Number(gate.until ?? 0) > Date.now()) return
+    if (gate && Number(gate.until ?? 0) > Date.now()) return null
     // An expired lease of another owner means that worker died mid-job (native crash, kill). Without the attempts cap a job
     // that aborts the process is claimed again on every restart and takes the other running jobs down with it.
     // Leases of this worker also expire across a macOS sleep; those jobs are still running here and renew on the next heartbeat.
@@ -53,13 +53,22 @@ export class JobRunner {
       lease_until=NULL,lease_owner=NULL,available_at=now(),updated_at=now()
       WHERE state='running' AND lease_until<now() AND lease_owner IS NOT $1 RETURNING id,kind,state,attempts,max_attempts`, [this.workerId])
     for (const job of orphaned) console.error(`[job ${job.id}] ${job.kind} intento ${job.attempts}/${job.max_attempts}: el worker anterior se cerró con el trabajo en curso; queda ${job.state === 'failed' ? 'fallido' : 'en cola'}`)
+    const earliest = (a: number | null, b: number | null) => a === null ? b : b === null ? a : Math.min(a, b)
+    let next: number | null = null
     if (this.moduleEnabled('memory')) {
-      if (this.moduleEnabled('connections')) await scheduleImports(this.store, this.google)
-      await scheduleEntityIndex(this.store, await this.settings())
-      if (this.moduleEnabled('transcriptions')) await scheduleTranscriptions(this.store, this.media)
+      if (this.moduleEnabled('connections')) next = earliest(next, await scheduleImports(this.store, this.google))
+      next = earliest(next, await scheduleEntityIndex(this.store, await this.settings()))
+      if (this.moduleEnabled('transcriptions')) next = earliest(next, await scheduleTranscriptions(this.store, this.media))
       await sweepNotes(this.store.db)
     }
     await this.store.db.query(`INSERT INTO settings(key,value) VALUES('worker',json_object('heartbeat',now(),'id',$1)) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [this.workerId])
+    return next
+  }
+
+  /** Next instant at which a queued job becomes claimable; discovery and completion events cover the rest. */
+  async nextJobAt(): Promise<number | null> {
+    const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(available_at) AS at FROM jobs WHERE state IN ('queued','waiting')"))[0]
+    return row?.at ? Date.parse(row.at) : null
   }
 
   async once(signal: AbortSignal): Promise<boolean> {

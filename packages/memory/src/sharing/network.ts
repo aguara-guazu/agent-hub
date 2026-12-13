@@ -114,15 +114,18 @@ export class SharedNetwork {
     if (!this.enabled() || this.stopped || this.timer) return
     await this.tick()
     if (!this.enabled() || this.stopped || this.timer) return
-    this.timer = setInterval(() => { void this.tick() }, 10_000); this.timer.unref()
+    this.timer = setInterval(() => { void this.tick(false) }, 10_000); this.timer.unref()
   }
-  async tick() {
+  async tick(sync = true) {
+    if (sync) this.sharing.markDirty()
     if (!this.enabled() || this.running || this.stopped) return this.running
     this.running = this.update().catch(error => { this.lastError = error instanceof Error ? error.message : 'No se pudo sincronizar' }).finally(() => { this.running = null })
     return this.running
   }
   private async update() {
-    await this.sharing.syncSources()
+    if (this.sharing.consumeDirty()) {
+      try { await this.sharing.syncSources() } catch (error) { this.sharing.markDirty(); throw error }
+    }
     const settings = await this.settings()
     const projects = await this.sharing.store.db.query<{ id: string }>('SELECT id FROM shared_projects WHERE enabled=1')
     // A failed read keeps the current extension topics instead of leaving all of them.

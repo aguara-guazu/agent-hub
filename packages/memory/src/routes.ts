@@ -1,4 +1,4 @@
-import { moduleStates, operationModules, type ModuleEnabled, type ModuleId } from '@agenthub/shared/modules'
+import { operationModules, type ModuleEnabled, type ModuleId } from '@agenthub/shared/modules'
 import { registerUpdateDrain, updateSecretAuthorizer } from './update-drain.js'
 import { sharingRoutes } from './sharing/routes.js'
 import { interhubRoutes } from './interhub/routes.js'
@@ -8,7 +8,7 @@ import { z } from 'zod'
 import { MemoryService } from './service.js'
 import { memoryTools } from './operations.js'
 import { check, id, parse } from './contracts.js'
-import { WorkerSupervisor, workerLogPath } from './supervisor.js'
+import { workerLogPath } from './supervisor.js'
 import { buildReport, tailLog } from './report.js'
 import { createRequire } from 'node:module'
 import { homedir, release } from 'node:os'
@@ -68,7 +68,6 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     return (await service.get()).stop.commit(input.stop_id, updateDrain, input.transaction_id)
   })
   if (options.authorizeUpdate) registerUpdateHintRoutes(app, async () => (await service.get()).hints, options.authorizeUpdate)
-  const worker = new WorkerSupervisor(options.directory, service.google.redirectUrl, () => moduleStates(enabled))
   const auth = async (request: FastifyRequest) => { await options.authorize(request) }
   const agents = registerAgentRuntime(app, service, auth, options, enabled, collaborationEnabled, requireCollaboration)
   const openResidentTeams = registerResidentTeams(app, { backend: async () => (await service.get()).operations.teams,
@@ -127,12 +126,12 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
       if (service.networkAllowed()) void service.get().then(({ network }) => network.start()).catch(() => {})
     }
     prepare()
-    defaultsTimer = setInterval(prepare, 5000); defaultsTimer.unref(); worker.start()
+    defaultsTimer = setInterval(prepare, 5000); defaultsTimer.unref(); service.startJobs()
   })
   app.addHook("onClose", async () => {
     clearInterval(defaultsTimer)
     const failures: unknown[] = []
-    for (const step of [() => assistants.close(), () => agents.close(), () => service.defaults.stop(), () => worker.stop(), () => service.close()]) {
+    for (const step of [() => assistants.close(), () => agents.close(), () => service.defaults.stop(), () => service.close()]) {
       try { await step() } catch (error) { failures.push(error) }
     }
     if (failures.length) throw failures[0]
@@ -140,7 +139,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   // Re-read committed settings when the transition reaches the front of the queue.
   let transition = Promise.resolve()
   function modulesChanged(id: ModuleId) {
-    worker.updateModules()
+    service.refreshWorkerModules()
     const next = transition.then(async () => {
       await assistants.update(id)
       if (id === 'agents') await agents.update()

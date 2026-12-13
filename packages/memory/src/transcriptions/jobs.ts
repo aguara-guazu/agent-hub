@@ -7,10 +7,12 @@ import { processMedia, queueMedia } from './media-processing.js'
 import { linkRecordingEvents, processRecording } from './recording-processing.js'
 import { sweepRecordings } from './recordings.js'
 
-export async function scheduleTranscriptions(store: MemoryStore, media?: MediaRuntime) {
+export async function scheduleTranscriptions(store: MemoryStore, media?: MediaRuntime): Promise<number | null> {
   if (media) await queueMedia(store, {}, true, media)
   await sweepRecordings(store)
   await linkRecordingEvents(store)
+  const row = (await store.db.query<{ at: string | null }>("SELECT MIN(audio_expires_at) AS at FROM recordings WHERE audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL"))[0]
+  return row?.at ? Date.parse(row.at) : null
 }
 
 export async function runTranscriptionJob(
