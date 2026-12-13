@@ -14,7 +14,7 @@ import {
 import { MemoryStore, requireEntity, validateProjects } from "../store.js"
 import { searchMemory, citation } from './search.js'
 import type { MemoryAI } from '../ai.js'
-import { exportMemory, deleteEntity } from '../backup.js'
+import { deleteEntity } from '../backup.js'
 import { reviewIdentity } from './identity-inference.js'
 import { mergePeople, resolveCanonical } from './people.js'
 import type { Vault } from '../config.js'
@@ -109,7 +109,7 @@ export interface ProjectServices extends ContextServices {
   publishNote(projectId: string, text: string, agent: AgentContext): Promise<void>
   rebuildMedia(model: string): Promise<{ queued: number }>
   beforeProjectDelete(projectId: string): Promise<void> | undefined
-  backup(): ReturnType<typeof exportMemory>
+  backup(): Promise<unknown>
   changed(): void
   reprocess(actor: string): Promise<unknown>
 }

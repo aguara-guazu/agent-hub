@@ -686,7 +686,7 @@ const settings = {
   backups: {
     memory: {
       label: "Respaldo de la memoria",
-      hint: "Memoria y archivos originales; las credenciales no se incluyen",
+      hint: "Bases, originales y grabaciones; las credenciales no se incluyen",
     },
     create: "Crear respaldo",
     creating: "Creando…",
@@ -695,16 +695,26 @@ const settings = {
     downloadFailed: "El respaldo se creó, pero no se pudo descargar",
     restore: {
       label: "Restaurar un respaldo",
-      hint: "Solo en una memoria vacía de esta computadora",
-      action: "Restaurar",
+      hint: "Se verifica y se aplica al reiniciar el Hub",
+      placeholder: "Ruta absoluta del .ahb",
+      action: "Preparar restauración",
       title: "¿Restaurar «{{file}}»?",
-      message: "El contenido del respaldo pasa a ser la memoria de esta computadora y no se puede deshacer.",
-      confirm: "Restaurar y reemplazar",
+      message: "Al reiniciar, el respaldo reemplaza las bases, los originales y las grabaciones. Si algo falla, se vuelve al conjunto anterior.",
+      confirm: "Preparar y reiniciar",
     },
+    restorePrepared: "Restauración preparada: reiniciá el Hub para aplicarla",
     restored: "Memoria restaurada",
     restoreFailed: "No se restauró el respaldo",
     invalid: "El archivo no es un respaldo válido",
     tooLarge: "El archivo supera 128 MB",
+    legacy: {
+      label: "Importar JSON heredado",
+      hint: "Ruta de importación portable por streaming; no borra el archivo original",
+      placeholder: "Ruta absoluta del .json",
+      action: "Importar JSON",
+      imported: "Respaldo JSON importado",
+      failed: "No se importó el respaldo JSON",
+    },
   },
   system: {
     service: {

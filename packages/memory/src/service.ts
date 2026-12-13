@@ -38,7 +38,7 @@ import './schedules/schedule-templates.js'
 import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
-import { exportMemory } from "./backup.js"
+import { SnapshotStore, recoverSnapshotsAtStartup, type SnapshotReceipt } from "./snapshot.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
 
@@ -113,7 +113,7 @@ export class MemoryService {
   get admissionGate(): AdmissionGate { return this.admission }
   readonly openCode: OpenCodeRuntime
   readonly cliExtraction: CliExtractionRuntime
-  private current: { db: MemoryDatabase; store: MemoryStore; ai: MemoryAI; operations: MemoryOperations; runner: JobRunner; network: SharedNetwork; hints: UpdateHints; stop: HubStopCoordinator; schedules?: { store: ScheduleStore; admin: ScheduleAdmin; runtime: ScheduleRuntime; attention: () => AttentionReaders } } | null = null
+  private current: { db: MemoryDatabase; store: MemoryStore; snapshots: SnapshotStore; ai: MemoryAI; operations: MemoryOperations; runner: JobRunner; network: SharedNetwork; hints: UpdateHints; stop: HubStopCoordinator; schedules?: { store: ScheduleStore; admin: ScheduleAdmin; runtime: ScheduleRuntime; attention: () => AttentionReaders } } | null = null
   private initializing: Promise<NonNullable<MemoryService['current']>> | null = null
   private admissionDb: MemoryDatabase | null = null
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,
@@ -132,7 +132,7 @@ export class MemoryService {
     const { store } = await this.get()
     return refreshProjectTasks(store, this.vault, projectId, 'assistant', { fetcher: this.fetcher, jiraMcp: this.jiraMcp, sinceMinutes })
   }
-  async get() {
+  async get(): Promise<NonNullable<MemoryService['current']>> {
     if (this.current) return this.current
     this.initializing ??= this.initialize().finally(() => { this.initializing = null })
     return this.initializing
@@ -159,7 +159,12 @@ export class MemoryService {
     // Older databases need their normal migrations before the stop evidence can be checked.
     return (await this.get()).stop.appliedTransaction()
   }
-  private async initialize() {
+  private async initialize(): Promise<NonNullable<MemoryService['current']>> {
+    if (this.orchestrationOwner) {
+      const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH })
+      if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
+      else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
+    }
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === 'failed' ? `La migración de la memoria está pendiente: ${migration.error}` : 'La memoria se está migrando a su nuevo formato')
@@ -172,16 +177,19 @@ export class MemoryService {
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
     const store = new MemoryStore(db, this.directory)
+    const snapshots = new SnapshotStore(this.directory, this.vault, { store, hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0" })
     this.admissionDb = db
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
       { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled)
     operations.moduleEnabled = id => this.moduleEnabled(id)
+    operations.networkGate = () => !this.vault.read("p2p-reconcile-pending")
     operations.admission = this.admission
+    operations.setBackupHandler(() => this.createSnapshot())
     operations.chat.usageEnabled=this.usageEnabled
-    const stop = new HubStopCoordinator({ db, chat: operations.chat,
+    const stop: HubStopCoordinator = new HubStopCoordinator({ db, chat: operations.chat,
       ...(operations.fleet instanceof HubTeamRuntime ? { fleet: operations.fleet } : {}), admission: this.admission,
-      backup: () => exportMemory(store), log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
+      backup: () => this.createSnapshot({ requireFleetIdle: false }), log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
       ...(this.legacyGateways ? { legacyGateways: this.legacyGateways } : {}) })
     if (this.orchestrationOwner) {
       operations.hubStop = stop
@@ -208,7 +216,7 @@ export class MemoryService {
     if (this.orchestrationOwner) { observeReceipts(store, message => hints.observe(message)); void hints.sweep().catch(() => undefined) }
     // The service is published only after the project backfill settled, so the first read already sees repaired channels.
     await operations.interhub.ready
-    this.current = { db, store, ai, operations, runner, network, hints, stop }
+    this.current = { db, store, snapshots, ai, operations, runner, network, hints, stop }
     if (this.orchestrationOwner) this.current.schedules = this.createSchedules(db, store, ai, operations)
     return this.current
   }
@@ -243,6 +251,19 @@ export class MemoryService {
   /** Runs the action dispatcher now, right after a decision was consumed, unless it is already running. */
   async kickActions() { (await this.get()).schedules?.runtime.kickPeriodic(ACTION_TICK) }
   refreshWorkerModules() { this.current?.runner.refreshModules() }
+  /** False while a restored P2P log waits for sequence and gap reconciliation. */
+  networkAllowed(): boolean { return this.current?.operations.sharingEnabled() ?? false }
+  private async reconcileRestoredNetwork() {
+    if (!this.vault.read("p2p-reconcile-pending")) return
+    const current = await this.get()
+    try {
+      await current.operations.interhub.reconcileProjectsStrict()
+      this.vault.delete("p2p-reconcile-pending")
+      await this.refreshSharingNetwork()
+    } catch (error) {
+      hubLog(this.directory).event("backup", "p2p_reconcile_failed", { error: error instanceof Error ? error.message : "unknown" })
+    }
+  }
   async refreshSharingNetwork() {
     const current = this.current ?? await this.initializing?.catch(() => null)
     if (!current) return
@@ -259,6 +280,7 @@ export class MemoryService {
   async kickSchedules() { (await this.get()).schedules?.runtime.kick() }
   /** Starts the clock, independent of the collaboration switch, and then looks at members that stopped on an exhausted quota while the Hub was down. */
   async startSchedules() {
+    await this.reconcileRestoredNetwork()
     const { schedules, db, operations } = await this.get()
     if (!schedules) return
     await startClockThenRecover(schedules.runtime, this.moduleEnabled('agents') ? createFleetRecovery(db, operations.usage, operations.fleet, operations.usageNotices, operations.teams ? { restart: input => operations.teams!.continueMemberFresh(input.member_id, input.generation) } : undefined) : undefined)
@@ -342,7 +364,7 @@ export class MemoryService {
    * lapse during a macOS sleep while the job still runs), live Hub workers are the union of children and launches in
    * preparation, and schedule runs and periodic dispatch count while claimed or in progress.
    */
-  async nonMcpBlockers(): Promise<{ fleet_live: number; jobs_nonresumable: number }> {
+  async nonMcpBlockers(excludeBackup = false): Promise<{ fleet_live: number; jobs_nonresumable: number }> {
     // The worker must already refuse claims before any counter is read; a failed publication rejects (blockers_unknown).
     await this.admission.flush()
     const { db, schedules } = await this.get()
@@ -350,7 +372,48 @@ export class MemoryService {
     const jobs = await count("SELECT COUNT(*) AS n FROM jobs WHERE state='running'")
     const runs = await count("SELECT COUNT(*) AS n FROM schedule_runs WHERE state='running'")
     const busy = schedules?.runtime.busy() ?? { runs: 0, periodic: 0 }
-    return { fleet_live: await this.fleetLiveCount(), jobs_nonresumable: jobs + Math.max(runs, busy.runs) + busy.periodic + this.admission.active() }
+    const tracked = this.admission.active() - (excludeBackup ? this.admission.active("backup") : 0)
+    return { fleet_live: await this.fleetLiveCount(), jobs_nonresumable: jobs + Math.max(runs, busy.runs) + busy.periodic + Math.max(0, tracked) }
+  }
+  /** Pauses admissions and waits until the registered writers confirm quiescence; returns a resume function. */
+  private async snapshotBarrier(requireFleetIdle = true): Promise<() => Promise<void>> {
+    const token = this.admission.close()
+    let networkPaused = false
+    const resume = async () => {
+      if (networkPaused) await this.current?.network.resume().catch(() => undefined)
+      await this.admission.reopenConfirmed(token).catch(() => undefined)
+    }
+    try {
+      await this.admission.flush()
+      if (this.current?.operations.sharingEnabled()) {
+        await this.current.network.stop()
+        networkPaused = true
+      }
+      const deadline = Date.now() + 30_000
+      while (Date.now() < deadline) {
+        await this.current?.schedules?.runtime.idle()
+        const blockers = await this.nonMcpBlockers(true)
+        if ((!requireFleetIdle || blockers.fleet_live === 0) && blockers.jobs_nonresumable === 0) return resume
+        await new Promise(resolve => setTimeout(resolve, 250))
+      }
+    } catch (error) {
+      await resume()
+      throw error
+    }
+    await resume()
+    throw new Error("backup_barrier_timeout")
+  }
+  async createSnapshot(options: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; requireFleetIdle?: boolean } = {}): Promise<SnapshotReceipt> {
+    const current = await this.get()
+    return current.snapshots.create({ ...options, barrier: options.barrier ?? (() => this.snapshotBarrier(options.requireFleetIdle ?? true)) })
+  }
+  async prepareSnapshotRestore(path: string): Promise<{ restart_required: true; generation: string; staging: string }> {
+    const current = await this.get()
+    return current.snapshots.prepareRestore(path)
+  }
+  async listSnapshots() {
+    const current = await this.get()
+    return current.snapshots.list()
   }
   async fleetActivityAt(sessionId:string) {
     const fleet=(await this.get()).operations.fleet

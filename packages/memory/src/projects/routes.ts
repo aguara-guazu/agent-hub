@@ -2,12 +2,14 @@ import type { ModuleEnabled } from '@agenthub/shared/modules'
 import { pdfPreview } from '../pdf.js'
 import { readFileAttachment } from './attachments.js'
 import type { FastifyInstance } from 'fastify'
+import { createReadStream } from 'node:fs'
 import { z } from 'zod'
 import { MemoryService } from '../service.js'
 import { extractionClis, validCliModel } from '../cli-extraction.js'
 import { reasoningEffortSchema } from '../reasoning.js'
-import { check, id, MemoryError, parse } from '../contracts.js'
-import { restoreMemory, streamBackup } from '../backup.js'
+import { check, id, MemoryError, parse, localPath } from '../contracts.js'
+import { streamBackup } from '../backup.js'
+import { importLegacyJson } from '../legacy-import.js'
 import { setProjectArchive } from './archive.js'
 import { globalSearch } from './global-search.js'
 import type { OwnerGuard } from '../http.js'
@@ -71,12 +73,30 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
       return { configured: true }
     })
   }
+  app.get('/api/memory/backups', { preHandler: auth }, async () => (await service.get()).snapshots.list())
+  app.post('/api/memory/backups', { preHandler: auth }, async () => service.createSnapshot())
+  app.get('/api/memory/backups/:id/download', { preHandler: auth }, async (request, reply) => {
+    const backupId = parse(id, (request.params as { id: string }).id)
+    const item = (await (await service.get()).snapshots.list()).find(snapshot => snapshot.id === backupId)
+    if (!item) throw new MemoryError(404, 'Respaldo inexistente')
+    return reply.header('Content-Type', 'application/octet-stream')
+      .header('Content-Disposition', `attachment; filename="agenthub-snapshot-${backupId}.ahb"`).send(createReadStream(item.path))
+  })
   app.get('/api/memory/backups/:id', { preHandler: auth }, async (request, reply) => {
     const backupId = parse(id, (request.params as { id: string }).id)
     const data = streamBackup((await service.get()).store, backupId)
     return reply.header('Content-Type', 'application/json').header('Content-Disposition', `attachment; filename="agenthub-memory-${backupId}.json"`).send(data)
   })
-  app.post('/api/memory/restore', { preHandler: auth, bodyLimit: 128_000_000 }, async request => service.admission.track("backup", async () => restoreMemory((await service.get()).store, request.body)))
+  app.post('/api/memory/restore', { preHandler: auth }, async request => service.admission.track("backup", async () => {
+    const input = parse(z.object({ path: z.string().min(1).max(4000) }).strict(), request.body)
+    const path = localPath(input.path, 'La ruta del respaldo debe ser absoluta')
+    return (await service.get()).snapshots.prepareRestore(path)
+  }))
+  app.post('/api/memory/restore/legacy', { preHandler: auth }, async request => service.admission.track("backup", async () => {
+    const input = parse(z.object({ path: z.string().min(1).max(4000) }).strict(), request.body)
+    const path = localPath(input.path, 'La ruta del respaldo debe ser absoluta')
+    return importLegacyJson((await service.get()).store, path)
+  }))
   app.get('/api/memory/files/:version/pages/:page', { preHandler: auth }, async (request, reply) => {
     const input = parse(z.object({ version: id, page: z.coerce.number().int().min(1).max(200) }), request.params)
     const file = await readFileAttachment((await service.get()).store, input.version)

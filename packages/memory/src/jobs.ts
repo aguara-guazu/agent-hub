@@ -42,6 +42,9 @@ export class JobRunner {
     private settings: () => Promise<AIConfig>, private fetcher: typeof fetch = fetch, private media?: MediaRuntime, private moduleEnabled: ModuleEnabled = () => true) {}
 
   async schedule(): Promise<void> {
+    // The core publishes a closed barrier in settings; a worker must not enqueue or mutate work while it is active.
+    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
+    if (gate && Number(gate.until ?? 0) > Date.now()) return
     // An expired lease of another owner means that worker died mid-job (native crash, kill). Without the attempts cap a job
     // that aborts the process is claimed again on every restart and takes the other running jobs down with it.
     // Leases of this worker also expire across a macOS sleep; those jobs are still running here and renew on the next heartbeat.

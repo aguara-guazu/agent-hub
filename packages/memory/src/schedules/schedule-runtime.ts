@@ -172,6 +172,8 @@ export class ScheduleRuntime {
 
   /** One pass: switch handling, time zone, expiry, due occurrences, runnable runs and the durable delivery scan. */
   async tick() {
+    // A closed admission gate is a barrier: no new schedule writes until the owner reopens it.
+    if (this.o.admission?.isClosed()) return
     const enabled = this.o.automation.enabled()
     if (!enabled) { await this.suspend(); await this.sweepDerivedPlans(); return }
     this.automationsWere = true

@@ -71,7 +71,9 @@ export class MemoryOperations {
   /** Set once the P2P replica and the inter-hub chat model exist; absent where they do not run. */
   private interhubServices: InterhubServices | undefined
   get interhub(): InterhubServices { return this.interhubServices ??= createInterhubServices(this.store, { events: this.chat.events, enabled: () => this.sharingEnabled() }) }
-  sharingEnabled() { return this.moduleEnabled('sharing') && this.moduleEnabled('memory') }
+  /** Set by the service: false while a restored P2P log waits for sequence/gap reconciliation. */
+  networkGate: () => boolean = () => true
+  sharingEnabled() { return this.moduleEnabled('sharing') && this.moduleEnabled('memory') && this.networkGate() }
   set interhub(value: InterhubServices | undefined) { this.interhubServices = value }
   /** Stops the timers of the inter-hub service without creating it when it was never used. */
   closeInterhub() { this.interhubServices?.dispose() }
@@ -121,6 +123,8 @@ export class MemoryOperations {
     }) : undefined
     this.projectAutomation = new ProjectAutomationService({ db: store.db, chat: this.chat, teams: () => this.teams, schedules: () => this.schedules })
   }
+  /** The service supplies the barrier-aware snapshot creator. */
+  setBackupHandler(handler: () => Promise<unknown>) { this.projects.backup = handler }
   private async isSharedProject(id: string) {
     return (await this.store.db.query('SELECT id FROM shared_projects WHERE id=$1', [id])).length > 0
   }

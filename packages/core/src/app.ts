@@ -74,6 +74,8 @@ import {
   hubIssueSkill,
   MemoryError,
   delegatedPushPolicy,
+  Vault,
+  recoverSnapshotsAtStartup,
 } from '@agenthub/memory'
 import { createJiraTaskReader } from './memory-jira.js'
 import { notionReader } from './modules/assistants/notion.js'
@@ -156,6 +158,14 @@ function legacyPolicy(runtimeRoot: string): { legacyGateways?: () => Promise<{ c
 
 export function buildApp(options: BuildAppOptions = {}): CoreApp {
   const settings = loadSettings(options.settings)
+  // F1: finish or roll back an interrupted snapshot restore before hub.db or memory.sqlite opens.
+  const recoveryMemoryDir = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), 'memory')
+  try {
+    const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath })
+    if (recovery.action === "rolled_back") console.error(`[backup] restauración revertida: ${recovery.error ?? "error desconocido"}`)
+  } catch (error) {
+    console.error(`[backup] no se pudo completar la recuperación de respaldos: ${error instanceof Error ? error.message : String(error)}`)
+  }
   const db = new Database(settings.databasePath)
   runMigrations(db, settings.databasePath)
   const store = new Store(db)

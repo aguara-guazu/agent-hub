@@ -688,7 +688,7 @@ const settings = {
   backups: {
     memory: {
       label: "Memory backup",
-      hint: "Memory and original files; credentials aren't included",
+      hint: "Databases, originals and recordings; credentials aren't included",
     },
     create: "Create backup",
     creating: "Creating…",
@@ -697,16 +697,26 @@ const settings = {
     downloadFailed: "The backup was created but couldn't be downloaded",
     restore: {
       label: "Restore a backup",
-      hint: "Only into an empty memory on this computer",
-      action: "Restore",
+      hint: "Verified now and applied when the Hub restarts",
+      placeholder: "Absolute path to the .ahb",
+      action: "Prepare restore",
       title: "Restore “{{file}}”?",
-      message: "The backup's content becomes this computer's memory and can't be undone.",
-      confirm: "Restore and replace",
+      message: "On restart, the backup replaces databases, originals and recordings. If anything fails, the previous set is restored.",
+      confirm: "Prepare and restart",
     },
+    restorePrepared: "Restore prepared: restart the Hub to apply it",
     restored: "Memory restored",
     restoreFailed: "The backup wasn't restored",
     invalid: "The file isn't a valid backup",
     tooLarge: "The file is larger than 128 MB",
+    legacy: {
+      label: "Import legacy JSON",
+      hint: "Streaming portable import path; the original file is never deleted",
+      placeholder: "Absolute path to the .json",
+      action: "Import JSON",
+      imported: "Legacy JSON backup imported",
+      failed: "The legacy JSON backup wasn't imported",
+    },
   },
   system: {
     service: {

@@ -140,6 +140,8 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
     await backfilled
     await backfill().then(() => undefined, error => { console.error("interhub: project reconciliation failed:", error instanceof Error ? error.message : "unknown error") })
   }
+  /** Strict variant used after a restore: failures must keep the P2P network gated. */
+  const reconcileProjectsStrict = async () => { await backfilled; await backfill() }
   projectReconcilers.set(store, reconcileProjects)
   const isHubLeader = async (channelId: string, caller: InterhubCaller) => isLocalHubLeader(db, channelId, await localHubId(), caller.id)
   /**
@@ -204,6 +206,7 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
     /** Settles once the startup backfill has run; it never rejects. */
     ready: backfilled,
     reconcileProjects,
+    reconcileProjectsStrict,
     dispose() { disposed = true; clearTimeout(expiryTimer); expiryTimer = undefined },
     async createChannel(caller, input) {
       const requested = await channelProject(caller, input.projectId)

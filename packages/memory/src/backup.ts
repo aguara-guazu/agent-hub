@@ -10,19 +10,19 @@ import { check, parse, id } from './contracts.js'
 import { storageConverter, vectorValues } from './database.js'
 import { releaseDeletedProject } from "./interhub/project-association.js"
 
-const requiredTables = ['entities', 'connectors', 'sources', 'versions', 'identities', 'fragments', 'fragment_projects', 'links', 'evidence', 'link_evidence',
+export const requiredTables = ['entities', 'connectors', 'sources', 'versions', 'identities', 'fragments', 'fragment_projects', 'links', 'evidence', 'link_evidence',
   'embeddings', 'collection_records', 'record_evidence', 'rules', 'rule_runs', 'changes'] as const
 // Added by schema version 3; backups taken before it restore without them.
-const laterTables = ['tasks', 'task_evidence', 'task_events', 'agent_sessions', 'agent_notes', 'chat_channels', 'chat_sessions', 'chat_threads', 'chat_messages', 'chat_deliveries', 'chat_read_receipts',
+export const laterTables = ['tasks', 'task_evidence', 'task_events', 'agent_sessions', 'agent_notes', 'chat_channels', 'chat_sessions', 'chat_threads', 'chat_messages', 'chat_deliveries', 'chat_read_receipts',
   'chat_team_plans', 'chat_team_members', 'chat_team_events', 'chat_work_state', 'chat_work_events', 'chat_watchdog_observations', 'chat_watchdog_events', 'chat_turn_state', 'chat_turn_alerts', 'chat_turns', 'chat_status_notices', 'usage_quota_bindings', 'usage_quota_pools', 'usage_quota_memberships', 'usage_quota_transitions', 'usage_quota_notices',
   'schedules', 'schedule_constraints', 'schedule_runs', 'schedule_run_attempts', 'schedule_run_phases', 'schedule_deliveries', 'schedule_artifacts', 'schedule_item_states', 'schedule_events', 'process_incidents',
   "decision_exclusions", "liveness_incidents", "progress_checkpoints", "project_automation", "project_delegations", "project_repositories", "push_candidates", "project_status_snapshots", "hour_estimates", "interhub_thread_staging",
   "hub_stops", "hub_stop_targets", "hub_stop_member_receipts", "hub_stop_events",
   "usage_session_links", "usage_consumption_hourly", "usage_consumption_hourly_origin",
   'assistant_profiles','assistant_cases','assistant_work','assistant_messages','assistant_usage','assistant_portfolio_policy','assistant_overview_messages','project_archive_state','assistant_notice_days','assistant_notice_batches'] as const
-const tables = [...requiredTables, ...laterTables] as const
+export const tables = [...requiredTables, ...laterTables] as const
 /** Data-model version of agenthub-memory-v1; backups from 1–31 restore. Version 31 distinguishes owner turns and focused microtasks. */
-const BACKUP_SCHEMA_VERSION = 31
+export const BACKUP_SCHEMA_VERSION = 31
 const backupSchema = z.object({ format: z.literal('agenthub-memory-v1'), schema_version: z.number().int(), exported_at: z.string(),
   tables: z.record(z.string(), z.array(z.record(z.string(), z.json()))), originals: z.record(z.string(), z.string()) }).strict()
 
@@ -73,6 +73,27 @@ export function streamBackup(store: MemoryStore, backupId: string) { return crea
 export async function readBackup(store: MemoryStore, backupId: string) {
   return readFile(join(store.directory, 'backups', `${parse(id, backupId)}.json`), 'utf8')
 }
+export function normalizeBackupRow(table:string,row:Record<string,unknown>,schemaVersion:number,exportedAt:string):Record<string,unknown> {
+  const value = table === 'chat_channels' && schemaVersion < 7 ? {...row,scope_key:`git:${row.path}`,orca_workspace_id:null} : row
+  if (table === 'assistant_notice_batches') return {...value,consumer:null,lease_until:null}
+  if (table === 'assistant_profiles') return {...value,config:{...value.config as Record<string,unknown>,active:false},version:Number(value.version)+1}
+  if (table === 'assistant_cases' && ['open','sending','uncertain'].includes(String(value.state))) return {...value,state:value.send_id?'uncertain':'closed',draft:null,revision:Number(value.revision)+1}
+  if (table === 'assistant_work' && ['running','queued','blocked','paused'].includes(String(value.state))) return {...value,state:'cancelled',lease_pid:null}
+  // Restored sessions cannot authenticate as the former virtual leader. Preserve history and release the folder for explicit recreation.
+  if (table === 'usage_quota_notices') return {...value,read_at:exportedAt,notified_at:exportedAt}
+  if (table === 'usage_quota_pools') return {...value,active:false}
+  if (table === 'usage_quota_bindings') return {...value,active:false,binding_version:Number(value.binding_version)+1}
+  if (table === 'chat_channels' && value.kind === 'virtual' && !value.closed_at) return {...value,closed_at:exportedAt,virtual_path:null}
+  if (table === 'chat_team_plans' && !['completed','cancelled'].includes(String(value.state))) return {...value,state:'paused'}
+  if (table === "chat_team_members") return {...value,runtime:null,invitation_hash:null,invitation_expires_at:null,
+    ...(["prepared","workspace_intent","workspace_created","launch_intent","accepted","unknown"].includes(String(value.state)) ? {state:"paused"} : {})}
+  if (table === "hub_stops" && !["resumed", "postponed", "cancelled"].includes(String(value.state))) return {
+    ...value, state: "cancelled", terminal_reason: "restored_without_process_authority", gate_owner: null,
+    last_error_code: "restored_without_process_authority", last_error_detail: "El respaldo no conserva autoridad sobre procesos locales.", updated_at: exportedAt,
+  }
+  return value
+}
+
 export async function restoreMemory(store: MemoryStore, raw: unknown) {
   return store.db.withOriginals(() => restoreOriginals(store, raw))
 }
@@ -91,26 +112,7 @@ async function restoreOriginals(store: MemoryStore, raw: unknown) {
     await sql.query('PRAGMA defer_foreign_keys=ON')
     for (const table of tables) {
       const columns = await sql.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid'`)
-      const rows = (backup.tables[table] ?? []).map((row): Record<string,unknown> => {
-        const value = table === 'chat_channels' && backup.schema_version < 7 ? {...row,scope_key:`git:${row.path}`,orca_workspace_id:null} : row
-        if (table === 'assistant_notice_batches') return {...value,consumer:null,lease_until:null}
-        if (table === 'assistant_profiles') return {...value,config:{...value.config as Record<string,unknown>,active:false},version:Number(value.version)+1}
-        if (table === 'assistant_cases' && ['open','sending','uncertain'].includes(String(value.state))) return {...value,state:value.send_id?'uncertain':'closed',draft:null,revision:Number(value.revision)+1}
-        if (table === 'assistant_work' && ['running','queued','blocked','paused'].includes(String(value.state))) return {...value,state:'cancelled',lease_pid:null}
-        // Restored sessions cannot authenticate as the former virtual leader. Preserve history and release the folder for explicit recreation.
-        if (table === 'usage_quota_notices') return {...value,read_at:backup.exported_at,notified_at:backup.exported_at}
-        if (table === 'usage_quota_pools') return {...value,active:false}
-        if (table === 'usage_quota_bindings') return {...value,active:false,binding_version:Number(value.binding_version)+1}
-        if (table === 'chat_channels' && value.kind === 'virtual' && !value.closed_at) return {...value,closed_at:backup.exported_at,virtual_path:null}
-        if (table === 'chat_team_plans' && !['completed','cancelled'].includes(String(value.state))) return {...value,state:'paused'}
-        if (table === "chat_team_members") return {...value,runtime:null,invitation_hash:null,invitation_expires_at:null,
-          ...(["prepared","workspace_intent","workspace_created","launch_intent","accepted","unknown"].includes(String(value.state)) ? {state:"paused"} : {})}
-        if (table === "hub_stops" && !["resumed", "postponed", "cancelled"].includes(String(value.state))) return {
-          ...value, state: "cancelled", terminal_reason: "restored_without_process_authority", gate_owner: null,
-          last_error_code: "restored_without_process_authority", last_error_detail: "El respaldo no conserva autoridad sobre procesos locales.", updated_at: backup.exported_at,
-        }
-        return value
-      })
+      const rows = (backup.tables[table] ?? []).map((row): Record<string,unknown> => normalizeBackupRow(table,row,backup.schema_version,backup.exported_at))
       const keys = [...new Set(rows.flatMap(row => Object.keys(row)))].filter(k => k !== 'search_text')
       check(keys.every(k => columns.some(c => c.name === k)), 'El respaldo contiene columnas desconocidas')
       if (!rows.length) continue
@@ -119,38 +121,7 @@ async function restoreOriginals(store: MemoryStore, raw: unknown) {
       // Connectors need their own authorization after restore; credentials never travel in a backup.
       await sql.many(insert, rows.map(row => keys.map((k, i) => converters[i]!(table === 'connectors' && k === 'enabled' ? false : row[k]))))
     }
-    // Backups from before per-session receipts represented a read chat message through its mention delivery.
-    await sql.query(`INSERT OR IGNORE INTO chat_read_receipts(session_id,message_id,read_at)
-      SELECT recipient_id,message_id,read_at FROM chat_deliveries WHERE read_at IS NOT NULL`)
-    // Hook timestamps are not portable session activity; restored history must never create a new alert.
-    await sql.query('UPDATE chat_turn_state SET alerted_at=COALESCE(alerted_at,$1)',[backup.exported_at])
-    await sql.query('UPDATE chat_turns SET alerted_at=COALESCE(alerted_at,$1)',[backup.exported_at])
-    await sql.query(`UPDATE chat_deliveries SET cancelled_at=COALESCE(cancelled_at,$1),error='Aviso histórico restaurado'
-      WHERE handled_at IS NULL AND message_id IN (SELECT message_id FROM chat_turn_alerts)`,[backup.exported_at])
-    await sql.query(`UPDATE chat_threads SET archived_notice=1 WHERE id IN (
-      SELECT m.thread_id FROM chat_turn_alerts a JOIN chat_messages m ON m.id=a.message_id
-      JOIN chat_sessions s ON s.id=m.author_id WHERE s.agent_id='agenthub-system' AND s.cli_kind='hub'
-      ) AND NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON s.id=m.author_id
-        WHERE m.thread_id=chat_threads.id AND (s.agent_id<>'agenthub-system' OR s.cli_kind<>'hub'))`)
-    await sql.query('UPDATE chat_status_notices SET cancelled_at=COALESCE(cancelled_at,$1),error=\'Aviso histórico restaurado\'', [backup.exported_at])
-    await sql.query("UPDATE chat_sessions SET label='Sin nick todavía' WHERE nickname IS NULL AND cli_kind<>'hub'")
-    if (backup.schema_version < 29) {
-      await sql.query(`INSERT OR IGNORE INTO project_archive_state SELECT id,updated_at,NULL,1 FROM entities
-        WHERE kind='project' AND data->>'memory_state'='archived' AND data->>'merged_into' IS NULL`)
-      await sql.query("UPDATE entities SET data=json_remove(data,'$.memory_state') WHERE id IN (SELECT project_id FROM project_archive_state)")
-    }
-    // A copy proves no ownership of processes, grants or decision requests on this host: schedules wait for a human, no occurrence is caught up,
-    // imported PIDs are never signalled, and items without verifiable authority stay blocked.
-    await sql.query("UPDATE schedules SET state='paused',paused_by='system',next_run_at=NULL WHERE state='active'")
-    await sql.query("UPDATE schedule_runs SET state='interrupted',error_code='hub_restart',finished_at=COALESCE(finished_at,$1),next_attempt_at=NULL WHERE state IN ('pending','running','deferred')", [backup.exported_at])
-    await sql.query(`UPDATE schedule_run_attempts SET host_pid=NULL,host_started=NULL,cli_pid=NULL,cli_started=NULL,boot_id=NULL,
-      state=CASE WHEN state IN ('starting','running') THEN 'orphan_unverified' ELSE state END`)
-    await sql.query("UPDATE schedule_deliveries SET state=CASE WHEN state='sending' THEN 'uncertain' ELSE 'skipped' END,error_code=COALESCE(error_code,'hub_restart') WHERE state IN ('sending','pending')")
-    await sql.query("UPDATE schedule_artifacts SET effects='[]',authority='unavailable'")
-    await sql.query("UPDATE schedule_item_states SET state=CASE WHEN state='dispatching' THEN 'uncertain' ELSE 'unverifiable' END WHERE state IN ('proposed','approved','dispatching')")
-    await sql.query("UPDATE liveness_incidents SET status='resolved',resolved_at=COALESCE(resolved_at,$1),resolution='restored' WHERE status='open'", [backup.exported_at])
-    await sql.query("UPDATE progress_checkpoints SET status='closed',closed_at=$1,closed_reason='restored' WHERE closed_at IS NULL", [backup.exported_at])
-    await sql.query('UPDATE project_automation SET enabled=0,coordinator_session_id=NULL')
+    await applyRestoredState(sql,backup.schema_version,backup.exported_at)
     await mkdir(join(store.directory, 'originals'), { recursive: true, mode: 0o700 })
     for (const version of backup.tables.versions ?? []) {
       const path = String(version.original_path)
@@ -159,6 +130,41 @@ async function restoreOriginals(store: MemoryStore, raw: unknown) {
   })
   return { restored: true, entities: backup.tables.entities!.length, credentials_required: true }
 }
+export async function applyRestoredState(sql:import('./database.js').TransactionSql,schemaVersion:number,exportedAt:string) {
+  // Backups from before per-session receipts represented a read chat message through its mention delivery.
+  await sql.query(`INSERT OR IGNORE INTO chat_read_receipts(session_id,message_id,read_at)
+    SELECT recipient_id,message_id,read_at FROM chat_deliveries WHERE read_at IS NOT NULL`)
+  // Hook timestamps are not portable session activity; restored history must never create a new alert.
+  await sql.query('UPDATE chat_turn_state SET alerted_at=COALESCE(alerted_at,$1)',[exportedAt])
+  await sql.query('UPDATE chat_turns SET alerted_at=COALESCE(alerted_at,$1)',[exportedAt])
+  await sql.query(`UPDATE chat_deliveries SET cancelled_at=COALESCE(cancelled_at,$1),error='Aviso histórico restaurado'
+    WHERE handled_at IS NULL AND message_id IN (SELECT message_id FROM chat_turn_alerts)`,[exportedAt])
+  await sql.query(`UPDATE chat_threads SET archived_notice=1 WHERE id IN (
+    SELECT m.thread_id FROM chat_turn_alerts a JOIN chat_messages m ON m.id=a.message_id
+    JOIN chat_sessions s ON s.id=m.author_id WHERE s.agent_id='agenthub-system' AND s.cli_kind='hub'
+    ) AND NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON s.id=m.author_id
+      WHERE m.thread_id=chat_threads.id AND (s.agent_id<>'agenthub-system' OR s.cli_kind<>'hub'))`)
+  await sql.query('UPDATE chat_status_notices SET cancelled_at=COALESCE(cancelled_at,$1),error=\'Aviso histórico restaurado\'', [exportedAt])
+  await sql.query("UPDATE chat_sessions SET label='Sin nick todavía' WHERE nickname IS NULL AND cli_kind<>'hub'")
+  if (schemaVersion < 29) {
+    await sql.query(`INSERT OR IGNORE INTO project_archive_state SELECT id,updated_at,NULL,1 FROM entities
+      WHERE kind='project' AND data->>'memory_state'='archived' AND data->>'merged_into' IS NULL`)
+    await sql.query("UPDATE entities SET data=json_remove(data,'$.memory_state') WHERE id IN (SELECT project_id FROM project_archive_state)")
+  }
+  // A copy proves no ownership of processes, grants or decision requests on this host: schedules wait for a human, no occurrence is caught up,
+  // imported PIDs are never signalled, and items without verifiable authority stay blocked.
+  await sql.query("UPDATE schedules SET state='paused',paused_by='system',next_run_at=NULL WHERE state='active'")
+  await sql.query("UPDATE schedule_runs SET state='interrupted',error_code='hub_restart',finished_at=COALESCE(finished_at,$1),next_attempt_at=NULL WHERE state IN ('pending','running','deferred')", [exportedAt])
+  await sql.query(`UPDATE schedule_run_attempts SET host_pid=NULL,host_started=NULL,cli_pid=NULL,cli_started=NULL,boot_id=NULL,
+    state=CASE WHEN state IN ('starting','running') THEN 'orphan_unverified' ELSE state END`)
+  await sql.query("UPDATE schedule_deliveries SET state=CASE WHEN state='sending' THEN 'uncertain' ELSE 'skipped' END,error_code=COALESCE(error_code,'hub_restart') WHERE state IN ('sending','pending')")
+  await sql.query("UPDATE schedule_artifacts SET effects='[]',authority='unavailable'")
+  await sql.query("UPDATE schedule_item_states SET state=CASE WHEN state='dispatching' THEN 'uncertain' ELSE 'unverifiable' END WHERE state IN ('proposed','approved','dispatching')")
+  await sql.query("UPDATE liveness_incidents SET status='resolved',resolved_at=COALESCE(resolved_at,$1),resolution='restored' WHERE status='open'", [exportedAt])
+  await sql.query("UPDATE progress_checkpoints SET status='closed',closed_at=$1,closed_reason='restored' WHERE closed_at IS NULL", [exportedAt])
+  await sql.query('UPDATE project_automation SET enabled=0,coordinator_session_id=NULL')
+}
+
 export async function deleteEntity(store: MemoryStore, entityId: string) {
   return store.db.withOriginals(async () => {
     const result = await deleteEntityRows(store, entityId)

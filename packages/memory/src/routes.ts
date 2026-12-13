@@ -124,7 +124,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     const prepare = () => {
       if (!enabled('memory')) return
       void service.defaults.tick().catch(() => {})
-      if (enabled('sharing')) void service.get().then(({ network }) => network.start()).catch(() => {})
+      if (service.networkAllowed()) void service.get().then(({ network }) => network.start()).catch(() => {})
     }
     prepare()
     defaultsTimer = setInterval(prepare, 5000); defaultsTimer.unref(); worker.start()
