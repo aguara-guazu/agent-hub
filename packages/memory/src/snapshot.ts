@@ -1191,23 +1191,12 @@ function cleanupRestoreArtifacts(directory: string, state: SnapshotJournal): voi
 
 function sweepOrphanPauses(directory?: string): void {
   if (!directory || !existsSync(directory)) return
+  // Startup recovery already holds the snapshot lock, so no live owner can be pausing recordings.
   for (const name of readdirSync(directory)) {
     const match = /^\.backup-pause-(.+)$/.exec(name)
     if (!match) continue
-    const marker = join(directory, name)
-    const info = existsSync(marker) ? lstatSync(marker) : null
-    if (!info || !info.isFile() || info.isSymbolicLink()) continue
-    let data: { pid?: unknown } | null = null
-    try { data = JSON.parse(readFileSync(marker, "utf8")) as { pid?: unknown } } catch { /* being written */ }
-    const stale = Date.now() - info.mtimeMs > 5 * 60_000
-    let alive: boolean | undefined
-    if (data && typeof data.pid === "number" && Number.isSafeInteger(data.pid) && data.pid > 0) {
-      try { process.kill(data.pid, 0); alive = true } catch (error) { alive = (error as NodeJS.ErrnoException).code === "EPERM" }
-    }
-    if (stale || alive === false) {
-      rmSync(marker, { force: true })
-      rmSync(join(directory, `.backup-paused-${match[1]}`), { force: true })
-    }
+    rmSync(join(directory, name), { force: true })
+    rmSync(join(directory, `.backup-paused-${match[1]}`), { force: true })
   }
 }
 

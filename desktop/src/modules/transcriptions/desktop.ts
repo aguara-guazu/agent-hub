@@ -16,6 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
+import { probeFileLock } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -36,6 +37,7 @@ export function createDesktopRecording(host: RecordingHost) {
   const { stateDir, paths, showRetained, openRoute, liveNotifications, refreshTray, coreFetch } = host
   const RECORDING_SUPPORTED = ["darwin", "win32", "linux"].includes(process.platform)
   const recordingsDir = join(stateDir, "recordings")
+  const snapshotLock = join(process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory"), "backups", ".lock")
   /** Evento del calendario de una grabación, guardado junto al audio para que el core conozca invitados y horario. */
   const RECORDING_EVENT_FILE = "event.json"
   let recordingAwake: number | null = null
@@ -403,11 +405,6 @@ export function createDesktopRecording(host: RecordingHost) {
   const backupPauses = new Set<string>()
   let scanningBackupPauses: Promise<void> | null = null
 
-  function processAlive(pid: number): boolean {
-    if (!Number.isSafeInteger(pid) || pid < 1) return false
-    try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM" }
-  }
-
   /** Finalized recordings at the instant of the ACK; active, incomplete or new IDs stay out of the snapshot. */
   async function frozenRecordingIds(): Promise<string[]> {
     const finalized: string[] = []
@@ -425,18 +422,14 @@ export function createDesktopRecording(host: RecordingHost) {
     scanningBackupPauses = (async () => {
       const names = await readdir(recordingsDir).catch(() => [] as string[])
       const active = new Set<string>()
+      const ownerActive = names.some(name => /^\.backup-pause-(.+)$/.test(name)) ? probeFileLock(snapshotLock) : false
       for (const name of names) {
         const match = /^\.backup-pause-(.+)$/.exec(name)
         if (!match) continue
         const generation = match[1]!
-        const marker = join(recordingsDir, name)
         const ack = join(recordingsDir, `.backup-paused-${generation}`)
-        const data = await readFile(marker, "utf8").then(text => JSON.parse(text) as { pid?: unknown }).catch(() => null)
-        const info = await stat(marker).catch(() => null)
-        const stale = !info || Date.now() - info.mtimeMs > 5 * 60_000
-        const orphan = stale || (data && typeof data.pid === "number" ? !processAlive(data.pid) : false)
-        if (orphan) {
-          await rm(marker, { force: true }).catch(() => undefined)
+        if (!ownerActive) {
+          await rm(join(recordingsDir, name), { force: true }).catch(() => undefined)
           await rm(ack, { force: true }).catch(() => undefined)
           continue
         }
