@@ -997,8 +997,9 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     const temp = join(directory, "backups", `.tmp-${state.generation}`)
     const staging = join(directory, "backups", `.restore-${state.generation}`)
     if (state.state === "preparing") {
+      const plannedSnapshot = plannedCaptureSnapshot(directory, state)
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
-      if (state.snapshot && existsSync(state.snapshot)) { quarantineMoveSync(directory, state.snapshot); changed = true }
+      if (plannedSnapshot && existsSync(plannedSnapshot)) { quarantineMoveSync(directory, plannedSnapshot); changed = true }
       journalSync(directory, { ...state, state: "failed", error: "capture_interrupted", updated_at: now() })
     } else if (state.state === "published") {
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
@@ -1059,6 +1060,13 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     journalSync(directory, { ...active, state: "rolled_back", error: error instanceof Error ? error.message : String(error), updated_at: now() })
     throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)}`)
   }
+}
+
+function plannedCaptureSnapshot(directory: string, state: SnapshotJournal): string | null {
+  if (!state.snapshot) return null
+  const expected = join(directory, "backups", `${state.backup_id}.ahb`)
+  if (resolve(state.snapshot) !== resolve(expected)) throw new Error("snapshot_restore_pending")
+  return expected
 }
 
 function validateRestoreJournal(directory: string, state: SnapshotJournal, expected: SnapshotTargets): void {
