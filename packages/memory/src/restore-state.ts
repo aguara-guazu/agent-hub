@@ -2,8 +2,8 @@ import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, 
 import { dirname, join, resolve } from "node:path"
 import { databaseLockPath } from "./database-path.js"
 
-const BLOCKING = new Set(["restore_prepared", "restoring", "indeterminate"])
-const TERMINAL = new Set(["restore_complete", "rolled_back", "failed"])
+const BLOCKING = new Set(["restore_prepared", "restoring", "final_prepared", "indeterminate"])
+const TERMINAL = new Set(["restore_complete", "closed", "rolled_back", "failed"])
 const JOURNAL = /^journal-[0-9a-f-]+\.json$/
 
 export interface RestoreMarker {
@@ -19,6 +19,20 @@ export function restoreMarkerPathForLock(lockPath: string): string {
 
 export function restoreMarkerPathForFile(file: string): string {
   return restoreMarkerPathForLock(databaseLockPath(file))
+}
+
+export function removeRestoreMarker(file: string): boolean {
+  const marker = restoreMarkerPathForFile(file)
+  try {
+    const value = JSON.parse(readFileSync(marker, "utf8")) as Partial<RestoreMarker>
+    if (typeof value.generation !== "string" || typeof value.journal !== "string" || !Array.isArray(value.targets)) return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false
+    return false
+  }
+  rmSync(marker, { force: true })
+  fsyncDirectory(dirname(marker))
+  return true
 }
 
 function fsyncDirectory(directory: string): void {
@@ -104,6 +118,7 @@ export function restorePendingReason(directory: string): string | null {
   const backups = join(directory, "backups")
   const names = entries(backups)
   const active = new Set<string>()
+  const settled = new Set<string>()
   let reason: string | null = null
   for (const name of names) {
     if (name !== "journal.json" && !JOURNAL.test(name)) continue
@@ -113,16 +128,22 @@ export function restorePendingReason(directory: string): string | null {
     if (BLOCKING.has(state.state)) {
       if (typeof state.generation === "string") active.add(state.generation)
       reason ??= state.state
+    } else if (TERMINAL.has(state.state)) {
+      if (typeof state.generation === "string") settled.add(state.generation)
     } else if (state.restore_intents && !TERMINAL.has(state.state)) {
       reason ??= "intent_pending"
     }
   }
   for (const name of names) {
     const rollback = /^\.rollback-(.+)$/.exec(name)
-    if (rollback && !active.has(rollback[1]!)) return "restore_orphan_rollback"
+    if (rollback && !active.has(rollback[1]!) && !settled.has(rollback[1]!)) return "restore_orphan_rollback"
     if (/^\.restore-(?!source-)/.test(name)) {
       const generation = name.slice(".restore-".length)
-      if (!active.has(generation)) reason ??= "restore_pending"
+      if (!active.has(generation) && !settled.has(generation)) reason ??= "restore_pending"
+    }
+    if (/^\.final-/.test(name)) {
+      const generation = name.slice(".final-".length)
+      if (!active.has(generation) && !settled.has(generation)) reason ??= "restore_pending"
     }
   }
   return reason
