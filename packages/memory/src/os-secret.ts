@@ -1,6 +1,9 @@
 import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { Vault } from "./config.js"
+import { acquireFileLockSync } from "./file-lock.js"
 
 const SERVICE = "agenthub-backup-auth"
 const ACCOUNT = "backup-auth"
@@ -27,16 +30,18 @@ public static class AgentHubBackupCredential {
   struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
   [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredReadW(string target, int type, int flags, out IntPtr credential);
   [DllImport("advapi32.dll")] static extern void CredFree(IntPtr credential);
-  public static string Read(string target) {
+  public static string Read(string target, out int error) {
     IntPtr pointer;
-    if (!CredReadW(target, 1, 0, out pointer)) return null;
+    if (!CredReadW(target, 1, 0, out pointer)) { error = Marshal.GetLastWin32Error(); return null; }
+    error = 0;
     try { CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(pointer, typeof(CREDENTIAL)); return c.CredentialBlobSize == 0 ? "" : Marshal.PtrToStringUni(c.CredentialBlob, c.CredentialBlobSize / 2); }
     finally { CredFree(pointer); }
   }
 }
 '@
-$value=[AgentHubBackupCredential]::Read($env:AGENTHUB_BACKUP_TARGET)
-if ($null -eq $value) { exit 2 }
+$errorCode = 0
+$value=[AgentHubBackupCredential]::Read($env:AGENTHUB_BACKUP_TARGET, [ref]$errorCode)
+if ($null -eq $value) { if ($errorCode -eq 1168) { exit 2 }; [Console]::Error.WriteLine("CredReadW failed: $errorCode"); exit 3 }
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8
 [Console]::Out.Write($value)`
 
@@ -191,6 +196,23 @@ function sameKey(a: BackupAuthKey, b: BackupAuthKey): boolean {
   return a.key.length === b.key.length && a.key.equals(b.key)
 }
 
+function sameKeyList(a: BackupAuthKey[], b: BackupAuthKey[]): boolean {
+  if (a.length !== b.length) return false
+  const remaining = [...b]
+  for (const item of a) {
+    const index = remaining.findIndex(other => other.generation === item.generation && sameKey(other, item))
+    if (index < 0) return false
+    remaining.splice(index, 1)
+  }
+  return remaining.length === 0
+}
+
+function withKeychainLock<T>(action: () => T): T {
+  const owner = typeof process.getuid === "function" ? String(process.getuid()) : "user"
+  const release = acquireFileLockSync(join(tmpdir(), `agenthub-backup-auth-${owner}.lock`), { timeoutMs: 30_000 })
+  try { return action() } finally { release() }
+}
+
 function uniqueKeys(keys: BackupAuthKey[]): BackupAuthKey[] {
   const result: BackupAuthKey[] = []
   for (const key of keys) if (!result.some(existing => sameKey(existing, key))) result.push(key)
@@ -212,9 +234,7 @@ function migrateLegacy(vault: Vault, legacy: Buffer): BackupAuthKey {
 }
 
 /** Current signing key. Never signs with a plaintext legacy Vault key. */
-export function backupAuthKey(vault: Vault, create: boolean): BackupAuthKey | null {
-  const env = envKey()
-  if (env) return env
+function backupAuthKeyLocked(vault: Vault, create: boolean): BackupAuthKey | null {
   const current = readKey(ACCOUNT)
   const legacy = readLegacy(vault)
   if (current) {
@@ -224,7 +244,7 @@ export function backupAuthKey(vault: Vault, create: boolean): BackupAuthKey | nu
       if (!previous.some(item => sameKey(item, { key: legacy, generation: "legacy" }))) {
         const next = uniqueKeys([...previous, { key: legacy, generation: "legacy" }])
         keychainWrite(PREVIOUS_ACCOUNT, encodePrevious(next), false)
-        if (readPrevious().length !== next.length) throw new Error("backup_auth_key_migration_failed")
+        if (!sameKeyList(readPrevious(), next)) throw new Error("backup_auth_key_migration_failed")
       }
       vault.delete("backup-auth-key")
       if (vault.has("backup-auth-key")) throw new Error("backup_auth_key_migration_failed")
@@ -242,10 +262,14 @@ export function backupAuthKey(vault: Vault, create: boolean): BackupAuthKey | nu
   return created
 }
 
-/** Every key that can verify an existing snapshot, newest first. */
-export function backupAuthKeys(vault: Vault): BackupAuthKey[] {
+export function backupAuthKey(vault: Vault, create: boolean): BackupAuthKey | null {
   const env = envKey()
-  if (env) return [env]
+  if (env) return env
+  return withKeychainLock(() => backupAuthKeyLocked(vault, create))
+}
+
+/** Every key that can verify an existing snapshot, newest first. */
+function backupAuthKeysLocked(vault: Vault): BackupAuthKey[] {
   const keys: BackupAuthKey[] = []
   const current = readKey(ACCOUNT)
   if (current) keys.push(current)
@@ -255,17 +279,27 @@ export function backupAuthKeys(vault: Vault): BackupAuthKey[] {
   return uniqueKeys(keys)
 }
 
+export function backupAuthKeys(vault: Vault): BackupAuthKey[] {
+  const env = envKey()
+  if (env) return [env]
+  return withKeychainLock(() => backupAuthKeysLocked(vault))
+}
+
 /** Rotates the signing key while keeping prior generations available for verification. */
-export function rotateBackupAuthKey(): BackupAuthKey {
+function rotateBackupAuthKeyLocked(): BackupAuthKey {
   const current = readKey(ACCOUNT)
   if (!current) throw new Error("backup_auth_key_unavailable")
   const previous = readPrevious()
   const nextPrevious = uniqueKeys([...previous, current])
   keychainWrite(PREVIOUS_ACCOUNT, encodePrevious(nextPrevious), false)
   const storedPrevious = readPrevious()
-  if (storedPrevious.length !== nextPrevious.length || !nextPrevious.every(item => storedPrevious.some(stored => sameKey(stored, item)))) throw new Error("backup_keychain_write_failed")
+  if (!sameKeyList(storedPrevious, nextPrevious)) throw new Error("backup_keychain_write_failed")
   const created: BackupAuthKey = { key: randomBytes(32), generation: randomUUID() }
   keychainWrite(ACCOUNT, encodeEnvelope(created), false)
   verifyWrite(ACCOUNT, created)
   return created
+}
+
+export function rotateBackupAuthKey(): BackupAuthKey {
+  return withKeychainLock(() => rotateBackupAuthKeyLocked())
 }
