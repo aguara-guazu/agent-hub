@@ -28,6 +28,7 @@ export interface SnapshotWorkerDone {
   databases: SnapshotWorkerDatabase[]
   clones: SnapshotWorkerClone[]
   excluded_recordings: string[]
+  absent_databases: string[]
 }
 
 type Message = { type: "cut-complete" } | { type: "done"; result: SnapshotWorkerDone } | { type: "error"; error: string }
@@ -122,34 +123,48 @@ async function main() {
   const { targets, temp, deadline: wallClock, desktopRecordingIds } = workerData as SnapshotWorkerInput
   const deadline = deadlineFrom(wallClock)
   const lockFiles = [targets.memoryDb, targets.hubDb, targets.decisionsDb]
-  const sharedReleases: Array<() => void> = []
-  const locks: DatabaseSync[] = []
+  const names = ["memory.sqlite", "hub.db", "decisions.sqlite"] as const
+  const resources: Array<() => void | Promise<void>> = []
+  const writers: DatabaseSync[] = []
   const readers: Array<{ db: DatabaseSync; name: string; journal_mode: string }> = []
+  const absent: string[] = []
+  const present = new Set<string>()
+  const pop = async () => { const release = resources.pop(); if (release) await release() }
   try {
-    for (const file of lockFiles) {
+    for (let index = 0; index < lockFiles.length; index++) {
+      const file = lockFiles[index]!
       const release = acquireSharedLockSync(dataLockPath(file))
-      sharedReleases.push(release)
+      resources.push(release)
       const blocked = restoreStateBlock(file)
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-      if (!existsSync(file)) throw new Error(`snapshot_missing_database:${file}`)
+      if (!existsSync(file)) { absent.push(names[index]!); continue }
+      present.add(file)
     }
-    for (const file of lockFiles) {
-      const remaining = deadline.remaining()
-      if (remaining <= 0) throw new Error("snapshot_cut_timeout")
-      const db = new DatabaseSync(file, { timeout: Math.max(1, Math.ceil(remaining)) })
-      locks.push(db)
-      db.exec("BEGIN IMMEDIATE")
-      db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
-    }
+    // Readers first: the cleanup stack stays strict LIFO (leases, readers, writers).
     for (const [name, file] of [["memory.sqlite", targets.memoryDb], ["hub.db", targets.hubDb], ["decisions.sqlite", targets.decisionsDb]] as const) {
+      if (!present.has(file)) continue
       const remaining = deadline.remaining()
       if (remaining <= 0) throw new Error("snapshot_cut_timeout")
       const db = new DatabaseSync(file, { readOnly: true, timeout: Math.max(1, Math.ceil(remaining)) })
       const reader = { db, name, journal_mode: "" }
       readers.push(reader)
+      resources.push(() => { try { reader.db.close() } catch { /* already closed */ } })
       db.exec("BEGIN")
       db.prepare("SELECT count(*) AS n FROM sqlite_schema").get()
       reader.journal_mode = String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode)
+    }
+    for (const file of lockFiles) {
+      if (!present.has(file)) continue
+      const remaining = deadline.remaining()
+      if (remaining <= 0) throw new Error("snapshot_cut_timeout")
+      const db = new DatabaseSync(file, { timeout: Math.max(1, Math.ceil(remaining)) })
+      writers.push(db)
+      resources.push(async () => {
+        try { db.exec("ROLLBACK") } catch { /* already closed */ }
+        try { db.close() } catch { /* already closed */ }
+      })
+      db.exec("BEGIN IMMEDIATE")
+      db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
     }
     const clones: SnapshotWorkerClone[] = []
     const originals = join(temp, "cut", "originals")
@@ -173,34 +188,29 @@ async function main() {
       }
       if (hasDesktop) clones.push({ kind: "desktop-recording", root: desktop, prefix: "desktop-recordings" })
     }
-    for (const db of locks.reverse()) {
-      try { db.exec("ROLLBACK") } catch { /* already closed */ }
-      try { db.close() } catch { /* already closed */ }
-    }
-    locks.length = 0
+    for (let index = 0; index < writers.length; index++) await pop()
+    writers.length = 0
     check(deadline)
     post({ type: "cut-complete" })
 
     const databases: SnapshotWorkerDatabase[] = []
-    for (const reader of readers) {
+    for (const reader of [...readers].reverse()) {
       const destination = join(temp, "databases", reader.name)
       await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
       await rm(destination, { force: true })
       await sqliteBackup(reader.db, destination)
-      reader.db.close()
       databases.push({ name: reader.name, path: destination, journal_mode: reader.journal_mode })
+      await pop()
     }
     readers.length = 0
-    post({ type: "done", result: { databases, clones, excluded_recordings: excluded } })
+    databases.reverse()
+    post({ type: "done", result: { databases, clones, excluded_recordings: excluded, absent_databases: absent } })
   } catch (error) {
     post({ type: "error", error: errorText(error) })
   } finally {
-    for (const db of locks.reverse()) {
-      try { db.exec("ROLLBACK") } catch { /* already closed */ }
-      try { db.close() } catch { /* already closed */ }
+    while (resources.length) {
+      try { await pop() } catch { /* already closed */ }
     }
-    for (const reader of readers) { try { reader.db.close() } catch { /* already closed */ } }
-    for (const release of sharedReleases.reverse()) release()
   }
 }
 

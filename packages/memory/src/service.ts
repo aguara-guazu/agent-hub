@@ -374,6 +374,7 @@ export class MemoryService {
       return { ready: true, state: 'ready' as const, ...configuration, counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
         worker, ai: selectedAI(await this.aiSettings(), defaults), defaults }
     } catch (error) {
+      if ((error as { code?: string }).code === 'restart_required') throw error
       return { ready: false, state: 'unavailable' as const, ...configuration, counts: {}, pending_jobs: 0, ai: defaultAI,
         detail: error instanceof MemoryError ? error.message : 'La memoria local no está disponible' }
     }

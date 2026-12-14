@@ -27,11 +27,20 @@ export function databaseLockPath(file: string): string {
   return join(dirname(physicalDatabasePath(file)), ".agenthub.lock")
 }
 
-/** Revalidates a database created through a path after it was resolved. */
-export function verifyDatabaseIdentity(file: string, expected: string): void {
-  const actual = physicalDatabasePath(file)
-  if (actual !== expected) throw new Error("database_identity_changed")
-  const info = statSync(actual)
+export interface DatabaseFileIdentity { path: string; dev: number; ino: number }
+
+export function databaseFileIdentity(file: string): DatabaseFileIdentity {
+  const path = physicalDatabasePath(file)
+  const info = statSync(path)
   if (!info.isFile()) throw new Error("database_identity_invalid")
+  if (info.nlink > 1) throw new Error("database_hardlink_unsupported")
+  return { path, dev: info.dev, ino: info.ino }
+}
+
+export function verifyDatabaseFileIdentity(identity: DatabaseFileIdentity): void {
+  const info = statSync(identity.path)
+  if (!info.isFile() || info.dev !== identity.dev || info.ino !== identity.ino || realpathSync(identity.path) !== identity.path) {
+    throw new Error("database_identity_changed")
+  }
   if (info.nlink > 1) throw new Error("database_hardlink_unsupported")
 }

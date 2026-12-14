@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { migrations } from './migrations.js'
 import type { EngineRequest, EngineResponse, EngineRole } from './database-engine.js'
-import { acquireSharedLock, acquireSharedLockSync, memoryDataLockPath, registerDataHandleProvider } from './file-lock.js'
+import { admissionError, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError } from './file-lock.js'
+import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from './database-path.js'
 import { restoreStateBlock } from './restore-state.js'
 
 export interface Sql {
@@ -64,8 +65,8 @@ class Lane {
   private failure: Error | null = null
   waiting = 0
 
-  constructor(file: string, role: EngineRole, busyTimeoutMs: number) {
-    this.worker = new Worker(engineUrl(), { workerData: { agenthubMemoryEngine: true, file, role, busyTimeoutMs } })
+  constructor(file: string, role: EngineRole, busyTimeoutMs: number, identity?: DatabaseFileIdentity | null) {
+    this.worker = new Worker(engineUrl(), { workerData: { agenthubMemoryEngine: true, file, role, busyTimeoutMs, identity: identity ? { path: identity.path, dev: identity.dev, ino: identity.ino } : null } })
     this.worker.unref()
     this.worker.on('message', (response: EngineResponse) => {
       const entry = this.pending.get(response.id)
@@ -125,17 +126,23 @@ export class MemoryDatabase implements Sql {
   private originalsTail: Promise<void> = Promise.resolve()
   private closed = false
   private suspended = false
+  private restartRequired = false
+  private providerError: Error | null = null
+  private identity: DatabaseFileIdentity | null = null
+  private readonly lockPath: string | null
 
   constructor(readonly file: string, private readonly options: { readers?: number; busyTimeoutMs?: number } = {}) {
     this.directory = dirname(file)
+    this.lockPath = file === ':memory:' ? null : memoryDataLockPath(file)
     if (file !== ':memory:') {
       this.openSharedSync()
       this.unregisterProvider = registerDataHandleProvider({
-        lockPath: memoryDataLockPath(file),
+        lockPath: this.lockPath!,
         sync: false,
         suspend: () => this.suspend(),
         resume: () => this.resume(),
         close: () => this.close(),
+        restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
       })
     } else {
       for (const path of [file, join(this.directory, 'memory.lock')]) {
@@ -145,7 +152,7 @@ export class MemoryDatabase implements Sql {
   }
 
   private openSharedSync(): void {
-    const release = acquireSharedLockSync(memoryDataLockPath(this.file))
+    const release = acquireSharedLockSync(this.lockPath!)
     try {
       const blocked = restoreStateBlock(this.file)
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
@@ -153,8 +160,16 @@ export class MemoryDatabase implements Sql {
       for (const path of [this.file, join(this.directory, 'memory.lock')]) {
         try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
       }
+      if (this.identity) {
+        verifyDatabaseFileIdentity(this.identity)
+      } else {
+        const identity = databaseFileIdentity(this.file)
+        if (memoryDataLockPath(identity.path) !== this.lockPath) throw new Error('database_identity_changed')
+        this.identity = identity
+      }
       this.sharedLock = release
       this.suspended = false
+      this.providerError = null
     } catch (error) {
       release()
       throw error
@@ -162,15 +177,23 @@ export class MemoryDatabase implements Sql {
   }
 
   private async openShared(): Promise<void> {
-    const release = await acquireSharedLock(memoryDataLockPath(this.file))
+    const release = await acquireSharedLock(this.lockPath!)
     try {
       const blocked = restoreStateBlock(this.file)
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-      for (const path of [this.file, join(this.directory, 'memory.lock')]) {
-        try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      if (this.identity) {
+        verifyDatabaseFileIdentity(this.identity)
+      } else {
+        for (const path of [this.file, join(this.directory, 'memory.lock')]) {
+          try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+        }
+        const identity = databaseFileIdentity(this.file)
+        if (memoryDataLockPath(identity.path) !== this.lockPath) throw new Error('database_identity_changed')
+        this.identity = identity
       }
       this.sharedLock = release
       this.suspended = false
+      this.providerError = null
     } catch (error) {
       await release()
       throw error
@@ -185,12 +208,12 @@ export class MemoryDatabase implements Sql {
 
   private async suspend(): Promise<void> {
     if (this.closed || this.suspended) return
+    this.suspended = true
     try {
       await this.closeLanes()
       const release = this.sharedLock
       this.sharedLock = null
       release?.()
-      this.suspended = true
     } catch (error) {
       // The shared lease is only dropped after closeLanes succeeds. If the release
       // itself failed, openShared() on resume establishes a fresh lease.
@@ -200,24 +223,37 @@ export class MemoryDatabase implements Sql {
   }
 
   private async resume(): Promise<void> {
-    if (this.closed) return
+    if (this.closed || this.restartRequired) return
     if (!this.suspended && this.sharedLock) return
     if (this.suspended && this.sharedLock) {
       this.suspended = false
       return
     }
-    await this.openShared()
+    try {
+      await this.openShared()
+    } catch (error) {
+      this.restartRequired = true
+      this.providerError = error instanceof Error ? error : new Error(String(error))
+      this.suspended = true
+      throw error
+    }
   }
 
   private lane(role: EngineRole): Lane {
+    if (this.restartRequired) throw this.providerError ?? restartRequiredError()
+    if (this.lockPath) {
+      const admission = dataAdmissionForLockPath(this.lockPath)
+      if (admission === 'closed-pending') throw restartRequiredError()
+      if (admission !== 'open') throw admissionError(admission)
+    }
     if (this.suspended) throw new DatabaseError('La base de memoria está suspendida', 'database_suspended')
     if (this.closed) throw new DatabaseError('La base de memoria se cerró')
     const busy = this.options.busyTimeoutMs ?? 30_000
-    if (role === 'writer') return this.writer ??= new Lane(this.file, 'writer', busy)
+    if (role === 'writer') return this.writer ??= new Lane(this.identity?.path ?? this.file, 'writer', busy, this.identity)
     if (role === 'lock') return this.lock ??= new Lane(join(this.directory, 'memory.lock'), 'lock', busy)
     // Readers open after the writer so the WAL file and schema already exist.
     this.lane('writer')
-    if (this.readers.length < (this.options.readers ?? 2)) this.readers.push(new Lane(this.file, 'reader', busy))
+    if (this.readers.length < (this.options.readers ?? 2)) this.readers.push(new Lane(this.identity?.path ?? this.file, 'reader', busy, this.identity))
     return this.readers.reduce((best, lane) => lane.waiting < best.waiting ? lane : best)
   }
 

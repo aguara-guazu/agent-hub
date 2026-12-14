@@ -223,9 +223,18 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       return reply.code(422).send({ detail: error.message })
     }
     // Errores de parseo de JSON de Fastify llegan con statusCode 400.
-    const status = (error as { statusCode?: number }).statusCode
-    if (status && status >= 400 && status < 500) {
-      return reply.code(status).send({ detail: error instanceof Error ? error.message : 'Solicitud inválida' })
+    // La memoria puede quedar en espera de reinicio tras publicar una restauración.
+    // Es un estado esperado y reintentable, no un error interno.
+    const statusCode = (error as { statusCode?: number }).statusCode
+    const code = (error as { code?: string }).code
+    if (statusCode === 503 && code === "restart_required") {
+      return reply.code(503).send({ detail: "restart_required", code: "restart_required" })
+    }
+    if (statusCode === 503 && code === "database_admission_closed") {
+      return reply.code(503).send({ detail: "database_admission_closed", code: "database_admission_closed" })
+    }
+    if (statusCode && statusCode >= 400 && statusCode < 500) {
+      return reply.code(statusCode).send({ detail: error instanceof Error ? error.message : 'Solicitud inválida' })
     }
     reply.code(500).send({ detail: 'error interno' })
     return undefined
@@ -329,13 +338,13 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     return agent
   }
 
+  const memoryRef: { service?: { vault: any; google: any; get(): Promise<any> } } = {}
   if (settings.localMode) {
     const memoryDirectory = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), 'memory')
     const owner = ensureLocalOwner(store)
     const baseUrl = new URL(settings.oauthRedirectUrl).origin
     const jiraPool = new ConnectionPool(undefined, { oauthStore, detectContainers: false, onCall: createPoolCallAudit(store, owner.id) })
     fastify.addHook('onClose', async () => { await jiraPool.close() })
-    const memoryRef: { service?: { vault: any; google: any; get(): Promise<any> } } = {}
     const scheduleEffects = createCoreScheduleEffects({ store, pool: jiraPool, ownerId: owner.id, moduleEnabled: enabled, automationsEnabled: () => automationsEnabled(store) && enabled('memory'),
       // El servidor de Jira se relee en cada intención: el elegido o, sin elección, `atlassian-rovo`. Con «Ninguno», un servidor que ya no es del dueño
       // o ninguno utilizable, la escritura falla cerrada aunque otro servidor publique las herramientas.
@@ -982,7 +991,19 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   })
 
   // ============================================================ meta
-  fastify.get('/health', async () => ({ status: 'ok', service: 'agenthub-control-plane' }))
+  fastify.get('/health', async (_request, reply) => {
+    try {
+      const current = await memoryRef.service?.get()
+      await current?.db.query('SELECT 1')
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      if (code === 'restart_required' || code === 'database_admission_closed') {
+        return reply.code(503).send({ status: 'restart_required', code })
+      }
+      // Other memory initialization errors keep the historical health behavior.
+    }
+    return { status: 'ok', service: 'agenthub-control-plane' }
+  })
 
   return { fastify, store, db, settings, bus, probeRetry }
 }

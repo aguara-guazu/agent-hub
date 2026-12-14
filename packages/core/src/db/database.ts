@@ -7,7 +7,7 @@
  * timestamps se guardan como texto ISO-8601 UTC y los documentos como JSON canónico.
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import { dataLockPath, openDatabaseWithGate, registerDataHandleProvider } from '@agenthub/memory/file-lock'
+import { admissionError, dataAdmissionForLockPath, dataLockPath, openDatabaseWithGate, registerDataHandleProvider, restartRequiredError, type GatedDatabase } from '@agenthub/memory/file-lock'
 
 export type SqlValue = string | number | bigint | null | Uint8Array
 
@@ -18,14 +18,19 @@ export interface Row {
 /** Conexión a la base con helpers tipados sobre `node:sqlite`. */
 export class Database {
   private _handle!: DatabaseSync
+  private gated: GatedDatabase | null = null
+  private pendingGated: GatedDatabase | null = null
   private sharedLock: (() => void) | null = null
-  private pendingRelease: (() => void) | null = null
   private suspended = false
+  private restartRequired = false
+  private providerError: Error | null = null
   private readonly memory: boolean
+  private readonly lockPath: string | null
   private readonly unregisterProvider: (() => void) | null
 
   constructor(private readonly path: string) {
     this.memory = path === ':memory:'
+    this.lockPath = this.memory ? null : dataLockPath(path)
     if (this.memory) {
       this._handle = new DatabaseSync(path)
       this.configure()
@@ -33,18 +38,25 @@ export class Database {
     } else {
       this.openGated()
       this.unregisterProvider = registerDataHandleProvider({
-        lockPath: dataLockPath(path),
+        lockPath: this.lockPath!,
         sync: true,
         suspend: async () => { this.suspendHandle() },
         resume: async () => { this.resumeHandle() },
         close: async () => { this.close() },
         suspendSync: () => { this.suspendHandle() },
         resumeSync: () => { this.resumeHandle() },
+        restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
       })
     }
   }
 
   private get handle(): DatabaseSync {
+    if (this.restartRequired) throw this.providerError ?? restartRequiredError()
+    if (this.lockPath) {
+      const admission = dataAdmissionForLockPath(this.lockPath)
+      if (admission === 'closed-pending') throw restartRequiredError()
+      if (admission !== 'open') throw admissionError(admission)
+    }
     if (this.suspended) throw new Error('database_suspended')
     return this._handle
   }
@@ -58,12 +70,16 @@ export class Database {
   private openGated(): void {
     const gated = openDatabaseWithGate(this.path)
     try {
+      this.gated = gated
       this._handle = gated.db
       this.configure()
       this.sharedLock = gated.release
       this.suspended = false
+      this.restartRequired = false
+      this.providerError = null
     } catch (error) {
-      gated.release()
+      gated.dispose()
+      this.gated = null
       throw error
     }
   }
@@ -71,33 +87,41 @@ export class Database {
   private suspendHandle(): void {
     if (this.memory || this.suspended) return
     this.suspended = true
-    const release = this.sharedLock
-    if (!release) return
+    const gated = this.gated
+    if (!gated) return
     try {
-      release()
+      gated.release()
+      this.gated = null
       this.sharedLock = null
     } catch (error) {
-      this.pendingRelease = release
+      this.pendingGated = gated
       throw error
     }
   }
 
   private resumeHandle(): void {
     if (this.memory) return
-    if (this.pendingRelease) {
-      const release = this.pendingRelease
-      this.pendingRelease = null
+    this.restartRequired = false
+    if (this.pendingGated) {
+      const gated = this.pendingGated
+      this.pendingGated = null
       try {
-        release()
-        this.sharedLock = null
-      } catch {
-        // close() did not confirm. The original shared lease is still held and the
-        // original handle may still be usable; restore admission instead of leaving
-        // the service pointing at a half-closed provider.
-        this.sharedLock = release
+        this._handle = gated.reopen()
+        this.gated = gated
+        this.sharedLock = gated.release
+        this.configure()
         this.suspended = false
-        return
+      } catch (error) {
+        this.restartRequired = true
+        this.providerError = error instanceof Error ? error : new Error(String(error))
+        this.suspended = true
+        throw error
       }
+      return
+    }
+    if (this.gated) {
+      this.openGated()
+      return
     }
     if (this.sharedLock) {
       this.suspended = false
@@ -156,19 +180,16 @@ export class Database {
 
   close(): void {
     if (this.memory) {
-      this._handle.close()
+      if ((this._handle as unknown as { isOpen?: boolean }).isOpen === true) this._handle.close()
       return
     }
     this.unregisterProvider?.()
-    if (this.pendingRelease) {
-      const release = this.pendingRelease
-      this.pendingRelease = null
-      release()
+    this.pendingGated = null
+    if (this.gated) {
+      this.gated.dispose()
+      this.gated = null
     }
-    const release = this.sharedLock
     this.sharedLock = null
-    if (release) release()
-    else this._handle.close()
     this.suspended = true
   }
 }

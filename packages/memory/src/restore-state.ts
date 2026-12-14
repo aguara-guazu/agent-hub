@@ -37,16 +37,8 @@ export function removeRestoreMarker(file: string): boolean {
 
 function fsyncDirectory(directory: string): void {
   if (process.platform === "win32") return
-  let fd: number | null = null
-  try {
-    fd = openSync(directory, "r")
-    fsyncSync(fd)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EBADF") throw error
-  } finally {
-    if (fd !== null) closeSync(fd)
-  }
+  const fd = openSync(directory, "r")
+  try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
 /** Writes one marker per physical lock. The caller must hold every affected exclusive lock. */
@@ -139,11 +131,11 @@ export function restorePendingReason(directory: string): string | null {
     if (rollback && !active.has(rollback[1]!) && !settled.has(rollback[1]!)) return "restore_orphan_rollback"
     if (/^\.restore-(?!source-)/.test(name)) {
       const generation = name.slice(".restore-".length)
-      if (!active.has(generation) && !settled.has(generation)) reason ??= "restore_pending"
+      if (!active.has(generation) && !settled.has(generation)) return "restore_pending"
     }
     if (/^\.final-/.test(name)) {
       const generation = name.slice(".final-".length)
-      if (!active.has(generation) && !settled.has(generation)) reason ??= "restore_pending"
+      if (!active.has(generation) && !settled.has(generation)) return "restore_pending"
     }
   }
   return reason

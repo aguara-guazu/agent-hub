@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { dataLockPath, openDatabaseWithGate, registerDataHandleProvider } from '../file-lock.js'
+import { admissionError, dataAdmissionForLockPath, dataLockPath, openDatabaseWithGate, registerDataHandleProvider, restartRequiredError, type GatedDatabase } from '../file-lock.js'
 import { codeHmac, deriveCode, formatCode, sameHmac } from './codes.js'
 import { MAX_FOLLOW_UP_CHARS } from './verifier.js'
 import {
@@ -174,14 +174,19 @@ export class DecisionStore {
   private publicState: PublicStateSink | undefined
   private validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
   private readonly dirty = new Set<string>()
+  private gated: GatedDatabase | null = null
+  private pendingGated: GatedDatabase | null = null
   private sharedLock: (() => void) | null = null
-  private pendingRelease: (() => void) | null = null
   private suspended = false
+  private restartRequired = false
+  private providerError: Error | null = null
   private readonly memory: boolean
+  private readonly lockPath: string | null
   private readonly unregisterProvider: (() => void) | null
 
   constructor(private readonly path: string, private readonly options: DecisionStoreOptions) {
     this.memory = path === ':memory:'
+    this.lockPath = this.memory ? null : dataLockPath(path)
     if (this.memory) {
       this._db = new DatabaseSync(path)
       this.configure()
@@ -189,18 +194,25 @@ export class DecisionStore {
     } else {
       this.openGated()
       this.unregisterProvider = registerDataHandleProvider({
-        lockPath: dataLockPath(path),
+        lockPath: this.lockPath!,
         sync: true,
         suspend: async () => { this.suspendHandle() },
         resume: async () => { this.resumeHandle() },
         close: async () => { this.close() },
         suspendSync: () => { this.suspendHandle() },
         resumeSync: () => { this.resumeHandle() },
+        restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
       })
     }
   }
 
   private get db(): DatabaseSync {
+    if (this.restartRequired) throw this.providerError ?? restartRequiredError()
+    if (this.lockPath) {
+      const admission = dataAdmissionForLockPath(this.lockPath)
+      if (admission === 'closed-pending') throw restartRequiredError()
+      if (admission !== 'open') throw admissionError(admission)
+    }
     if (this.suspended) throw new Error('database_suspended')
     return this._db
   }
@@ -221,12 +233,16 @@ export class DecisionStore {
   private openGated(): void {
     const gated = openDatabaseWithGate(this.path)
     try {
+      this.gated = gated
       this._db = gated.db
       this.sharedLock = gated.release
       this.configure()
       this.suspended = false
+      this.restartRequired = false
+      this.providerError = null
     } catch (error) {
-      gated.release()
+      gated.dispose()
+      this.gated = null
       throw error
     }
   }
@@ -234,30 +250,41 @@ export class DecisionStore {
   private suspendHandle(): void {
     if (this.memory || this.suspended) return
     this.suspended = true
-    const release = this.sharedLock
-    if (!release) return
+    const gated = this.gated
+    if (!gated) return
     try {
-      release()
+      gated.release()
+      this.gated = null
       this.sharedLock = null
     } catch (error) {
-      this.pendingRelease = release
+      this.pendingGated = gated
       throw error
     }
   }
 
   private resumeHandle(): void {
     if (this.memory) return
-    if (this.pendingRelease) {
-      const release = this.pendingRelease
-      this.pendingRelease = null
+    this.restartRequired = false
+    if (this.pendingGated) {
+      const gated = this.pendingGated
+      this.pendingGated = null
       try {
-        release()
-        this.sharedLock = null
-      } catch {
-        this.sharedLock = release
+        this._db = gated.reopen()
+        this.gated = gated
+        this.sharedLock = gated.release
+        this.configure()
         this.suspended = false
-        return
+      } catch (error) {
+        this.restartRequired = true
+        this.providerError = error instanceof Error ? error : new Error(String(error))
+        this.suspended = true
+        throw error
       }
+      return
+    }
+    if (this.gated) {
+      this.openGated()
+      return
     }
     if (this.sharedLock) {
       this.suspended = false
@@ -268,19 +295,16 @@ export class DecisionStore {
 
   close(): void {
     if (this.memory) {
-      this._db.close()
+      if ((this._db as unknown as { isOpen?: boolean }).isOpen === true) this._db.close()
       return
     }
     this.unregisterProvider?.()
-    if (this.pendingRelease) {
-      const release = this.pendingRelease
-      this.pendingRelease = null
-      release()
+    this.pendingGated = null
+    if (this.gated) {
+      this.gated.dispose()
+      this.gated = null
     }
-    const release = this.sharedLock
     this.sharedLock = null
-    if (release) release()
-    else this._db.close()
     this.suspended = true
   }
 

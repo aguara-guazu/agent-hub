@@ -1,6 +1,7 @@
 // Runs inside a worker thread (see database.ts). Under vitest this file is loaded straight from
 // src by Node's type stripping, so it may only import node: builtins and use erasable TypeScript.
 import { createHash, randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 
@@ -192,6 +193,12 @@ export class SqliteEngine {
   private locked = false
 
   constructor(file: string, role: EngineRole, busyTimeoutMs = 30_000) {
+    const identity = (workerData as { identity?: { path: string; dev: number; ino: number } | null } | null)?.identity
+    if (identity) {
+      const info = statSync(identity.path)
+      if (info.dev !== identity.dev || info.ino !== identity.ino) throw new Error('database_identity_changed')
+      file = identity.path
+    }
     this.db = new DatabaseSync(file, { timeout: role === 'lock' ? 200 : busyTimeoutMs, enableForeignKeyConstraints: true })
     if (role === 'lock') return
     registerFunctions(this.db)

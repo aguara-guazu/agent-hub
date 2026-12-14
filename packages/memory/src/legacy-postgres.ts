@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import pg from 'pg'
 import { renameRetrySync } from '@agenthub/gateway/platform'
 import { MemoryDatabase, storageConverter } from './database.js'
-import { acquireFileLocks } from './file-lock.js'
+import { acquireDataOpenPermit, acquireFileLocks } from './file-lock.js'
 import { restoreStateBlock } from './restore-state.js'
 import type { Vault } from './config.js'
 import { startManagedDatabase, stopManagedDatabase } from './runtime.js'
@@ -74,7 +74,12 @@ function hasDatabase(directory: string): boolean {
   }
 }
 export function needsMigration(directory: string, vault: Vault): boolean {
-  return !hasDatabase(directory) && Boolean(legacyDatabaseUrl(vault))
+  const release = acquireDataOpenPermit(databaseFile(directory))
+  try {
+    return !hasDatabase(directory) && Boolean(legacyDatabaseUrl(vault))
+  } finally {
+    release()
+  }
 }
 export function migrationState(directory: string): MigrationState | null {
   try { return JSON.parse(readFileSync(join(directory, STATE_FILE), 'utf8')) as MigrationState } catch { return null }

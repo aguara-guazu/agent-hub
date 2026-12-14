@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { CalendarEndReminder, type EndNotice } from "./calendar-end-reminder.js"
 import { showCalendarEndNotice } from "./calendar-end-notice.js"
 import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { app, ipcMain, Menu, Notification, powerSaveBlocker, systemPreferences } from 'electron'
 
 import type { resolvePaths } from '../../paths.js'
@@ -16,7 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
-import { lockOwner, probeLockState } from "@agenthub/memory/file-lock"
+import { acquireFileLock, lockFileIdentity, lockOwner, probeLockState, recordingsLockPath, sameLockFileIdentity } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -428,11 +428,17 @@ export function createDesktopRecording(host: RecordingHost) {
       if (!info.isFile() || info.isSymbolicLink()) return null
       const [root, realMarker] = await Promise.all([realpath(recordingsDir), realpath(marker)])
       if (realMarker !== join(root, name)) return null
-      const data = JSON.parse(await readFile(marker, "utf8")) as { generation?: unknown; lock?: unknown; owner?: { token?: unknown } }
+      const data = JSON.parse(await readFile(marker, "utf8")) as { generation?: unknown; lock?: unknown; lock_identity?: { path?: unknown; dev?: unknown; ino?: unknown }; owner?: { token?: unknown } }
       const token = typeof data.owner?.token === "string" ? data.owner.token : null
       const memoryDir = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
       const expectedLock = join(memoryDir, "backups", `.capture-${generation}.lock`)
-      if (data.generation !== generation || data.lock !== expectedLock || !token) return null
+      const recordedIdentity = data.lock_identity && typeof data.lock_identity.path === "string" && typeof data.lock_identity.dev === "number" && typeof data.lock_identity.ino === "number"
+        ? { path: data.lock_identity.path, dev: data.lock_identity.dev, ino: data.lock_identity.ino }
+        : null
+      const expectedIdentity = lockFileIdentity(expectedLock)
+      const memoryRoot = await realpath(memoryDir).catch(() => null)
+      if (data.generation !== generation || !token || !expectedIdentity || !memoryRoot) return null
+      if (!expectedIdentity.path.startsWith(`${memoryRoot}${sep}`) || !sameLockFileIdentity(recordedIdentity, expectedIdentity)) return null
       if (lockOwner(expectedLock)?.token !== token) return null
       return { generation, lock: expectedLock }
     } catch {
@@ -443,11 +449,19 @@ export function createDesktopRecording(host: RecordingHost) {
   async function scanBackupPauses(): Promise<void> {
     if (scanningBackupPauses) return scanningBackupPauses
     scanningBackupPauses = (async () => {
-      let names: string[]
-      try { names = await readdir(recordingsDir) } catch (error) {
-        host.log(`[backup] no se pudieron enumerar las pausas: ${error instanceof Error ? error.message : String(error)}`)
-        return
-      }
+      let release: (() => Promise<void>) | null = null
+      try {
+        const directory = await stat(recordingsDir).catch(() => null)
+        if (!directory?.isDirectory()) return
+        try { release = await acquireFileLock(recordingsLockPath(recordingsDir)) } catch (error) {
+          host.log(`[backup] no se pudo bloquear el directorio de grabaciones: ${error instanceof Error ? error.message : String(error)}`)
+          return
+        }
+        let names: string[]
+        try { names = await readdir(recordingsDir) } catch (error) {
+          host.log(`[backup] no se pudieron enumerar las pausas: ${error instanceof Error ? error.message : String(error)}`)
+          return
+        }
       const active = new Set<string>()
       for (const name of names) {
         const match = /^\.backup-pause-(.+)$/.exec(name)
@@ -485,6 +499,9 @@ export function createDesktopRecording(host: RecordingHost) {
         }
       }
       for (const generation of backupPauses) if (!active.has(generation)) backupPauses.delete(generation)
+      } finally {
+        if (release) await release().catch(() => undefined)
+      }
     })().finally(() => { scanningBackupPauses = null })
     return scanningBackupPauses
   }

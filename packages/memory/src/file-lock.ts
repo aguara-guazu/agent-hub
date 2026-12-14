@@ -1,9 +1,9 @@
-import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import { DatabaseSync } from "node:sqlite"
-import { databaseLockPath, physicalDatabasePath, verifyDatabaseIdentity } from "./database-path.js"
+import { databaseLockPath, physicalDatabasePath } from "./database-path.js"
 import { restoreStateBlock } from "./restore-state.js"
 
 export interface LockOwner {
@@ -52,35 +52,7 @@ function lockDatabasePath(path: string): string {
   return join(directory, `${basename(absolute)}.sqlite`)
 }
 
-function processBirth(pid: number): string | null | undefined {
-  if (!Number.isSafeInteger(pid) || pid < 1) return undefined
-  if (process.platform === "linux") {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
-      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
-      const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]
-      return ticks && boot ? `linux:${boot}:${ticks}` : undefined
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined
-    }
-  }
-  if (process.platform === "win32") {
-    const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; if($p){$p.CreationDate.ToUniversalTime().ToString('o')}`
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: 5_000, windowsHide: true })
-    if (result.error) return undefined
-    const value = result.stdout.trim()
-    return value ? value : null
-  }
-  const result = spawnSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 1_000, env: { ...process.env, LC_ALL: "C" } })
-  if (result.error) return undefined
-  if (result.status !== 0) return null
-  return result.stdout.trim().replace(/\s+/g, " ") || undefined
-}
-
-let selfStart: string | undefined
-function processIdentity(): string {
-  return selfStart ??= processBirth(process.pid) ?? `unknown:${process.pid}`
-}
+const selfStart = `${process.pid}:${performance.timeOrigin}`
 
 function readOwner(path: string): LockOwner | null {
   try {
@@ -91,12 +63,16 @@ function readOwner(path: string): LockOwner | null {
 }
 
 function ownerAlive(owner: LockOwner): boolean | undefined {
-  if (owner.pid === process.pid) return owner.started === processIdentity()
-  if (owner.started.startsWith("unknown:")) return undefined
-  const birth = processBirth(owner.pid)
-  if (birth === null) return false
-  if (birth === undefined) return undefined
-  return birth === owner.started
+  if (owner.pid === process.pid) return owner.started === selfStart
+  try {
+    process.kill(owner.pid, 0)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ESRCH") return false
+    if (code === "EPERM") return true
+    return undefined
+  }
 }
 
 function writeOwner(path: string, owner: LockOwner): void {
@@ -193,6 +169,36 @@ function releaseDatabase(db: DatabaseSync): void {
 
 const states = new Map<string, LockState>()
 
+export type DataAdmission = "open" | "closing" | "closed-pending" | "closed"
+const admissions = new Map<string, DataAdmission>()
+
+export function dataAdmissionForLockPath(lockPath: string): DataAdmission {
+  return admissions.get(resolve(lockPath)) ?? "open"
+}
+
+export function dataAdmissionForFile(file: string): DataAdmission {
+  return dataAdmissionForLockPath(databaseLockPath(file))
+}
+
+function setAdmission(lockPaths: readonly string[], state: DataAdmission): void {
+  for (const path of lockPaths) admissions.set(resolve(path), state)
+}
+
+export function restartRequiredError(): Error {
+  const error = new Error("restart_required") as Error & { statusCode?: number; code?: string }
+  error.statusCode = 503
+  error.code = "restart_required"
+  return error
+}
+
+export function admissionError(state: DataAdmission): Error {
+  if (state === "closed-pending") return restartRequiredError()
+  const error = new Error("database_admission_closed") as Error & { statusCode?: number; code?: string }
+  error.statusCode = 503
+  error.code = "database_admission_closed"
+  return error
+}
+
 export interface DataHandleProvider {
   lockPath: string
   sync: boolean
@@ -201,6 +207,7 @@ export interface DataHandleProvider {
   close(): Promise<void>
   suspendSync?(): void
   resumeSync?(): void
+  restartRequired?(): void
 }
 
 const providers = new Map<string, Set<DataHandleProvider>>()
@@ -240,7 +247,7 @@ function stateFor(lockPath: string): LockState {
 function sharedRelease(lockPath: string, state: LockState): () => void {
   let released = false
   return () => {
-    if (released) return
+    if (released) throw new Error("snapshot_lock_already_released")
     released = true
     if (state.sharedCount > 0) state.sharedCount--
     if (state.sharedCount > 0 || state.mode !== "shared") return
@@ -256,6 +263,8 @@ function sharedRelease(lockPath: string, state: LockState): () => void {
 
 export function acquireSharedLockSync(path: string, options: LockOptions = {}): () => void {
   const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
+  const admission = dataAdmissionForLockPath(path)
+  if (admission !== "open") throw admissionError(admission)
   const lockPath = lockDatabasePath(path)
   const deadline = Date.now() + timeout
   for (;;) {
@@ -293,6 +302,8 @@ export function acquireSharedLockSync(path: string, options: LockOptions = {}): 
 
 export async function acquireSharedLock(path: string, options: LockOptions = {}): Promise<() => Promise<void>> {
   const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
+  const admission = dataAdmissionForLockPath(path)
+  if (admission !== "open") throw admissionError(admission)
   const lockPath = lockDatabasePath(path)
   const deadline = Date.now() + timeout
   for (;;) {
@@ -357,12 +368,12 @@ function acquireExclusiveSync(path: string, options: LockOptions = {}): () => vo
       const token = randomUUID()
       state.token = token
       state.mode = "exclusive"
-      const owner: LockOwner = { pid: process.pid, started: processIdentity(), token }
+      const owner: LockOwner = { pid: process.pid, started: selfStart, token }
       writeOwner(ownerPath, owner)
       let released = false
       return () => {
+        if (released) throw new Error("snapshot_lock_already_released")
         if (state.token !== token) throw new Error("snapshot_lock_token_mismatch")
-        if (released) return
         released = true
         state.mode = "releasing"
         try { releaseDatabase(db!) } finally {
@@ -416,12 +427,12 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
       const token = randomUUID()
       state.token = token
       state.mode = "exclusive"
-      const owner: LockOwner = { pid: process.pid, started: processIdentity(), token }
+      const owner: LockOwner = { pid: process.pid, started: selfStart, token }
       writeOwner(ownerPath, owner)
       let released = false
       return async () => {
+        if (released) throw new Error("snapshot_lock_already_released")
         if (state.token !== token) throw new Error("snapshot_lock_token_mismatch")
-        if (released) return
         released = true
         state.mode = "releasing"
         try { releaseDatabase(db!) } finally {
@@ -460,7 +471,12 @@ export function acquireSharedLocksSync(paths: readonly string[], options: LockOp
   const releases: Array<() => void> = []
   try {
     for (const path of dataLockPaths(paths)) releases.push(acquireSharedLockSync(path, options))
-    return () => { for (const release of releases.reverse()) release() }
+    let released = false
+    return () => {
+      if (released) throw new Error("snapshot_lock_already_released")
+      released = true
+      for (const release of releases.reverse()) release()
+    }
   } catch (error) {
     for (const release of releases.reverse()) release()
     throw error
@@ -471,31 +487,49 @@ export async function acquireSharedLocks(paths: readonly string[], options: Lock
   const releases: Array<() => Promise<void>> = []
   try {
     for (const path of dataLockPaths(paths)) releases.push(await acquireSharedLock(path, options))
-    return async () => { for (const release of releases.reverse()) await release() }
+    let released = false
+    return async () => {
+      if (released) throw new Error("snapshot_lock_already_released")
+      released = true
+      for (const release of releases.reverse()) await release()
+    }
   } catch (error) {
     for (const release of releases.reverse()) await release()
     throw error
   }
 }
 
+function restorePendingFor(paths: readonly string[]): boolean {
+  for (const file of paths) {
+    try { if (restoreStateBlock(file)) return true } catch { return true }
+  }
+  return false
+}
+
 export function acquireFileLocksSync(paths: readonly string[], options: LockOptions = {}): () => void {
   const lockPaths = dataLockPaths(paths)
   const affected = providersFor(lockPaths)
   if (affected.some(provider => !provider.sync || !provider.suspendSync || !provider.resumeSync)) throw new Error("snapshot_lock_handles_open")
+  setAdmission(lockPaths, "closing")
   const releases: Array<() => void> = []
   try {
     for (const provider of affected) provider.suspendSync!()
     for (const path of lockPaths) releases.push(acquireExclusiveSync(path, options))
     let released = false
     return () => {
-      if (released) return
+      if (released) throw new Error("snapshot_lock_already_released")
       released = true
       let failure: unknown = null
       for (const release of releases.reverse()) {
         try { release() } catch (error) { failure ??= error }
       }
+      const pending = restorePendingFor(paths)
+      setAdmission(lockPaths, pending ? "closed-pending" : "open")
       for (const provider of [...affected].reverse()) {
-        try { provider.resumeSync!() } catch (error) { failure ??= error }
+        try {
+          if (pending) provider.restartRequired?.()
+          else provider.resumeSync!()
+        } catch (error) { failure ??= error }
       }
       if (failure) throw failure
     }
@@ -503,6 +537,7 @@ export function acquireFileLocksSync(paths: readonly string[], options: LockOpti
     for (const release of releases.reverse()) {
       try { release() } catch { /* keep the acquisition failure */ }
     }
+    setAdmission(lockPaths, "open")
     for (const provider of [...affected].reverse()) {
       try { provider.resumeSync!() } catch { /* keep the acquisition failure */ }
     }
@@ -513,20 +548,27 @@ export function acquireFileLocksSync(paths: readonly string[], options: LockOpti
 export async function acquireFileLocks(paths: readonly string[], options: LockOptions = {}): Promise<() => Promise<void>> {
   const lockPaths = dataLockPaths(paths)
   const affected = providersFor(lockPaths)
+  // N36a: close admission synchronously, before the first await.
+  setAdmission(lockPaths, "closing")
   const releases: Array<() => Promise<void>> = []
   try {
     for (const provider of affected) await provider.suspend()
     for (const path of lockPaths) releases.push(await acquireExclusive(path, options))
     let released = false
     return async () => {
-      if (released) return
+      if (released) throw new Error("snapshot_lock_already_released")
       released = true
       let failure: unknown = null
       for (const release of releases.reverse()) {
         try { await release() } catch (error) { failure ??= error }
       }
+      const pending = restorePendingFor(paths)
+      setAdmission(lockPaths, pending ? "closed-pending" : "open")
       for (const provider of [...affected].reverse()) {
-        try { await provider.resume() } catch (error) { failure ??= error }
+        try {
+          if (pending) provider.restartRequired?.()
+          else await provider.resume()
+        } catch (error) { failure ??= error }
       }
       if (failure) throw failure
     }
@@ -534,6 +576,7 @@ export async function acquireFileLocks(paths: readonly string[], options: LockOp
     for (const release of releases.reverse()) {
       try { await release() } catch { /* keep the acquisition failure */ }
     }
+    setAdmission(lockPaths, "open")
     for (const provider of [...affected].reverse()) {
       try { await provider.resume() } catch { /* keep the acquisition failure */ }
     }
@@ -547,10 +590,16 @@ export interface LockProbeOptions {
 }
 
 function inspectExistingLock(path: string): LockProbe {
-  if (!existsSync(path)) return "free"
+  let fd: number | undefined
   let db: DatabaseSync | undefined
   try {
-    db = new DatabaseSync(path, { timeout: 0 })
+    fd = openSync(path, "r+")
+    const before = fstatSync(fd)
+    const uri = pathToFileURL(path)
+    uri.searchParams.set("mode", "rw")
+    db = new DatabaseSync(uri.href, { timeout: 0 })
+    const after = statSync(path)
+    if (before.dev !== after.dev || before.ino !== after.ino) return "unknown"
     const journal = db.prepare("PRAGMA journal_mode").get() as Record<string, unknown> | undefined
     if (String(Object.values(journal ?? {})[0] ?? "").toLowerCase() !== "delete") return "unknown"
     if (existsSync(`${path}-wal`)) return "unknown"
@@ -560,32 +609,45 @@ function inspectExistingLock(path: string): LockProbe {
     return busy(error) ? "held" : "unknown"
   } finally {
     if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+    if (fd !== undefined) { try { closeSync(fd) } catch { /* already closed */ } }
   }
 }
 
-export function probeLockState(path: string, options: LockProbeOptions = {}): LockProbe {
+export function probeLockState(path: string, _options: LockProbeOptions = {}): LockProbe {
   const lockPath = lockDatabasePath(path)
   const state = states.get(lockPath)
   if (state && state.mode !== "free") return "held"
-  if (options.create === false) {
+  if (_options.create === false) {
     const owner = readOwner(resolve(path))
     if (owner) {
       const alive = ownerAlive(owner)
       if (alive === true) return "held"
       if (alive === undefined) return "unknown"
     }
-    return inspectExistingLock(lockPath)
   }
-  let db: DatabaseSync | undefined
+  return inspectExistingLock(lockPath)
+}
+
+export interface LockFileIdentity { path: string; dev: number; ino: number }
+
+export function lockFileIdentity(path: string): LockFileIdentity | null {
   try {
-    db = openLockDatabase(lockPath)
-    db.exec("BEGIN EXCLUSIVE")
-    return "free"
+    const physical = realpathSync(path)
+    const info = statSync(physical)
+    return { path: physical, dev: info.dev, ino: info.ino }
   } catch (error) {
-    return busy(error) ? "held" : "unknown"
-  } finally {
-    if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
   }
+}
+
+export function sameLockFileIdentity(left: LockFileIdentity | null, right: LockFileIdentity | null): boolean {
+  return !!left && !!right && left.path === right.path && left.dev === right.dev && left.ino === right.ino
+}
+
+/** Lock owned by a recordings directory, shared by pause/resume and the startup sweep. */
+export function recordingsLockPath(directory: string): string {
+  return join(directory, ".agenthub.recordings.lock")
 }
 
 export function probeFileLock(path: string): boolean {
@@ -602,6 +664,31 @@ export function lockOwner(path: string): LockOwner | null {
   return readOwner(path)
 }
 
+export interface DatabaseIdentity { path: string; dev: number; ino: number }
+export interface GatedDatabase {
+  db: DatabaseSync
+  identity: DatabaseIdentity
+  release(): void
+  reopen(): DatabaseSync
+  dispose(): void
+}
+
+function identityFor(file: string): DatabaseIdentity {
+  const path = physicalDatabasePath(file)
+  const info = statSync(path)
+  if (!info.isFile()) throw new Error("database_identity_invalid")
+  if (info.nlink > 1) throw new Error("database_hardlink_unsupported")
+  return { path, dev: info.dev, ino: info.ino }
+}
+
+function verifyIdentity(identity: DatabaseIdentity): void {
+  const info = statSync(identity.path)
+  if (!info.isFile() || info.dev !== identity.dev || info.ino !== identity.ino || realpathSync(identity.path) !== identity.path) {
+    throw new Error("database_identity_changed")
+  }
+  if (info.nlink > 1) throw new Error("database_hardlink_unsupported")
+}
+
 export function acquireDataOpenPermit(file: string): () => void {
   const release = acquireSharedLockSync(databaseLockPath(file))
   try {
@@ -614,30 +701,52 @@ export function acquireDataOpenPermit(file: string): () => void {
   }
 }
 
-export function openDatabaseWithGate(file: string, options: { readOnly?: boolean; timeout?: number } = {}): { db: DatabaseSync; release: () => void } {
+export function openDatabaseWithGate(file: string, options: { readOnly?: boolean; timeout?: number } = {}): GatedDatabase {
   const expected = physicalDatabasePath(file)
   const releaseLock = acquireDataOpenPermit(file)
   let db: DatabaseSync | null = null
   try {
     const blocked = restoreStateBlock(file)
     if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-    db = new DatabaseSync(file, options)
-    verifyDatabaseIdentity(file, expected)
-    const handle = db
+    db = new DatabaseSync(expected, options)
+    const identity = identityFor(file)
+    if (identity.path !== expected) throw new Error("database_identity_changed")
+    let handle = db
     let released = false
+    const isOpen = () => (handle as unknown as { isOpen?: boolean }).isOpen === true
     const release = () => {
-      if (released) return
-      let closed = false
-      handle.close()
-      closed = (handle as unknown as { isOpen?: boolean }).isOpen !== true
-      if (!closed) throw new Error("database_close_unconfirmed")
+      if (released) throw new Error("snapshot_lock_already_released")
+      let closeError: unknown = null
+      try { handle.close() } catch (error) { closeError = error }
+      if (isOpen()) throw closeError ?? new Error("database_close_unconfirmed")
+      if (closeError) throw closeError
       released = true
       releaseLock()
     }
-    return {
-      db: handle,
-      release,
+    const reopen = () => {
+      if (released) throw new Error("snapshot_lock_already_released")
+      if (isOpen()) {
+        try { handle.close() } catch (error) {
+          if (isOpen()) throw error
+        }
+      }
+      if (isOpen()) throw new Error("database_close_unconfirmed")
+      verifyIdentity(identity)
+      const next = new DatabaseSync(identity.path, options)
+      try { verifyIdentity(identity) } catch (error) {
+        try { next.close() } catch { /* already closed */ }
+        throw error
+      }
+      handle = next
+      return handle
     }
+    const dispose = () => {
+      if (released) return
+      try { handle.close() } catch { /* final close is idempotent */ }
+      released = true
+      releaseLock()
+    }
+    return { db: handle, identity, release, reopen, dispose }
   } catch (error) {
     if (db) { try { db.close() } catch { /* already closed */ } }
     releaseLock()

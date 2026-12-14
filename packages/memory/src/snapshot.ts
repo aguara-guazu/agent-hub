@@ -13,7 +13,7 @@ import { canonical } from "./store.js"
 import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
-import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataLockPaths, lockOwner, openDatabaseWithGate, probeLockState } from "./file-lock.js"
+import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, sameLockFileIdentity } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
@@ -71,6 +71,7 @@ export interface SnapshotManifest {
   total_bytes: number
   total_uncompressed: number
   excluded_recordings?: string[]
+  absent_databases?: string[]
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
@@ -120,6 +121,8 @@ export interface SnapshotRestoreDestination {
   existed: boolean
   /** The staged tree contains this component. */
   staged: boolean
+  /** The snapshot records this database as absent; restore must remove it. */
+  remove?: boolean
   /** Per-file presence for databases, or the directory itself. */
   components?: Record<string, boolean>
   /** Byte sizes captured before moving database components. */
@@ -305,11 +308,14 @@ async function readHeader(path: string, existing?: Awaited<ReturnType<typeof ope
       if (!Number.isSafeInteger(entry.length) || entry.length < 0 || !Number.isSafeInteger(entry.raw_bytes) || entry.raw_bytes < 0) throw new Error("snapshot_manifest_invalid")
       if (typeof entry.sha256 !== "string" || typeof entry.raw_sha256 !== "string") throw new Error("snapshot_manifest_invalid")
     }
-    if (manifest.databases.length !== SNAPSHOT_DATABASES.length) throw new Error("snapshot_manifest_invalid")
-    if (manifest.total_bytes !== manifest.entries.reduce((sum, entry) => sum + entry.length, 0)) throw new Error("snapshot_manifest_invalid")
-    if (manifest.total_uncompressed !== manifest.entries.reduce((sum, entry) => sum + entry.raw_bytes, 0)) throw new Error("snapshot_manifest_invalid")
-    const databaseNames = manifest.databases.map(db => db?.name).sort()
-    if (databaseNames.some((name, index) => name !== [...SNAPSHOT_DATABASES].sort()[index])) throw new Error("snapshot_manifest_invalid")
+    const absent = manifest.absent_databases ?? []
+    if (!Array.isArray(absent) || absent.some(name => typeof name !== "string" || !SNAPSHOT_DATABASES.includes(name as typeof SNAPSHOT_DATABASES[number]))) throw new Error("snapshot_manifest_invalid")
+    if (new Set(absent).size !== absent.length) throw new Error("snapshot_manifest_invalid")
+    const presentNames = manifest.databases.map(db => db?.name)
+    if (presentNames.some(name => typeof name !== "string" || !SNAPSHOT_DATABASES.includes(name as typeof SNAPSHOT_DATABASES[number]))) throw new Error("snapshot_manifest_invalid")
+    if (new Set(presentNames).size !== presentNames.length) throw new Error("snapshot_manifest_invalid")
+    if (presentNames.some(name => absent.includes(name as string))) throw new Error("snapshot_manifest_invalid")
+    if (presentNames.length + absent.length !== SNAPSHOT_DATABASES.length) throw new Error("snapshot_manifest_invalid")
     for (const db of manifest.databases) {
       const entry = manifest.entries.find(item => item.name === db?.entry)
       if (!entry || entry.kind !== "database" || !db || typeof db.sha256 !== "string" || typeof db.raw_sha256 !== "string") throw new Error("snapshot_manifest_invalid")
@@ -590,30 +596,44 @@ export class SnapshotStore {
     const releaseLock = await acquireFileLock(captureLock)
     const marker = join(directory, `.backup-pause-${generation}`)
     const ack = join(directory, `.backup-paused-${generation}`)
+    const removeMarker = async () => {
+      const releaseRecordings = await acquireFileLock(recordingsLockPath(directory))
+      try {
+        await rm(marker, { force: true }).catch(() => undefined)
+        await rm(ack, { force: true }).catch(() => undefined)
+      } finally {
+        await releaseRecordings()
+      }
+    }
     try {
       const owner = lockOwner(captureLock)
-      if (!owner) throw new Error("desktop_recordings_pause_owner_missing")
-      await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now(), lock: captureLock, owner }), { mode: 0o600, flag: "wx" })
+      const lockIdentity = lockFileIdentity(captureLock)
+      if (!owner || !lockIdentity) throw new Error("desktop_recordings_pause_owner_missing")
+      const releaseRecordings = await acquireFileLock(recordingsLockPath(directory))
+      try {
+        await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now(), lock: captureLock, lock_identity: lockIdentity, owner }), { mode: 0o600, flag: "wx" })
+      } finally {
+        await releaseRecordings()
+      }
       const deadline = Date.now() + CUT_TIMEOUT_MS
       while (Date.now() < deadline) {
         if (existsSync(ack)) {
           const data = await readFile(ack, "utf8").then(text => JSON.parse(text) as { generation?: unknown; finalized?: unknown }).catch(() => null)
           if (!data || data.generation !== generation || !Array.isArray(data.finalized) || data.finalized.some(id => typeof id !== "string" || !RECORDING_ID.test(id))) {
-            await rm(marker, { force: true }).catch(() => undefined)
+            await removeMarker()
             throw new Error("desktop_recordings_pause_invalid")
           }
           return {
             finalized: [...new Set(data.finalized as string[])],
             release: async () => {
-              await rm(marker, { force: true }).catch(() => undefined)
-              await rm(ack, { force: true }).catch(() => undefined)
+              await removeMarker()
               await releaseLock()
             },
           }
         }
         await new Promise(resolve => setTimeout(resolve, 25))
       }
-      await rm(marker, { force: true }).catch(() => undefined)
+      await removeMarker()
       throw new Error("desktop_recordings_pause_unconfirmed")
     } catch (error) {
       await releaseLock().catch(() => undefined)
@@ -722,6 +742,7 @@ export class SnapshotStore {
         sqlite_version: memory?.sqlite_version ?? process.versions.sqlite ?? "unknown", compression, directories,
         entries, databases, counts: memory?.counts ?? {}, total_bytes: payload.offset,
         total_uncompressed: entries.reduce((sum, entry) => sum + entry.raw_bytes, 0),
+        ...(result.absent_databases.length ? { absent_databases: result.absent_databases } : {}),
         ...(result.excluded_recordings.length ? { excluded_recordings: result.excluded_recordings } : {}),
       }
       const auth = authKey(this.vault, true)
@@ -1120,6 +1141,11 @@ function recoveryNeeded(directory: string, options: SnapshotOptions): boolean {
 export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
   return withSnapshotLockSync(directory, () => {
+    const lockPaths = dataLockPaths(dataLockFiles(lockTargets))
+    const closedPending = lockPaths.some(path => dataAdmissionForLockPath(path) === "closed-pending")
+    if (closedPending) {
+      return withRecoveryLocksSync(lockTargets, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
+    }
     const release = acquireSharedLocksSync(dataLockFiles(lockTargets))
     let needed = false
     try { needed = recoveryNeeded(directory, options) } finally { release() }
@@ -1129,8 +1155,18 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, optio
 }
 
 function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+  const pendingReason = restorePendingReason(directory)
+  if (pendingReason === "restore_orphan_rollback" || pendingReason === "restore_pending" || pendingReason === "journal_invalid") {
+    throw new Error(`snapshot_restore_pending:${pendingReason}`)
+  }
   sweepOrphanPauses(options.desktopRecordings, directory)
   const journals = readJournals(directory)
+  for (const entry of journals) {
+    const state = entry.state
+    if (state.state !== "restore_prepared" && state.state !== "restoring" && state.state !== "final_prepared" && state.state !== "indeterminate") continue
+    if (!state.targets) continue
+    writeRestoreMarkers([state.targets.memoryDb, state.targets.hubDb, state.targets.decisionsDb], entry.path, state.generation)
+  }
   const blocked = journals.find(entry => entry.state.state === "indeterminate")
   if (blocked) throw new Error(`snapshot_restore_indeterminate:${blocked.state.error ?? "unknown"}`)
   const expectedTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
@@ -1382,6 +1418,11 @@ function finalizeTerminalJournal(directory: string, state: SnapshotJournal): voi
 
 function sweepOrphanPauses(directory: string | undefined, memoryDirectory: string): void {
   if (!directory || !existsSync(directory)) return
+  const release = acquireFileLockSync(recordingsLockPath(directory))
+  try { sweepOrphanPausesLocked(directory, memoryDirectory) } finally { release() }
+}
+
+function sweepOrphanPausesLocked(directory: string, memoryDirectory: string): void {
   const root = realpathSync(directory)
   const backups = join(memoryDirectory, "backups")
   for (const name of readdirSync(directory)) {
@@ -1392,14 +1433,19 @@ function sweepOrphanPauses(directory: string | undefined, memoryDirectory: strin
     const ack = join(directory, `.backup-paused-${generation}`)
     try {
       const info = lstatSync(marker)
-      const data = JSON.parse(readFileSync(marker, "utf8")) as { generation?: unknown; lock?: unknown; owner?: { token?: unknown } }
+      const data = JSON.parse(readFileSync(marker, "utf8")) as { generation?: unknown; lock?: unknown; lock_identity?: { path?: unknown; dev?: unknown; ino?: unknown }; owner?: { token?: unknown } }
       const ownerToken = typeof data.owner?.token === "string" ? data.owner.token : null
       const lock = typeof data.lock === "string" ? data.lock : null
       const expectedLock = join(backups, `.capture-${generation}.lock`)
+      const expectedIdentity = lockFileIdentity(expectedLock)
+      const recordedIdentity = data.lock_identity && typeof data.lock_identity.path === "string" && typeof data.lock_identity.dev === "number" && typeof data.lock_identity.ino === "number"
+        ? { path: data.lock_identity.path, dev: data.lock_identity.dev, ino: data.lock_identity.ino }
+        : null
       if (!info.isFile() || info.isSymbolicLink()) continue
       if (realpathSync(marker) !== join(root, name)) continue
       if (data.generation !== generation) continue
-      if (!lock || lock !== expectedLock || !ownerToken) continue
+      if (!lock || !ownerToken || !expectedIdentity || !sameLockFileIdentity(recordedIdentity, expectedIdentity)) continue
+      if (!expectedIdentity.path.startsWith(`${realpathSync(backups)}${sep}`)) continue
       if (lockOwner(lock)?.token !== ownerToken) continue
       // Never creates the capture lock while checking an abandoned pause.
       if (probeLockState(lock, { create: false }) !== "free") continue
@@ -1701,6 +1747,7 @@ function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
     destinations[key] = {
       existed: Object.values(components).some(Boolean),
       staged,
+      remove: !staged && !(state.manifest?.databases.some(db => db.name === name) ?? true),
       components,
       sizes,
       hashes,
@@ -2171,6 +2218,18 @@ function verifyFinalDirectories(state: SnapshotJournal): void {
   }
 }
 
+function verifyFinalDatabases(state: SnapshotJournal): void {
+  if (!state.restore_plan || !state.targets) return
+  for (const [key] of DATABASE_TARGETS) {
+    const destination = state.restore_plan.destinations[key]
+    if (!destination?.remove) continue
+    const target = state.targets[key]
+    if (existsSync(target) || existsSync(`${target}-wal`) || existsSync(`${target}-shm`)) {
+      throw new Error(`restore_destination_invalid:${key}:database`)
+    }
+  }
+}
+
 function ensureSavedDirectory(directory: string, state: SnapshotJournal, rollback: string, key: DirectoryTargetKey, destination: SnapshotRestoreDestination): void {
   if (!destination.existed) return
   const target = state.targets![key]
@@ -2252,6 +2311,19 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
   quarantineUnexpectedSidecars(directory, state)
   for (const [key, name] of DATABASE_TARGETS) {
     const destination = state.restore_plan.destinations[key]
+    if (destination?.remove) {
+      const target = state.targets[key]
+      const present = existsSync(target) || existsSync(`${target}-wal`) || existsSync(`${target}-shm`)
+      if (!present) {
+        setRestorePhase(directory, state, key, "database", "absent")
+        continue
+      }
+      if (!destination.existed) indeterminate(directory, state, `restore_destination_unknown:${key}:database`)
+      ensureSavedDatabaseGroup(directory, state, rollback, key, destination)
+      if (existsSync(target)) removeDurableSync(target)
+      setRestorePhase(directory, state, key, "database", "absent")
+      continue
+    }
     if (!destination?.staged) continue
     const expected = state.restore_final_hashes![key]!
     const target = state.targets[key]
@@ -2284,6 +2356,7 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
     setRestorePhase(directory, state, key, "directory", "installed")
   }
   validateDestinationForOpen(directory, state, "final")
+  verifyFinalDatabases(state)
   verifyFinalDirectories(state)
   for (const db of state.manifest.databases) {
     const target = db.name === "memory.sqlite" ? state.targets.memoryDb : db.name === "hub.db" ? state.targets.hubDb : state.targets.decisionsDb
