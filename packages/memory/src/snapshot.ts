@@ -82,11 +82,12 @@ export interface SnapshotJournal {
   targets?: SnapshotTargets
   manifest?: SnapshotManifest
   restore_plan?: SnapshotRestorePlan
+  restore_phases?: Record<string, RestorePhase>
   /** Last durable component phase; recovery uses it with the on-disk group to converge. */
   restore_step?: {
     action: "install" | "rollback"
     key: string
-    component: "database" | "wal" | "shm" | "done"
+    component: "database" | "wal" | "shm" | "directory" | "done"
     updated_at: string
   }
   error?: string
@@ -109,7 +110,18 @@ export interface SnapshotRestoreDestination {
   existed: boolean
   /** The staged tree contains this component. */
   staged: boolean
+  /** Per-file presence for databases, or the directory itself. */
+  components?: Record<string, boolean>
+  /** Byte sizes captured before moving database components. */
+  sizes?: Record<string, number>
+  /** SHA-256 captured before moving file components. */
+  hashes?: Record<string, string>
+  /** Random seals proving that a saved directory belongs to this restore plan. */
+  seals?: Record<string, string>
 }
+
+export type RestorePhase = "pending" | "saved" | "installed" | "restored"
+export type RestoreComponent = "database" | "wal" | "shm" | "directory"
 
 export interface SnapshotRestorePlan {
   destinations: Record<string, SnapshotRestoreDestination>
@@ -1092,9 +1104,11 @@ function fsyncDirectorySync(path: string): void {
   } catch { /* directory fsync is unavailable on some platforms */ }
 }
 
+type MoveResult = "moved" | "missing"
+
 /** Renames one component and persists both directory entries; file contents are synced first. */
-function moveDurableSync(source: string, destination: string): void {
-  if (!existsSync(source)) return
+function moveDurableSync(source: string, destination: string): MoveResult {
+  if (!existsSync(source)) return "missing"
   if (lstatSync(source).isFile()) {
     const fd = openSync(source, "r")
     try { fsyncSync(fd) } finally { closeSync(fd) }
@@ -1103,6 +1117,7 @@ function moveDurableSync(source: string, destination: string): void {
   renameSync(source, destination)
   fsyncDirectorySync(dirname(source))
   fsyncDirectorySync(dirname(destination))
+  return "moved"
 }
 
 function removeDurableSync(path: string, recursive = false): void {
@@ -1110,9 +1125,46 @@ function removeDurableSync(path: string, recursive = false): void {
   fsyncDirectorySync(dirname(path))
 }
 
-function recordRestoreStep(directory: string, state: SnapshotJournal, action: "install" | "rollback", key: string, component: "database" | "wal" | "shm" | "done"): void {
+function writeDurableSync(path: string, data: string): void {
+  const fd = openSync(path, "w", 0o600)
+  try { writeFileSync(fd, data); fsyncSync(fd) } finally { closeSync(fd) }
+  fsyncDirectorySync(dirname(path))
+}
+
+function hashFileSync(path: string): string {
+  const fd = openSync(path, "r")
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("restore_rollback_saved_invalid")
+    const hash = createHash("sha256")
+    const buffer = Buffer.alloc(1024 * 1024)
+    for (;;) {
+      const read = readSync(fd, buffer, 0, buffer.length, null)
+      if (read <= 0) break
+      hash.update(buffer.subarray(0, read))
+    }
+    return hash.digest("hex")
+  } finally { closeSync(fd) }
+}
+
+function restorePhaseId(key: string, component: RestoreComponent): string {
+  return `${key}:${component}`
+}
+
+function restorePhase(state: SnapshotJournal, key: string, component: RestoreComponent): RestorePhase {
+  return state.restore_phases?.[restorePhaseId(key, component)] ?? "pending"
+}
+
+function setRestorePhase(directory: string, state: SnapshotJournal, key: string, component: RestoreComponent, phase: RestorePhase): void {
+  state.restore_phases = { ...state.restore_phases, [restorePhaseId(key, component)]: phase }
+  state.updated_at = now()
+  journalSync(directory, state)
+}
+
+function recordRestoreStep(directory: string, state: SnapshotJournal, action: "install" | "rollback", key: string, component: "database" | "wal" | "shm" | "directory" | "done"): void {
   const at = now()
-  journalSync(directory, { ...state, restore_step: { action, key, component, updated_at: at }, updated_at: at })
+  state.restore_step = { action, key, component, updated_at: at }
+  state.updated_at = at
+  journalSync(directory, state)
 }
 
 /** Consolidates committed WAL pages before any database file is moved. */
@@ -1239,20 +1291,53 @@ function verifyStagedSync(staging: string, manifest: SnapshotManifest): void {
 }
 
 const DATABASE_TARGETS = [["memoryDb", "memory.sqlite"], ["hubDb", "hub.db"], ["decisionsDb", "decisions.sqlite"]] as const
+const DATABASE_RESTORE_COMPONENTS = [
+  { component: "database", suffix: "" },
+  { component: "wal", suffix: "-wal" },
+  { component: "shm", suffix: "-shm" },
+] as const
 
-function restoreTarget(targets: SnapshotTargets, key: string): string | undefined {
-  if (key === "memoryDb") return targets.memoryDb
-  if (key === "hubDb") return targets.hubDb
-  if (key === "decisionsDb") return targets.decisionsDb
-  if (key === "originals") return targets.originals
-  if (key === "recordings") return targets.recordings
-  if (key === "desktopRecordings") return targets.desktopRecordings
-  return undefined
+function restoreComponentPath(target: string, component: RestoreComponent): string {
+  if (component === "directory") return target
+  const suffix = DATABASE_RESTORE_COMPONENTS.find(item => item.component === component)?.suffix
+  if (suffix === undefined) throw new Error("restore_journal_invalid")
+  return `${target}${suffix}`
 }
 
-function destinationPresent(key: string, target: string): boolean {
-  if (key === "memoryDb" || key === "hubDb" || key === "decisionsDb") return [target, `${target}-wal`, `${target}-shm`].some(path => existsSync(path))
-  return existsSync(target)
+function savedRestoreComponentPath(rollback: string, key: string, component: RestoreComponent): string {
+  if (component === "directory") return join(rollback, key)
+  const suffix = DATABASE_RESTORE_COMPONENTS.find(item => item.component === component)?.suffix
+  if (suffix === undefined) throw new Error("restore_journal_invalid")
+  return join(rollback, `${key}.db${suffix}`)
+}
+
+function restoreComponentExisted(destination: SnapshotRestoreDestination, component: RestoreComponent): boolean {
+  if (destination.components) return destination.components[component] === true
+  return destination.existed
+}
+
+function restoreSealPath(rollback: string, key: string): string {
+  return join(rollback, `.seal-${key}`)
+}
+
+function verifySavedRestoreComponent(rollback: string, key: string, destination: SnapshotRestoreDestination, component: RestoreComponent, requireSeal = true): void {
+  const saved = savedRestoreComponentPath(rollback, key, component)
+  const info = lstatSync(saved)
+  if (component === "directory") {
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("restore_rollback_saved_invalid")
+    if (!requireSeal) return
+    const expected = destination.seals?.directory
+    if (!expected || !existsSync(restoreSealPath(rollback, key)) || readFileSync(restoreSealPath(rollback, key), "utf8") !== expected) {
+      throw new Error("restore_rollback_saved_unverified")
+    }
+    return
+  }
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error("restore_rollback_saved_invalid")
+  const size = destination.sizes?.[component]
+  const hash = destination.hashes?.[component]
+  if (size === undefined || !hash || info.size !== size || hashFileSync(saved) !== hash) {
+    throw new Error("restore_rollback_saved_unverified")
+  }
 }
 
 function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
@@ -1260,9 +1345,26 @@ function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
   const destinations: Record<string, SnapshotRestoreDestination> = {}
   const recordingEntries: Record<string, string[]> = {}
   for (const [key, name] of DATABASE_TARGETS) {
+    const target = state.targets[key]
+    const components: Record<string, boolean> = {}
+    const sizes: Record<string, number> = {}
+    const hashes: Record<string, string> = {}
+    for (const { component } of DATABASE_RESTORE_COMPONENTS) {
+      const path = restoreComponentPath(target, component)
+      const present = existsSync(path)
+      components[component] = present
+      if (!present) continue
+      const info = lstatSync(path)
+      if (!info.isFile() || info.isSymbolicLink()) throw new Error("restore_destination_invalid")
+      sizes[component] = info.size
+      hashes[component] = hashFileSync(path)
+    }
     destinations[key] = {
-      existed: destinationPresent(key, state.targets[key]),
+      existed: Object.values(components).some(Boolean),
       staged: existsSync(join(state.staging, "databases", name)),
+      components,
+      sizes,
+      hashes,
     }
   }
   for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
@@ -1270,7 +1372,17 @@ function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
     const prefix = key === "desktopRecordings" ? "desktop-recordings" : key
     const staged = join(state.staging, prefix)
     const stagedExists = existsSync(staged)
-    destinations[key] = { existed: target ? existsSync(target) : false, staged: stagedExists }
+    const present = target ? existsSync(target) : false
+    if (present && target) {
+      const info = lstatSync(target)
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("restore_destination_invalid")
+    }
+    destinations[key] = {
+      existed: present,
+      staged: stagedExists,
+      components: { directory: present },
+      ...(present ? { seals: { directory: randomUUID() } } : {}),
+    }
     if (key === "recordings" || key === "desktopRecordings") {
       recordingEntries[key] = stagedExists ? readdirSync(staged).sort() : []
     }
@@ -1284,31 +1396,51 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
   if (existsSync(rollback)) throw new Error("restore_rollback_pending")
   mkdirSync(rollback, { recursive: true, mode: 0o700 })
-  for (const [key, destination] of Object.entries(plan.destinations)) {
-    const target = restoreTarget(state.targets, key)
+  for (const [key] of DATABASE_TARGETS) {
+    const destination = plan.destinations[key]
+    if (!destination) throw new Error("restore_journal_invalid")
+    const target = state.targets[key]
+    for (const { component } of DATABASE_RESTORE_COMPONENTS) {
+      if (existsSync(restoreComponentPath(target, component)) !== restoreComponentExisted(destination, component)) {
+        throw new Error("restore_destination_changed")
+      }
+    }
+  }
+  for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
+    const destination = plan.destinations[key]
+    if (!destination) throw new Error("restore_journal_invalid")
+    const target = state.targets[key]
     if (!target) {
       if (destination.existed) throw new Error("restore_destination_changed")
       continue
     }
-    if (destinationPresent(key, target) !== destination.existed) throw new Error("restore_destination_changed")
+    if (existsSync(target) !== restoreComponentExisted(destination, "directory")) throw new Error("restore_destination_changed")
   }
   for (const [key, name] of DATABASE_TARGETS) {
     const target = state.targets[key]
     const destination = plan.destinations[key]
     if (!destination) throw new Error("restore_journal_invalid")
     const staged = join(state.staging, "databases", name)
-    if (destination.existed) {
-      recordRestoreStep(directory, state, "install", key, "database")
-      moveDurableSync(target, join(rollback, `${key}.db`))
-      recordRestoreStep(directory, state, "install", key, "wal")
-      moveDurableSync(`${target}-wal`, join(rollback, `${key}.db-wal`))
-      recordRestoreStep(directory, state, "install", key, "shm")
-      moveDurableSync(`${target}-shm`, join(rollback, `${key}.db-shm`))
-    }
-    if (destination.staged) {
+    for (const { component } of DATABASE_RESTORE_COMPONENTS) {
+      const componentTarget = restoreComponentPath(target, component)
+      const saved = savedRestoreComponentPath(rollback, key, component)
+      const existed = restoreComponentExisted(destination, component)
+      if (existed) {
+        recordRestoreStep(directory, state, "install", key, component)
+        const moved = moveDurableSync(componentTarget, saved)
+        if (moved === "missing" && destination.components) throw new Error("restore_component_missing")
+        if (moved === "moved") setRestorePhase(directory, state, key, component, "saved")
+      }
+      if (component !== "database" || !destination.staged) continue
       if (!existsSync(staged)) throw new Error("restore_journal_invalid")
+      if (!existed) {
+        for (const { component: installedComponent } of DATABASE_RESTORE_COMPONENTS) {
+          setRestorePhase(directory, state, key, installedComponent, "installed")
+        }
+      }
       recordRestoreStep(directory, state, "install", key, "database")
-      moveDurableSync(staged, target)
+      if (moveDurableSync(staged, target) === "missing") throw new Error("restore_component_missing")
+      setRestorePhase(directory, state, key, "database", "installed")
     }
   }
   for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
@@ -1317,13 +1449,23 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
     if (!target || !destination) continue
     const prefix = key === "desktopRecordings" ? "desktop-recordings" : key
     const staged = join(state.staging, prefix)
-    if (destination.existed) moveDurableSync(target, join(rollback, key))
+    const saved = join(rollback, key)
+    const existed = restoreComponentExisted(destination, "directory")
+    if (existed) {
+      recordRestoreStep(directory, state, "install", key, "directory")
+      if (moveDurableSync(target, saved) === "missing") throw new Error("restore_component_missing")
+      const seal = destination.seals?.directory
+      if (seal) writeDurableSync(restoreSealPath(rollback, key), seal)
+      setRestorePhase(directory, state, key, "directory", "saved")
+    }
     if (destination.staged) {
       if (!existsSync(staged)) throw new Error("restore_journal_invalid")
-      moveDurableSync(staged, target)
+      if (!existed) setRestorePhase(directory, state, key, "directory", "installed")
+      recordRestoreStep(directory, state, "install", key, "directory")
+      if (moveDurableSync(staged, target) === "missing") throw new Error("restore_component_missing")
+      setRestorePhase(directory, state, key, "directory", "installed")
     }
     if (key === "recordings" || key === "desktopRecordings") {
-      const saved = join(rollback, key)
       if (!existsSync(saved)) continue
       const included = new Set(plan.recording_entries[key] ?? [])
       for (const name of readdirSync(saved)) {
@@ -1345,24 +1487,36 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
   if (!existsSync(rollback) || !state.targets || !state.restore_plan) return
   const plan = state.restore_plan
   for (const [key] of DATABASE_TARGETS) {
-    const target = state.targets[key]
     const destination = plan.destinations[key]
-    const saved = join(rollback, `${key}.db`)
-    if (destination?.existed) {
-      recordRestoreStep(directory, state, "rollback", key, "database")
-      removeDurableSync(target)
-      moveDurableSync(saved, target)
-      recordRestoreStep(directory, state, "rollback", key, "wal")
-      removeDurableSync(`${target}-wal`)
-      moveDurableSync(`${saved}-wal`, `${target}-wal`)
-      recordRestoreStep(directory, state, "rollback", key, "shm")
-      removeDurableSync(`${target}-shm`)
-      moveDurableSync(`${saved}-shm`, `${target}-shm`)
-    } else if (destination?.staged) {
-      recordRestoreStep(directory, state, "rollback", key, "done")
-      removeDurableSync(target)
-      removeDurableSync(`${target}-wal`)
-      removeDurableSync(`${target}-shm`)
+    if (!destination) continue
+    const target = state.targets[key]
+    for (const { component } of DATABASE_RESTORE_COMPONENTS) {
+      const componentTarget = restoreComponentPath(target, component)
+      const saved = savedRestoreComponentPath(rollback, key, component)
+      const existed = restoreComponentExisted(destination, component)
+      const phase = restorePhase(state, key, component)
+      if (existed) {
+        if (existsSync(saved)) {
+          if (destination.components) {
+            verifySavedRestoreComponent(rollback, key, destination, component, existsSync(componentTarget))
+          } else if (existsSync(componentTarget)) {
+            throw new Error("restore_rollback_saved_unverified")
+          }
+          setRestorePhase(directory, state, key, component, "restored")
+          removeDurableSync(componentTarget)
+          if (moveDurableSync(saved, componentTarget) === "missing") throw new Error("restore_rollback_saved_missing")
+        } else if (!destination.components) {
+          continue
+        } else if (phase === "restored") {
+          continue
+        } else if (phase === "pending" && existsSync(componentTarget)) {
+          continue
+        } else {
+          throw new Error("restore_rollback_saved_missing")
+        }
+      } else if (destination.staged && phase === "installed") {
+        removeDurableSync(componentTarget)
+      }
     }
   }
   for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
@@ -1370,15 +1524,34 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
     const destination = plan.destinations[key]
     if (!target || !destination) continue
     const saved = join(rollback, key)
-    if (existsSync(saved)) {
-      if ((key === "recordings" || key === "desktopRecordings") && existsSync(target)) {
-        for (const name of readdirSync(target)) {
-          if (!existsSync(join(saved, name))) moveDurableSync(join(target, name), join(saved, name))
+    const existed = restoreComponentExisted(destination, "directory")
+    const phase = restorePhase(state, key, "directory")
+    if (existed) {
+      if (existsSync(saved)) {
+        if (destination.components) {
+          verifySavedRestoreComponent(rollback, key, destination, "directory", existsSync(target))
+        } else if (existsSync(target)) {
+          throw new Error("restore_rollback_saved_unverified")
         }
+        setRestorePhase(directory, state, key, "directory", "restored")
+        if ((key === "recordings" || key === "desktopRecordings") && existsSync(target)) {
+          const included = new Set(plan.recording_entries[key] ?? [])
+          for (const name of readdirSync(target)) {
+            if (!included.has(name) && !existsSync(join(saved, name))) moveDurableSync(join(target, name), join(saved, name))
+          }
+        }
+        removeDurableSync(target, true)
+        if (moveDurableSync(saved, target) === "missing") throw new Error("restore_rollback_saved_missing")
+      } else if (!destination.components) {
+        continue
+      } else if (phase === "restored") {
+        continue
+      } else if (phase === "pending" && existsSync(target)) {
+        continue
+      } else {
+        throw new Error("restore_rollback_saved_missing")
       }
-      removeDurableSync(target, true)
-      moveDurableSync(saved, target)
-    } else if (!destination.existed && existsSync(target)) {
+    } else if (destination.staged && phase === "installed") {
       removeDurableSync(target, true)
     }
   }
