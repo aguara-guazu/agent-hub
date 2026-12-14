@@ -11,6 +11,7 @@ import type { Vault } from "./config.js"
 import type { MemoryStore } from "./store.js"
 import { canonical } from "./store.js"
 import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
+import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
 import { acquireFileLock, acquireFileLockSync, hubDataLockPath, acquireSharedLockSync, memoryDataLockPath } from "./file-lock.js"
 
@@ -85,6 +86,8 @@ export interface SnapshotJournal {
   restore_phases?: Record<string, RestorePhase>
   /** Intent and expected content hash persisted before a destination rename. */
   restore_intents?: Record<string, { action: "install" | "restore"; sha256: string }>
+  /** Post-checkpoint hashes that must be durable before restore_complete is published. */
+  restore_final_hashes?: Record<string, string>
   /** Last durable component phase; recovery uses it with the on-disk group to converge. */
   restore_step?: {
     action: "install" | "rollback"
@@ -1049,8 +1052,14 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     } else if (state.state === "published") {
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
     } else if (state.state === "restore_complete") {
-      // The commit is durable: cleanup is idempotent and must never roll back.
-      cleanupRestoreArtifacts(directory, state)
+      try {
+        fsyncDirectorySync(join(directory, "backups"))
+        if (state.restore_final_hashes) verifyFinalizedRestore(directory, state)
+        cleanupRestoreArtifacts(directory, state)
+      } catch (error) {
+        if (error instanceof RestoreIndeterminate) throw new Error(`snapshot_restore_indeterminate:${error.message}`)
+        throw new Error(`snapshot_restore_cleanup_pending:${error instanceof Error ? error.message : String(error)}`)
+      }
     } else if (state.state === "failed" || state.state === "rolled_back") {
       if (existsSync(staging)) { quarantineMoveSync(directory, staging); changed = true }
       const rollback = join(directory, "backups", `.rollback-${state.generation}`)
@@ -1072,6 +1081,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     throw new Error("snapshot_recovery_failed:interrupted")
   }
   let active: SnapshotJournal = pending
+  let completeDurable = false
   try {
     if (pending.authenticated !== false) {
       const manifest = pending.manifest
@@ -1080,26 +1090,31 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (!candidates.some(item => verifyAuth(manifest, item.key))) throw new Error("snapshot_auth_invalid")
     }
     verifyStagedSync(pending.staging, pending.manifest)
+    const prePlan = buildRestorePlan(pending)
+    validateDestinationForOpen(directory, { ...pending, restore_plan: prePlan }, "saved")
     consolidateRestoreDatabases(pending.targets)
     const restorePlan = buildRestorePlan(pending)
     active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
     journalSync(directory, active)
     vault.save("p2p-reconcile-pending", { at: now(), snapshot: pending.snapshot ?? null })
     applyStagedRestore(directory, active)
+    validateDestinationForOpen(directory, active, "staged")
     const floor = vault.read<SequenceFloor>("p2p-sequence-floor") ?? {}
     const positions = vault.read<SignerPositions>("p2p-sequence-positions") ?? {}
     applySequenceFloor(join(directory, "memory.sqlite"), floor, positions)
+    recordFinalHashes(directory, active)
+    validateDestinationForOpen(directory, active, "final")
     reconcileRestoredMemory(join(directory, "memory.sqlite"), pending.manifest.created_at)
+    recordFinalHashes(directory, active)
+    validateDestinationForOpen(directory, active, "final")
     const complete: SnapshotJournal = { ...active, state: "restore_complete", updated_at: now() }
     journalSync(directory, complete)
+    completeDurable = true
     cleanupRestoreArtifacts(directory, complete)
     return { action: "restored" }
   } catch (error) {
-    const committed = readJournals(directory).find(entry => entry.state.generation === pending.generation && entry.state.state === "restore_complete")
-    if (committed) {
-      cleanupRestoreArtifacts(directory, committed.state)
-      return { action: "restored" }
-    }
+    if (completeDurable) throw error
+    if (error instanceof RestoreIndeterminate) throw new Error(`snapshot_restore_indeterminate:${error.message}`)
     try { rollbackStagedRestore(directory, active) } catch (rollbackError) {
       if (rollbackError instanceof RestoreIndeterminate) throw new Error(`snapshot_restore_indeterminate:${rollbackError.message}`)
       throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)};rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
@@ -1813,6 +1828,70 @@ function verifyRollbackDestinations(directory: string, state: SnapshotJournal): 
   }
 }
 
+function logSidecarQuarantine(directory: string, key: string, component: string): void {
+  try { hubLog(directory).event("backup", "restore_sidecar_quarantined", { database: key, component }) } catch { /* diagnostics are best effort */ }
+}
+
+function validateDestinationForOpen(directory: string, state: SnapshotJournal, mode: "staged" | "saved" | "final"): void {
+  if (!state.targets || !state.restore_plan) return
+  for (const [key] of DATABASE_TARGETS) {
+    const destination = state.restore_plan.destinations[key]
+    if (!destination) continue
+    const target = state.targets[key]
+    const base = restoreComponentPath(target, "database")
+    const expected = mode === "staged" ? destination.staged_hashes?.database
+      : mode === "saved" ? destination.hashes?.database
+      : state.restore_final_hashes?.[key]
+    if (expected) {
+      if (!existsSync(base) || hashFileSync(base) !== expected) {
+        indeterminate(directory, state, `restore_destination_invalid:${key}:database`)
+      }
+    }
+    for (const component of ["wal", "shm"] as const) {
+      const path = restoreComponentPath(target, component)
+      if (!existsSync(path)) continue
+      let expectedSidecar = false
+      if (mode === "saved" && restoreComponentExisted(destination, component)) {
+        const size = destination.sizes?.[component]
+        const hash = destination.hashes?.[component]
+        const info = lstatSync(path)
+        expectedSidecar = size !== undefined && hash !== undefined && info.isFile() && !info.isSymbolicLink() && info.size === size && hashFileSync(path) === hash
+      }
+      if (expectedSidecar) continue
+      quarantineMoveSync(directory, path)
+      logSidecarQuarantine(directory, key, component)
+    }
+  }
+}
+
+function recordFinalHashes(directory: string, state: SnapshotJournal): void {
+  if (!state.targets) return
+  const hashes: Record<string, string> = {}
+  for (const [key] of DATABASE_TARGETS) {
+    const path = state.targets[key]
+    if (!existsSync(path)) throw new Error("restore_verify_failed")
+    const fd = openSync(path, "r")
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+    fsyncDirectorySync(dirname(path))
+    hashes[key] = hashFileSync(path)
+  }
+  state.restore_final_hashes = hashes
+  state.updated_at = now()
+  journalSync(directory, state)
+}
+
+function verifyFinalizedRestore(directory: string, state: SnapshotJournal): void {
+  if (!state.restore_final_hashes) return
+  validateDestinationForOpen(directory, state, "final")
+  if (!state.targets) return
+  for (const [key] of DATABASE_TARGETS) {
+    const path = state.targets[key]
+    const fd = openSync(path, "r")
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+    fsyncDirectorySync(dirname(path))
+  }
+}
+
 function applyStagedRestore(directory: string, state: SnapshotJournal): void {
   if (!state.staging || !state.targets || !state.manifest || !state.restore_plan) throw new Error("restore_journal_invalid")
   const plan = state.restore_plan
@@ -1919,6 +1998,11 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
   verifyRollbackDestinations(directory, state)
 }
 
+function checkpointDatabase(db: DatabaseSync): void {
+  const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy?: number } | undefined
+  if (Number(result?.busy ?? 0) !== 0) throw new Error("snapshot_restore_checkpoint_busy")
+}
+
 function reconcileRestoredMemory(path: string, exportedAt: string): void {
   if (!existsSync(path)) return
   const db = new DatabaseSync(path)
@@ -1950,6 +2034,7 @@ function reconcileRestoredMemory(path: string, exportedAt: string): void {
     run("liveness_incidents", "UPDATE liveness_incidents SET status='resolved',resolution='restored' WHERE status='open'")
     run("settings", "DELETE FROM settings WHERE key IN ('update_hint','update_admission')")
     db.exec("COMMIT")
+    checkpointDatabase(db)
   } catch (error) { try { db.exec("ROLLBACK") } catch { /* no transaction */ } throw error } finally { db.close() }
 }
 
@@ -2140,7 +2225,9 @@ export function applySequenceFloor(dbPath: string, floor: SequenceFloor, positio
         if (Number(existing.seq) < target) db.prepare("UPDATE sqlite_sequence SET seq=? WHERE name=?").run(target, table)
       } else db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)").run(table, target)
     }
-  } finally { db.close(); release() }
+  } finally {
+    try { checkpointDatabase(db) } finally { db.close(); release() }
+  }
 }
 
 // Sync imports used by startup recovery (kept at the bottom to make the sync surface explicit).
