@@ -310,22 +310,20 @@ async function withSnapshotLock<T>(directory: string, action: () => Promise<T>):
   const release = await acquireFileLock(join(dir, ".lock"))
   try { return await action() } finally { await release() }
 }
-function protectedSnapshots(directory: string, hubDatabase?: string): Set<string> {
+function protectedSnapshots(directory: string, memoryDatabase?: string): Set<string> {
   const updates = readJournals(directory)
     .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
   const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
-  if (hubDatabase && existsSync(hubDatabase)) {
-    let db: DatabaseSync | undefined
+  if (memoryDatabase && existsSync(memoryDatabase)) {
+    const db = new DatabaseSync(memoryDatabase, { readOnly: true })
     try {
-      db = new DatabaseSync(hubDatabase, { readOnly: true })
       const hasStops = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()
       if (hasStops) {
         const applied = db.prepare("SELECT backup_id FROM hub_stops WHERE reason='update' AND state='applied' AND backup_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1").get() as { backup_id?: string } | undefined
         if (applied?.backup_id && /^[0-9a-f-]{36}$/.test(applied.backup_id)) protectedPaths.add(join(directory, "backups", `${applied.backup_id}.ahb`))
       }
-    } catch { /* an unavailable hub database must not block retention */ }
-    finally { db?.close() }
+    } finally { db.close() }
   }
   return protectedPaths
 }
@@ -737,7 +735,7 @@ export class SnapshotStore {
     const cap = this.options.retentionBytes ?? DEFAULT_CAP
     const listed = await this.list()
     const errors: string[] = [], removed: string[] = []
-    const protectedIds = protectedSnapshots(this.directory, this.targets.hubDb)
+    const protectedIds = protectedSnapshots(this.directory, this.targets.memoryDb)
     const verified = listed.filter(item => item.verified)
     const keep = new Set(verified.slice(0, KEEP).map(item => item.path))
     for (const path of protectedIds) keep.add(path)
