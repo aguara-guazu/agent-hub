@@ -434,8 +434,7 @@ export class InterhubTransport implements NetworkExtension {
       const size = Buffer.byteLength(JSON.stringify(envelope))
       if (events.length && bytes + size > PAGE_BYTES) break
       cursor = Number(row.seq)
-      // The requester already holds its own events.
-      if (row.origin_hub_id === peer.identity.id) continue
+      // Include the requester's own events: after a restore its local log may be behind this replica.
       events.push({ seq: cursor, envelope }); bytes += size
     }
     await peer.send({ type: "ih_page", channel_id: request.channel_id, cursor, last: await this.network.lastSeq(request.channel_id), events })

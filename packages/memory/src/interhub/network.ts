@@ -207,9 +207,12 @@ export class InterhubNetwork {
     const envelope = await this.signEnvelope({ version: 1, channel_id: channelId, origin_agent_id: originAgentId, kind, occurred_at: new Date().toISOString(), payload })
     check(Buffer.byteLength(canonical(envelope)) <= MAX_ENVELOPE_BYTES, "Evento inter-hub demasiado grande", 413)
     await this.store.db.transaction(async sql => {
-      await sql.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now())",
+      const inserted = await sql.query<{ seq: number }>("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now()) RETURNING seq",
         [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
-      await recordSequenceFloorFrom(sql, this.vault)
+      if (inserted.length) await recordSequenceFloorFrom(sql, this.vault, {
+        kind: "interhub_events", signer: envelope.origin_hub_id, at: envelope.occurred_at, id: envelope.id,
+        origin_seq: (envelope as unknown as { origin_seq?: number }).origin_seq ?? null,
+      })
     })
     return envelope
   }
@@ -332,7 +335,10 @@ export class InterhubNetwork {
     const inserted = await this.store.db.transaction(async sql => {
       const rows = await sql.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING seq",
         [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
-      if (rows.length) await recordSequenceFloorFrom(sql, this.vault)
+      if (rows.length) await recordSequenceFloorFrom(sql, this.vault, {
+        kind: "interhub_events", signer: event.origin_hub_id, at: event.occurred_at, id: event.id,
+        origin_seq: (event as unknown as { origin_seq?: number }).origin_seq ?? null,
+      })
       return rows
     })
     if (!inserted.length) return { stored: false }

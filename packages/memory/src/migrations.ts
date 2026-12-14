@@ -1412,4 +1412,22 @@ CREATE INDEX IF NOT EXISTS jobs_gmail_cleanup ON jobs(updated_at)
 CREATE INDEX IF NOT EXISTS links_to_type_from ON links(to_id,type,from_id);
 CREATE INDEX IF NOT EXISTS entities_kind_order ON entities(kind,COALESCE(data->>'occurred_at',created_at) DESC,id);
 CREATE INDEX IF NOT EXISTS assistant_profiles_active_scan ON assistant_profiles(last_scan,project_id) WHERE config->>'active'=1;
+`, String.raw`
+-- F1d P1.3: per-signer origin positions and local sequence high-water marks.
+CREATE TABLE IF NOT EXISTS p2p_sequence_state (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  shared_events_seq INTEGER NOT NULL DEFAULT 0,
+  interhub_events_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMP NOT NULL DEFAULT ${NOW}
+);
+INSERT OR IGNORE INTO p2p_sequence_state(id) VALUES(1);
+CREATE TABLE IF NOT EXISTS p2p_signer_positions (
+  signer TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('shared_events','interhub_events')),
+  origin_seq INTEGER,
+  at TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT ${NOW},
+  PRIMARY KEY(signer,kind)
+);
 `]

@@ -179,7 +179,9 @@ export class MemoryDatabase implements Sql {
       try {
         const result = await activeTransaction.run(tx, () => fn(tx.sql))
         await lane.send({ op: 'exec', sql: 'COMMIT' })
-        for (const hook of tx.afterCommit.splice(0)) { try { hook() } catch { /* post-commit notifications are best effort */ } }
+        const errors: unknown[] = []
+        for (const hook of tx.afterCommit.splice(0)) { try { hook() } catch (error) { errors.push(error) } }
+        if (errors.length) throw new AggregateError(errors, "after_commit_failed")
         return result
       } catch (error) {
         tx.afterCommit.length = 0

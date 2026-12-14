@@ -83,9 +83,12 @@ export class SharedEvents extends SharedProjects {
     }
     if (payload.kind === 'claim') check(Date.parse(payload.expires_at) <= Date.parse(event.created_at) + 600_000, 'Reserva demasiado larga')
     await this.store.db.transaction(async sql => {
-      await sql.query('INSERT INTO shared_events(id,project_id,document,payload,received_from) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING',
+      const inserted = await sql.query<{ seq: number }>('INSERT INTO shared_events(id,project_id,document,payload,received_from) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING RETURNING seq',
         [event.id, event.project, JSON.stringify(event), JSON.stringify(payload), via])
-      await recordSequenceFloorFrom(sql, this.vault)
+      if (inserted.length) await recordSequenceFloorFrom(sql, this.vault, {
+        kind: "shared_events", signer: event.author, at: event.created_at, id: event.id,
+        origin_seq: (event as unknown as { origin_seq?: number }).origin_seq ?? null,
+      })
     })
     if (payload.kind === 'receipt') receiptObservers.get(this.store)?.(payload.message)
     return { duplicate: false }
