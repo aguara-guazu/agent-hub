@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { mkdir, open, readFile, rm } from "node:fs/promises"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdir, rm, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 
 export interface LockOwner {
@@ -14,6 +14,87 @@ export interface LockOptions {
   timeoutMs?: number
   staleMs?: number
   retryMs?: number
+}
+
+interface LockHelper {
+  command: string
+  args: string[]
+}
+
+const PERL_HELPER = String.raw`
+use strict;
+use warnings;
+use Fcntl qw(:flock);
+my $path = $ENV{AGENTHUB_LOCK_PATH};
+my $ready = $ENV{AGENTHUB_LOCK_READY};
+my $released = $ENV{AGENTHUB_LOCK_RELEASED};
+open(my $lock, "+>>", $path) or exit 2;
+flock($lock, LOCK_EX) or exit 3;
+if (open(my $signal, ">", $ready)) { print $signal "locked"; close($signal); } else { exit 4; }
+my $input = do { local $/; <STDIN> };
+flock($lock, LOCK_UN);
+close($lock);
+if (open(my $done, ">", $released)) { print $done "released"; close($done); }
+exit 0;
+`
+
+const PYTHON_HELPER = String.raw`
+import fcntl, os, sys
+path = os.environ["AGENTHUB_LOCK_PATH"]
+ready = os.environ["AGENTHUB_LOCK_READY"]
+released = os.environ["AGENTHUB_LOCK_RELEASED"]
+lock = open(path, "a+b")
+fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+with open(ready, "w") as signal:
+    signal.write("locked")
+sys.stdin.read()
+fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+lock.close()
+with open(released, "w") as done:
+    done.write("released")
+`
+
+const WINDOWS_HELPER = `
+$ErrorActionPreference = 'Stop'
+$path = $env:AGENTHUB_LOCK_PATH
+$ready = $env:AGENTHUB_LOCK_READY
+$released = $env:AGENTHUB_LOCK_RELEASED
+$lock = [System.IO.File]::Open($path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+try {
+  $lock.Lock(0, [long]::MaxValue)
+  [System.IO.File]::WriteAllText($ready, 'locked')
+  [Console]::In.ReadToEnd() | Out-Null
+  $lock.Unlock(0, [long]::MaxValue)
+} finally {
+  $lock.Dispose()
+  [System.IO.File]::WriteAllText($released, 'released')
+}
+`
+
+let resolvedHelper: LockHelper | null | undefined
+
+function lockHelper(): LockHelper {
+  if (resolvedHelper !== undefined) {
+    if (!resolvedHelper) throw new Error("snapshot_lock_helper_unavailable")
+    return resolvedHelper
+  }
+  if (process.platform === "win32") {
+    const script = Buffer.from(WINDOWS_HELPER, "utf16le").toString("base64")
+    resolvedHelper = { command: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", script] }
+    return resolvedHelper
+  }
+  const perl = ["/usr/bin/perl", "/usr/local/bin/perl", "/opt/homebrew/bin/perl"].find(path => existsSync(path))
+  if (perl) {
+    resolvedHelper = { command: perl, args: ["-e", PERL_HELPER] }
+    return resolvedHelper
+  }
+  const python = ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"].find(path => existsSync(path))
+  if (python) {
+    resolvedHelper = { command: python, args: ["-c", PYTHON_HELPER] }
+    return resolvedHelper
+  }
+  resolvedHelper = null
+  throw new Error("snapshot_lock_helper_unavailable")
 }
 
 function linuxBirth(pid: number): string | null | undefined {
@@ -64,67 +145,100 @@ function ownerAlive(owner: LockOwner): boolean | undefined {
   return birth === owner.started
 }
 
-function stale(path: string, staleMs: number): boolean {
-  try { return Date.now() - statSync(path).mtimeMs > staleMs } catch { return false }
+function ownerForSelf(): LockOwner {
+  return { pid: process.pid, started: selfStart, token: randomUUID() }
 }
 
-function acquireSync(path: string, options: LockOptions): () => void {
-  const timeout = options.timeoutMs ?? 30_000, staleMs = options.staleMs ?? 15 * 60_000, retry = options.retryMs ?? 100
-  const started = Date.now(), sleeper = new Int32Array(new SharedArrayBuffer(4))
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  for (;;) {
-    const owner: LockOwner = { pid: process.pid, started: selfStart, token: randomUUID() }
-    try {
-      const fd = openSync(path, "wx", 0o600)
-      try { writeFileSync(fd, JSON.stringify(owner)); } finally { closeSync(fd) }
-      return () => {
-        const current = readOwner(path)
-        if (current?.token === owner.token) rmSync(path, { force: true })
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-    }
-    const current = readOwner(path)
-    if (current) {
-      const alive = ownerAlive(current)
-      if (alive === false) { rmSync(path, { force: true }); continue }
-      if (alive === undefined && stale(path, staleMs)) { rmSync(path, { force: true }); continue }
-    } else if (stale(path, Math.min(staleMs, 5_000))) {
-      rmSync(path, { force: true })
-      continue
-    }
-    if (Date.now() - started > timeout) throw new Error("snapshot_lock_timeout")
-    Atomics.wait(sleeper, 0, 0, retry)
+function helperEnvironment(lock: string, ready: string, released: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    AGENTHUB_LOCK_PATH: lock,
+    AGENTHUB_LOCK_READY: ready,
+    AGENTHUB_LOCK_RELEASED: released,
   }
 }
 
+function spawnLockHelper(lock: string, ready: string, released: string) {
+  const helper = lockHelper()
+  return spawn(helper.command, helper.args, {
+    env: helperEnvironment(lock, ready, released),
+    stdio: ["pipe", "ignore", "ignore"],
+    windowsHide: true,
+  })
+}
+
+function childDone(child: ReturnType<typeof spawn>): boolean {
+  return child.exitCode !== null || child.signalCode !== null
+}
+
 async function acquire(path: string, options: LockOptions): Promise<() => Promise<void>> {
-  const timeout = options.timeoutMs ?? 30_000, staleMs = options.staleMs ?? 15 * 60_000, retry = options.retryMs ?? 100
-  const started = Date.now()
+  const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
+  const started = Date.now(), token = randomUUID()
+  const ready = `${path}.${token}.ready`, released = `${path}.${token}.released`
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  for (;;) {
-    const owner: LockOwner = { pid: process.pid, started: selfStart, token: randomUUID() }
-    try {
-      const handle = await open(path, "wx", 0o600)
-      try { await handle.writeFile(JSON.stringify(owner)); await handle.sync() } finally { await handle.close() }
-      return async () => {
-        const current = await readFile(path, "utf8").then(text => JSON.parse(text) as LockOwner).catch(() => null)
-        if (current?.token === owner.token) await rm(path, { force: true })
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+  await rm(ready, { force: true }).catch(() => undefined)
+  await rm(released, { force: true }).catch(() => undefined)
+  const child = spawnLockHelper(path, ready, released)
+  let spawnError: Error | null = null
+  child.once("error", error => { spawnError = error })
+  const exited = new Promise<void>(resolve => { child.once("exit", () => resolve()) })
+  try {
+    while (!existsSync(ready)) {
+      if (spawnError) throw spawnError
+      if (childDone(child)) throw new Error("snapshot_lock_unavailable")
+      if (Date.now() - started > timeout) throw new Error("snapshot_lock_timeout")
+      await new Promise(resolve => setTimeout(resolve, retry))
     }
-    const current = await readFile(path, "utf8").then(text => JSON.parse(text) as LockOwner).catch(() => null)
-    if (current && typeof current.pid === "number" && typeof current.started === "string" && typeof current.token === "string") {
-      const alive = ownerAlive(current)
-      if (alive === false) { await rm(path, { force: true }); continue }
-      if (alive === undefined && stale(path, staleMs)) { await rm(path, { force: true }); continue }
-    } else if (stale(path, Math.min(staleMs, 5_000))) {
-      await rm(path, { force: true })
-      continue
+    await writeFile(path, JSON.stringify(ownerForSelf()), "utf8").catch(() => undefined)
+    let releasedOnce = false
+    return async () => {
+      if (releasedOnce) return
+      releasedOnce = true
+      try { child.stdin.end() } catch { /* already closed */ }
+      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 1_000))])
+      if (!childDone(child)) child.kill("SIGKILL")
+      await rm(ready, { force: true }).catch(() => undefined)
+      await rm(released, { force: true }).catch(() => undefined)
     }
-    if (Date.now() - started > timeout) throw new Error("snapshot_lock_timeout")
-    await new Promise(resolve => setTimeout(resolve, retry))
+  } catch (error) {
+    if (!childDone(child)) child.kill("SIGKILL")
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 100))])
+    await rm(ready, { force: true }).catch(() => undefined)
+    await rm(released, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+function acquireSync(path: string, options: LockOptions): () => void {
+  const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
+  const started = Date.now(), token = randomUUID(), sleeper = new Int32Array(new SharedArrayBuffer(4))
+  const ready = `${path}.${token}.ready`, released = `${path}.${token}.released`
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  rmSync(ready, { force: true })
+  rmSync(released, { force: true })
+  const child = spawnLockHelper(path, ready, released)
+  try {
+    while (!existsSync(ready)) {
+      if (Date.now() - started > timeout) throw new Error("snapshot_lock_timeout")
+      Atomics.wait(sleeper, 0, 0, retry)
+    }
+    writeFileSync(path, JSON.stringify(ownerForSelf()), "utf8")
+    let releasedOnce = false
+    return () => {
+      if (releasedOnce) return
+      releasedOnce = true
+      try { child.stdin.end() } catch { /* already closed */ }
+      const deadline = Date.now() + 1_000
+      while (!existsSync(released) && Date.now() < deadline) Atomics.wait(sleeper, 0, 0, retry)
+      if (!existsSync(released) && !childDone(child)) child.kill("SIGKILL")
+      rmSync(ready, { force: true })
+      rmSync(released, { force: true })
+    }
+  } catch (error) {
+    if (!childDone(child)) child.kill("SIGKILL")
+    rmSync(ready, { force: true })
+    rmSync(released, { force: true })
+    throw error
   }
 }
 
