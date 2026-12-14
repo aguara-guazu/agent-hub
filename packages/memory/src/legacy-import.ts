@@ -1,6 +1,6 @@
 import { createHash, type Hash } from "node:crypto"
 import { constants, createReadStream, type ReadStream } from "node:fs"
-import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, unlink } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, open, realpath, rm, unlink } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { renameRetry } from "@agenthub/gateway/platform"
 import type { MemoryStore } from "./store.js"

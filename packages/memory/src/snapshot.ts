@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
 import { lstat, mkdir, open, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises"
 import { dirname, join, relative, resolve, sep } from "node:path"
@@ -160,18 +160,6 @@ async function secureDirectory(root: string, parts: string[]): Promise<string> {
     if (info) {
       if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("snapshot_path_escape")
     } else await mkdir(current, { mode: 0o700 })
-  }
-  return current
-}
-function secureDirectorySync(root: string, parts: string[]): string {
-  let current = resolve(root)
-  mkdirSync(current, { recursive: true, mode: 0o700 })
-  for (const part of parts) {
-    current = join(current, part)
-    const info = existsSync(current) ? lstatSync(current) : null
-    if (info) {
-      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("snapshot_path_escape")
-    } else mkdirSync(current, { mode: 0o700 })
   }
   return current
 }

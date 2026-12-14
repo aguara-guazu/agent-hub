@@ -1,7 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads"
 import { constants, existsSync } from "node:fs"
-import { copyFile, lstat, mkdir, readdir, readFile, rm } from "node:fs/promises"
-import { dirname, join, relative, sep } from "node:path"
+import { copyFile, mkdir, readdir, readFile, rm } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite"
 import type { SnapshotTargets } from "./snapshot.js"
 
