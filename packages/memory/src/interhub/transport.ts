@@ -97,6 +97,9 @@ const reason = (error: unknown) => error instanceof MemoryError ? error.message 
 export class InterhubTransport implements NetworkExtension {
   private readonly states = new WeakMap<NetworkPeer, PeerState>()
   private readonly cursors = new Map<string, number>()
+
+  /** A restored log may have gaps even when its head is high; force peers to resend from the origin. */
+  resetCursors(): void { this.cursors.clear() }
   private readonly joins = new Map<string, PendingJoin>()
   private readonly attempts = new Map<string, number[]>()
   private readonly touched = new Map<string, number>()

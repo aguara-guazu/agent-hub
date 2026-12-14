@@ -206,9 +206,11 @@ export class InterhubNetwork {
   async append(channelId: string, kind: InterHubEventKind, payload: unknown, originAgentId: string | null = null) {
     const envelope = await this.signEnvelope({ version: 1, channel_id: channelId, origin_agent_id: originAgentId, kind, occurred_at: new Date().toISOString(), payload })
     check(Buffer.byteLength(canonical(envelope)) <= MAX_ENVELOPE_BYTES, "Evento inter-hub demasiado grande", 413)
-    await this.store.db.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now())",
-      [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
-    await recordSequenceFloorFrom(this.store.db, this.vault)
+    await this.store.db.transaction(async sql => {
+      await sql.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now())",
+        [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
+      await recordSequenceFloorFrom(sql, this.vault)
+    })
     return envelope
   }
 
@@ -327,10 +329,13 @@ export class InterhubNetwork {
     const known = raw && typeof raw === "object" && typeof (raw as { id?: unknown }).id === "string" ? (raw as { id: string }).id : null
     if (known && (await this.store.db.query("SELECT 1 FROM interhub_events WHERE id=$1", [known]))[0]) return { stored: false }
     const verified = await this.verify(raw, via), event = verified.envelope, local = await this.localIdentity()
-    const inserted = await this.store.db.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING seq",
-      [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
+    const inserted = await this.store.db.transaction(async sql => {
+      const rows = await sql.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING seq",
+        [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
+      if (rows.length) await recordSequenceFloorFrom(sql, this.vault)
+      return rows
+    })
     if (!inserted.length) return { stored: false }
-    await recordSequenceFloorFrom(this.store.db, this.vault)
     return { stored: true, seq: Number(inserted[0]!.seq), ...(event.origin_hub_id === local.id ? {} : { verified }) }
   }
 

@@ -26,6 +26,7 @@ export default function Respaldos() {
   const [legacyPath, setLegacyPath] = useState("")
   const [pending, setPending] = useState<string | null>(null)
   const [authPending, setAuthPending] = useState<string | null>(null)
+  const [legacyPending, setLegacyPending] = useState<string | null>(null)
   const saveTarget = useRef<SaveFileHandle | null>(null)
   const backup = useMemoryAction<SnapshotReceipt>("export_backup", t("backups.createFailed"), async result => {
     try {
@@ -59,8 +60,8 @@ export default function Respaldos() {
   })
   const legacy = useMutation({
     mutationFn: (path: string) => api.post("/memory/restore/legacy", { path }),
-    onSuccess: () => { setLegacyPath(""); void cache.invalidateQueries(); toast.success(t("backups.legacy.imported")) },
-    onError: error => toast.error(t("backups.legacy.failed"), detail(error)),
+    onSuccess: () => { setLegacyPath(""); setLegacyPending(null); void cache.invalidateQueries(); toast.success(t("backups.legacy.imported")) },
+    onError: error => { setLegacyPending(null); toast.error(t("backups.legacy.failed"), detail(error)) },
   })
   return (
     <SettingsSection title={t("sections.respaldos")}>
@@ -80,7 +81,7 @@ export default function Respaldos() {
           <SettingRow label={t("backups.legacy.label")} hint={t("backups.legacy.hint")} htmlFor="legacy-backup-path">
             <Input id="legacy-backup-path" mono value={legacyPath} onChange={event => setLegacyPath(event.target.value)}
               placeholder={t("backups.legacy.placeholder")} style={{ width: 280 }} />
-            <Button small disabled={!ready || !legacyPath.trim() || legacy.isPending} onClick={() => legacy.mutate(legacyPath.trim())}>
+            <Button small disabled={!ready || !legacyPath.trim() || legacy.isPending} onClick={() => setLegacyPending(legacyPath.trim())}>
               {t("backups.legacy.action")}
             </Button>
           </SettingRow>
@@ -108,6 +109,16 @@ export default function Respaldos() {
           if (authPending) restore.mutate({ path: authPending, allowUnauthenticated: true })
           setAuthPending(null)
         }}
+      />
+    <ConfirmDialog
+        open={legacyPending !== null}
+        title={t("backups.legacy.confirmTitle")}
+        message={t("backups.legacy.confirmMessage")}
+        confirmLabel={t("backups.legacy.confirm")}
+        destructive
+        busy={legacy.isPending}
+        onClose={() => { if (!legacy.isPending) setLegacyPending(null) }}
+        onConfirm={() => { if (legacyPending) legacy.mutate(legacyPending) }}
       />
     </SettingsSection>
   )

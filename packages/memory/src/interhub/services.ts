@@ -207,6 +207,7 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
     ready: backfilled,
     reconcileProjects,
     reconcileProjectsStrict,
+    reconcileTransport: () => transport?.resetCursors(),
     dispose() { disposed = true; clearTimeout(expiryTimer); expiryTimer = undefined },
     async createChannel(caller, input) {
       const requested = await channelProject(caller, input.projectId)

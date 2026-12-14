@@ -10,7 +10,7 @@ import { constants as zlibConstants, createGunzip, createGzip, createZstdCompres
 import type { Vault } from "./config.js"
 import type { MemoryStore } from "./store.js"
 import { canonical } from "./store.js"
-import { backupAuthKey } from "./os-secret.js"
+import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
 import { acquireFileLock, acquireFileLockSync } from "./file-lock.js"
 
@@ -69,7 +69,7 @@ export interface SnapshotManifest {
   total_bytes: number
   total_uncompressed: number
   excluded_recordings?: string[]
-  auth?: { algorithm: "hmac-sha256"; value: string }
+  auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
 export interface SnapshotJournal {
@@ -186,7 +186,7 @@ async function fsyncDir(path: string): Promise<void> {
   if (!handle) return
   try { await handle.sync() } finally { await handle.close() }
 }
-function authKey(vault: Vault, create = false): Buffer | null { return backupAuthKey(vault, create) }
+function authKey(vault: Vault, create = false): BackupAuthKey | null { return backupAuthKey(vault, create) }
 function signedPayload(manifest: Omit<SnapshotManifest, "auth">): string { return canonical(manifest) }
 function authenticate(manifest: Omit<SnapshotManifest, "auth">, key: Buffer): string {
   return createHmac("sha256", key).update(signedPayload(manifest)).digest("hex")
@@ -219,6 +219,10 @@ async function readHeader(path: string, existing?: Awaited<ReturnType<typeof ope
     if (!Number.isSafeInteger(manifest.total_bytes) || manifest.total_bytes < 0 || !Number.isSafeInteger(manifest.total_uncompressed) || manifest.total_uncompressed < 0) throw new Error("snapshot_manifest_invalid")
     const allowedDirectories = new Set(["originals", "recordings", "desktop-recordings"])
     if (manifest.directories.some(directory => !allowedDirectories.has(directory)) || new Set(manifest.directories).size !== manifest.directories.length) throw new Error("snapshot_manifest_invalid")
+    if (manifest.auth !== undefined) {
+      if (manifest.auth?.algorithm !== "hmac-sha256" || typeof manifest.auth.value !== "string") throw new Error("snapshot_manifest_invalid")
+      if (manifest.auth.key_id !== undefined && (typeof manifest.auth.key_id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(manifest.auth.key_id))) throw new Error("snapshot_manifest_invalid")
+    }
     const entryNames = new Set<string>()
     for (const entry of manifest.entries) {
       if (!entry || typeof entry.name !== "string" || (entry.kind !== "database" && entry.kind !== "original" && entry.kind !== "recording")) throw new Error("snapshot_manifest_invalid")
@@ -299,11 +303,24 @@ async function withSnapshotLock<T>(directory: string, action: () => Promise<T>):
   const release = await acquireFileLock(join(dir, ".lock"))
   try { return await action() } finally { await release() }
 }
-function protectedSnapshots(directory: string): Set<string> {
+function protectedSnapshots(directory: string, hubDatabase?: string): Set<string> {
   const updates = readJournals(directory)
     .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
-  return new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
+  const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
+  if (hubDatabase && existsSync(hubDatabase)) {
+    let db: DatabaseSync | undefined
+    try {
+      db = new DatabaseSync(hubDatabase, { readOnly: true })
+      const hasStops = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()
+      if (hasStops) {
+        const applied = db.prepare("SELECT backup_id FROM hub_stops WHERE reason='update' AND state='applied' AND backup_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1").get() as { backup_id?: string } | undefined
+        if (applied?.backup_id && /^[0-9a-f-]{36}$/.test(applied.backup_id)) protectedPaths.add(join(directory, "backups", `${applied.backup_id}.ahb`))
+      }
+    } catch { /* an unavailable hub database must not block retention */ }
+    finally { db?.close() }
+  }
+  return protectedPaths
 }
 function targets(directory: string, hubDatabase?: string, desktopRecordings?: string): SnapshotTargets {
   return {
@@ -598,9 +615,9 @@ export class SnapshotStore {
         total_uncompressed: entries.reduce((sum, entry) => sum + entry.raw_bytes, 0),
         ...(result.excluded_recordings.length ? { excluded_recordings: result.excluded_recordings } : {}),
       }
-      const key = authKey(this.vault, true)
-      if (!key) throw new Error("snapshot_auth_key_unavailable")
-      return { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, key) } }
+      const auth = authKey(this.vault, true)
+      if (!auth) throw new Error("snapshot_auth_key_unavailable")
+      return { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
     } finally {
       if (timeout) clearTimeout(timeout)
       if (cutTimer) clearTimeout(cutTimer)
@@ -634,8 +651,9 @@ export class SnapshotStore {
       const named = await stat(path)
       if (info.dev !== named.dev || info.ino !== named.ino) throw new Error("snapshot_path_changed")
       const { manifest, dataStart } = await readHeader(path, handle)
-      const key = authKey(this.vault, false)
-      const authenticated = verifyAuth(manifest, key)
+      const keys = backupAuthKeys(this.vault)
+      const candidates = manifest.auth?.key_id ? keys.filter(item => item.generation === manifest.auth!.key_id) : keys
+      const authenticated = candidates.some(item => verifyAuth(manifest, item.key))
       if (requireAuth && !authenticated) throw new Error("snapshot_auth_invalid")
       let offset = 0
       for (const entry of manifest.entries) {
@@ -701,10 +719,14 @@ export class SnapshotStore {
     const cap = this.options.retentionBytes ?? DEFAULT_CAP
     const listed = await this.list()
     const errors: string[] = [], removed: string[] = []
-    const protectedIds = protectedSnapshots(this.directory)
+    const protectedIds = protectedSnapshots(this.directory, this.targets.hubDb)
     const verified = listed.filter(item => item.verified)
     const keep = new Set(verified.slice(0, KEEP).map(item => item.path))
     for (const path of protectedIds) keep.add(path)
+    const restoreSnapshots = readJournals(this.directory)
+      .filter(({ state }) => (state.state === "restore_prepared" || state.state === "restoring" || state.state === "restore_complete") && state.snapshot)
+      .map(({ state }) => state.snapshot!)
+    for (const path of restoreSnapshots) keep.add(path)
     for (const item of listed) {
       if (keep.has(item.path)) continue
       if (!item.verified) { errors.push(`No se pudo verificar ${item.id}; se conserva`); continue }
@@ -873,7 +895,7 @@ export class SnapshotStore {
         let manifest: SnapshotManifest, authenticated = true
         try { manifest = await this.verify(source.path) }
         catch (error) {
-          if (!options.allowUnauthenticated || authKey(this.vault, false)) throw error
+          if (!options.allowUnauthenticated || backupAuthKeys(this.vault).length > 0) throw error
           manifest = await this.verify(source.path, false)
           authenticated = false
         }
@@ -987,8 +1009,10 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   let active: SnapshotJournal = pending
   try {
     if (pending.authenticated !== false) {
-      const key = authKey(vault, false)
-      if (!key || !verifyAuth(pending.manifest, key)) throw new Error("snapshot_auth_invalid")
+      const manifest = pending.manifest
+      const keys = backupAuthKeys(vault)
+      const candidates = manifest.auth?.key_id ? keys.filter(item => item.generation === manifest.auth!.key_id) : keys
+      if (!candidates.some(item => verifyAuth(manifest, item.key))) throw new Error("snapshot_auth_invalid")
     }
     verifyStagedSync(pending.staging, pending.manifest)
     const restorePlan = buildRestorePlan(pending)
@@ -1313,6 +1337,7 @@ function reconcileRestoredMemory(path: string, exportedAt: string): void {
     run("schedule_artifacts", "UPDATE schedule_artifacts SET effects='[]',authority='unavailable'")
     run("schedule_item_states", "UPDATE schedule_item_states SET state=CASE WHEN state='dispatching' THEN 'uncertain' ELSE 'unverifiable' END WHERE state IN ('proposed','approved','dispatching')")
     run("project_automation", "UPDATE project_automation SET enabled=0,coordinator_session_id=NULL")
+    run("connectors", "UPDATE connectors SET enabled=0")
     run("liveness_incidents", "UPDATE liveness_incidents SET status='resolved',resolution='restored' WHERE status='open'")
     run("settings", "DELETE FROM settings WHERE key IN ('update_hint','update_admission')")
     db.exec("COMMIT")
@@ -1321,28 +1346,44 @@ function reconcileRestoredMemory(path: string, exportedAt: string): void {
 
 export interface SequenceQuery {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>
+  afterCommit?(fn: () => void): void
 }
 
-/** Records the emitted P2P sequence floor through the same connection, including an active transaction. */
+/**
+ * Records per-signer origin positions (origin timestamps, not local AUTOINCREMENT values) and the
+ * resulting sequence floor. The Vault write is registered on the surrounding transaction, so it
+ * only happens if the event insert commits.
+ */
 export async function recordSequenceFloorFrom(sql: SequenceQuery, vault: Vault): Promise<{ shared_events: number; interhub_events: number }> {
   const previous = vault.read<{ shared_events?: number; interhub_events?: number }>("p2p-sequence-floor") ?? {}
   const floor = { shared_events: previous.shared_events ?? 0, interhub_events: previous.interhub_events ?? 0 }
   const perSigner = vault.read<Record<string, { shared_events?: number; interhub_events?: number }>>("p2p-sequence-floors") ?? {}
-  for (const table of ["shared_events", "interhub_events"] as const) {
-    try {
-      const row = (await sql.query<{ seq: number }>(`SELECT COALESCE(MAX(seq),0) AS seq FROM ${table}`))[0]
-      floor[table] = Math.max(floor[table], Number(row?.seq ?? 0))
-      const column = table === "shared_events" ? "COALESCE(document->>'author','')" : "origin_hub_id"
-      const rows = await sql.query<{ signer: string; seq: number }>(`SELECT ${column} AS signer,MAX(seq) AS seq FROM ${table} GROUP BY ${column}`)
-      for (const signer of rows) {
-        const current = perSigner[signer.signer] ?? {}
-        current[table] = Math.max(current[table] ?? 0, Number(signer.seq))
-        perSigner[signer.signer] = current
-      }
-    } catch { /* table absent in an older schema */ }
+  const origin = (value: unknown) => {
+    const parsed = typeof value === "string" ? Date.parse(value) : Number.NaN
+    return Number.isFinite(parsed) ? parsed : 0
   }
-  vault.save("p2p-sequence-floors", perSigner)
-  vault.save("p2p-sequence-floor", floor)
+  for (const table of ["shared_events", "interhub_events"] as const) {
+    const exists = await sql.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=$1", [table])
+    if (!exists.length) continue
+    const rows = table === "shared_events"
+      ? await sql.query<{ signer: string; at: string }>("SELECT COALESCE(document->>'author','') AS signer,MAX(document->>'created_at') AS at FROM shared_events GROUP BY signer")
+      : await sql.query<{ signer: string; at: string }>("SELECT origin_hub_id AS signer,MAX(envelope->>'occurred_at') AS at FROM interhub_events GROUP BY signer")
+    for (const row of rows) {
+      if (!row.signer) continue
+      const position = origin(row.at)
+      if (!position) continue
+      floor[table] = Math.max(floor[table], position)
+      const current = perSigner[row.signer] ?? {}
+      current[table] = Math.max(current[table] ?? 0, position)
+      perSigner[row.signer] = current
+    }
+  }
+  const persist = () => {
+    vault.save("p2p-sequence-floors", perSigner)
+    vault.save("p2p-sequence-floor", floor)
+  }
+  if (sql.afterCommit) sql.afterCommit(persist)
+  else persist()
   return floor
 }
 

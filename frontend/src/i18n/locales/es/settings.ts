@@ -725,6 +725,9 @@ const settings = {
       action: "Importar JSON",
       imported: "Respaldo JSON importado",
       failed: "No se importó el respaldo JSON",
+      confirmTitle: "Importar JSON sin verificar",
+      confirmMessage: "La procedencia del JSON heredado no se puede verificar criptográficamente. Importá sólo un archivo generado por Agent Hub: si fue alterado, puede faltar información o mezclarse con datos ajenos.",
+      confirm: "Importar igualmente",
     },
   },
   system: {

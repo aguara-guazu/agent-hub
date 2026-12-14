@@ -231,7 +231,7 @@ export class MemoryService {
     operations.chat.usageEnabled=this.usageEnabled
     const stop: HubStopCoordinator = new HubStopCoordinator({ db, chat: operations.chat,
       ...(operations.fleet instanceof HubTeamRuntime ? { fleet: operations.fleet } : {}), admission: this.admission,
-      backup: () => this.createSnapshot({ requireFleetIdle: false }), log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
+      backup: (reason?: string) => this.createSnapshot({ requireFleetIdle: false, ...(reason ? { reason } : {}) }), log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
       ...(this.legacyGateways ? { legacyGateways: this.legacyGateways } : {}) })
     if (this.orchestrationOwner) {
       operations.hubStop = stop
@@ -298,8 +298,9 @@ export class MemoryService {
   /** Explicit user override after a restore: tries the local reconciliation, then releases the network gate. */
   async resumeNetwork(): Promise<{ resumed: true }> {
     const current = await this.get()
-    try { await current.operations.interhub.reconcileProjectsStrict() }
-    catch (error) { hubLog(this.directory).event("backup", "p2p_reconcile_failed", { error: error instanceof Error ? error.message : "unknown" }) }
+    // A failed local reconciliation must keep the network gate closed.
+    await current.operations.interhub.reconcileProjectsStrict()
+    current.operations.interhub.reconcileTransport()
     this.vault.delete("p2p-reconcile-pending")
     await this.refreshSharingNetwork()
     return { resumed: true }

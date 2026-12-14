@@ -61,7 +61,7 @@ export class HubStopCoordinator {
     chat: LocalChat
     fleet?: HubTeamRuntime
     admission: AdmissionGate
-    backup(): Promise<BackupReceipt>
+    backup(reason?: string): Promise<BackupReceipt>
     log: HubLog
     startupTransaction?: string
     legacyGateways?(): Promise<import("./update-drain.js").LegacyGatewayScan>
@@ -494,7 +494,7 @@ export class HubStopCoordinator {
     this.log(stop.id, "notified", { plans: livePlanIds.length })
     if (!stop.backup_id) {
       try {
-        const backup = await this.deps.backup()
+        const backup = await this.deps.backup(stop.reason === "update" ? "update" : undefined)
         await this.deps.db.transaction(async sql => {
           await sql.query("UPDATE hub_stops SET backup_id=$2,last_error_code=NULL,last_error_detail=NULL,updated_at=now() WHERE id=$1", [stop.id, backup.id])
           await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
