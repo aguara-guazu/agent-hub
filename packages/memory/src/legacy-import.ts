@@ -434,8 +434,7 @@ function importJournalPath(root: string): string {
 }
 
 async function fsyncDirectory(path: string): Promise<void> {
-  const handle = await open(path, "r").catch(() => null)
-  if (!handle) return
+  const handle = await open(path, "r")
   try { await handle.sync() } finally { await handle.close() }
 }
 
@@ -585,9 +584,9 @@ class OriginalPublication {
 
   async finalize(): Promise<void> {
     this.active = false
-    await rm(join(this.staging, "rollback"), { recursive: true, force: true }).catch(() => undefined)
-    await rm(importJournalPath(this.root), { force: true }).catch(() => undefined)
-    await fsyncDirectory(this.root).catch(() => undefined)
+    await rm(join(this.staging, "rollback"), { recursive: true, force: true })
+    await rm(importJournalPath(this.root), { force: true })
+    await fsyncDirectory(this.root)
   }
 }
 
@@ -596,6 +595,14 @@ async function hasCommitMarker(db: MemoryDatabase, id: string): Promise<boolean>
   if (!table.length) return false
   const rows = await db.query<{ id: string }>("SELECT id FROM legacy_import_commits WHERE id=$1", [id])
   return rows.length > 0
+}
+
+/** Roll-forward of a durable commit: files first, then the SQL marker. Never rolls back. */
+async function finalizeCommittedImport(root: string, journal: LegacyImportJournal): Promise<void> {
+  await rm(join(root, journal.staging, "rollback"), { recursive: true, force: true })
+  await rm(join(root, journal.staging), { recursive: true, force: true })
+  await rm(importJournalPath(root), { force: true })
+  await fsyncDirectory(root)
 }
 
 async function removeImportStaging(root: string, keep?: string): Promise<void> {
@@ -634,16 +641,16 @@ export async function recoverLegacyImports(db: MemoryDatabase, directory: string
     if (!journal) {
       await removeImportStaging(directory)
       const table = await db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'").catch(() => [])
-      if (table.length) await db.query("DELETE FROM legacy_import_commits").catch(() => undefined)
+      if (table.length) {
+        await fsyncDirectory(directory)
+        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits") })
+      }
       return { action: "none" }
     }
     await removeImportStaging(directory, journal.staging)
     if (await hasCommitMarker(db, journal.id)) {
-      await rm(join(directory, journal.staging, "rollback"), { recursive: true, force: true }).catch(() => undefined)
-      await rm(join(directory, journal.staging), { recursive: true, force: true }).catch(() => undefined)
-      await rm(importJournalPath(directory), { force: true }).catch(() => undefined)
-      await fsyncDirectory(directory)
-      await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) }).catch(() => undefined)
+      await finalizeCommittedImport(directory, journal)
+      await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
       return { action: "committed" }
     }
     await rollbackImportFiles(directory, journal)
@@ -825,7 +832,7 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
       return { imported: true as const, schema_version: schemaVersion, exported_at: exportedAt, counts, originals, duration_ms: Date.now() - started }
         })
         committed = true
-        await publication?.finalize().catch(() => undefined)
+        await publication?.finalize()
         return result
       } catch (error) {
         if (!committed) {
