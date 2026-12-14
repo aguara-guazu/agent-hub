@@ -881,25 +881,28 @@ export class SnapshotStore {
   }
 
   private async assertDestinationSpace(manifest: SnapshotManifest): Promise<void> {
-    const required = new Map<string, number>()
-    const add = (target: string | undefined, bytes: number) => {
+    const required = new Map<number, { probe: string; bytes: number }>()
+    const add = async (target: string | undefined, bytes: number) => {
       if (!target || bytes <= 0) return
-      required.set(target, (required.get(target) ?? 0) + bytes)
+      const probe = existsSync(target) ? target : dirname(target)
+      const info = await stat(probe)
+      const current = required.get(info.dev) ?? { probe, bytes: 0 }
+      current.bytes += bytes
+      required.set(info.dev, current)
     }
     const databaseTargets: Record<string, string> = { "memory.sqlite": this.targets.memoryDb, "hub.db": this.targets.hubDb, "decisions.sqlite": this.targets.decisionsDb }
     for (const db of manifest.databases) {
       const entry = manifest.entries.find(item => item.name === db.entry)
-      add(databaseTargets[db.name], entry?.raw_bytes ?? 0)
+      await add(databaseTargets[db.name], entry?.raw_bytes ?? 0)
     }
     const directoryTargets: Record<string, string | undefined> = { originals: this.targets.originals, recordings: this.targets.recordings, "desktop-recordings": this.targets.desktopRecordings }
     for (const directory of manifest.directories) {
       const bytes = manifest.entries.filter(entry => entry.name.startsWith(`${directory}/`)).reduce((sum, entry) => sum + entry.raw_bytes, 0)
-      add(directoryTargets[directory], bytes)
+      await add(directoryTargets[directory], bytes)
     }
-    for (const [target, bytes] of required) {
-      const probe = existsSync(target) ? target : dirname(target)
-      const free = await statfs(probe).catch(() => null)
-      if (free && free.bavail * free.bsize < bytes) throw new Error("snapshot_insufficient_space")
+    for (const { probe, bytes } of required.values()) {
+      const free = await statfs(probe)
+      if (free.bavail * free.bsize < bytes) throw new Error("snapshot_insufficient_space")
     }
   }
 
