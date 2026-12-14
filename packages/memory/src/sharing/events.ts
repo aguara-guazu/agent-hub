@@ -5,7 +5,7 @@ import { type AgentContext, agentLabel } from '../agents.js'
 import { canonical, digest, encrypt, decrypt, signature, validSignature, seal, unseal } from './crypto.js'
 import { active, eventSchema, payloadSchema, type Policy, type Payload, type SharedEvent, type Publication } from './schema.js'
 import { SharedProjects } from './projects.js'
-import { recordSequenceFloorFrom } from '../snapshot.js'
+import { recordSequenceFloorFrom } from "../snapshot.js"
 
 /**
  * Observers of stored receipts, per store: `MemoryOperations.sharing` builds a new SharedPublications on every access,

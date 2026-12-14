@@ -24,6 +24,7 @@ const WHITESPACE = /\s/
 const MAX_STRING_TOKEN_BYTES = 16 * 1024 * 1024
 const MAX_NUMBER_TOKEN_BYTES = 64 * 1024
 const MAX_BATCH_BYTES = 4 * 1024 * 1024
+const MAX_NESTED_VALUE_BYTES = 32 * 1024 * 1024
 const TOP_LEVEL_KEYS = new Set(["format", "schema_version", "exported_at", "tables", "originals"])
 
 /**
@@ -282,27 +283,37 @@ function setOwn(target: Record<string, unknown>, key: string, value: unknown): v
   Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true })
 }
 
-async function value(reader: TokenReader, depth = 0): Promise<unknown> {
+async function value(reader: TokenReader, depth = 0, budget = { bytes: 0 }): Promise<unknown> {
   if (depth > 100) throw new Error("json_invalid")
+  const charge = (bytes: number) => {
+    budget.bytes += bytes
+    if (budget.bytes > MAX_NESTED_VALUE_BYTES) throw new Error("json_token_too_large")
+  }
   const token = await reader.next()
   if (!token) throw new Error("json_invalid")
-  if (token.type === "string" || token.type === "literal") return token.value
-  if (token.type === "number") return Number(token.value)
+  if (token.type === "string") { charge(Buffer.byteLength(token.value, "utf8") + 2); return token.value }
+  if (token.type === "literal") { charge(8); return token.value }
+  if (token.type === "number") { charge(token.value.length); return Number(token.value) }
   if (token.value === "[") {
+    charge(32)
     const result: unknown[] = []
     if (await take(reader, "]")) return result
     for (;;) {
-      result.push(await value(reader, depth + 1))
+      result.push(await value(reader, depth + 1, budget))
+      charge(8)
       if (!(await separator(reader, "]"))) return result
     }
   }
   if (token.value === "{") {
+    charge(32)
     const result: Record<string, unknown> = {}
     if (await take(reader, "}")) return result
     for (;;) {
       const key = await reader.key()
+      charge(Buffer.byteLength(key, "utf8") + 32)
       await reader.expect(":")
-      setOwn(result, key, await value(reader, depth + 1))
+      setOwn(result, key, await value(reader, depth + 1, budget))
+      charge(8)
       if (!(await separator(reader, "}"))) return result
     }
   }

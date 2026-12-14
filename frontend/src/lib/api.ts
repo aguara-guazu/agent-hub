@@ -44,14 +44,14 @@ type SaveFilePicker = (options?: SaveFilePickerOptions) => Promise<SaveFileHandl
 
 async function savePicker(): Promise<SaveFilePicker> {
   const picker = (window as unknown as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker
-  if (!picker) throw new ApiError(0, 'Este entorno no permite guardar la descarga sin cargarla en memoria')
+  if (!picker) throw new ApiError(0, "Este entorno no permite guardar la descarga sin cargarla en memoria")
   return picker
 }
 
 /** Opens the native save picker while the click still has user activation. */
 export async function pickSaveFile(filename: string): Promise<SaveFileHandle> {
   const picker = await savePicker()
-  return picker({ suggestedName: filename, types: [{ description: 'Agent Hub', accept: { 'application/octet-stream': ['.ahb', '.json'] } }] })
+  return picker({ suggestedName: filename, types: [{ description: "Agent Hub", accept: { "application/octet-stream": [".ahb", ".json"] } }] })
 }
 
 /** Streams a large response directly to disk; the renderer never holds the whole file as a Blob. */
@@ -60,11 +60,11 @@ async function downloadTo(path: string, filename: string, target?: SaveFileHandl
   const token = getToken()
   const headers: Record<string, string> = {}
   if (token) headers.Authorization = `Bearer ${token}`
-  let response = await fetch(`/api${path}`, { method: 'GET', headers })
+  let response = await fetch(`/api${path}`, { method: "GET", headers })
   if (response.status === 401 && window.agentHub) {
     sessionRenewal ??= window.agentHub.getSession().finally(() => { sessionRenewal = null })
     setToken(await sessionRenewal)
-    response = await fetch(`/api${path}`, { method: 'GET', headers: { Authorization: `Bearer ${getToken() ?? ''}` } })
+    response = await fetch(`/api${path}`, { method: "GET", headers: { Authorization: `Bearer ${getToken() ?? ""}` } })
   }
   if (!response.ok || !response.body) {
     let message = `${response.status} ${response.statusText}`

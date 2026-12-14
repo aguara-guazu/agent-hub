@@ -132,7 +132,7 @@ export class CoreSupervisor extends EventEmitter {
 
   /** Arranca el core si no está corriendo. */
   start(): void {
-    if (this.proc || this.stateValue === 'starting' || this.stopPromise) return
+    if (this.proc || this.stateValue === "starting" || this.stopPromise) return
     this.stopping = false
     this.windowStart = Date.now()
     this.restarts = 0
@@ -261,9 +261,9 @@ export class CoreSupervisor extends EventEmitter {
     const windows = process.platform === 'win32'
     if (windows && child.stdin) child.stdin.end()
     else child.kill('SIGTERM')
-    const timeout = this.opts.sleepFn(graceMs).then(() => 'timeout' as const)
-    const result = await Promise.race([exited.then(() => 'exited' as const), timeout])
-    if (result === 'timeout' && this.proc) {
+    const timeout = this.opts.sleepFn(graceMs).then(() => "timeout" as const)
+    const result = await Promise.race([exited.then(() => "exited" as const), timeout])
+    if (result === "timeout" && this.proc) {
       if (windows && this.proc.pid) killTree(this.proc.pid, 'SIGKILL')
       else this.proc.kill('SIGKILL')
       await Promise.race([exited, this.opts.sleepFn(graceMs)])

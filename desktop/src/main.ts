@@ -148,9 +148,9 @@ const coreEnv: NodeJS.ProcessEnv = {
     ...sharedEnv,
     AGENTHUB_HUB_HOST: CORE_HOST,
     AGENTHUB_HUB_PORT: String(CORE_PORT),
-    AGENTHUB_LOCAL_MODE: '1',
+    AGENTHUB_LOCAL_MODE: "1",
     AGENTHUB_DATABASE_PATH: join(stateDir, 'hub.db'),
-    AGENTHUB_RECORDINGS_DIR: join(stateDir, 'recordings'),
+    AGENTHUB_RECORDINGS_DIR: join(stateDir, "recordings"),
     AGENTHUB_JWT_SECRET: jwtSecret,
     AGENTHUB_UPDATE_DRAIN_SECRET: updateDrainSecret,
     AGENTHUB_CONSOLE_DIST: dirname(paths.rendererIndex),
@@ -446,10 +446,10 @@ const autostartOffer = new AutostartOffer({
 })
 const schedules = createDesktopSchedules({
   coreFetch, notifyOpening,
-  canPoll: () => !quitting && coreSupervisor.state === 'running',
+  canPoll: () => !quitting && coreSupervisor.state === "running",
   offerAutostart: async events => { if (!isolatedInstance) await autostartOffer.consider(events) },
 })
-const assistants = assistantFeed(coreFetch, notifyOpening, () => !quitting && coreSupervisor.state === 'running')
+const assistants = assistantFeed(coreFetch, notifyOpening, () => !quitting && coreSupervisor.state === "running")
 
 let updateReport: UpdateReport = { phase: 'idle' }
 function setUpdateReport(next: UpdateReport): void {
@@ -606,7 +606,7 @@ async function applyThroughHubStop(update: Extract<UpdateStatus, { state: 'downl
       return postpone(update.version, [{ code: outcome.code }])
     }
     const cooldown = cooldownAfter(outcome, Date.now())
-    const view = outcome.kind === 'postponed' || outcome.kind === 'cancelled' ? outcome.view : outcome.kind === 'failed' ? outcome.view : null
+    const view = outcome.kind === "postponed" || outcome.kind === "cancelled" ? outcome.view : outcome.kind === 'failed' ? outcome.view : null
     try { updateStore.writeStopIntent({ ...(updateStore.readStopIntent() ?? intent), ...(view ? { stop_id: view.stopId } : {}), cooldown_until: cooldown }) }
     catch (error) { updaterLog(`[updater] no se pudo guardar el enfriamiento: ${error instanceof Error ? error.message : String(error)}`) }
     updaterLog(`[updater] v${update.version}: parada coordinada ${outcome.kind}${outcome.kind === 'failed' ? ` (${outcome.code})` : ''}; sin nueva parada hasta ${cooldown}`)
@@ -822,7 +822,7 @@ const updateHints = new UpdateHintListener({
     return response
   },
   onHint: onUpdateHint,
-  ready: () => coreSupervisor.state === 'running' && !quitting,
+  ready: () => coreSupervisor.state === "running" && !quitting,
 })
 
 /** Anuncia a los hubs con proyectos compartidos la versión que corre; core deduplica, repetirlo no cuesta nada. */
@@ -855,7 +855,7 @@ async function cancelUpdateStops(): Promise<void> {
   if (run?.reason === 'update') {
     run.cancel('updates_disabled')
     const outcome = await Promise.race([run.done, new Promise<null>(resolve => { setTimeout(() => resolve(null), 10_000).unref() })])
-    if (outcome?.kind !== 'cancelled') updaterLog(`[updater] no se confirmó la cancelación de la parada al desactivar (${outcome ? outcome.kind : 'sin respuesta'})`)
+    if (outcome?.kind !== "cancelled") updaterLog(`[updater] no se confirmó la cancelación de la parada al desactivar (${outcome ? outcome.kind : 'sin respuesta'})`)
     return
   }
   const intent = updateStore.readStopIntent()
@@ -863,10 +863,10 @@ async function cancelUpdateStops(): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const known = intent.stop_id ? await hubStopClient.status(intent.stop_id) : await hubStopClient.status()
     const view = known.view
-    if (known.status === 404 || (view && (view.sourceId !== intent.source_id || ['cancelled', 'postponed', 'resumed'].includes(view.state)))) { updateStore.clearStopIntent(); return }
+    if (known.status === 404 || (view && (view.sourceId !== intent.source_id || ["cancelled", "postponed", "resumed"].includes(view.state)))) { updateStore.clearStopIntent(); return }
     if (view?.sourceId === intent.source_id) {
       const cancelled = await hubStopClient.cancel(view.stopId, 'updates_disabled')
-      if (cancelled.view?.state === 'cancelled') { updateStore.clearStopIntent(); return }
+      if (cancelled.view?.state === "cancelled") { updateStore.clearStopIntent(); return }
     }
     await new Promise<void>(resolve => setTimeout(resolve, 2_000))
   }
@@ -886,7 +886,7 @@ async function reconcileQuitIntent(): Promise<void> {
   await reconcileQuitStop({
     client: hubStopClient,
     intent: { source_id: intent.source_id, ...(intent.stop_id ? { stop_id: intent.stop_id } : {}) },
-    coreRunning: () => coreSupervisor.state === 'running',
+    coreRunning: () => coreSupervisor.state === "running",
     clearIntent: () => { if (updateStore.readStopIntent()?.source_id === intent.source_id) updateStore.clearStopIntent() },
     log: updaterLog,
   })
@@ -1557,7 +1557,7 @@ async function boundedQuitStep(task: Promise<unknown>, ms: number): Promise<void
  * la gracia y a los 45 core fuerza el cierre ordenado. Se puede cancelar desde el tray hasta el commit. Una señal del sistema
  * (`forceQuit`) no espera: cancela la parada y sigue. Devuelve 'cancelled' si la persona canceló el cierre.
  */
-async function stopHubForQuit(): Promise<'proceed' | 'cancelled'> {
+async function stopHubForQuit(): Promise<"proceed" | "cancelled"> {
   return runQuitFlow({
     activeUpdate: activeStop,
     startQuit: () => {
@@ -1597,7 +1597,7 @@ async function quit(): Promise<void> {
   // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
   if (reconcilePending && !forceQuit) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
   // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
-  if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === 'running') {
+  if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === "running") {
     if (await guardedQuitStop(stopHubForQuit, updaterLog) === "cancelled") {
       clearTimeout(deadline)
       quitting = false
@@ -1617,7 +1617,7 @@ async function quit(): Promise<void> {
     if (!forceQuit) {
       await maintenance?.catch(() => undefined)
       // Flush the last saved switches before stopping the authority used by offline gateways.
-      if (coreSupervisor.state === 'running') await syncNow().catch(error => console.error('[sync on quit]', error.message))
+      if (coreSupervisor.state === "running") await syncNow().catch(error => console.error('[sync on quit]', error.message))
       await daemonSupervisor.stop()
       await coreSupervisor.stop()
     } else {

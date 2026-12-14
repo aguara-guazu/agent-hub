@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { CalendarEndReminder, type EndNotice } from "./calendar-end-reminder.js"
 import { showCalendarEndNotice } from "./calendar-end-notice.js"
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { join } from 'node:path'
 import { app, ipcMain, Menu, Notification, powerSaveBlocker, systemPreferences } from 'electron'
 

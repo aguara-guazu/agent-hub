@@ -17,8 +17,8 @@ const adminInput = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal("join"), invitation: z.unknown(), folder: workFolder.optional(), phrase: z.string().max(500).optional() }).strict(),
   z.object({ operation: z.literal('member'), project_id: id, identity: publicIdentitySchema, role: roleSchema, invite: z.boolean(), revoke: z.boolean().default(false) }).strict(),
   z.object({ operation: z.literal('recover'), project_id: id, phrase: z.string().max(500) }).strict(),
-  z.object({ operation: z.literal('recovery_phrase'), project_id: id }).strict(),
-  z.object({ operation: z.literal('export'), project_id: id }).strict(),
+  z.object({ operation: z.literal("recovery_phrase"), project_id: id }).strict(),
+  z.object({ operation: z.literal("export"), project_id: id }).strict(),
   z.object({ operation: z.literal("restore"), archive: z.unknown(), folder: workFolder.optional(), phrase: z.string().max(500).optional() }).strict(),
   z.object({ operation: z.literal('pause'), project_id: id, paused: z.boolean() }).strict(),
   z.object({ operation: z.literal('resume_network') }).strict(),
@@ -42,8 +42,8 @@ export function sharingRoutes(app: FastifyInstance, service: MemoryService, auth
       case "join": { const result = await sharing.acceptInvitation(input.invitation, input.folder, input.phrase); await network.tick(); return result }
       case 'member': return sharing.store.db.transaction(async () => ({ invitation: encodeInvitation(await sharing.changeMember(input.project_id, input.identity, input.role, input.invite, input.revoke)) }))
       case 'recover': return sharing.store.db.transaction(() => sharing.recover(input.project_id, input.phrase))
-      case 'recovery_phrase': return db.transaction(() => sharing.recoveryPhrase(input.project_id), 'read')
-      case 'export': return exportProject(sharing, input.project_id)
+      case "recovery_phrase": return db.transaction(() => sharing.recoveryPhrase(input.project_id), 'read')
+      case "export": return exportProject(sharing, input.project_id)
       case "restore": {
         const archive = parse(z.object({ project: id }).passthrough(), input.archive)
         const folder = await sharing.prepareLocalFolder(archive.project, input.folder)
