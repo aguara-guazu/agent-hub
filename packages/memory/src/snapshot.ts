@@ -320,7 +320,7 @@ function journalSync(directory: string, value: SnapshotJournal): void {
   const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temp, "wx", 0o600)
   try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
-  renameSync(temp, path)
+  renameWithRetrySync(temp, path)
   try {
     const fd = openSync(dir, "r")
     try { fsyncSync(fd) } finally { closeSync(fd) }
@@ -1014,7 +1014,7 @@ function quarantineMoveSync(directory: string, path: string): void {
   const quarantine = join(directory, "backups", "quarantine")
   mkdirSync(quarantine, { recursive: true, mode: 0o700 })
   const target = join(quarantine, `${Date.now()}-${randomUUID()}-${path.split(sep).at(-1)}`)
-  renameSync(path, target)
+  renameWithRetrySync(path, target)
   fsyncDirectorySync(dirname(path))
   fsyncDirectorySync(quarantine)
 }
@@ -1155,17 +1155,28 @@ function fsyncDirectorySync(path: string): void {
   }
 }
 
+function renameWithRetrySync(source: string, destination: string): void {
+  const attempts = process.platform === "win32" ? 5 : 1
+  for (let attempt = 0; ; attempt++) {
+    try { renameSync(source, destination); return } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (attempt + 1 >= attempts || (code !== "EBUSY" && code !== "EPERM")) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1))
+    }
+  }
+}
+
 type MoveResult = "moved" | "missing"
 
 /** Renames one component and persists both directory entries; file contents are synced first. */
 function moveDurableSync(source: string, destination: string): MoveResult {
   if (!existsSync(source)) return "missing"
   if (lstatSync(source).isFile()) {
-    const fd = openSync(source, "r")
+    const fd = openSync(source, process.platform === "win32" ? "r+" : "r")
     try { fsyncSync(fd) } finally { closeSync(fd) }
   }
   mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
-  renameSync(source, destination)
+  renameWithRetrySync(source, destination)
   fsyncDirectorySync(dirname(source))
   fsyncDirectorySync(dirname(destination))
   return "moved"
@@ -1407,22 +1418,19 @@ function inventoryMatchesAny(actual: SnapshotDirectoryInventory, candidates: Map
   return actual.files.every(file => candidates.get(file.path)?.some(item => item.size === file.size && item.sha256 === file.sha256))
 }
 
-function recordingSavedMatches(path: string, target: string, destination: SnapshotRestoreDestination, included: string[]): boolean {
-  if (!destination.inventory) return true
+type RestoreGeneration = "saved" | "staged" | "missing" | "unknown"
+
+function fileGeneration(path: string, destination: SnapshotRestoreDestination, component: RestoreComponent): RestoreGeneration {
+  if (!existsSync(path)) return "missing"
   try {
     const info = lstatSync(path)
-    if (!info.isDirectory() || info.isSymbolicLink()) return false
-    const actual = inventoryDirectorySync(path)
-    const targetInventory = existsSync(target) ? inventoryDirectorySync(target) : { files: [], sha256: "" }
-    const candidates = inventoryCandidates(destination.staged_inventory, destination.inventory, targetInventory)
-    if (!inventoryMatchesAny(actual, candidates)) return false
-    const wanted = new Set(included)
-    const required: SnapshotDirectoryInventory = {
-      files: destination.inventory.files.filter(file => wanted.has(file.path.split("/")[0]!)),
-      sha256: "",
-    }
-    return inventoryContains(actual, required) || inventoryContains(targetInventory, required)
-  } catch { return false }
+    if (!info.isFile() || info.isSymbolicLink()) return "unknown"
+    const size = destination.sizes?.[component]
+    const hash = destination.hashes?.[component]
+    if (size === info.size && hash && hashFileSync(path) === hash) return "saved"
+    if (component === "database" && destination.staged_sizes?.database === info.size && destination.staged_hashes?.database && hashFileSync(path) === destination.staged_hashes.database) return "staged"
+    return "unknown"
+  } catch { return "unknown" }
 }
 
 function directoryInventoryMatches(path: string, expected: SnapshotDirectoryInventory): boolean {
@@ -1451,19 +1459,35 @@ function savedComponentMatches(rollback: string, key: string, destination: Snaps
   } catch { return false }
 }
 
-type RestoreGeneration = "saved" | "staged" | "missing" | "unknown"
+function componentSavedInUnion(rollback: string, key: DatabaseTargetKey, target: string, destination: SnapshotRestoreDestination, component: RestoreComponent): boolean {
+  const paths = [
+    restoreComponentPath(target, component),
+    join(savedRestoreTempPath(rollback, key), component),
+    savedRestoreComponentPath(rollback, key, component),
+  ]
+  return paths.some(path => fileGeneration(path, destination, component) === "saved")
+}
 
-function fileGeneration(path: string, destination: SnapshotRestoreDestination, component: RestoreComponent): RestoreGeneration {
-  if (!existsSync(path)) return "missing"
+function directoryContainsInventory(path: string, expected: SnapshotDirectoryInventory | undefined): boolean {
+  if (!expected) return true
+  if (!existsSync(path)) return false
   try {
-    const info = lstatSync(path)
-    if (!info.isFile() || info.isSymbolicLink()) return "unknown"
-    const size = destination.sizes?.[component]
-    const hash = destination.hashes?.[component]
-    if (size === info.size && hash && hashFileSync(path) === hash) return "saved"
-    if (component === "database" && destination.staged_sizes?.database === info.size && destination.staged_hashes?.database && hashFileSync(path) === destination.staged_hashes.database) return "staged"
-    return "unknown"
-  } catch { return "unknown" }
+    return inventoryMatchesAny(expected, inventoryCandidates(inventoryDirectorySync(path)))
+  } catch { return false }
+}
+
+function directoryUnionContains(rollback: string, key: DirectoryTargetKey, target: string, destination: SnapshotRestoreDestination): boolean {
+  if (!destination.inventory) return true
+  const temp = savedRestoreTempPath(rollback, key)
+  const saved = savedRestoreGroupPath(rollback, key)
+  const inventories = [target, temp, saved]
+    .filter(path => existsSync(path))
+    .map(path => {
+      const info = lstatSync(path)
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("restore_saved_invalid")
+      return inventoryDirectorySync(path)
+    })
+  return inventoryMatchesAny(destination.inventory, inventoryCandidates(...inventories))
 }
 
 function directoryGeneration(path: string, destination: SnapshotRestoreDestination, key?: DirectoryTargetKey): RestoreGeneration {
@@ -1557,12 +1581,15 @@ function quarantineUnexpectedSidecars(directory: string, state: SnapshotJournal)
     const destination = state.restore_plan.destinations[key]
     if (!destination) continue
     const target = state.targets[key]
-    const baseGeneration = fileGeneration(target, destination, "database")
+    const group = savedRestoreGroupPath(join(directory, "backups", `.rollback-${state.generation}`), key)
+    const temp = savedRestoreTempPath(join(directory, "backups", `.rollback-${state.generation}`), key)
+    const baseSaved = [join(temp, "database"), join(group, "database"), restoreComponentPath(target, "database")]
+      .some(path => fileGeneration(path, destination, "database") === "saved")
     for (const component of ["wal", "shm"] as const) {
       const path = restoreComponentPath(target, component)
       if (!existsSync(path)) continue
       const generation = fileGeneration(path, destination, component)
-      if (baseGeneration === "saved" && generation === "saved") continue
+      if (baseSaved && generation === "saved") continue
       quarantineMoveSync(directory, path)
     }
   }
@@ -1607,11 +1634,13 @@ function installDatabase(directory: string, state: SnapshotJournal, key: Databas
   const staged = join(state.staging!, "databases", name)
   if (!existsSync(staged)) throw new Error("restore_journal_invalid")
   const stagedHash = destination.staged_hashes?.database ?? hashFileSync(staged)
+  const stagedSize = destination.staged_sizes?.database ?? lstatSync(staged).size
   if (destination.staged_hashes?.database && hashFileSync(staged) !== destination.staged_hashes.database) throw new Error("restore_staged_hash_mismatch")
   setRestoreIntent(directory, state, key, "database", "install", stagedHash)
   setRestorePhase(directory, state, key, "database", "installing")
   if (moveDurableSync(staged, target) === "missing") throw new Error("restore_component_missing")
-  if (fileGeneration(target, destination, "database") !== "staged") throw new Error("restore_verify_failed")
+  const installed = lstatSync(target)
+  if (!installed.isFile() || installed.isSymbolicLink() || installed.size !== stagedSize || hashFileSync(target) !== stagedHash) throw new Error("restore_verify_failed")
   setRestorePhase(directory, state, key, "database", "installed")
 }
 
@@ -1627,7 +1656,7 @@ function installDirectory(directory: string, state: SnapshotJournal, key: Direct
   setRestoreIntent(directory, state, key, "directory", "install", inventory.sha256)
   setRestorePhase(directory, state, key, "directory", "installing")
   if (moveDurableSync(staged, target) === "missing") throw new Error("restore_component_missing")
-  if (directoryGeneration(target, destination, key) !== "staged") throw new Error("restore_verify_failed")
+  if (!directoryInventoryMatches(target, inventory)) throw new Error("restore_verify_failed")
   setRestorePhase(directory, state, key, "directory", "installed")
 }
 
@@ -1691,7 +1720,10 @@ function prepareSavedDirectories(directory: string, state: SnapshotJournal, roll
     if (!target) { originalInPlace.set(key, false); continue }
     const saved = savedRestoreGroupPath(rollback, key)
     if (existsSync(saved)) { originalInPlace.set(key, false); continue }
-    if (directoryGeneration(target, destination, key) === "saved") {
+    const inPlace = key === "recordings" || key === "desktopRecordings"
+      ? directoryContainsInventory(target, destination.inventory)
+      : directoryGeneration(target, destination, key) === "saved"
+    if (inPlace) {
       originalInPlace.set(key, true)
       continue
     }
@@ -1707,30 +1739,21 @@ function prevalidateSavedSets(directory: string, state: SnapshotJournal, rollbac
     if (!destination) continue
     const expected = DATABASE_RESTORE_COMPONENTS.filter(({ component }) => restoreComponentExisted(destination, component))
     if (!expected.length) continue
-    const group = savedRestoreGroupPath(rollback, key)
-    if (!existsSync(group)) indeterminate(directory, state, `restore_saved_missing:${key}`)
-    const expectedNames = expected.map(({ component }) => component).sort()
-    const actualNames = readdirSync(group).sort()
-    if (expectedNames.length !== actualNames.length || expectedNames.some((name, index) => name !== actualNames[index])) {
-      indeterminate(directory, state, `restore_saved_set_invalid:${key}`)
-    }
     for (const { component } of expected) {
-      if (!savedComponentMatches(rollback, key, destination, component)) indeterminate(directory, state, `restore_saved_invalid:${key}:${component}`)
+      if (!componentSavedInUnion(rollback, key, state.targets![key], destination, component)) {
+        indeterminate(directory, state, `restore_saved_missing:${key}:${component}`)
+      }
     }
   }
   for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
     if (dirInPlace.get(key)) continue
     const destination = state.restore_plan!.destinations[key]
     if (!destination?.existed) continue
-    if (key === "recordings" || key === "desktopRecordings") {
-      const target = state.targets![key]
-      if (!target) continue
-      if (!recordingSavedMatches(savedRestoreGroupPath(rollback, key), target, destination, state.restore_plan!.recording_entries[key] ?? [])) {
-        indeterminate(directory, state, `restore_saved_invalid:${key}`)
-      }
-      continue
+    const target = state.targets![key]
+    if (!target) continue
+    if (!directoryUnionContains(rollback, key, target, destination)) {
+      indeterminate(directory, state, `restore_saved_invalid:${key}`)
     }
-    if (!savedComponentMatches(rollback, key, destination, "directory")) indeterminate(directory, state, `restore_saved_invalid:${key}`)
   }
 }
 
@@ -1741,7 +1764,9 @@ function restoreDatabaseComponent(directory: string, state: SnapshotJournal, rol
   const generation = fileGeneration(path, destination, component)
   if (!existed) {
     if (generation === "staged") {
+      setRestorePhase(directory, state, key, component, "restoring")
       removeDurableSync(path)
+      if (fileGeneration(path, destination, component) !== "missing") indeterminate(directory, state, `restore_destination_invalid:${key}:${component}`)
       setRestorePhase(directory, state, key, component, "restored")
     } else if (generation !== "missing") {
       indeterminate(directory, state, `restore_destination_unknown:${key}:${component}`)
@@ -1750,12 +1775,17 @@ function restoreDatabaseComponent(directory: string, state: SnapshotJournal, rol
   }
   if (generation === "saved") return
   if (generation === "unknown") indeterminate(directory, state, `restore_destination_unknown:${key}:${component}`)
-  const saved = savedRestoreComponentPath(rollback, key, component)
+  const source = [
+    savedRestoreComponentPath(rollback, key, component),
+    join(savedRestoreTempPath(rollback, key), component),
+    path,
+  ].find(candidate => fileGeneration(candidate, destination, component) === "saved")
+  if (!source) indeterminate(directory, state, `restore_saved_missing:${key}:${component}`)
   const hash = destination.hashes?.[component] ?? ""
   setRestoreIntent(directory, state, key, component, "restore", hash)
   setRestorePhase(directory, state, key, component, "restoring")
   if (existsSync(path)) removeDurableSync(path)
-  if (moveDurableSync(saved, path) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}:${component}`)
+  if (moveDurableSync(source, path) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}:${component}`)
   if (fileGeneration(path, destination, component) !== "saved") indeterminate(directory, state, `restore_destination_invalid:${key}:${component}`)
   setRestorePhase(directory, state, key, component, "restored")
 }
@@ -1764,35 +1794,45 @@ function restoreDirectoryComponent(directory: string, state: SnapshotJournal, ro
   const target = state.targets![key]
   if (!target) return
   const saved = savedRestoreGroupPath(rollback, key)
+  const recording = key === "recordings" || key === "desktopRecordings"
   if (!destination.existed) {
     const generation = directoryGeneration(target, destination, key)
     if (generation === "staged") {
+      setRestorePhase(directory, state, key, "directory", "restoring")
       removeDurableSync(target, true)
+      if (directoryGeneration(target, destination, key) !== "missing") indeterminate(directory, state, `restore_destination_invalid:${key}`)
       setRestorePhase(directory, state, key, "directory", "restored")
     } else if (generation !== "missing") {
       indeterminate(directory, state, `restore_destination_unknown:${key}`)
     }
     return
   }
-  const generation = directoryGeneration(target, destination, key)
-  if (generation === "saved") return
-  if (generation === "unknown") indeterminate(directory, state, `restore_destination_unknown:${key}`)
-  if (generation === "staged" && (key === "recordings" || key === "desktopRecordings")) {
+  if (recording) {
+    if (directoryContainsInventory(target, destination.inventory)) return
+    if (!directoryUnionContains(rollback, key, target, destination)) indeterminate(directory, state, `restore_saved_invalid:${key}`)
+    if (!existsSync(saved)) indeterminate(directory, state, `restore_saved_missing:${key}`)
     const included = new Set(state.restore_plan!.recording_entries[key] ?? [])
     for (const name of readdirSync(target)) {
       if (included.has(name) || existsSync(join(saved, name))) continue
       moveDurableSync(join(target, name), join(saved, name))
     }
-    destination.inventory = inventoryDirectorySync(saved)
-    state.restore_plan = { ...state.restore_plan!, destinations: { ...state.restore_plan!.destinations, [key]: destination } }
-    journalSync(directory, state)
+  } else {
+    const generation = directoryGeneration(target, destination, key)
+    if (generation === "saved") return
+    if (generation === "unknown") indeterminate(directory, state, `restore_destination_unknown:${key}`)
+    if (!existsSync(saved)) indeterminate(directory, state, `restore_saved_missing:${key}`)
   }
-  const inventory = destination.inventory ?? inventoryDirectorySync(saved)
-  setRestoreIntent(directory, state, key, "directory", "restore", inventory.sha256)
+  const intentInventory = existsSync(saved) ? inventoryDirectorySync(saved) : destination.inventory
+  if (!intentInventory) indeterminate(directory, state, `restore_saved_missing:${key}`)
+  setRestoreIntent(directory, state, key, "directory", "restore", intentInventory.sha256)
   setRestorePhase(directory, state, key, "directory", "restoring")
   if (existsSync(target)) removeDurableSync(target, true)
   if (moveDurableSync(saved, target) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
-  if (directoryGeneration(target, destination, key) !== "saved") indeterminate(directory, state, `restore_destination_invalid:${key}`)
+  if (recording) {
+    if (!directoryContainsInventory(target, destination.inventory)) indeterminate(directory, state, `restore_destination_invalid:${key}`)
+  } else if (directoryGeneration(target, destination, key) !== "saved") {
+    indeterminate(directory, state, `restore_destination_invalid:${key}`)
+  }
   setRestorePhase(directory, state, key, "directory", "restored")
 }
 
@@ -1818,7 +1858,7 @@ function verifyRollbackDestinations(directory: string, state: SnapshotJournal): 
     const generation = directoryGeneration(target, destination, key)
     if (destination.existed) {
       if (key === "recordings" || key === "desktopRecordings") {
-        if (!destination.inventory || !directoryInventoryMatches(target, destination.inventory)) indeterminate(directory, state, `restore_destination_invalid:${key}`)
+        if (!directoryContainsInventory(target, destination.inventory)) indeterminate(directory, state, `restore_destination_invalid:${key}`)
       } else if (generation !== "saved") {
         indeterminate(directory, state, `restore_destination_invalid:${key}`)
       }
@@ -1870,7 +1910,7 @@ function recordFinalHashes(directory: string, state: SnapshotJournal): void {
   for (const [key] of DATABASE_TARGETS) {
     const path = state.targets[key]
     if (!existsSync(path)) throw new Error("restore_verify_failed")
-    const fd = openSync(path, "r")
+    const fd = openSync(path, process.platform === "win32" ? "r+" : "r")
     try { fsyncSync(fd) } finally { closeSync(fd) }
     fsyncDirectorySync(dirname(path))
     hashes[key] = hashFileSync(path)
@@ -1886,7 +1926,7 @@ function verifyFinalizedRestore(directory: string, state: SnapshotJournal): void
   if (!state.targets) return
   for (const [key] of DATABASE_TARGETS) {
     const path = state.targets[key]
-    const fd = openSync(path, "r")
+    const fd = openSync(path, process.platform === "win32" ? "r+" : "r")
     try { fsyncSync(fd) } finally { closeSync(fd) }
     fsyncDirectorySync(dirname(path))
   }
