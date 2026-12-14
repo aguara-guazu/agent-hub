@@ -10,17 +10,29 @@ const pending = `${eligible} AND NOT EXISTS(SELECT 1 FROM entity_embeddings emb
 const RECONCILE_BATCH = 250
 const INDEX_RETRY_MS = 5 * 60_000
 
+/** Distinct indexed models via index seeks, not a periodic scan of every embedding row. */
+const indexedModels = (table: 'embeddings' | 'entity_embeddings') => `(WITH RECURSIVE model_list(model) AS (
+  SELECT min(model) FROM ${table}
+  UNION ALL
+  SELECT (SELECT min(e.model) FROM ${table} e WHERE e.model > model_list.model)
+  FROM model_list WHERE model_list.model IS NOT NULL
+) SELECT model FROM model_list WHERE model IS NOT NULL)`
+
 /** Fan wildcard hints out to every model that has already reconciled or embedded rows. */
 async function materializeDirty(store: MemoryStore, model: string) {
   await store.db.transaction(async sql => {
     await sql.query(`INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
       SELECT d.entity_id,m.model,d.generation,d.changed_at FROM entity_index_dirty d
-      JOIN (SELECT $1 AS model UNION SELECT DISTINCT model FROM entity_embeddings UNION SELECT model FROM entity_index_reconcile) m
+      JOIN (SELECT $1 AS model
+      UNION SELECT model FROM ${indexedModels('entity_embeddings')}
+      UNION SELECT model FROM entity_index_reconcile) m
       WHERE d.model='*'
       ON CONFLICT(entity_id,model) DO UPDATE SET generation=MAX(entity_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`, [model])
     await sql.query(`INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
       SELECT d.version_id,m.model,d.generation,d.changed_at FROM version_index_dirty d
-      JOIN (SELECT $1 AS model UNION SELECT DISTINCT model FROM embeddings UNION SELECT model FROM version_index_reconcile) m
+      JOIN (SELECT $1 AS model
+      UNION SELECT model FROM ${indexedModels('embeddings')}
+      UNION SELECT model FROM version_index_reconcile) m
       WHERE d.model='*'
       ON CONFLICT(version_id,model) DO UPDATE SET generation=MAX(version_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`, [model])
     await sql.query("DELETE FROM entity_index_dirty WHERE model='*'")
