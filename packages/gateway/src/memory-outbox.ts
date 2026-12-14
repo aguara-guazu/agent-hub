@@ -41,6 +41,7 @@ export class MemoryOutbox {
 
   /** Keeps watching after a transient watcher error and rereads on every event, including unnamed ones. */
   async watch(onChange: () => void): Promise<void> {
+    this.closeWatch()
     this.watchClosed = false
     this.watchCallback = onChange
     await this.openWatcher()
