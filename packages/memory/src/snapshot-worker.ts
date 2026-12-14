@@ -2,8 +2,12 @@ import { parentPort, workerData } from "node:worker_threads"
 import { constants, existsSync } from "node:fs"
 import { copyFile, mkdir, readdir, readFile, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite"
 import type { SnapshotTargets } from "./snapshot.js"
+
+const execFileAsync = promisify(execFile)
 
 export interface SnapshotWorkerInput {
   targets: SnapshotTargets
@@ -23,20 +27,42 @@ type Message = { type: "cut-complete" } | { type: "done"; result: SnapshotWorker
 const post = (message: Message) => parentPort!.postMessage(message)
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
-async function cloneTree(source: string, destination: string, deadline: number): Promise<void> {
+async function copyTree(source: string, destination: string, deadline: number): Promise<void> {
   if (!existsSync(source)) return
   await mkdir(destination, { recursive: true, mode: 0o700 })
   for (const entry of await readdir(source, { withFileTypes: true })) {
     if (Date.now() > deadline) throw new Error("snapshot_cut_timeout")
     const from = join(source, entry.name), to = join(destination, entry.name)
     if (entry.isSymbolicLink()) throw new Error("snapshot_symlink_unsupported")
-    if (entry.isDirectory()) await cloneTree(from, to, deadline)
+    if (entry.isDirectory()) await copyTree(from, to, deadline)
     else if (entry.isFile()) {
       await mkdir(dirname(to), { recursive: true, mode: 0o700 })
       // CoW where the platform supports it; a regular copy is still safe and never a hardlink.
       await copyFile(from, to, constants.COPYFILE_FICLONE_FORCE).catch(() => copyFile(from, to))
     }
   }
+}
+
+async function cloneTree(source: string, destination: string, deadline: number): Promise<void> {
+  if (!existsSync(source)) return
+  await mkdir(destination, { recursive: true, mode: 0o700 })
+  if (Date.now() > deadline) throw new Error("snapshot_cut_timeout")
+  if (process.platform !== "win32") {
+    const args = process.platform === "darwin"
+      ? ["-cRP", `${source}/.`, `${destination}/.`]
+      : ["-RP", "--reflink=auto", `${source}/.`, `${destination}/.`]
+    try {
+      await execFileAsync("cp", args, { timeout: Math.max(1, deadline - Date.now()) })
+      if (Date.now() > deadline) throw new Error("snapshot_cut_timeout")
+      return
+    } catch (error) {
+      if (error instanceof Error && error.message === "snapshot_cut_timeout") throw error
+      if ((error as { killed?: boolean }).killed) throw new Error("snapshot_cut_timeout")
+      await rm(destination, { recursive: true, force: true })
+      await mkdir(destination, { recursive: true, mode: 0o700 })
+    }
+  }
+  await copyTree(source, destination, deadline)
 }
 
 async function recordingInventory(root: string, deadline: number): Promise<{ finalized: string[]; excluded: string[] }> {

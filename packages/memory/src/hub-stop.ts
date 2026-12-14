@@ -444,29 +444,11 @@ export class HubStopCoordinator {
   }
 
   private async prepare(stop: StopRow): Promise<void> {
-    // Pre-runtime gateways do not block an update; their count is recorded so a client that loses the MCP after the swap can be traced.
     if (stop.reason === "update" && this.deps.legacyGateways && !stop.backup_id) {
       try {
         const legacy = await this.deps.legacyGateways()
         if (legacy.error === undefined && legacy.count > 0) this.log(stop.id, "legacy_gateways_ignored", { count: legacy.count })
       } catch { /* Diagnostic only. */ }
-    }
-    if (!stop.backup_id) {
-      try {
-        const backup = await this.deps.backup()
-        await this.deps.db.transaction(async sql => {
-          await sql.query("UPDATE hub_stops SET backup_id=$2,last_error_code=NULL,last_error_detail=NULL,updated_at=now() WHERE id=$1", [stop.id, backup.id])
-          await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
-        })
-        this.log(stop.id, "backup_completed", { backup_id: backup.id })
-      } catch (error) {
-        await this.deps.db.transaction(async sql => {
-          await sql.query("UPDATE hub_stops SET last_error_code='backup_failed',last_error_detail=$2,updated_at=now() WHERE id=$1", [stop.id, error instanceof Error ? error.message : String(error)])
-          await this.event(sql, stop.id, "blocked", { error_code: "backup_failed" })
-        })
-        this.log(stop.id, "blocked", { error_code: "backup_failed" })
-        return
-      }
     }
     const snapshot = await this.deps.fleet?.coordinatedSnapshot()
     const livePlanIds = [...new Set((snapshot?.members ?? []).filter(member => member.live).map(member => member.plan_id))]
@@ -510,6 +492,22 @@ export class HubStopCoordinator {
     })
     this.deps.chat.events.emit("change")
     this.log(stop.id, "notified", { plans: livePlanIds.length })
+    if (!stop.backup_id) {
+      try {
+        const backup = await this.deps.backup()
+        await this.deps.db.transaction(async sql => {
+          await sql.query("UPDATE hub_stops SET backup_id=$2,last_error_code=NULL,last_error_detail=NULL,updated_at=now() WHERE id=$1", [stop.id, backup.id])
+          await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
+        })
+        this.log(stop.id, "backup_completed", { backup_id: backup.id })
+      } catch (error) {
+        await this.deps.db.transaction(async sql => {
+          await sql.query("UPDATE hub_stops SET state='notifying',last_error_code='backup_failed',last_error_detail=$2,updated_at=now() WHERE id=$1", [stop.id, error instanceof Error ? error.message : String(error)])
+          await this.event(sql, stop.id, "blocked", { error_code: "backup_failed" })
+        })
+        this.log(stop.id, "blocked", { error_code: "backup_failed" })
+      }
+    }
   }
 
   /** Finds launches admitted before the gate closed, including new members of an already confirmed plan. */

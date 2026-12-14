@@ -194,6 +194,8 @@ async function readHeader(path: string): Promise<{ manifest: SnapshotManifest; d
     await handle.read(data, 0, length, MAGIC.length + 4)
     const manifest = JSON.parse(data.toString("utf8")) as SnapshotManifest
     if (manifest.format !== FORMAT || manifest.version !== 1 || !Array.isArray(manifest.entries) || !Array.isArray(manifest.databases)) throw new Error("snapshot_manifest_invalid")
+    if (manifest.compression !== "zstd" && manifest.compression !== "gzip") throw new Error("snapshot_manifest_invalid")
+    if (!Array.isArray(manifest.directories)) throw new Error("snapshot_manifest_invalid")
     return { manifest, dataStart: MAGIC.length + 4 + length }
   } finally { await handle.close() }
 }
@@ -522,7 +524,9 @@ export class SnapshotStore {
     const info = await stat(path)
     let offset = 0
     for (const entry of manifest.entries) {
-      if (entry.offset !== offset || entry.length < 0 || dataStart + offset + entry.length > info.size) throw new Error("snapshot_entry_invalid")
+      safeEntryName(entry.name)
+      if (!Number.isSafeInteger(entry.offset) || !Number.isSafeInteger(entry.length) || !Number.isSafeInteger(entry.raw_bytes)) throw new Error("snapshot_entry_invalid")
+      if (entry.offset !== offset || entry.length < 0 || entry.raw_bytes < 0 || dataStart + offset + entry.length > info.size) throw new Error("snapshot_entry_invalid")
       const hash = createHash("sha256")
       let length = 0
       if (entry.length > 0) {
@@ -542,7 +546,7 @@ export class SnapshotStore {
     for (const db of manifest.databases) {
       const entry = manifest.entries.find(item => item.name === db.entry)
       if (!entry) throw new Error("snapshot_manifest_invalid")
-      const temp = join(this.backups, `.verify-${manifest.generation}-${db.name}`)
+      const temp = join(this.backups, `.verify-${manifest.generation}-${randomUUID()}-${db.name}`)
       await rm(temp, { force: true })
       await this.extractEntry(path, manifest, entry, temp)
       try {
@@ -616,11 +620,11 @@ export class SnapshotStore {
     return moved
   }
 
-  private async extractEntry(snapshot: string, manifest: SnapshotManifest, entry: SnapshotEntry, target: string): Promise<void> {
+  private async extractEntry(snapshot: string, manifest: SnapshotManifest, entry: SnapshotEntry, target: string, stagingRoot?: string): Promise<void> {
     const { dataStart } = await readHeader(snapshot)
     const parts = safeEntryName(entry.name)
-    const parent = await secureDirectory(dirname(target), parts.slice(0, -1))
-    const destination = join(parent, parts.at(-1)!)
+    const parent = stagingRoot ? await secureDirectory(stagingRoot, parts.slice(0, -1)) : await secureDirectory(dirname(target), [])
+    const destination = stagingRoot ? join(parent, parts.at(-1)!) : target
     const raw = createHash("sha256")
     let bytes = 0
     const out = await open(destination, "wx", 0o600)
@@ -684,7 +688,7 @@ export class SnapshotStore {
         if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
         const parts = safeEntryName(entry.name)
         const target = join(staging, ...parts)
-        await this.extractEntry(snapshot, manifest, entry, target)
+        await this.extractEntry(snapshot, manifest, entry, target, staging)
       }
       await this.verifyStaged(staging, manifest)
       await journal(this.directory, {
@@ -718,8 +722,36 @@ function quarantineMoveSync(directory: string, path: string): void {
   renameSync(path, target)
 }
 
+function withSnapshotLockSync<T>(directory: string, action: () => T): T {
+  const dir = join(directory, "backups")
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const lock = join(dir, ".lock")
+  const started = Date.now()
+  const sleeper = new Int32Array(new SharedArrayBuffer(4))
+  for (;;) {
+    try {
+      const fd = openSync(lock, "wx", 0o600)
+      try { writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } finally { closeSync(fd) }
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      try {
+        const info = lstatSync(lock)
+        if (Date.now() - info.mtimeMs > 15 * 60_000) rmSync(lock, { force: true })
+      } catch { /* lock disappeared */ }
+      if (Date.now() - started > 30_000) throw new Error("snapshot_lock_timeout")
+      Atomics.wait(sleeper, 0, 0, 100)
+    }
+  }
+  try { return action() } finally { rmSync(lock, { force: true }) }
+}
+
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
-export function recoverSnapshotsAtStartup(directory: string, vault: Vault, _options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+  return withSnapshotLockSync(directory, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
+}
+
+function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, _options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
   const journals = readJournals(directory)
   const restores = journals.filter(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring")
   if (restores.length > 1) throw new Error("snapshot_restore_pending")
@@ -952,9 +984,10 @@ export function applySequenceFloor(dbPath: string, floor: { shared_events?: numb
   if (!existsSync(dbPath)) return
   const db = new DatabaseSync(dbPath)
   try {
+    const hasSequence = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sqlite_sequence'").get()
+    if (!hasSequence) return
     for (const table of ["shared_events", "interhub_events"] as const) {
       const seq = Math.max(0, Number(floor[table] ?? 0))
-      db.exec(`CREATE TABLE IF NOT EXISTS sqlite_sequence(name TEXT PRIMARY KEY, seq INTEGER)`)
       const existing = db.prepare("SELECT seq FROM sqlite_sequence WHERE name=?").get(table) as { seq: number } | undefined
       if (existing) db.prepare("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name=?").run(seq, table)
       else db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)").run(table, seq)
