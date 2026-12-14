@@ -10,12 +10,21 @@ import { DatabaseSync, backup as sqliteBackup } from "node:sqlite"
 import type { SnapshotTargets } from "./snapshot.js"
 import { acquireSharedLockSync, dataLockPath } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
+import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from "./database-path.js"
 
 const execFileAsync = promisify(execFile)
 const RECORDING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
+export type SnapshotWorkerDatabaseName = "memory.sqlite" | "hub.db" | "decisions.sqlite"
+export interface SnapshotWorkerSource {
+  name: SnapshotWorkerDatabaseName
+  path: string
+  identity: DatabaseFileIdentity | null
+}
 export interface SnapshotWorkerInput {
   targets: SnapshotTargets
+  /** Physical identities captured by the parent while it held the shared data locks. */
+  databases?: SnapshotWorkerSource[]
   temp: string
   /** Wall-clock deadline; converted to a monotonic budget when the worker starts. */
   deadline: number
@@ -120,52 +129,82 @@ async function desktopInventory(root: string, frozen: readonly string[], deadlin
 }
 
 async function main() {
-  const { targets, temp, deadline: wallClock, desktopRecordingIds } = workerData as SnapshotWorkerInput
+  const input = workerData as SnapshotWorkerInput
+  const { targets, temp, deadline: wallClock, desktopRecordingIds } = input
   const deadline = deadlineFrom(wallClock)
   const lockFiles = [targets.memoryDb, targets.hubDb, targets.decisionsDb]
   const names = ["memory.sqlite", "hub.db", "decisions.sqlite"] as const
-  const resources: Array<() => void | Promise<void>> = []
-  const writers: DatabaseSync[] = []
+  interface Resource { release: () => void | Promise<void>; released: boolean }
+  const resources: Resource[] = []
+  const writerResources: Resource[] = []
   const readers: Array<{ db: DatabaseSync; name: string; journal_mode: string }> = []
   const absent: string[] = []
-  const present = new Set<string>()
-  const pop = async () => { const release = resources.pop(); if (release) await release() }
-  try {
-    for (let index = 0; index < lockFiles.length; index++) {
-      const file = lockFiles[index]!
-      const release = acquireSharedLockSync(dataLockPath(file))
-      resources.push(release)
-      const blocked = restoreStateBlock(file)
-      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-      if (!existsSync(file)) { absent.push(names[index]!); continue }
-      present.add(file)
+  const present: SnapshotWorkerSource[] = []
+  const releaseResource = async (resource: Resource) => {
+    if (resource.released) return
+    resource.released = true
+    await resource.release()
+  }
+  const pop = async () => {
+    while (resources.length) {
+      const resource = resources.pop()!
+      if (!resource.released) { await releaseResource(resource); return }
     }
-    // Readers first: the cleanup stack stays strict LIFO (leases, readers, writers).
-    for (const [name, file] of [["memory.sqlite", targets.memoryDb], ["hub.db", targets.hubDb], ["decisions.sqlite", targets.decisionsDb]] as const) {
-      if (!present.has(file)) continue
+  }
+  try {
+    const sources: SnapshotWorkerSource[] = input.databases ?? names.map((name, index) => {
+      const path = lockFiles[index]!
+      if (!existsSync(path)) return { name, path, identity: null }
+      const identity = databaseFileIdentity(path)
+      return { name, path: identity.path, identity }
+    })
+    for (let index = 0; index < lockFiles.length; index++) {
+      const name = names[index]!
+      const source = sources[index]!
+      const lockTarget = source.identity?.path ?? source.path
+      const release = acquireSharedLockSync(dataLockPath(lockTarget))
+      resources.push({ release, released: false })
+      const blocked = restoreStateBlock(lockTarget)
+      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      if (!source.identity) { absent.push(name); continue }
+      verifyDatabaseFileIdentity(source.identity)
+      present.push({ name, path: source.identity.path, identity: source.identity })
+    }
+    // N54: every writer barrier is durable before any read transaction fixes the cut.
+    for (const source of present) {
+      const identity = source.identity!
       const remaining = deadline.remaining()
       if (remaining <= 0) throw new Error("snapshot_cut_timeout")
-      const db = new DatabaseSync(file, { readOnly: true, timeout: Math.max(1, Math.ceil(remaining)) })
-      const reader = { db, name, journal_mode: "" }
+      verifyDatabaseFileIdentity(identity)
+      const db = new DatabaseSync(identity.path, { timeout: Math.max(1, Math.ceil(remaining)) })
+      verifyDatabaseFileIdentity(identity)
+      const resource: Resource = {
+        release: async () => {
+          try { db.exec("ROLLBACK") } catch { /* already closed */ }
+          try { db.close() } catch { /* already closed */ }
+        },
+        released: false,
+      }
+      writerResources.push(resource)
+      resources.push(resource)
+      db.exec("BEGIN IMMEDIATE")
+    }
+    for (const source of present) {
+      const identity = source.identity!
+      const remaining = deadline.remaining()
+      if (remaining <= 0) throw new Error("snapshot_cut_timeout")
+      verifyDatabaseFileIdentity(identity)
+      const db = new DatabaseSync(identity.path, { readOnly: true, timeout: Math.max(1, Math.ceil(remaining)) })
+      verifyDatabaseFileIdentity(identity)
+      const reader = { db, name: source.name, journal_mode: "" }
       readers.push(reader)
-      resources.push(() => { try { reader.db.close() } catch { /* already closed */ } })
+      resources.push({ release: () => { try { reader.db.close() } catch { /* already closed */ } }, released: false })
       db.exec("BEGIN")
       db.prepare("SELECT count(*) AS n FROM sqlite_schema").get()
       reader.journal_mode = String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode)
     }
-    for (const file of lockFiles) {
-      if (!present.has(file)) continue
-      const remaining = deadline.remaining()
-      if (remaining <= 0) throw new Error("snapshot_cut_timeout")
-      const db = new DatabaseSync(file, { timeout: Math.max(1, Math.ceil(remaining)) })
-      writers.push(db)
-      resources.push(async () => {
-        try { db.exec("ROLLBACK") } catch { /* already closed */ }
-        try { db.close() } catch { /* already closed */ }
-      })
-      db.exec("BEGIN IMMEDIATE")
-      db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
-    }
+    // The read transactions now retain one coherent generation; drop write barriers LIFO.
+    for (let index = writerResources.length - 1; index >= 0; index--) await releaseResource(writerResources[index]!)
     const clones: SnapshotWorkerClone[] = []
     const originals = join(temp, "cut", "originals")
     const hasOriginals = existsSync(targets.originals)
@@ -188,8 +227,6 @@ async function main() {
       }
       if (hasDesktop) clones.push({ kind: "desktop-recording", root: desktop, prefix: "desktop-recordings" })
     }
-    for (let index = 0; index < writers.length; index++) await pop()
-    writers.length = 0
     check(deadline)
     post({ type: "cut-complete" })
 

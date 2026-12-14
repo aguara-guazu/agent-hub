@@ -16,7 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
-import { acquireFileLock, lockFileIdentity, lockOwner, probeLockState, recordingsLockPath, sameLockFileIdentity } from "@agenthub/memory/file-lock"
+import { acquireFileLock, inspectPauseLock, recordingsLockPath } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -416,33 +416,32 @@ export function createDesktopRecording(host: RecordingHost) {
     return finalized.sort()
   }
 
-  interface AuthorizedPause { generation: string; lock: string }
+  interface AuthorizedPause { generation: string; lock: string; probe: "free" | "held" | "unknown" }
+type PauseAuthorization = { ok: true; pause: AuthorizedPause } | { ok: false; discrepancy: string }
 
-  async function authorizePauseMarker(name: string): Promise<AuthorizedPause | null> {
+  async function authorizePauseMarker(name: string): Promise<PauseAuthorization> {
     const match = /^\.backup-pause-(.+)$/.exec(name)
-    if (!match) return null
+    if (!match) return { ok: false, discrepancy: "marker_name_invalid" }
     const generation = match[1]!
     const marker = join(recordingsDir, name)
     try {
       const info = await lstat(marker)
-      if (!info.isFile() || info.isSymbolicLink()) return null
+      if (!info.isFile() || info.isSymbolicLink()) return { ok: false, discrepancy: "marker_invalid" }
       const [root, realMarker] = await Promise.all([realpath(recordingsDir), realpath(marker)])
-      if (realMarker !== join(root, name)) return null
-      const data = JSON.parse(await readFile(marker, "utf8")) as { generation?: unknown; lock?: unknown; lock_identity?: { path?: unknown; dev?: unknown; ino?: unknown }; owner?: { token?: unknown } }
+      if (realMarker !== join(root, name)) return { ok: false, discrepancy: "marker_path_invalid" }
+      const data = JSON.parse(await readFile(marker, "utf8")) as { generation?: unknown; lock?: unknown; lock_identity?: unknown; owner?: { token?: unknown } }
       const token = typeof data.owner?.token === "string" ? data.owner.token : null
       const memoryDir = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
       const expectedLock = join(memoryDir, "backups", `.capture-${generation}.lock`)
-      const recordedIdentity = data.lock_identity && typeof data.lock_identity.path === "string" && typeof data.lock_identity.dev === "number" && typeof data.lock_identity.ino === "number"
-        ? { path: data.lock_identity.path, dev: data.lock_identity.dev, ino: data.lock_identity.ino }
-        : null
-      const expectedIdentity = lockFileIdentity(expectedLock)
       const memoryRoot = await realpath(memoryDir).catch(() => null)
-      if (data.generation !== generation || !token || !expectedIdentity || !memoryRoot) return null
-      if (!expectedIdentity.path.startsWith(`${memoryRoot}${sep}`) || !sameLockFileIdentity(recordedIdentity, expectedIdentity)) return null
-      if (lockOwner(expectedLock)?.token !== token) return null
-      return { generation, lock: expectedLock }
+      if (data.generation !== generation || !token || !memoryRoot) return { ok: false, discrepancy: "marker_fields_invalid" }
+      const inspection = inspectPauseLock(expectedLock, data.lock, data.lock_identity)
+      if (!inspection.ok) return inspection
+      if (!inspection.identity.path.startsWith(`${memoryRoot}${sep}`)) return { ok: false, discrepancy: "lock_outside_memory" }
+      if (inspection.owner.token !== token) return { ok: false, discrepancy: "lock_owner_mismatch" }
+      return { ok: true, pause: { generation, lock: inspection.identity.path, probe: inspection.probe } }
     } catch {
-      return null
+      return { ok: false, discrepancy: "marker_unreadable" }
     }
   }
 
@@ -468,14 +467,15 @@ export function createDesktopRecording(host: RecordingHost) {
         if (!match) continue
         const generation = match[1]!
         const ack = join(recordingsDir, `.backup-paused-${generation}`)
-        const authorized = await authorizePauseMarker(name)
-        if (!authorized) {
-          host.log(`[backup] pausa de grabaciones ${generation}: marca no autorizada; se conserva`)
+        const authorization = await authorizePauseMarker(name)
+        if (!authorization.ok) {
+          host.log(`[backup] pausa de grabaciones ${generation}: ${authorization.discrepancy}; se conserva`)
           active.add(generation)
           backupPauses.add(generation)
           continue
         }
-        const ownerState = probeLockState(authorized.lock, { create: false })
+        const authorized = authorization.pause
+        const ownerState = authorized.probe
         if (ownerState === "free") {
           await rm(join(recordingsDir, name), { force: true }).catch(() => undefined)
           await rm(ack, { force: true }).catch(() => undefined)

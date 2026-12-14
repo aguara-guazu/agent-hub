@@ -175,8 +175,6 @@ export class DecisionStore {
   private validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
   private readonly dirty = new Set<string>()
   private gated: GatedDatabase | null = null
-  private pendingGated: GatedDatabase | null = null
-  private sharedLock: (() => void) | null = null
   private suspended = false
   private restartRequired = false
   private providerError: Error | null = null
@@ -196,10 +194,10 @@ export class DecisionStore {
       this.unregisterProvider = registerDataHandleProvider({
         lockPath: this.lockPath!,
         sync: true,
-        suspend: async () => { this.suspendHandle() },
+        suspend: async () => this.suspendHandle(),
         resume: async () => { this.resumeHandle() },
         close: async () => { this.close() },
-        suspendSync: () => { this.suspendHandle() },
+        suspendSync: () => this.suspendHandle(),
         resumeSync: () => { this.resumeHandle() },
         restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
       })
@@ -231,66 +229,42 @@ export class DecisionStore {
   }
 
   private openGated(): void {
-    const gated = openDatabaseWithGate(this.path)
+    const existing = this.gated
     try {
-      this.gated = gated
-      this._db = gated.db
-      this.sharedLock = gated.release
+      const gated = existing ?? openDatabaseWithGate(this.path)
+      if (!existing) this.gated = gated
+      this._db = gated.reopen()
       this.configure()
       this.suspended = false
       this.restartRequired = false
       this.providerError = null
     } catch (error) {
-      gated.dispose()
-      this.gated = null
+      if (!existing && this.gated) {
+        this.gated.dispose()
+        this.gated = null
+      }
       throw error
     }
   }
 
-  private suspendHandle(): void {
-    if (this.memory || this.suspended) return
+  private suspendHandle(): boolean {
+    if (this.memory || this.suspended) return false
     this.suspended = true
-    const gated = this.gated
-    if (!gated) return
-    try {
-      gated.release()
-      this.gated = null
-      this.sharedLock = null
-    } catch (error) {
-      this.pendingGated = gated
-      throw error
-    }
+    this.gated?.release()
+    return true
   }
 
   private resumeHandle(): void {
-    if (this.memory) return
+    if (this.memory || !this.suspended) return
     this.restartRequired = false
-    if (this.pendingGated) {
-      const gated = this.pendingGated
-      this.pendingGated = null
-      try {
-        this._db = gated.reopen()
-        this.gated = gated
-        this.sharedLock = gated.release
-        this.configure()
-        this.suspended = false
-      } catch (error) {
-        this.restartRequired = true
-        this.providerError = error instanceof Error ? error : new Error(String(error))
-        this.suspended = true
-        throw error
-      }
-      return
-    }
-    if (this.gated) {
+    try {
       this.openGated()
-      return
+    } catch (error) {
+      this.restartRequired = true
+      this.providerError = error instanceof Error ? error : new Error(String(error))
+      this.suspended = true
+      throw error
     }
-    if (this.sharedLock) {
-      this.suspended = false
-      return
-    }
-    this.openGated()
   }
 
   close(): void {
@@ -299,12 +273,10 @@ export class DecisionStore {
       return
     }
     this.unregisterProvider?.()
-    this.pendingGated = null
     if (this.gated) {
       this.gated.dispose()
       this.gated = null
     }
-    this.sharedLock = null
     this.suspended = true
   }
 

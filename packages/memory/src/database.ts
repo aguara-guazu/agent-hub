@@ -206,14 +206,15 @@ export class MemoryDatabase implements Sql {
     await Promise.all(lanes.map(lane => lane.close()))
   }
 
-  private async suspend(): Promise<void> {
-    if (this.closed || this.suspended) return
+  private async suspend(): Promise<boolean> {
+    if (this.closed || this.suspended) return false
     this.suspended = true
     try {
       await this.closeLanes()
       const release = this.sharedLock
       this.sharedLock = null
       release?.()
+      return true
     } catch (error) {
       // The shared lease is only dropped after closeLanes succeeds. If the release
       // itself failed, openShared() on resume establishes a fresh lease.

@@ -126,14 +126,32 @@ export function restorePendingReason(directory: string): string | null {
     if (rollback && !active.has(rollback[1]!) && !settled.has(rollback[1]!)) return "restore_orphan_rollback"
     if (/^\.restore-(?!source-)/.test(name)) {
       const generation = name.slice(".restore-".length)
-      if (!active.has(generation) && !settled.has(generation)) return "restore_pending"
+      if (!active.has(generation) && !settled.has(generation)) reason ??= "restore_orphan_staging"
     }
     if (/^\.final-/.test(name)) {
       const generation = name.slice(".final-".length)
-      if (!active.has(generation) && !settled.has(generation)) return "restore_pending"
+      if (!active.has(generation) && !settled.has(generation)) return "restore_final_pending"
     }
   }
   return reason
+}
+
+/**
+ * Pending restore state published by a journal or marker only. Temporary
+ * `.restore-*` directories are deliberately excluded: they may be the debris of
+ * a preparation that failed before its journal was published.
+ */
+export function restorePublishedPendingReason(directory: string): string | null {
+  const backups = join(directory, "backups")
+  for (const name of entries(backups)) {
+    if (name !== "journal.json" && !JOURNAL.test(name)) continue
+    let state: { state?: unknown; restore_intents?: unknown }
+    try { state = JSON.parse(readFileSync(join(backups, name), "utf8")) as typeof state } catch { return "journal_invalid" }
+    if (typeof state.state !== "string") return "journal_invalid"
+    if (BLOCKING.has(state.state)) return state.state
+    if (state.restore_intents && !TERMINAL.has(state.state)) return "intent_pending"
+  }
+  return null
 }
 
 function candidateMemoryDirectories(file: string): string[] {
@@ -159,6 +177,20 @@ export function restoreStateBlock(file: string): string | null {
   }
   for (const directory of candidateMemoryDirectories(file)) {
     const reason = restorePendingReason(directory)
+    if (reason) return reason
+  }
+  return null
+}
+
+/** Like restoreStateBlock, but orphan staging alone is not a published restore. */
+export function restorePublishedStateBlock(file: string): string | null {
+  const marker = readMarker(restoreMarkerPathForFile(file))
+  if (marker) {
+    if (marker.generation === "invalid") return "journal_invalid"
+    return "restore_pending"
+  }
+  for (const directory of candidateMemoryDirectories(file)) {
+    const reason = restorePublishedPendingReason(directory)
     if (reason) return reason
   }
   return null
