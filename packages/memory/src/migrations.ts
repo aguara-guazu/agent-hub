@@ -1374,6 +1374,21 @@ CREATE VIEW archived_only_fragments AS
 -- F2d: media_embedding may be the integer 1 through ->>; repair generations and catalog models.
 UPDATE version_index_dirty SET generation=COALESCE((SELECT generation FROM version_index_generation WHERE version_id=version_index_dirty.version_id),0);
 UPDATE entity_index_dirty SET generation=COALESCE((SELECT generation FROM entity_index_generation WHERE entity_id=entity_index_dirty.entity_id),0);
+CREATE TABLE IF NOT EXISTS index_models (
+  model TEXT PRIMARY KEY,
+  created_at TIMESTAMP NOT NULL DEFAULT ${NOW}
+);
+INSERT OR IGNORE INTO index_models(model)
+SELECT model FROM entity_index_reconcile
+UNION SELECT model FROM version_index_reconcile
+UNION SELECT DISTINCT model FROM entity_embeddings
+UNION SELECT DISTINCT model FROM embeddings;
+CREATE TRIGGER IF NOT EXISTS embeddings_index_models AFTER INSERT ON embeddings BEGIN
+  INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
+END;
+CREATE TRIGGER IF NOT EXISTS entity_embeddings_index_models AFTER INSERT ON entity_embeddings BEGIN
+  INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
+END;
 DELETE FROM entity_index_reconcile
 WHERE EXISTS (
   SELECT 1 FROM entities e
@@ -1390,21 +1405,6 @@ WHERE EXISTS (
     AND ${MEDIA_EMBEDDING_PENDING}
     AND NOT EXISTS (SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=version_index_reconcile.model)
 );
-CREATE TABLE IF NOT EXISTS index_models (
-  model TEXT PRIMARY KEY,
-  created_at TIMESTAMP NOT NULL DEFAULT ${NOW}
-);
-INSERT OR IGNORE INTO index_models(model)
-SELECT model FROM entity_index_reconcile
-UNION SELECT model FROM version_index_reconcile
-UNION SELECT DISTINCT model FROM entity_embeddings
-UNION SELECT DISTINCT model FROM embeddings;
-CREATE TRIGGER IF NOT EXISTS embeddings_index_models AFTER INSERT ON embeddings BEGIN
-  INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
-END;
-CREATE TRIGGER IF NOT EXISTS entity_embeddings_index_models AFTER INSERT ON entity_embeddings BEGIN
-  INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
-END;
 `, String.raw`
 -- F2d P2: targeted plans for Gmail cleanup, suggestion/participant joins and project listings.
 CREATE INDEX IF NOT EXISTS jobs_gmail_cleanup ON jobs(updated_at)

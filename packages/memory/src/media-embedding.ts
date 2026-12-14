@@ -11,5 +11,5 @@ export function hasMediaEmbedding(value: unknown): boolean {
 export async function catalogModels(store: MemoryStore, models: string[]): Promise<void> {
   const unique = [...new Set(models.filter(Boolean))]
   if (!unique.length) return
-  await store.db.query("INSERT INTO index_models(model) SELECT value FROM json_each($1) ON CONFLICT(model) DO NOTHING", [JSON.stringify(unique)])
+  await store.db.query("INSERT INTO index_models(model) SELECT value FROM json_each($1) WHERE true ON CONFLICT(model) DO NOTHING", [JSON.stringify(unique)])
 }
