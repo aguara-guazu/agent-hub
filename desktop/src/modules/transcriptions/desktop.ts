@@ -452,7 +452,8 @@ type PauseAuthorization = { ok: true; pause: AuthorizedPause } | { ok: false; di
       try {
         const directory = await stat(recordingsDir).catch(() => null)
         if (!directory?.isDirectory()) return
-        try { release = await acquireFileLock(recordingsLockPath(recordingsDir)) } catch (error) {
+        const memoryDir = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
+        try { release = await acquireFileLock(recordingsLockPath(recordingsDir, memoryDir)) } catch (error) {
           host.log(`[backup] no se pudo bloquear el directorio de grabaciones: ${error instanceof Error ? error.message : String(error)}`)
           return
         }

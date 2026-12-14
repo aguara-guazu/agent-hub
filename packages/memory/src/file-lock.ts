@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -687,9 +687,47 @@ export function sameLockFileIdentity(left: LockFileIdentity | null, right: LockF
   return !!left && !!right && left.path === right.path && left.dev === right.dev && left.ino === right.ino
 }
 
-/** Lock owned by a recordings directory, shared by pause/resume and the startup sweep. */
-export function recordingsLockPath(directory: string): string {
-  return join(directory, ".agenthub.recordings.lock")
+const RECORDINGS_LOCK_BASENAME = ".agenthub.recordings.lock"
+
+/** Lock path used by pre-N59 builds, kept only to recognize and retire it safely. */
+export function legacyRecordingsLockPath(directory: string): string {
+  return join(directory, RECORDINGS_LOCK_BASENAME)
+}
+
+export function isReservedRecordingsLockName(name: string): boolean {
+  return name === RECORDINGS_LOCK_BASENAME
+    || name === `${RECORDINGS_LOCK_BASENAME}.sqlite`
+    || name === `${RECORDINGS_LOCK_BASENAME}.sqlite-wal`
+    || name === `${RECORDINGS_LOCK_BASENAME}.sqlite-shm`
+    || name === `${RECORDINGS_LOCK_BASENAME}.sqlite-journal`
+    || name === `${RECORDINGS_LOCK_BASENAME}-wal`
+    || name === `${RECORDINGS_LOCK_BASENAME}-shm`
+    || name === `${RECORDINGS_LOCK_BASENAME}-journal`
+}
+
+/**
+ * Coordination lock for a recordings directory. It lives outside every data
+ * tree, under the memory coordination area, and follows the directory's
+ * physical identity so two paths to the same directory share one lock.
+ */
+export function recordingsLockPath(directory: string, memoryDirectory?: string): string {
+  const absolute = resolve(directory)
+  let physical = absolute
+  let dev = 0
+  let ino = 0
+  try {
+    physical = realpathSync(absolute)
+    const info = statSync(physical)
+    dev = info.dev
+    ino = info.ino
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  const identity = createHash("sha256").update(`${physical}\u0000${dev}\u0000${ino}`).digest("hex").slice(0, 32)
+  const coordination = memoryDirectory
+    ? join(memoryDirectory, "backups", ".coordination")
+    : join(process.env.AGENTHUB_MEMORY_DIR || join(dirname(physical), "memory"), "backups", ".coordination")
+  return join(coordination, `recordings-${identity}.lock`)
 }
 
 export function probeFileLock(path: string): boolean {

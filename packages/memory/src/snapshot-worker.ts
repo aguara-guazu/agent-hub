@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "node:worker_threads"
-import { createReadStream, createWriteStream, existsSync } from "node:fs"
+import { createReadStream, createWriteStream, existsSync, readdirSync, rmSync } from "node:fs"
 import { mkdir, readdir, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { execFile } from "node:child_process"
@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises"
 import { promisify } from "node:util"
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite"
 import type { SnapshotTargets } from "./snapshot.js"
-import { acquireSharedLockSync, dataLockPath } from "./file-lock.js"
+import { acquireSharedLockSync, dataLockPath, isReservedRecordingsLockName } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from "./database-path.js"
 
@@ -77,11 +77,24 @@ async function copyFileGuarded(from: string, to: string, deadline: Deadline): Pr
   check(deadline)
 }
 
+function pruneReservedCoordinationFiles(root: string): void {
+  if (!existsSync(root)) return
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const path = join(root, entry.name)
+    if (isReservedRecordingsLockName(entry.name)) {
+      rmSync(path, { recursive: true, force: true })
+    } else if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      pruneReservedCoordinationFiles(path)
+    }
+  }
+}
+
 async function copyTree(source: string, destination: string, deadline: Deadline): Promise<void> {
   if (!existsSync(source)) return
   await mkdir(destination, { recursive: true, mode: 0o700 })
   for (const entry of await readdir(source, { withFileTypes: true })) {
     check(deadline)
+    if (isReservedRecordingsLockName(entry.name)) continue
     const from = join(source, entry.name), to = join(destination, entry.name)
     if (entry.isSymbolicLink()) throw new Error("snapshot_symlink_unsupported")
     if (entry.isDirectory()) await copyTree(from, to, deadline)
@@ -103,6 +116,7 @@ async function cloneTree(source: string, destination: string, deadline: Deadline
     try {
       await execFileAsync("cp", args, { timeout: Math.max(1, Math.floor(deadline.remaining())), killSignal: "SIGKILL" })
       check(deadline)
+      pruneReservedCoordinationFiles(destination)
       return
     } catch (error) {
       if (error instanceof Error && error.message === "snapshot_cut_timeout") throw error

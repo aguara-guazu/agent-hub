@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
 import { lstat, mkdir, open, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises"
-import { dirname, join, relative, resolve, sep } from "node:path"
+import { dirname, join, relative, resolve, sep, basename } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Transform } from "node:stream"
 import { Worker } from "node:worker_threads"
@@ -13,9 +13,9 @@ import { canonical } from "./store.js"
 import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone, SnapshotWorkerSource } from "./snapshot-worker.js"
-import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, lockFileIdentity, lockOwner, openDatabaseWithGate, recordingsLockPath, restartRequiredError } from "./file-lock.js"
+import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, isReservedRecordingsLockName, legacyRecordingsLockPath, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, restartRequiredError } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
-import { fsyncDirectory, fsyncDirectorySync, renameWithRetryAsync, renameWithRetrySync } from "./durable-fs.js"
+import { fsyncDirectory, fsyncDirectorySync, isCurrentRestoreTempNonce, renameWithRetryAsync, renameWithRetrySync, restoreTempNonce } from "./durable-fs.js"
 import { databaseFileIdentity } from "./database-path.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
@@ -77,6 +77,27 @@ export interface SnapshotManifest {
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
+export interface SnapshotRestoreWarning {
+  code: "restore_sidecar_quarantined"
+  database: string
+  component: "wal" | "shm"
+  component_name: "wal" | "shm"
+  source: string
+  quarantine_path: string
+  /** Alias for consumers that call the quarantine destination simply `path`. */
+  path: string
+  bytes: number
+  sha256: string
+  status: "intent" | "completed" | "missing" | "invalid"
+  updated_at: string
+}
+
+export interface SnapshotRecoveryResult {
+  action: "none" | "discarded" | "restored" | "rolled_back"
+  error?: string
+  warnings?: SnapshotRestoreWarning[]
+}
+
 export interface SnapshotJournal {
   generation: string
   backup_id: string
@@ -90,6 +111,8 @@ export interface SnapshotJournal {
   restore_phases?: Record<string, RestorePhase>
   /** Intent and expected content hash persisted before a destination rename. */
   restore_intents?: Record<string, { action: "install" | "restore"; sha256: string }>
+  /** Durable N47 sidecar quarantine intents and completions. */
+  restore_warnings?: SnapshotRestoreWarning[]
   /** Post-checkpoint hashes that must be durable before restore_complete is published. */
   restore_final_hashes?: Record<string, string>
   /** Private directory inventories prepared before publication. */
@@ -314,7 +337,7 @@ async function journal(directory: string, value: SnapshotJournal): Promise<void>
   if (!SNAPSHOT_ID.test(value.generation) || !SNAPSHOT_ID.test(value.backup_id)) throw new Error("snapshot_journal_invalid")
   const dir = join(directory, "backups")
   await mkdir(dir, { recursive: true, mode: 0o700 })
-  const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${restoreTempNonce()}.tmp`
   let published = false
   try {
     const handle = await open(temp, "wx", 0o600)
@@ -335,7 +358,7 @@ function journalSync(directory: string, value: SnapshotJournal): void {
   if (!SNAPSHOT_ID.test(value.generation) || !SNAPSHOT_ID.test(value.backup_id)) throw new Error("snapshot_journal_invalid")
   const dir = join(directory, "backups")
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${restoreTempNonce()}.tmp`
   const fd = openSync(temp, "wx", 0o600)
   try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
   renameWithRetrySync(temp, path)
@@ -435,6 +458,7 @@ async function listFiles(root: string): Promise<string[]> {
   const files: string[] = []
   const walk = async (dir: string) => {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (isReservedRecordingsLockName(entry.name)) continue
       const path = join(dir, entry.name)
       if (entry.isSymbolicLink()) throw new Error("snapshot_symlink_unsupported")
       if (entry.isDirectory()) await walk(path)
@@ -595,7 +619,7 @@ export class SnapshotStore {
     const marker = join(directory, `.backup-pause-${generation}`)
     const ack = join(directory, `.backup-paused-${generation}`)
     const removeMarker = async () => {
-      const releaseRecordings = await acquireFileLock(recordingsLockPath(directory))
+      const releaseRecordings = await acquireFileLock(recordingsLockPath(directory, this.directory))
       try {
         await rm(marker, { force: true }).catch(() => undefined)
         await rm(ack, { force: true }).catch(() => undefined)
@@ -607,7 +631,7 @@ export class SnapshotStore {
       const owner = lockOwner(captureLock)
       const lockIdentity = lockFileIdentity(captureLock)
       if (!owner || !lockIdentity) throw new Error("desktop_recordings_pause_owner_missing")
-      const releaseRecordings = await acquireFileLock(recordingsLockPath(directory))
+      const releaseRecordings = await acquireFileLock(recordingsLockPath(directory, this.directory))
       try {
         await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now(), lock: lockIdentity.path, lock_identity: lockIdentity, owner }), { mode: 0o600, flag: "wx" })
       } finally {
@@ -1111,10 +1135,14 @@ export class SnapshotStore {
   }
 }
 
-function quarantineMoveSync(directory: string, path: string): string {
+function quarantineTargetPath(directory: string, path: string): string {
+  const quarantine = join(directory, "backups", "quarantine")
+  return join(quarantine, `${Date.now()}-${randomUUID()}-${path.split(sep).at(-1)}`)
+}
+
+function quarantineMoveSync(directory: string, path: string, target = quarantineTargetPath(directory, path)): string {
   const quarantine = join(directory, "backups", "quarantine")
   mkdirSync(quarantine, { recursive: true, mode: 0o700 })
-  const target = join(quarantine, `${Date.now()}-${randomUUID()}-${path.split(sep).at(-1)}`)
   renameWithRetrySync(path, target)
   fsyncDirectorySync(dirname(path))
   fsyncDirectorySync(quarantine)
@@ -1165,7 +1193,57 @@ function withRecoveryLocksSync<T>(files: readonly string[], action: () => T): T 
 }
 
 /** Read-only triage under shared locks. A truly empty startup must not wait for exclusive access. */
-function recoveryNeeded(directory: string, options: SnapshotOptions): boolean {
+function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true
+  try { process.kill(pid, 0); return true } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH"
+  }
+}
+
+const JOURNAL_TEMP_PATTERN = /^journal(?:-[0-9a-f-]+)?\.json\.(\d+)\.([0-9a-f-]+)\.tmp$/
+
+function markerTempPattern(file: string): RegExp {
+  const marker = restoreMarkerPathForFile(file)
+  const escaped = basename(marker).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`^${escaped}\\.(\\d+)\\.([0-9a-f-]+)\\.tmp$`)
+}
+
+function staleRestoreTemp(directory: string, pattern: RegExp): boolean {
+  try {
+    return readdirSync(directory).some(name => {
+      const match = pattern.exec(name)
+      if (!match) return false
+      const pid = Number(match[1])
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false
+      if (isCurrentRestoreTempNonce(match[2]!)) return false
+      return !processAlive(pid)
+    })
+  } catch { return false }
+}
+
+function cleanupStaleRestoreTemps(directory: string, lockFiles: readonly string[]): void {
+  const locations = new Map<string, RegExp>()
+  locations.set(join(directory, "backups"), JOURNAL_TEMP_PATTERN)
+  for (const file of lockFiles) {
+    const marker = restoreMarkerPathForFile(file)
+    locations.set(dirname(marker), markerTempPattern(file))
+  }
+  for (const [dir, pattern] of locations) {
+    let names: string[]
+    try { names = readdirSync(dir) } catch { continue }
+    for (const name of names) {
+      const match = pattern.exec(name)
+      if (!match) continue
+      const pid = Number(match[1])
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue
+      if (isCurrentRestoreTempNonce(match[2]!)) continue
+      if (processAlive(pid)) continue
+      try { removeDurableSync(join(dir, name)) } catch { /* a live or racing temp is left alone */ }
+    }
+  }
+}
+
+function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFiles?: readonly string[]): boolean {
   const backups = join(directory, "backups")
   const names = existsSync(backups) ? readdirSync(backups) : []
   const journals = readJournals(directory)
@@ -1176,15 +1254,20 @@ function recoveryNeeded(directory: string, options: SnapshotOptions): boolean {
     if ((state.state === "failed" || state.state === "rolled_back") && (existsSync(join(backups, `.restore-${generation}`)) || existsSync(join(backups, `.rollback-${generation}`)))) return true
   }
   if (names.some(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
+  if (staleRestoreTemp(backups, JOURNAL_TEMP_PATTERN)) return true
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
-  if ([lockTargets.memoryDb, lockTargets.hubDb, lockTargets.decisionsDb].some(file => existsSync(restoreMarkerPathForFile(file)))) return true
+  const lockFiles = recoveryFiles ?? dataLockFiles(lockTargets)
+  if (lockFiles.some(file => existsSync(restoreMarkerPathForFile(file)))) return true
+  for (const file of lockFiles) {
+    if (staleRestoreTemp(dirname(restoreMarkerPathForFile(file)), markerTempPattern(file))) return true
+  }
   if (options.desktopRecordings && existsSync(options.desktopRecordings)
-    && readdirSync(options.desktopRecordings).some(name => /^\.backup-pause-/.test(name))) return true
+    && readdirSync(options.desktopRecordings).some(name => /^\.backup-pause-/.test(name) || isReservedRecordingsLockName(name))) return true
   return false
 }
 
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
-export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): SnapshotRecoveryResult {
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
   return withSnapshotLockSync(directory, () => {
     const lockPaths = dataLockPaths(dataLockFiles(lockTargets))
@@ -1193,23 +1276,36 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, optio
     // Resolve the complete union before any marker is written.
     const recoveryFiles = recoveryLockFiles(directory, options)
     if (closedPending) {
-      return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
+      return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupLocked(directory, vault, options, recoveryFiles))
     }
     const release = acquireSharedLocksSync(dataLockFiles(lockTargets))
     let needed = false
-    try { needed = recoveryNeeded(directory, options) } finally { release() }
+    try { needed = recoveryNeeded(directory, options, recoveryFiles) } finally { release() }
     if (!needed) return { action: "none" }
-    return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
+    return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupLocked(directory, vault, options, recoveryFiles))
   })
 }
 
-function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}, recoveryFiles: readonly string[] = []): SnapshotRecoveryResult {
+  cleanupStaleRestoreTemps(directory, recoveryFiles.length ? recoveryFiles : dataLockFiles(targets(directory, options.hubDatabase, options.desktopRecordings)))
   const pendingReason = restorePendingReason(directory)
   if (pendingReason === "restore_orphan_rollback" || pendingReason === "restore_pending" || pendingReason === "restore_final_pending" || pendingReason === "journal_invalid") {
     throw new Error(`snapshot_restore_pending:${pendingReason}`)
   }
   sweepOrphanPauses(options.desktopRecordings, directory)
   const journals = readJournals(directory)
+  for (const entry of journals) {
+    if (completePendingRestoreWarnings(directory, entry.state)) journalSync(directory, entry.state)
+  }
+  const warningStates = journals.map(entry => entry.state)
+  const recoveryResult = (action: SnapshotRecoveryResult["action"]): SnapshotRecoveryResult => {
+    const warnings = new Map<string, SnapshotRestoreWarning>()
+    for (const state of warningStates) {
+      for (const warning of state.restore_warnings ?? []) warnings.set(restoreWarningKey(warning), warning)
+    }
+    const list = [...warnings.values()]
+    return { action, ...(list.length ? { warnings: list } : {}) }
+  }
   for (const entry of journals) {
     const state = entry.state
     if (state.state !== "restore_prepared" && state.state !== "restoring" && state.state !== "final_prepared" && state.state !== "indeterminate") continue
@@ -1253,7 +1349,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     for (const file of [expectedTargets.memoryDb, expectedTargets.hubDb, expectedTargets.decisionsDb]) {
       if (removeRestoreMarker(file)) changed = true
     }
-    return { action: changed ? "discarded" : "none" }
+    return recoveryResult(changed ? "discarded" : "none")
   }
   if (!pending.targets || !pending.manifest || !pending.staging) throw new Error("snapshot_restore_pending")
   validateRestoreJournal(directory, pending, expectedTargets)
@@ -1262,7 +1358,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     // to apply, so keep the live generation instead of failing recovery.
     journalSync(directory, { ...pending, state: "rolled_back", error: "restore_staging_missing", updated_at: now() })
     clearRestoreMarkers([pending.targets.memoryDb, pending.targets.hubDb, pending.targets.decisionsDb], pending.generation)
-    return { action: "discarded" }
+    return recoveryResult("discarded")
   }
   if (pending.state === "restoring") {
     if (!pending.restore_plan) throw new Error("snapshot_restore_pending")
@@ -1283,7 +1379,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       publishPreparedRestore(directory, active)
       completeRestoredJournal(directory, active)
       completeDurable = true
-      return { action: "restored" }
+      return recoveryResult("restored")
     }
     if (pending.authenticated !== false) {
       const manifest = pending.manifest
@@ -1295,20 +1391,23 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     // N26a: consolidate legitimate WAL into the base before any intent, then save only the base.
     consolidateRestoreDatabases(pending.targets)
     const restorePlan = buildRestorePlan(pending)
-    validateDestinationForOpen(directory, { ...pending, restore_plan: restorePlan }, "saved")
+    pending.restore_plan = restorePlan
+    validateDestinationForOpen(directory, pending, "saved")
     active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
+    warningStates.push(active)
     writeRestoreMarkers([pending.targets.memoryDb, pending.targets.hubDb, pending.targets.decisionsDb], journalFile(directory, pending.generation), pending.generation)
     journalSync(directory, active)
     vault.save("p2p-reconcile-pending", { at: now(), snapshot: pending.snapshot ?? null })
     preparePrivateRestore(directory, active, vault)
     const prepared: SnapshotJournal = { ...active, state: "final_prepared", updated_at: now() }
+    warningStates.push(prepared)
     journalSync(directory, prepared)
     active = prepared
     finalPrepared = true
     publishPreparedRestore(directory, active)
     completeRestoredJournal(directory, active)
     completeDurable = true
-    return { action: "restored" }
+    return recoveryResult("restored")
   } catch (error) {
     if (completeDurable) throw error
     // N26e: once final_prepared is durable, an I/O failure is retried forward on
@@ -1452,15 +1551,29 @@ function finalizeTerminalJournal(directory: string, state: SnapshotJournal): voi
   }
 }
 
+function retireLegacyRecordingsLock(directory: string): void {
+  const legacy = legacyRecordingsLockPath(directory)
+  let present = false
+  try { present = readdirSync(directory).some(name => isReservedRecordingsLockName(name)) } catch { return }
+  if (!present) return
+  // N59c: a pre-N59 lock may still be active. Only a free probe permits removal.
+  if (probeLockState(legacy, { create: false }) !== "free") return
+  for (const name of readdirSync(directory)) {
+    if (isReservedRecordingsLockName(name)) rmSync(join(directory, name), { recursive: true, force: true })
+  }
+  fsyncDirectorySync(directory)
+}
+
 function sweepOrphanPauses(directory: string | undefined, memoryDirectory: string): void {
   if (!directory || !existsSync(directory)) return
-  const release = acquireFileLockSync(recordingsLockPath(directory))
+  const release = acquireFileLockSync(recordingsLockPath(directory, memoryDirectory))
   try { sweepOrphanPausesLocked(directory, memoryDirectory) } finally { release() }
 }
 
 function sweepOrphanPausesLocked(directory: string, memoryDirectory: string): void {
   const root = realpathSync(directory)
   const backups = join(memoryDirectory, "backups")
+  retireLegacyRecordingsLock(directory)
   for (const name of readdirSync(directory)) {
     const match = /^\.backup-pause-(.+)$/.exec(name)
     if (!match) continue
@@ -1623,6 +1736,7 @@ function inventoryDirectorySync(root: string): SnapshotDirectoryInventory {
   const files: SnapshotFileInventoryEntry[] = []
   const walk = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (isReservedRecordingsLockName(entry.name)) continue
       const path = join(directory, entry.name)
       const info = lstatSync(path)
       if (info.isSymbolicLink()) throw new Error("snapshot_restore_unexpected_entry")
@@ -1638,12 +1752,14 @@ function inventoryDirectorySync(root: string): SnapshotDirectoryInventory {
 }
 
 function sameInventory(left: SnapshotDirectoryInventory, right: SnapshotDirectoryInventory): boolean {
-  return left.sha256 === right.sha256 && left.files.length === right.files.length
+  const a = inventoryFromFiles(left.files)
+  const b = inventoryFromFiles(right.files)
+  return a.sha256 === b.sha256 && a.files.length === b.files.length
 }
 
 function inventoryContains(actual: SnapshotDirectoryInventory, required: SnapshotDirectoryInventory): boolean {
-  const files = new Map(actual.files.map(file => [file.path, file]))
-  return required.files.every(file => {
+  const files = new Map(inventoryFromFiles(actual.files).files.map(file => [file.path, file]))
+  return inventoryFromFiles(required.files).files.every(file => {
     const current = files.get(file.path)
     return current !== undefined && current.size === file.size && current.sha256 === file.sha256
   })
@@ -1652,7 +1768,7 @@ function inventoryContains(actual: SnapshotDirectoryInventory, required: Snapsho
 function inventoryCandidates(...inventories: Array<SnapshotDirectoryInventory | undefined>): Map<string, SnapshotFileInventoryEntry[]> {
   const candidates = new Map<string, SnapshotFileInventoryEntry[]>()
   for (const inventory of inventories) {
-    for (const file of inventory?.files ?? []) {
+    for (const file of inventoryFromFiles(inventory?.files ?? []).files) {
       const list = candidates.get(file.path) ?? []
       if (!list.some(item => item.size === file.size && item.sha256 === file.sha256)) list.push(file)
       candidates.set(file.path, list)
@@ -1662,7 +1778,7 @@ function inventoryCandidates(...inventories: Array<SnapshotDirectoryInventory | 
 }
 
 function inventoryMatchesAny(actual: SnapshotDirectoryInventory, candidates: Map<string, SnapshotFileInventoryEntry[]>): boolean {
-  return actual.files.every(file => candidates.get(file.path)?.some(item => item.size === file.size && item.sha256 === file.sha256))
+  return inventoryFromFiles(actual.files).files.every(file => candidates.get(file.path)?.some(item => item.size === file.size && item.sha256 === file.sha256))
 }
 
 type RestoreGeneration = "saved" | "staged" | "missing" | "unknown"
@@ -1830,7 +1946,7 @@ function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
       ...(stagedExists ? { staged_inventory: inventoryDirectorySync(staged) } : {}),
     }
     if (key === "recordings" || key === "desktopRecordings") {
-      recordingEntries[key] = stagedExists ? readdirSync(staged).sort() : []
+      recordingEntries[key] = stagedExists ? readdirSync(staged).filter(name => !isReservedRecordingsLockName(name)).sort() : []
     }
   }
   return { destinations, recording_entries: recordingEntries }
@@ -1850,12 +1966,12 @@ function quarantineUnexpectedSidecars(directory: string, state: SnapshotJournal)
       const path = restoreComponentPath(target, component)
       if (!existsSync(path)) continue
       if (component === "shm") {
-        quarantineSidecar(directory, key, component, path)
+        quarantineSidecar(directory, key, component, path, state)
         continue
       }
       const generation = fileGeneration(path, destination, component)
       if (baseSaved && generation === "saved") continue
-      quarantineSidecar(directory, key, component, path)
+      quarantineSidecar(directory, key, component, path, state)
     }
   }
 }
@@ -1981,12 +2097,21 @@ function restoreDatabaseComponent(directory: string, state: SnapshotJournal, rol
   const target = state.targets![key]
   const path = restoreComponentPath(target, component)
   if (component === "shm") {
-    if (existsSync(path)) quarantineSidecar(directory, key, component, path)
+    if (existsSync(path)) quarantineSidecar(directory, key, component, path, state)
     setRestorePhase(directory, state, key, component, "absent")
     return
   }
   const existed = restoreComponentExisted(destination, component)
-  const generation = fileGeneration(path, destination, component)
+  let generation = fileGeneration(path, destination, component)
+  if (component === "wal") {
+    // N46b: once the base verifies as saved, an unexpected auxiliary is evidence
+    // to quarantine, not a reason to block the component.
+    const baseSaved = fileGeneration(restoreComponentPath(target, "database"), destination, "database") === "saved"
+    if (baseSaved && (generation === "staged" || generation === "unknown")) {
+      if (existsSync(path)) quarantineSidecar(directory, key, component, path, state)
+      generation = "missing"
+    }
+  }
   if (!existed) {
     if (generation === "staged") {
       setRestorePhase(directory, state, key, component, "restoring")
@@ -2072,6 +2197,7 @@ function rebuildDirectoryFromSources(sources: string[], destination: string, exp
   rmSync(destination, { recursive: true, force: true })
   mkdirSync(destination, { recursive: true, mode: 0o700 })
   for (const file of expected.files) {
+    if (isReservedRecordingsLockName(file.path.split("/").at(-1)!)) continue
     const relative = file.path.split("/")
     let source: string | null = null
     for (const root of uniqueSources) {
@@ -2087,10 +2213,9 @@ function rebuildDirectoryFromSources(sources: string[], destination: string, exp
     const target = join(destination, ...relative)
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     copyFileSync(source, target)
-    fsyncFileSync(target)
   }
   if (!directoryInventoryMatches(destination, expected)) throw new Error("restore_saved_invalid")
-  fsyncDirectorySync(destination)
+  fsyncTree(destination)
   fsyncDirectorySync(dirname(destination))
 }
 
@@ -2168,7 +2293,7 @@ function verifyRollbackDestinations(directory: string, state: SnapshotJournal): 
     for (const { component } of DATABASE_RESTORE_COMPONENTS) {
       if (component === "shm") {
         const path = restoreComponentPath(target, component)
-        if (existsSync(path)) quarantineSidecar(directory, key, component, path)
+        if (existsSync(path)) quarantineSidecar(directory, key, component, path, state)
         continue
       }
       const generation = fileGeneration(restoreComponentPath(target, component), destination, component)
@@ -2195,6 +2320,25 @@ function verifyRollbackDestinations(directory: string, state: SnapshotJournal): 
   }
 }
 
+function restoreWarningKey(warning: Pick<SnapshotRestoreWarning, "code" | "database" | "component" | "source" | "quarantine_path">): string {
+  return `${warning.code}\u0000${warning.database}\u0000${warning.component}\u0000${warning.source}\u0000${warning.quarantine_path}`
+}
+
+function upsertRestoreWarning(state: SnapshotJournal, warning: SnapshotRestoreWarning): void {
+  const warnings = state.restore_warnings ?? (state.restore_warnings = [])
+  const index = warnings.findIndex(item => restoreWarningKey(item) === restoreWarningKey(warning))
+  if (index >= 0) warnings[index] = { ...warnings[index], ...warning }
+  else warnings.push(warning)
+}
+
+function warningFileDetail(path: string): { bytes: number; sha256: string } {
+  try {
+    const info = lstatSync(path)
+    if (!info.isFile() || info.isSymbolicLink()) return { bytes: 0, sha256: "" }
+    return { bytes: info.size, sha256: hashFileSync(path) }
+  } catch { return { bytes: 0, sha256: "" } }
+}
+
 function logSidecarQuarantine(directory: string, key: string, component: string, detail?: { path: string; bytes: number; sha256: string }): void {
   try {
     hubLog(directory).event("backup", "restore_sidecar_quarantined", {
@@ -2206,12 +2350,84 @@ function logSidecarQuarantine(directory: string, key: string, component: string,
   } catch { /* diagnostics are best effort */ }
 }
 
-function quarantineSidecar(directory: string, key: string, component: string, path: string): void {
-  const target = quarantineMoveSync(directory, path)
-  let bytes = 0
-  let sha256 = ""
-  try { bytes = statSync(target).size; sha256 = hashFileSync(target) } catch { /* diagnostic detail is best effort */ }
-  logSidecarQuarantine(directory, key, component, { path: target, bytes, sha256 })
+function quarantineSidecar(directory: string, key: string, component: "wal" | "shm", path: string, state: SnapshotJournal): void {
+  if (!existsSync(path)) return
+  const target = quarantineTargetPath(directory, path)
+  const sourceDetail = warningFileDetail(path)
+  const warning: SnapshotRestoreWarning = {
+    code: "restore_sidecar_quarantined",
+    database: key,
+    component,
+    component_name: component,
+    source: path,
+    quarantine_path: target,
+    path: target,
+    bytes: sourceDetail.bytes,
+    sha256: sourceDetail.sha256,
+    status: "intent",
+    updated_at: now(),
+  }
+  // N47b: the intent is durable before the public sidecar moves.
+  upsertRestoreWarning(state, warning)
+  state.updated_at = now()
+  journalSync(directory, state)
+  quarantineMoveSync(directory, path, target)
+  const detail = warningFileDetail(target)
+  warning.bytes = detail.bytes
+  warning.sha256 = detail.sha256
+  warning.status = "completed"
+  warning.updated_at = now()
+  upsertRestoreWarning(state, warning)
+  state.updated_at = now()
+  journalSync(directory, state)
+  logSidecarQuarantine(directory, key, component, { path: target, bytes: detail.bytes, sha256: detail.sha256 })
+}
+
+/** N47b: completes quarantine intents that were durable before a crash. */
+function completePendingRestoreWarnings(directory: string, state: SnapshotJournal): boolean {
+  let changed = false
+  for (const warning of state.restore_warnings ?? []) {
+    if (warning.status !== "intent") continue
+    const sourceExists = existsSync(warning.source)
+    const targetExists = existsSync(warning.quarantine_path)
+    if (targetExists) {
+      const detail = warningFileDetail(warning.quarantine_path)
+      if (detail.bytes !== warning.bytes || detail.sha256 !== warning.sha256) {
+        warning.status = "invalid"
+      } else {
+        warning.status = "completed"
+      }
+      if (sourceExists) {
+        // The recorded move landed and a new sidecar appeared at the source.
+        const extraTarget = quarantineTargetPath(directory, warning.source)
+        const extra = warningFileDetail(warning.source)
+        quarantineMoveSync(directory, warning.source, extraTarget)
+        upsertRestoreWarning(state, {
+          ...warning,
+          source: warning.source,
+          quarantine_path: extraTarget,
+          path: extraTarget,
+          bytes: extra.bytes,
+          sha256: extra.sha256,
+          status: "completed",
+          updated_at: now(),
+        })
+      }
+    } else if (sourceExists) {
+      const detail = warningFileDetail(warning.source)
+      if (detail.bytes !== warning.bytes || detail.sha256 !== warning.sha256) {
+        warning.status = "invalid"
+      } else {
+        quarantineMoveSync(directory, warning.source, warning.quarantine_path)
+        warning.status = "completed"
+      }
+    } else {
+      warning.status = "missing"
+    }
+    warning.updated_at = now()
+    changed = true
+  }
+  return changed
 }
 
 function validateDestinationForOpen(directory: string, state: SnapshotJournal, mode: "staged" | "saved" | "final"): void {
@@ -2241,7 +2457,7 @@ function validateDestinationForOpen(directory: string, state: SnapshotJournal, m
         expectedSidecar = size !== undefined && hash !== undefined && info.isFile() && !info.isSymbolicLink() && info.size === size && hashFileSync(path) === hash
       }
       if (expectedSidecar) continue
-      quarantineSidecar(directory, key, component, path)
+      quarantineSidecar(directory, key, component, path, state)
     }
   }
 }
@@ -2251,10 +2467,30 @@ function fsyncFileSync(path: string): void {
   try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
+/** N48d: every file, then every directory bottom-up, before a tree is published. */
+function fsyncTree(directory: string): void {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name)
+    if (entry.isDirectory() && !entry.isSymbolicLink()) fsyncTree(path)
+    else if (entry.isFile() && !entry.isSymbolicLink()) fsyncFileSync(path)
+    else throw new Error("snapshot_restore_unexpected_entry")
+  }
+  fsyncDirectorySync(directory)
+}
+
+function pruneReservedCoordinationFiles(directory: string): void {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name)
+    if (isReservedRecordingsLockName(entry.name)) rmSync(path, { recursive: true, force: true })
+    else if (entry.isDirectory() && !entry.isSymbolicLink()) pruneReservedCoordinationFiles(path)
+  }
+}
+
 function copyPriorExtras(source: string, destination: string, excluded: ReadonlySet<string>, allowed?: ReadonlySet<string>): void {
   if (!existsSync(source)) return
   const walk = (directory: string, prefix: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (isReservedRecordingsLockName(entry.name)) continue
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
       const path = join(directory, entry.name)
       const info = lstatSync(path)
@@ -2278,7 +2514,9 @@ function finalDirectoryPath(state: SnapshotJournal, key: DirectoryTargetKey): st
 }
 
 function inventoryFromFiles(files: SnapshotFileInventoryEntry[]): SnapshotDirectoryInventory {
-  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path))
+  const sorted = files
+    .filter(file => !isReservedRecordingsLockName(file.path.split("/").at(-1)!))
+    .sort((a, b) => a.path.localeCompare(b.path))
   return { files: sorted, sha256: createHash("sha256").update(JSON.stringify(sorted)).digest("hex") }
 }
 
@@ -2347,10 +2585,11 @@ function preparePrivateRestore(directory: string, state: SnapshotJournal, vault:
       const sources = [target, savedRestoreGroupPath(rollback, key), savedRestoreTempPath(rollback, key)]
       for (const source of sources) copyPriorExtras(source, finalDirectory, excluded, allowed)
     }
+    pruneReservedCoordinationFiles(finalDirectory)
     const actual = inventoryDirectorySync(finalDirectory)
     if (expectedInventory && !sameInventory(actual, expectedInventory)) throw new Error(`restore_saved_missing:${key}`)
     finalDirectories[key] = { existed: true, inventory: expectedInventory ?? actual }
-    fsyncDirectorySync(finalDirectory)
+    fsyncTree(finalDirectory)
   }
   state.final_staging = finalRoot
   state.restore_final_hashes = hashes
@@ -2382,7 +2621,7 @@ function verifyFinalDatabases(directory: string, state: SnapshotJournal): void {
     const target = state.targets[key]
     for (const component of ["wal", "shm"] as const) {
       const path = restoreComponentPath(target, component)
-      if (existsSync(path)) quarantineSidecar(directory, key, component, path)
+      if (existsSync(path)) quarantineSidecar(directory, key, component, path, state)
     }
     if (existsSync(target)) {
       throw new Error(`restore_destination_invalid:${key}:database`)

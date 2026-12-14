@@ -1,7 +1,7 @@
 import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { databaseLockPath } from "./database-path.js"
-import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
+import { fsyncDirectorySync, renameWithRetrySync, restoreTempNonce } from "./durable-fs.js"
 
 const BLOCKING = new Set(["restore_prepared", "restoring", "final_prepared", "indeterminate"])
 const TERMINAL = new Set(["restore_complete", "closed", "rolled_back", "failed"])
@@ -52,7 +52,7 @@ export function writeRestoreMarkers(files: readonly string[], journal: string, g
       targets: [...new Set(group.targets)].sort(),
       updated_at: new Date().toISOString(),
     }
-    const temporary = `${marker}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`
+    const temporary = `${marker}.${process.pid}.${restoreTempNonce()}.tmp`
     const fd = openSync(temporary, "wx", 0o600)
     try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
     try {

@@ -1,5 +1,20 @@
 import { closeSync, fsyncSync, openSync, renameSync } from "node:fs"
 import { open, rename } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+
+/** Nonce shared by restore-related temporary names created by this process. */
+export const RESTORE_TEMP_NONCE = randomUUID()
+const currentRestoreNonces = new Set<string>([RESTORE_TEMP_NONCE])
+
+export function restoreTempNonce(): string {
+  const nonce = randomUUID()
+  currentRestoreNonces.add(nonce)
+  return nonce
+}
+
+export function isCurrentRestoreTempNonce(nonce: string): boolean {
+  return currentRestoreNonces.has(nonce)
+}
 
 function retryable(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException)?.code
