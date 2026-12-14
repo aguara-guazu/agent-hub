@@ -138,7 +138,8 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
     },
   }
   const summaryCount = summaryOnly && summary.data
-    ? summary.data.duplicates + summary.data.identities + summary.data.suggestions + summary.data.facts
+    ? Math.min(summary.data.duplicates, PENDING_PAGE) + Math.min(summary.data.identities, PENDING_PAGE)
+      + Math.min(summary.data.suggestions, PENDING_PAGE) + Math.min(summary.data.facts, REVIEW_PAGE)
       + (summary.data.unresolved_people > 0 ? 1 : 0) + (summary.data.unassigned_sources > 0 ? 1 : 0) + summary.data.failing_connectors
     : 0
   const refetch = () => { void servers.refetch(); void overview.refetch(); void runs.refetch(); void memoryStatus.refetch(); if (summaryOnly) void summary.refetch() }

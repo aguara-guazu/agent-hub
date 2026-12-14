@@ -1336,6 +1336,10 @@ WHERE model IN (
 -- F2f: indexes for the pending counters and suggestion lookups used by Home.
 CREATE INDEX links_from_type ON links(from_id,type);
 CREATE INDEX entities_fact_review ON entities(kind,(data->>'category'),(data->>'review_state')) WHERE kind='fact';
+CREATE INDEX entities_fact_state ON entities(kind,(data->>'review_state')) WHERE kind='fact';
+CREATE INDEX entities_fact_stale ON entities(kind,(data->>'stale')) WHERE kind='fact';
+CREATE INDEX entities_fact_pending ON entities(kind,(data->>'review_state')) WHERE kind='fact' AND data->>'review_state'='pending';
+CREATE INDEX entities_fact_stale_true ON entities(kind,(data->>'stale')) WHERE kind='fact' AND data->>'stale' IN (1,'true');
 CREATE INDEX entities_person_review ON entities(kind,(data->>'merged_into'),(data->>'identity_status')) WHERE kind='person';
 CREATE INDEX entities_project_match_source ON entities((data->>'source_entity_id'))
   WHERE kind='fact' AND data->>'category'='project_match';

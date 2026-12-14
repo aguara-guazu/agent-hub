@@ -34,15 +34,18 @@ export function useMemoryRevision() {
     let stopped = false
     let revision: number | undefined
     const pause = () => new Promise(resolve => setTimeout(resolve, 2_000))
+    const invalidate = () => {
+      void cache.invalidateQueries({ queryKey: ['memory'] })
+      void cache.invalidateQueries({ queryKey: ['memory-status'] })
+    }
+    const onVisibility = () => { if (document.visibilityState === 'visible') invalidate() }
+    document.addEventListener('visibilitychange', onVisibility)
     const loop = async () => {
       while (!stopped) {
         try {
           const result = await api.get<{ revision: number }>(`/memory/revision?since=${revision ?? 0}`)
           if (stopped) break
-          if (revision !== undefined && result.revision !== revision) {
-            void cache.invalidateQueries({ queryKey: ['memory'] })
-            void cache.invalidateQueries({ queryKey: ['memory-status'] })
-          }
+          if (revision !== undefined && result.revision !== revision && document.visibilityState === 'visible') invalidate()
           revision = result.revision
         } catch {
           if (stopped) break
@@ -51,7 +54,7 @@ export function useMemoryRevision() {
       }
     }
     void loop()
-    return () => { stopped = true }
+    return () => { stopped = true; document.removeEventListener('visibilitychange', onVisibility) }
   }, [cache])
 }
 export function entityPath(entity: { id: string; kind: string }, project?: string) {

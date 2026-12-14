@@ -300,38 +300,53 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       const [project] = await store.db.query(`SELECT data->'notion_contracts' AS "contracts:json" FROM entities WHERE id=$1 AND kind='project'`, [input.project_id])
       return project?.contracts ? { ...activity, contracts: project.contracts } : activity
     }
-    case 'review': return { items: await db.query(`SELECT e.* FROM entities e WHERE ${visibleEntity("e.id")} AND ((e.kind='fact' AND (e.data->>'review_state'='pending' OR (e.data->>'stale') IN (1,'true')))
-      OR (e.kind='person' AND e.data->>'merged_into' IS NULL AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL))
-      OR (e.kind IN ('meeting','document','message','issue','note') AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')))
-      ORDER BY e.updated_at DESC LIMIT $1 OFFSET $2`, [input.limit, input.offset]) }
+    case 'review': {
+      const visible = visibleEntity("e.id")
+      const union = [
+        `SELECT e.* FROM entities e WHERE ${visible} AND e.kind='fact'
+          AND (e.data->>'review_state'='pending' OR (e.data->>'stale') IN (1,'true'))`,
+        `SELECT e.* FROM entities e WHERE ${visible} AND e.kind='person' AND e.data->>'merged_into' IS NULL
+          AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL)`,
+        `SELECT e.* FROM entities e WHERE ${visible} AND e.kind IN ('meeting','document','message','issue','note')
+          AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')`,
+      ].join(" UNION ALL ")
+      return { items: await db.query(`SELECT * FROM (${union}) ORDER BY updated_at DESC LIMIT $1 OFFSET $2`, [input.limit, input.offset]) }
+    }
     case 'pending_summary': {
-      const [proposals, suggestions, review, connectors] = await Promise.all([
-        db.query(`SELECT
-          COALESCE(SUM(CASE WHEN e.data->>'category'='person_duplicate' AND e.data->>'review_state'='pending' THEN 1 ELSE 0 END),0) AS duplicates,
-          COALESCE(SUM(CASE WHEN e.data->>'category'='identity_match' AND e.data->>'review_state'='pending' THEN 1 ELSE 0 END),0) AS identities
-          FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}`),
+      const sourceKinds = ['meeting','document','message','issue','note']
+      const unassignedSources = sourceKinds.map(kind => `SELECT count(*) AS n FROM entities e
+        WHERE e.kind='${kind}' AND ${visibleEntity("e.id")}
+          AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')
+          AND NOT EXISTS(SELECT 1 FROM entities ps WHERE ps.kind='fact' AND ps.data->>'category'='project_match'
+            AND ps.data->>'review_state'='pending' AND ps.data->>'source_entity_id'=e.id)`).join(" UNION ALL ")
+      const [duplicates, identities, suggestions, facts, people, sources, connectors] = await Promise.all([
+        db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
+          AND e.data->>'category'='person_duplicate' AND e.data->>'review_state'='pending'`),
+        db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
+          AND e.data->>'category'='identity_match' AND e.data->>'review_state'='pending'`),
         db.query(`SELECT count(*) AS total FROM entities e JOIN entities src ON src.id=e.data->>'source_entity_id'
           WHERE ${visibleEntity("src.id")} AND ${visibleProject("e.data->>'candidate_project_id'")}
             AND e.kind='fact' AND e.data->>'category'='project_match' AND e.data->>'review_state'='pending'`),
         db.query(`SELECT
-          COALESCE(SUM(CASE WHEN e.kind='fact' AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
-            AND (e.data->>'review_state'='pending' OR e.data->>'stale' IN (1,'true')) THEN 1 ELSE 0 END),0) AS facts,
-          COALESCE(SUM(CASE WHEN e.kind='person' AND e.data->>'merged_into' IS NULL
-            AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL) THEN 1 ELSE 0 END),0) AS unresolved_people,
-          COALESCE(SUM(CASE WHEN e.kind IN ('meeting','document','message','issue','note')
-            AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')
-            AND NOT EXISTS(SELECT 1 FROM entities ps WHERE ps.kind='fact' AND ps.data->>'category'='project_match'
-              AND ps.data->>'review_state'='pending' AND ps.data->>'source_entity_id'=e.id) THEN 1 ELSE 0 END),0) AS unassigned_sources
-          FROM entities e WHERE ${visibleEntity("e.id")}`),
+          (SELECT count(*) FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
+            AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
+            AND e.data->>'review_state'='pending')
+          + (SELECT count(*) FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
+            AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
+            AND e.data->>'stale' IN (1,'true') AND COALESCE(e.data->>'review_state','')<>'pending') AS total`),
+        db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='person' AND ${visibleEntity("e.id")}
+          AND e.data->>'merged_into' IS NULL
+          AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL)`),
+        db.query(`SELECT COALESCE(SUM(n),0) AS total FROM (${unassignedSources})`),
         db.query("SELECT count(*) AS total FROM connectors WHERE enabled=1 AND last_error IS NOT NULL"),
       ])
       return {
-        duplicates: Number(proposals[0]?.duplicates ?? 0),
-        identities: Number(proposals[0]?.identities ?? 0),
+        duplicates: Number(duplicates[0]?.total ?? 0),
+        identities: Number(identities[0]?.total ?? 0),
         suggestions: Number(suggestions[0]?.total ?? 0),
-        facts: Number(review[0]?.facts ?? 0),
-        unresolved_people: Number(review[0]?.unresolved_people ?? 0),
-        unassigned_sources: Number(review[0]?.unassigned_sources ?? 0),
+        facts: Number(facts[0]?.total ?? 0),
+        unresolved_people: Number(people[0]?.total ?? 0),
+        unassigned_sources: Number(sources[0]?.total ?? 0),
         failing_connectors: Number(connectors[0]?.total ?? 0),
       }
     }
