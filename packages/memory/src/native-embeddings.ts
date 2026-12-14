@@ -74,9 +74,10 @@ export class NativeEmbeddings {
         if (install) this.stalled = setTimeout(() => { void this.stop(new Error("La descarga no avanzó durante 90 segundos. Revisá la conexión y reintentá.")) }, 90_000)
       }
       touch()
+      // ONNX external data is charged to the V8 heap; 192 MiB aborts while loading the audio/vision profiles.
       const worker = fork(fileURLToPath(new URL("./embedding-worker.js", import.meta.url)), [], {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", AGENTHUB_EMBEDDING_WORKER_DATA: JSON.stringify({ cache: this.cache, install, profile: this.profile }) },
-        execArgv: ["--max-old-space-size=192"],
+        execArgv: ["--max-old-space-size=1024"],
         serialization: "advanced",
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       })
