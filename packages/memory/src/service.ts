@@ -40,6 +40,7 @@ import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, type SnapshotReceipt } from "./snapshot.js"
+import { acquireSharedLockSync, memoryDataLockPath } from "./file-lock.js"
 import { recoverLegacyImports } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
@@ -189,15 +190,20 @@ export class MemoryService {
     })
     if (!metadata?.size && !needsMigration(this.directory, this.vault)) return null
     if (metadata?.size) {
-      const reader = new DatabaseSync(file, { readOnly: true, timeout: 250 })
+      const release = acquireSharedLockSync(memoryDataLockPath(file))
+      let reader: DatabaseSync | undefined
       try {
+        reader = new DatabaseSync(file, { readOnly: true, timeout: 250 })
         if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
           const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
           if (!stop) return null
           if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
           return stop.apply_transaction_id
         }
-      } finally { reader.close() }
+      } finally {
+        reader?.close()
+        release()
+      }
     }
     // Older databases need their normal migrations before the stop evidence can be checked.
     return (await this.get()).stop.appliedTransaction()

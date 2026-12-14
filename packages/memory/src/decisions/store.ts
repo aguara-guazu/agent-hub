@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { acquireSharedLockSync, memoryDataLockPath } from '../file-lock.js'
 import { codeHmac, deriveCode, formatCode, sameHmac } from './codes.js'
 import { MAX_FOLLOW_UP_CHARS } from './verifier.js'
 import {
@@ -175,23 +176,36 @@ export class DecisionStore {
   private readonly publicState: PublicStateSink | undefined
   private readonly validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
   private readonly dirty = new Set<string>()
+  private sharedLock: (() => void) | null = null
 
   constructor(path: string, options: DecisionStoreOptions) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    this.db = new DatabaseSync(path)
-    this.key = Buffer.from(options.key)
-    if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
-    if (!options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
-    this.now = options.now ?? (() => new Date())
-    this.exclusions = options.exclusions
-    this.publicState = options.publicState
-    this.validateEffect = options.validateEffect
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;')
-    this.db.exec(SCHEMA)
-    this.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
+    const release = path === ':memory:' ? null : acquireSharedLockSync(memoryDataLockPath(path))
+    try {
+      this.db = new DatabaseSync(path)
+      this.key = Buffer.from(options.key)
+      if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
+      if (!options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
+      this.now = options.now ?? (() => new Date())
+      this.exclusions = options.exclusions
+      this.publicState = options.publicState
+      this.validateEffect = options.validateEffect
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;')
+      this.db.exec(SCHEMA)
+      this.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
+    } catch (error) {
+      release?.()
+      throw error
+    }
+    this.sharedLock = release
   }
 
-  close(): void { this.db.close() }
+  close(): void {
+    this.db.close()
+    const release = this.sharedLock
+    this.sharedLock = null
+    release?.()
+  }
 
   private tx<T>(work: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')

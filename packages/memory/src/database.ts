@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { migrations } from './migrations.js'
 import type { EngineRequest, EngineResponse, EngineRole } from './database-engine.js'
+import { acquireSharedLockSync, memoryDataLockPath } from './file-lock.js'
 
 export interface Sql {
   query<T = Record<string, any>>(sql: string, params?: unknown[]): Promise<T[]>
@@ -118,6 +119,7 @@ export class MemoryDatabase implements Sql {
   private writer: Lane | null = null
   private readers: Lane[] = []
   private lock: Lane | null = null
+  private sharedLock: (() => void) | null = null
   private originalsTail: Promise<void> = Promise.resolve()
   private closed = false
 
@@ -128,6 +130,7 @@ export class MemoryDatabase implements Sql {
     for (const path of [file, join(this.directory, 'memory.lock')]) {
       try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
     }
+    if (file !== ':memory:') this.sharedLock = acquireSharedLockSync(memoryDataLockPath(file))
   }
 
   private lane(role: EngineRole): Lane {
@@ -267,6 +270,9 @@ export class MemoryDatabase implements Sql {
     const lanes = [...this.readers, this.writer, this.lock].filter((lane): lane is Lane => Boolean(lane))
     this.readers = []; this.writer = null; this.lock = null
     await Promise.all(lanes.map(lane => lane.close()))
+    const release = this.sharedLock
+    this.sharedLock = null
+    release?.()
   }
 }
 

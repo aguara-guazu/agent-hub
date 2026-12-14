@@ -37,7 +37,7 @@ export function createDesktopRecording(host: RecordingHost) {
   const { stateDir, paths, showRetained, openRoute, liveNotifications, refreshTray, coreFetch } = host
   const RECORDING_SUPPORTED = ["darwin", "win32", "linux"].includes(process.platform)
   const recordingsDir = join(stateDir, "recordings")
-  const snapshotLock = join(process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory"), "backups", ".lock")
+  const snapshotLock = join(stateDir, ".agenthub.lock")
   /** Evento del calendario de una grabación, guardado junto al audio para que el core conozca invitados y horario. */
   const RECORDING_EVENT_FILE = "event.json"
   let recordingAwake: number | null = null

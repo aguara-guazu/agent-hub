@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 
 export interface LockOwner {
@@ -14,6 +14,22 @@ export interface LockOptions {
   timeoutMs?: number
   staleMs?: number
   retryMs?: number
+}
+
+interface LockState {
+  db: DatabaseSync | null
+  sharedCount: number
+  exclusive: boolean
+}
+
+/** One lock database per data directory; the .sqlite suffix is added by the lock implementation. */
+export function memoryDataLockPath(file: string): string {
+  const root = process.env.AGENTHUB_DATABASE_PATH ? dirname(process.env.AGENTHUB_DATABASE_PATH) : dirname(dirname(file))
+  return join(root, ".agenthub.lock")
+}
+
+export function hubDataLockPath(file: string): string {
+  return join(dirname(file), ".agenthub.lock")
 }
 
 function lockDatabasePath(path: string): string {
@@ -112,16 +128,18 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-const held = new Set<string>()
+function beginShared(db: DatabaseSync): void {
+  db.exec("BEGIN")
+  db.prepare("SELECT count(*) FROM sqlite_schema").get()
+}
 
-function acquireDatabaseSync(path: string, timeoutMs: number, retryMs: number): DatabaseSync {
+function acquireSharedDatabaseSync(path: string, timeoutMs: number, retryMs: number): DatabaseSync {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     let db: DatabaseSync | undefined
     try {
       db = openLockDatabase(path)
-      db.exec("PRAGMA locking_mode=EXCLUSIVE")
-      db.exec("BEGIN EXCLUSIVE")
+      beginShared(db)
       return db
     } catch (error) {
       try { db?.close() } catch { /* already closed */ }
@@ -133,17 +151,68 @@ function acquireDatabaseSync(path: string, timeoutMs: number, retryMs: number): 
   }
 }
 
-async function acquireDatabase(path: string, timeoutMs: number, retryMs: number): Promise<DatabaseSync> {
+async function acquireSharedDatabase(path: string, timeoutMs: number, retryMs: number): Promise<DatabaseSync> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     let db: DatabaseSync | undefined
     try {
       db = openLockDatabase(path)
-      db.exec("PRAGMA locking_mode=EXCLUSIVE")
-      db.exec("BEGIN EXCLUSIVE")
+      beginShared(db)
       return db
     } catch (error) {
       try { db?.close() } catch { /* already closed */ }
+      if (!busy(error)) throw error
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error("snapshot_lock_timeout")
+      await new Promise(resolve => setTimeout(resolve, Math.min(retryMs, remaining)))
+    }
+  }
+}
+
+function beginExclusiveSync(db: DatabaseSync, timeoutMs: number, retryMs: number): void {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try { db.exec("BEGIN EXCLUSIVE"); return } catch (error) {
+      try { db.exec("ROLLBACK") } catch { /* no transaction */ }
+      if (!busy(error)) throw error
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error("snapshot_lock_timeout")
+      sleepSync(Math.min(retryMs, remaining))
+    }
+  }
+}
+
+async function beginExclusive(db: DatabaseSync, timeoutMs: number, retryMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try { db.exec("BEGIN EXCLUSIVE"); return } catch (error) {
+      try { db.exec("ROLLBACK") } catch { /* no transaction */ }
+      if (!busy(error)) throw error
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error("snapshot_lock_timeout")
+      await new Promise(resolve => setTimeout(resolve, Math.min(retryMs, remaining)))
+    }
+  }
+}
+
+function beginSharedOnExistingSync(db: DatabaseSync, timeoutMs: number, retryMs: number): void {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try { beginShared(db); return } catch (error) {
+      try { db.exec("ROLLBACK") } catch { /* no transaction */ }
+      if (!busy(error)) throw error
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw new Error("snapshot_lock_timeout")
+      sleepSync(Math.min(retryMs, remaining))
+    }
+  }
+}
+
+async function beginSharedOnExisting(db: DatabaseSync, timeoutMs: number, retryMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try { beginShared(db); return } catch (error) {
+      try { db.exec("ROLLBACK") } catch { /* no transaction */ }
       if (!busy(error)) throw error
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw new Error("snapshot_lock_timeout")
@@ -157,31 +226,121 @@ function releaseDatabase(db: DatabaseSync): void {
   db.close()
 }
 
+const states = new Map<string, LockState>()
+
+function stateFor(lockPath: string): LockState {
+  let state = states.get(lockPath)
+  if (!state) {
+    state = { db: null, sharedCount: 0, exclusive: false }
+    states.set(lockPath, state)
+  }
+  return state
+}
+
+function releaseShared(lockPath: string, state: LockState): void {
+  if (state.sharedCount > 0) state.sharedCount--
+  if (state.sharedCount > 0 || state.exclusive) return
+  const db = state.db
+  state.db = null
+  states.delete(lockPath)
+  if (db) releaseDatabase(db)
+}
+
+function sharedRelease(lockPath: string, state: LockState): () => void {
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    releaseShared(lockPath, state)
+  }
+}
+
+export function acquireSharedLockSync(path: string, options: LockOptions = {}): () => void {
+  const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
+  const lockPath = resolve(lockDatabasePath(path))
+  const state = stateFor(lockPath)
+  state.sharedCount++
+  if (state.exclusive || state.db) return sharedRelease(lockPath, state)
+  try {
+    state.db = acquireSharedDatabaseSync(lockPath, timeout, retry)
+    return sharedRelease(lockPath, state)
+  } catch (error) {
+    releaseShared(lockPath, state)
+    throw error
+  }
+}
+
+export async function acquireSharedLock(path: string, options: LockOptions = {}): Promise<() => Promise<void>> {
+  const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
+  const lockPath = resolve(lockDatabasePath(path))
+  const state = stateFor(lockPath)
+  state.sharedCount++
+  if (state.exclusive || state.db) {
+    const release = sharedRelease(lockPath, state)
+    return async () => { release() }
+  }
+  try {
+    state.db = await acquireSharedDatabase(lockPath, timeout, retry)
+    const release = sharedRelease(lockPath, state)
+    return async () => { release() }
+  } catch (error) {
+    releaseShared(lockPath, state)
+    throw error
+  }
+}
+
 export function acquireFileLockSync(path: string, options: LockOptions = {}): () => void {
   const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
   const lockPath = resolve(lockDatabasePath(path)), ownerPath = resolve(path)
-  if (held.has(lockPath)) throw new Error("snapshot_lock_reentrant")
-  held.add(lockPath)
+  const state = stateFor(lockPath)
+  if (state.exclusive) throw new Error("snapshot_lock_reentrant")
+  state.exclusive = true
+  let db = state.db
   try {
-    const db = acquireDatabaseSync(lockPath, timeout, retry)
-    const owner = ownerForSelf()
-    try {
-      writeOwner(ownerPath, owner)
-    } catch (error) {
-      releaseDatabase(db)
-      throw error
+    if (db) {
+      try { db.exec("COMMIT") } catch { /* no transaction */ }
+    } else {
+      db = openLockDatabase(lockPath)
+      state.db = db
     }
+    beginExclusiveSync(db, timeout, retry)
+    const owner = ownerForSelf()
+    writeOwner(ownerPath, owner)
     let released = false
     return () => {
       if (released) return
       released = true
-      try { releaseDatabase(db) } finally {
+      try {
+        if (state.sharedCount > 0) {
+          try { db!.exec("COMMIT") } catch { /* no transaction */ }
+          beginSharedOnExistingSync(db!, timeout, retry)
+        } else {
+          releaseDatabase(db!)
+          state.db = null
+          states.delete(lockPath)
+        }
+      } finally {
         clearOwner(ownerPath, owner.token)
-        held.delete(lockPath)
+        state.exclusive = false
+        if (state.sharedCount === 0 && !state.db) states.delete(lockPath)
       }
     }
   } catch (error) {
-    held.delete(lockPath)
+    state.exclusive = false
+    if (state.sharedCount > 0) {
+      try {
+        if (!db) { db = openLockDatabase(lockPath); state.db = db }
+        beginSharedOnExistingSync(db, timeout, retry)
+      } catch {
+        if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+        state.db = null
+        states.delete(lockPath)
+      }
+    } else if (db) {
+      try { releaseDatabase(db) } catch { /* already closed */ }
+      state.db = null
+      states.delete(lockPath)
+    }
     throw error
   }
 }
@@ -189,32 +348,55 @@ export function acquireFileLockSync(path: string, options: LockOptions = {}): ()
 export async function acquireFileLock(path: string, options: LockOptions = {}): Promise<() => Promise<void>> {
   const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
   const lockPath = resolve(lockDatabasePath(path)), ownerPath = resolve(path)
-  const started = Date.now()
-  while (held.has(lockPath)) {
-    if (Date.now() - started > timeout) throw new Error("snapshot_lock_timeout")
-    await new Promise(resolve => setTimeout(resolve, retry))
-  }
-  held.add(lockPath)
+  const state = stateFor(lockPath)
+  if (state.exclusive) throw new Error("snapshot_lock_reentrant")
+  state.exclusive = true
+  let db = state.db
   try {
-    const db = await acquireDatabase(lockPath, Math.max(0, timeout - (Date.now() - started)), retry)
-    const owner = ownerForSelf()
-    try {
-      writeOwner(ownerPath, owner)
-    } catch (error) {
-      releaseDatabase(db)
-      throw error
+    if (db) {
+      try { db.exec("COMMIT") } catch { /* no transaction */ }
+    } else {
+      db = openLockDatabase(lockPath)
+      state.db = db
     }
+    await beginExclusive(db, timeout, retry)
+    const owner = ownerForSelf()
+    writeOwner(ownerPath, owner)
     let released = false
     return async () => {
       if (released) return
       released = true
-      try { releaseDatabase(db) } finally {
+      try {
+        if (state.sharedCount > 0) {
+          try { db!.exec("COMMIT") } catch { /* no transaction */ }
+          await beginSharedOnExisting(db!, timeout, retry)
+        } else {
+          releaseDatabase(db!)
+          state.db = null
+          states.delete(lockPath)
+        }
+      } finally {
         clearOwner(ownerPath, owner.token)
-        held.delete(lockPath)
+        state.exclusive = false
+        if (state.sharedCount === 0 && !state.db) states.delete(lockPath)
       }
     }
   } catch (error) {
-    held.delete(lockPath)
+    state.exclusive = false
+    if (state.sharedCount > 0) {
+      try {
+        if (!db) { db = openLockDatabase(lockPath); state.db = db }
+        await beginSharedOnExisting(db, timeout, retry)
+      } catch {
+        if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+        state.db = null
+        states.delete(lockPath)
+      }
+    } else if (db) {
+      try { releaseDatabase(db) } catch { /* already closed */ }
+      state.db = null
+      states.delete(lockPath)
+    }
     throw error
   }
 }
@@ -229,22 +411,19 @@ export function lockOwner(path: string): LockOwner | null {
   return readOwner(path)
 }
 
-/**
- * Returns true when another process holds the OS lock. A free lock is acquired and released
- * immediately so a crashed owner never leaves a stale marker behind.
- */
+/** True when this process or another one holds the lock; a free lock is acquired and released. */
 export function probeFileLock(path: string): boolean {
   const lockPath = resolve(lockDatabasePath(path))
-  if (held.has(lockPath)) return true
+  const state = states.get(lockPath)
+  if (state?.exclusive || state?.db) return true
   let db: DatabaseSync | undefined
   try {
     db = openLockDatabase(lockPath)
-    db.exec("PRAGMA locking_mode=EXCLUSIVE")
     db.exec("BEGIN EXCLUSIVE")
     return false
   } catch {
     return true
   } finally {
-    try { db?.close() } catch { /* already closed */ }
+    if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
   }
 }

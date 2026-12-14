@@ -7,6 +7,7 @@
  * timestamps se guardan como texto ISO-8601 UTC y los documentos como JSON canónico.
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { acquireSharedLockSync, hubDataLockPath } from '@agenthub/memory/file-lock'
 
 export type SqlValue = string | number | bigint | null | Uint8Array
 
@@ -17,12 +18,20 @@ export interface Row {
 /** Conexión a la base con helpers tipados sobre `node:sqlite`. */
 export class Database {
   readonly handle: DatabaseSync
+  private sharedLock: (() => void) | null
 
   constructor(path: string) {
-    this.handle = new DatabaseSync(path)
-    this.handle.exec('PRAGMA journal_mode = WAL')
-    this.handle.exec('PRAGMA foreign_keys = ON')
-    this.handle.exec('PRAGMA busy_timeout = 5000')
+    const release = path === ':memory:' ? null : acquireSharedLockSync(hubDataLockPath(path))
+    try {
+      this.handle = new DatabaseSync(path)
+      this.handle.exec('PRAGMA journal_mode = WAL')
+      this.handle.exec('PRAGMA foreign_keys = ON')
+      this.handle.exec('PRAGMA busy_timeout = 5000')
+    } catch (error) {
+      release?.()
+      throw error
+    }
+    this.sharedLock = release
   }
 
   exec(sql: string): void {
@@ -75,5 +84,8 @@ export class Database {
 
   close(): void {
     this.handle.close()
+    const release = this.sharedLock
+    this.sharedLock = null
+    release?.()
   }
 }
