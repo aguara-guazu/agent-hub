@@ -10,6 +10,7 @@ export interface NetworkSettings { enabled: boolean; bootstrap: string[]; bind_h
 export interface SharingStatus {
   identity: SharingIdentity
   network: { settings: NetworkSettings; connected_peers: number; error: string | null }
+  reconcile_pending: boolean
   projects: SharedProject[]
 }
 

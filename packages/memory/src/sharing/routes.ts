@@ -21,6 +21,7 @@ const adminInput = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('export'), project_id: id }).strict(),
   z.object({ operation: z.literal("restore"), archive: z.unknown(), folder: workFolder.optional(), phrase: z.string().max(500).optional() }).strict(),
   z.object({ operation: z.literal('pause'), project_id: id, paused: z.boolean() }).strict(),
+  z.object({ operation: z.literal('resume_network') }).strict(),
 ])
 
 /** Local console only. Plaintext recovery secrets never enter MCP, prompts or peer traffic. */
@@ -30,6 +31,7 @@ export function sharingRoutes(app: FastifyInstance, service: MemoryService, auth
     const input = parse(adminInput, request.body), { operations, network, db } = await service.get(), sharing = operations.sharing
     switch (input.operation) {
       case 'status': return { identity: publicIdentity(await sharing.identity()), network: await network.status(),
+        reconcile_pending: Boolean(service.vault.read("p2p-reconcile-pending")),
         projects: await db.query(`SELECT s.id,e.title,s.enabled,s.conflict,
           COALESCE(json_array_length(e.data,'$.folders'),0)=0 AS "folderless:bool"
           FROM shared_projects s JOIN entities e ON e.id=s.id WHERE s.id NOT IN (SELECT project_id FROM archived_projects)`),
@@ -54,6 +56,7 @@ export function sharingRoutes(app: FastifyInstance, service: MemoryService, auth
         check(operations.setSharedPaused, "La sincronización compartida no está disponible en este servicio", 503)
         return operations.setSharedPaused(input.project_id, input.paused)
       }
+      case 'resume_network': return service.resumeNetwork()
     }
   })
 }

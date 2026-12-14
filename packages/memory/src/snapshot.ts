@@ -426,9 +426,8 @@ export class SnapshotStore {
     const payload: PayloadState = { handle: payloadHandle, offset: 0 }
     const entries: SnapshotEntry[] = []
     const databases: SnapshotDatabase[] = []
-    const worker = new Worker(fileURLToPath(new URL("./snapshot-worker.js", import.meta.url)), {
-      workerData: { targets: this.targets, temp, deadline: Date.now() + CUT_TIMEOUT_MS } satisfies SnapshotWorkerInput,
-    })
+    let worker: Worker | undefined
+    let timeout: NodeJS.Timeout | undefined
     let cutResolve!: () => void, cutReject!: (error: Error) => void
     let doneResolve!: (value: SnapshotWorkerDone) => void, doneReject!: (error: Error) => void
     let settled = false
@@ -436,26 +435,29 @@ export class SnapshotStore {
     const done = new Promise<SnapshotWorkerDone>((resolve, reject) => { doneResolve = resolve; doneReject = reject })
     done.catch(() => undefined)
     cut.catch(() => undefined)
-    const timeout = setTimeout(() => {
-      if (settled) return
-      const error = new Error("snapshot_backup_timeout")
-      cutReject(error); doneReject(error)
-      void worker.terminate()
-    }, this.options.backupTimeoutMs ?? BACKUP_TIMEOUT_MS)
-    worker.on("message", message => {
-      if (message.type === "cut-complete") cutResolve()
-      else if (message.type === "done") { settled = true; clearTimeout(timeout); doneResolve(message.result) }
-      else if (message.type === "error") { const error = new Error(message.error); cutReject(error); doneReject(error); void worker.terminate() }
-    })
-    worker.on("error", error => { cutReject(error); doneReject(error) })
-    worker.on("exit", code => {
-      if (!settled && code !== 0) { const error = new Error(`snapshot_worker_exit:${code}`); cutReject(error); doneReject(error) }
-    })
     let releaseBarrier = async () => {}
     let releaseRecordings = async () => {}
     try {
       releaseRecordings = await this.pauseDesktopRecordings(generation)
       releaseBarrier = barrier ? await barrier() : async () => {}
+      worker = new Worker(fileURLToPath(new URL("./snapshot-worker.js", import.meta.url)), {
+        workerData: { targets: this.targets, temp, deadline: Date.now() + CUT_TIMEOUT_MS } satisfies SnapshotWorkerInput,
+      })
+      timeout = setTimeout(() => {
+        if (settled) return
+        const error = new Error("snapshot_backup_timeout")
+        cutReject(error); doneReject(error)
+        void worker?.terminate()
+      }, this.options.backupTimeoutMs ?? BACKUP_TIMEOUT_MS)
+      worker.on("message", message => {
+        if (message.type === "cut-complete") cutResolve()
+        else if (message.type === "done") { settled = true; if (timeout) clearTimeout(timeout); doneResolve(message.result) }
+        else if (message.type === "error") { const error = new Error(message.error); cutReject(error); doneReject(error); void worker?.terminate() }
+      })
+      worker.on("error", error => { cutReject(error); doneReject(error) })
+      worker.on("exit", code => {
+        if (!settled && code !== 0) { const error = new Error(`snapshot_worker_exit:${code}`); cutReject(error); doneReject(error) }
+      })
       if (this.options.store) await this.options.store.db.withOriginals(() => cut)
       else await cut
       await releaseBarrier()
@@ -489,10 +491,10 @@ export class SnapshotStore {
       if (!key) throw new Error("snapshot_auth_key_unavailable")
       return { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, key) } }
     } finally {
-      clearTimeout(timeout)
+      if (timeout) clearTimeout(timeout)
       await releaseBarrier().catch(() => undefined)
       await releaseRecordings().catch(() => undefined)
-      await worker.terminate().catch(() => undefined)
+      await worker?.terminate().catch(() => undefined)
       await payloadHandle.sync().catch(() => undefined)
       await payloadHandle.close().catch(() => undefined)
     }
@@ -600,7 +602,7 @@ export class SnapshotStore {
     const quarantine = join(this.backups, "quarantine")
     const uid = typeof process.getuid === "function" ? process.getuid() : null
     for (const name of await readdir(this.backups)) {
-      if (!(name.endsWith(".tmp") || name.startsWith(".tmp-") || name.startsWith(".verify-")) || name === ".lock") continue
+      if (!(name.endsWith(".tmp") || name.startsWith(".tmp-") || name.startsWith(".verify-") || name.startsWith(".restore-") || name.startsWith(".rollback-")) || name === ".lock") continue
       const path = join(this.backups, name)
       const info = await lstat(path).catch(() => null)
       if (!info || info.isSymbolicLink()) continue
@@ -735,6 +737,10 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, _opti
       if (existsSync(staging)) rmSync(staging, { recursive: true, force: true })
       const rollback = join(directory, "backups", `.rollback-${state.generation}`)
       if (existsSync(rollback)) rmSync(rollback, { recursive: true, force: true })
+    } else if (state.state === "failed" || state.state === "rolled_back") {
+      if (existsSync(staging)) quarantineMoveSync(directory, staging)
+      const rollback = join(directory, "backups", `.rollback-${state.generation}`)
+      if (existsSync(rollback)) quarantineMoveSync(directory, rollback)
     }
   }
   const pending = restores[0]?.state

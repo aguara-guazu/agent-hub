@@ -88,9 +88,9 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
     return reply.header('Content-Type', 'application/json').header('Content-Disposition', `attachment; filename="agenthub-memory-${backupId}.json"`).send(data)
   })
   app.post('/api/memory/restore', { preHandler: auth }, async request => service.admission.track("backup", async () => {
-    const input = parse(z.object({ path: z.string().min(1).max(4000) }).strict(), request.body)
+    const input = parse(z.object({ path: z.string().min(1).max(4000), allow_unauthenticated: z.boolean().optional() }).strict(), request.body)
     const path = localPath(input.path, 'La ruta del respaldo debe ser absoluta')
-    return (await service.get()).snapshots.prepareRestore(path)
+    return (await service.get()).snapshots.prepareRestore(path, { allowUnauthenticated: input.allow_unauthenticated === true })
   }))
   app.post('/api/memory/restore/legacy', { preHandler: auth }, async request => service.admission.track("backup", async () => {
     const input = parse(z.object({ path: z.string().min(1).max(4000) }).strict(), request.body)

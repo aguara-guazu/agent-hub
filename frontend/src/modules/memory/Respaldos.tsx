@@ -25,6 +25,7 @@ export default function Respaldos() {
   const [restorePath, setRestorePath] = useState("")
   const [legacyPath, setLegacyPath] = useState("")
   const [pending, setPending] = useState<string | null>(null)
+  const [authPending, setAuthPending] = useState<string | null>(null)
   const saveTarget = useRef<SaveFileHandle | null>(null)
   const backup = useMemoryAction<SnapshotReceipt>("export_backup", t("backups.createFailed"), async result => {
     try {
@@ -44,9 +45,17 @@ export default function Respaldos() {
     }).catch(error => toast.error(t("backups.downloadFailed"), detail(error)))
   }
   const restore = useMutation({
-    mutationFn: (path: string) => api.post("/memory/restore", { path }),
-    onSuccess: () => { setPending(null); void cache.invalidateQueries(); toast.success(t("backups.restorePrepared")) },
-    onError: error => { setPending(null); toast.error(t("backups.restoreFailed"), detail(error)) },
+    mutationFn: ({ path, allowUnauthenticated }: { path: string; allowUnauthenticated?: boolean }) => api.post("/memory/restore", { path, allow_unauthenticated: allowUnauthenticated === true }),
+    onSuccess: () => { setPending(null); setAuthPending(null); void cache.invalidateQueries(); toast.success(t("backups.restorePrepared")) },
+    onError: (error, input) => {
+      if (error instanceof Error && error.message.includes("snapshot_auth_invalid")) {
+        setPending(null)
+        setAuthPending(input.path)
+        return
+      }
+      setPending(null)
+      toast.error(t("backups.restoreFailed"), detail(error))
+    },
   })
   const legacy = useMutation({
     mutationFn: (path: string) => api.post("/memory/restore/legacy", { path }),
@@ -85,7 +94,20 @@ export default function Respaldos() {
         destructive
         busy={restore.isPending}
         onClose={() => { if (!restore.isPending) setPending(null) }}
-        onConfirm={() => { if (pending) restore.mutate(pending) }}
+        onConfirm={() => { if (pending) restore.mutate({ path: pending }) }}
+      />
+      <ConfirmDialog
+        open={authPending !== null}
+        title={t("backups.restore.unauthenticatedTitle")}
+        message={t("backups.restore.unauthenticatedMessage")}
+        confirmLabel={t("backups.restore.unauthenticatedConfirm")}
+        destructive
+        busy={restore.isPending}
+        onClose={() => { if (!restore.isPending) setAuthPending(null) }}
+        onConfirm={() => {
+          if (authPending) restore.mutate({ path: authPending, allowUnauthenticated: true })
+          setAuthPending(null)
+        }}
       />
     </SettingsSection>
   )
