@@ -5,6 +5,7 @@ export const MAX_EMBED_TEXT_CHARS = 20_000
 export const MAX_AUDIO_SAMPLES = 30 * 16_000
 export const MAX_MEDIA_BYTES = 64 * 1024 * 1024
 export const MAX_VIDEO_FRAMES = 360
+export const MAX_VIDEO_TOTAL_BYTES = 512 * 1024 * 1024
 export const MAX_VIDEO_SECONDS = 30 * 60
 
 function invalid(field: string): never {
@@ -43,6 +44,12 @@ export function embeddingMedia(value: unknown): MediaEmbedding {
   if (media.kind === "video") {
     if (!Array.isArray(media.frames) || media.frames.length === 0 || media.frames.length > MAX_VIDEO_FRAMES) invalid("video")
     if (typeof media.duration !== "number" || !Number.isFinite(media.duration) || media.duration <= 0 || media.duration > MAX_VIDEO_SECONDS) invalid("video")
+    let total = 0
+    for (const frame of media.frames) {
+      if (!(frame instanceof Uint8Array) || frame.byteLength === 0 || frame.byteLength > MAX_MEDIA_BYTES) invalid("video")
+      total += frame.byteLength
+      if (total > MAX_VIDEO_TOTAL_BYTES) invalid("video")
+    }
     return { kind: "video", frames: media.frames.map(frame => bytes(frame, "video")), duration: media.duration }
   }
   return invalid("contenido multimedia")

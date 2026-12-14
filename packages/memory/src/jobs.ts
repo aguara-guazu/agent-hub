@@ -42,16 +42,16 @@ export class JobRunner {
     private settings: () => Promise<AIConfig>, private fetcher: typeof fetch = fetch, private media?: MediaRuntime, private moduleEnabled: ModuleEnabled = () => true) {}
 
   async schedule(): Promise<number | null> {
-    // Recover dead owners before honoring a closed admission barrier: the lease deadline must not stall until reopening.
+    // A closed admission barrier forbids all scheduling mutations, including orphan recovery.
+    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
+    if (gate && Number(gate.until ?? 0) > Date.now()) return Number(gate.until)
+    // Recover dead owners before honoring new work so their lease deadline does not stall until reopening.
     const orphaned = await this.store.db.query(`UPDATE jobs SET state=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
       error=CASE WHEN attempts>=max_attempts THEN 'El proceso de trabajos se cerró inesperadamente en cada intento de este trabajo' ELSE error END,
       lease_until=NULL,lease_owner=NULL,available_at=now(),updated_at=now()
       WHERE state='running' AND lease_until<now() AND lease_owner IS NOT $1 RETURNING id,kind,state,attempts,max_attempts`, [this.workerId])
     for (const job of orphaned) console.error(`[job ${job.id}] ${job.kind} intento ${job.attempts}/${job.max_attempts}: el worker anterior se cerró con el trabajo en curso; queda ${job.state === 'failed' ? 'fallido' : 'en cola'}`)
     if (orphaned.length) this.store.changed()
-    // The core publishes a closed barrier in settings; a worker must not enqueue or mutate work while it is active.
-    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
-    if (gate && Number(gate.until ?? 0) > Date.now()) return Number(gate.until)
     const earliest = (a: number | null, b: number | null) => a === null ? b : b === null ? a : Math.min(a, b)
     let next: number | null = null
     if (this.moduleEnabled('memory')) {

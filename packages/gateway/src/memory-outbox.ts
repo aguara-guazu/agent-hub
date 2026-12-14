@@ -38,7 +38,22 @@ function validEntry(value: unknown): value is Entry {
   if (typeof entry.attempts !== "number" || !Number.isSafeInteger(entry.attempts) || entry.attempts < 0) return false
   if (typeof entry.available_at !== "number" || !Number.isFinite(entry.available_at)) return false
   if (entry.blocked_hash !== undefined && typeof entry.blocked_hash !== "string") return false
+  if (entry.reread !== undefined) {
+    const read = entry.reread
+    if (!read || typeof read !== "object" || Array.isArray(read)) return false
+    if (typeof read.server !== "string" || !read.server || typeof read.tool !== "string" || !read.tool) return false
+    if (!read.args || typeof read.args !== "object" || Array.isArray(read.args)) return false
+  }
+  if (entry.siteLookup !== undefined) {
+    const lookup = entry.siteLookup
+    if (!lookup || typeof lookup !== "object" || Array.isArray(lookup)) return false
+    if (typeof lookup.server !== "string" || !lookup.server || typeof lookup.tool !== "string" || !lookup.tool || typeof lookup.cloudId !== "string" || !lookup.cloudId) return false
+  }
   return true
+}
+
+function validNamedEntry(name: string, value: unknown): value is Entry {
+  return validEntry(value) && value.id === name.slice(0, -".json".length)
 }
 
 export class MemoryOutbox {
@@ -68,6 +83,7 @@ export class MemoryOutbox {
       await mkdir(this.directory, { recursive: true, mode: 0o700 })
       if (this.watchClosed || generation !== this.generation) return
       const watcher = watch(this.directory, { persistent: false }, (_event, name) => {
+        if (this.watchClosed || generation !== this.generation) return
         if (name === null || name.endsWith(".json")) this.watchCallback?.()
       })
       this.watcher = watcher
@@ -131,8 +147,9 @@ export class MemoryOutbox {
     let next: number | null = null
     for (const name of names) {
       try {
-        const entry = JSON.parse(await readFile(join(this.directory, name), "utf8")) as Entry
-        const at = Number(entry.available_at) || 0
+        const parsed: unknown = JSON.parse(await readFile(join(this.directory, name), "utf8"))
+        if (!validNamedEntry(name, parsed)) { next = 0; continue }
+        const at = parsed.available_at
         next = next === null ? at : Math.min(next, at)
       } catch {
         // Malformed entries are due now so the drain can take its error path.
@@ -184,7 +201,7 @@ export class MemoryOutbox {
       let entry: Entry | undefined
       try {
         const parsed: unknown = JSON.parse(await readFile(path, "utf8"))
-        if (!validEntry(parsed)) throw new Error("invalid_entry")
+        if (!validNamedEntry(name, parsed)) throw new Error("invalid_entry")
         entry = parsed
         const current = view()
         if (entry.available_at > Date.now() && (!entry.blocked_hash || entry.blocked_hash === (current.snapshotHash || EMPTY_SNAPSHOT))) continue

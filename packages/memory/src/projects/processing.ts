@@ -52,25 +52,54 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
   if (config.embeddings_enabled && !identityOnly) {
     const existing = new Set((await store.db.query('SELECT fragment_id FROM embeddings WHERE model=$1 AND fragment_id IN (SELECT value FROM json_each($2))', [config.embedding_model, fragments.map(f => f.id)])).map(r => r.fragment_id))
     const pending = fragments.filter(f => !hasMediaEmbedding(f.metadata?.media_embedding) && (force || !existing.has(f.id)))
+    let rejected = false
     for (let offset = 0; offset < pending.length; offset += 8) {
       signal.throwIfAborted()
       const batch = pending.slice(offset, offset + 8)
       await progress({ stage: 'embeddings', embeddings, embedding_total: pending.length })
       const result = await ai.embed(batch.map(f => f.text))
       signal.throwIfAborted()
-      await store.db.transaction(async sql => {
-        for (const [index, vector] of result.vectors.entries()) await sql.query(`INSERT INTO embeddings(fragment_id,model,dimension,embedding) VALUES($1,$2,$3,$4)
-          ON CONFLICT(fragment_id,model) DO UPDATE SET dimension=excluded.dimension,embedding=excluded.embedding,created_at=now()`, [batch[index]!.id, result.model, vector.length, toVector(vector)])
+      const written = await store.db.transaction(async sql => {
+        const current = (await sql.query<{ current_version_id: string | null; status: string; generation: number }>(`SELECT s.current_version_id,s.status,
+          COALESCE((SELECT generation FROM version_index_generation WHERE version_id=s.current_version_id),0) AS generation
+          FROM sources s WHERE s.id=$1`, [source.id]))[0]
+        let valid = result.model === config.embedding_model && current?.current_version_id === versionId
+          && current.status === 'active' && Number(current.generation) === Number(indexGeneration)
+        if (valid) {
+          const rows = await sql.query<{ id: string; text: string; version_id: string }>(`SELECT id,text,version_id FROM fragments
+            WHERE id IN (SELECT value FROM json_each($1))`, [JSON.stringify(batch.map(f => f.id))])
+          const byId = new Map(rows.map(row => [row.id, row]))
+          for (const fragment of batch) {
+            const row = byId.get(fragment.id)
+            if (!row || row.version_id !== versionId || row.text !== fragment.text) { valid = false; break }
+          }
+        }
+        if (valid) {
+          for (const [index, vector] of result.vectors.entries()) await sql.query(`INSERT INTO embeddings(fragment_id,model,dimension,embedding) VALUES($1,$2,$3,$4)
+            ON CONFLICT(fragment_id,model) DO UPDATE SET dimension=excluded.dimension,embedding=excluded.embedding,created_at=now()`, [batch[index]!.id, result.model, vector.length, toVector(vector)])
+          return batch.length
+        }
+        if (current?.current_version_id) {
+          await sql.query(`INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+            VALUES($1,$2,COALESCE((SELECT generation FROM version_index_generation WHERE version_id=$1),0),now())
+            ON CONFLICT(version_id,model) DO UPDATE SET generation=MAX(version_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`,
+          [current.current_version_id, config.embedding_model])
+        }
+        return 0
       })
-      await catalogModels(store, [result.model])
-      embeddings += batch.length
+      if (written) {
+        await catalogModels(store, [result.model])
+        embeddings += written
+      } else rejected = true
       await progress({ stage: 'embeddings', embeddings, total_fragments: fragments.length })
     }
-    await store.db.query(`DELETE FROM version_index_dirty WHERE version_id=$1 AND model=$2 AND generation=$3
-      AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=$1
-        AND ${MEDIA_EMBEDDING_PENDING}
-        AND NOT EXISTS(SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$2))`,
-      [versionId, config.embedding_model, indexGeneration])
+    if (!rejected) {
+      await store.db.query(`DELETE FROM version_index_dirty WHERE version_id=$1 AND model=$2 AND generation=$3
+        AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=$1
+          AND ${MEDIA_EMBEDDING_PENDING}
+          AND NOT EXISTS(SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$2))`,
+        [versionId, config.embedding_model, indexGeneration])
+    }
   }
   if (extractionAllowed) {
     const identities = await inferIdentities(store, ai, source, usesRemoteExtraction(config), config.extraction_model, async p => {

@@ -157,12 +157,14 @@ export class MemoryDatabase implements Sql {
     const active = this.current()
     if (active) {
       const name = `sp${++active.savepoints}`
+      const afterCommitMark = active.afterCommit.length
       await active.lane.send({ op: 'exec', sql: `SAVEPOINT ${name}` })
       try {
         const result = await fn(active.sql)
         await active.lane.send({ op: 'exec', sql: `RELEASE ${name}` })
         return result
       } catch (error) {
+        active.afterCommit.length = afterCommitMark
         await active.lane.send({ op: 'exec', sql: `ROLLBACK TO ${name}; RELEASE ${name}` }).catch(() => undefined)
         throw error
       }

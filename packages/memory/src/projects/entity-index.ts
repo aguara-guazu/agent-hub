@@ -115,22 +115,41 @@ export async function indexEntities(store: MemoryStore, ai: MemoryAI, config: AI
     signal.throwIfAborted()
     const result = await ai.embed(batch.map(r => r.text), signal)
     signal.throwIfAborted()
+    let written = 0
     await store.db.transaction(async sql => {
       for (const [i, row] of batch.entries()) {
         const vector = result.vectors[i]!
+        if (result.model !== config.embedding_model) {
+          await sql.query(`INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+            SELECT id,$2,COALESCE((SELECT generation FROM entity_index_generation WHERE entity_id=id),0),now()
+            FROM entities WHERE id=$1
+            ON CONFLICT(entity_id,model) DO UPDATE SET generation=MAX(entity_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`,
+          [row.id, config.embedding_model])
+          continue
+        }
         // An edit/deletion or a model change during inference cannot mark the new content as indexed.
-        const inserted = await sql.query<{ entity_id: string }>(`INSERT INTO entity_embeddings(entity_id,model,dimension,embedding,content_hash)
-          SELECT id,$2,$3,$4,$5 FROM entities WHERE id=$1 AND md5(memory_entity_text(title,data))=$5
-          ON CONFLICT(entity_id,model) DO UPDATE SET dimension=excluded.dimension,embedding=excluded.embedding,
-            content_hash=excluded.content_hash,created_at=now() RETURNING entity_id`, [row.id,result.model,vector.length,toVector(vector),row.hash])
-        if (inserted.length) {
+        const current = (await sql.query<{ hash: string; generation: number; eligible: boolean }>(`SELECT md5(memory_entity_text(e.title,e.data)) AS hash,
+          COALESCE((SELECT generation FROM entity_index_generation WHERE entity_id=e.id),0) AS generation,
+          (${eligible}) AS eligible FROM entities e WHERE e.id=$1`, [row.id]))[0]
+        const valid = current && current.eligible && current.hash === row.hash && Number(current.generation) === Number(row.dirty_generation)
+        if (valid) {
+          await sql.query(`INSERT INTO entity_embeddings(entity_id,model,dimension,embedding,content_hash) VALUES($1,$2,$3,$4,$5)
+            ON CONFLICT(entity_id,model) DO UPDATE SET dimension=excluded.dimension,embedding=excluded.embedding,
+              content_hash=excluded.content_hash,created_at=now()`, [row.id, result.model, vector.length, toVector(vector), row.hash])
           await sql.query("DELETE FROM entity_index_dirty WHERE entity_id=$1 AND model=$2 AND generation=$3",
             [row.id, result.model, row.dirty_generation])
+          written++
+        } else if (current) {
+          await sql.query(`INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+            VALUES($1,$2,$3,now()) ON CONFLICT(entity_id,model) DO UPDATE SET
+              generation=MAX(entity_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`,
+          [row.id, config.embedding_model, Number(current.generation)])
         }
       }
+      return written
     })
-    await catalogModels(store, [result.model])
-    indexed += batch.length
+    if (written) await catalogModels(store, [result.model])
+    indexed += written
     await progress({ embeddings: indexed })
   }
   const generation = `COALESCE((SELECT generation FROM entity_index_generation WHERE entity_id=e.id),0)`

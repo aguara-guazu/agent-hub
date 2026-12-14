@@ -135,7 +135,10 @@ if (workerData.checkRuntime) {
       if (!processor) throw new Error("Falta el encoder multimedia")
       if (media.kind === "image") return infer(await (processor as any)(null, await decodeImage(media.image)))
       if (media.kind === "audio") return infer(await (processor as any)(null, null, media.audio))
-      const frames = await Promise.all(media.frames.map(decodeImage))
+      const frames: Awaited<ReturnType<typeof decodeImage>>[] = []
+      for (let offset = 0; offset < media.frames.length; offset += 6) {
+        frames.push(...await Promise.all(media.frames.slice(offset, offset + 6).map(decodeImage)))
+      }
       return infer(await (processor as any)(null, null, null, new RawVideo(frames, media.duration)))
     }
     const embed = async (texts: string[], query: boolean) => {

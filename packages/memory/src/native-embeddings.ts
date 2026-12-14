@@ -49,7 +49,7 @@ export class NativeEmbeddings {
         writeFileSync(`${this.marker}.tmp`, JSON.stringify({ revision: modelProfile(this.profile).revision }))
         try { renameRetrySync(`${this.marker}.tmp`, this.marker) } catch (error) { rmSync(`${this.marker}.tmp`, { force: true }); throw error }
       } catch (error) { this.error = error instanceof Error ? error.message : "Falló la descarga del modelo" }
-      finally { this.installing = false; await this.stop() }
+      finally { this.installing = false; await this.stop().catch(() => undefined) }
     }).catch(error => { this.installing = false; this.error = error instanceof Error ? error.message : "Falló la descarga del modelo" })
     return this.status()
   }
@@ -62,7 +62,7 @@ export class NativeEmbeddings {
   private wait(timeout: number, generation = this.generation): Promise<any> {
     return new Promise((resolve, reject) => {
       this.pending = { resolve, reject, generation, timer: setTimeout(() => {
-        if (this.pending?.generation === generation) void this.stop(new Error("EmbeddingGemma 2 no respondió a tiempo. Reintentá desde Ajustes."))
+        if (this.pending?.generation === generation) void this.stop(new Error("EmbeddingGemma 2 no respondió a tiempo. Reintentá desde Ajustes.")).catch(() => undefined)
       }, timeout) }
     })
   }
@@ -107,7 +107,7 @@ export class NativeEmbeddings {
           return
         }
         if (message.type === "validating") { clearTimeout(this.stalled); this.progress = { file: "Comprobando el módulo local…" }; return }
-        if (message.type === "error") { void this.stop(new Error(message.error)); return }
+        if (message.type === "error") { void this.stop(new Error(message.error)).catch(() => undefined); return }
         if (message.type === "ready") { this.loaded = true; this.error = undefined; clearTimeout(this.stalled) }
         if (this.pending) {
           const pending = this.pending
@@ -173,7 +173,7 @@ export class NativeEmbeddings {
         return await result
       } finally {
         signal?.removeEventListener("abort", abort)
-        this.idle = setTimeout(() => { void this.stop() }, NATIVE_EMBEDDING_IDLE_MS)
+        this.idle = setTimeout(() => { void this.stop().catch(() => undefined) }, NATIVE_EMBEDDING_IDLE_MS)
         this.idle.unref()
       }
     })
@@ -196,7 +196,11 @@ export class NativeEmbeddings {
   }
   async unload() { await this.exclusive(() => this.stop()) }
   private stop(error = new Error("El motor de embeddings se cerró")): Promise<void> {
-    if (this.stopPromise) return this.stopPromise
+    if (this.stopPromise) {
+      return this.stopPromise.catch(() => undefined).then(() => {
+        if (this.worker) return this.stop(error)
+      })
+    }
     const worker = this.worker, wasLoaded = this.loaded, hadPending = !!this.pending
     this.worker = undefined
     this.loaded = false
@@ -205,9 +209,13 @@ export class NativeEmbeddings {
     clearTimeout(this.stalled)
     this.failPending(error)
     if (!worker) return Promise.resolve()
-    const run = this.stopWorker(worker, wasLoaded && !hadPending).then(() => undefined).catch(() => undefined)
+    const run = this.stopWorker(worker, wasLoaded && !hadPending).then(confirmed => {
+      if (confirmed) return
+      if (!this.worker) this.worker = worker
+      throw new Error("embedding_worker_stop_unconfirmed")
+    })
     this.stopPromise = run
-    void run.finally(() => { if (this.stopPromise === run) this.stopPromise = undefined })
+    void run.catch(() => undefined).finally(() => { if (this.stopPromise === run) this.stopPromise = undefined })
     return run
   }
   private waitForExit(worker: ChildProcess, timeout: number): Promise<boolean> {

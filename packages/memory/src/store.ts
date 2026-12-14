@@ -130,7 +130,9 @@ export class MemoryStore {
       return row
     }
     const row = transaction ? await run(transaction) : await this.db.transaction(run)
-    this.changed()
+    if (transaction) {
+      if (transaction.afterCommit) transaction.afterCommit(() => this.changed())
+    } else this.changed()
     return row
   }
 
