@@ -1,7 +1,7 @@
 import type { LocalUnmanaged } from "@agenthub/shared"
 import { useQuery } from "@tanstack/react-query"
 import { api } from './api'
-import { useDocumentVisible } from './visibility'
+import { useDocumentVisible } from "./visibility"
 import type { AgentInstance, MatrixRow } from "./types"
 
 /** Qué difiere entre lo que el cliente listó al abrirse y el snapshot vigente. */
@@ -25,7 +25,7 @@ export interface LocalOverview { hostname: string; clients: LocalClient[]; rows:
 export const LOCAL_KEY = ['local-overview'] as const
 export function useOverview() {
   const visible = useDocumentVisible()
-  return useQuery({ queryKey: LOCAL_KEY, queryFn: () => api.get<LocalOverview>('/local/overview'), enabled: visible, refetchInterval: visible ? 1500 : false })
+  return useQuery({ queryKey: LOCAL_KEY, queryFn: () => api.get<LocalOverview>("/local/overview"), enabled: visible, refetchInterval: visible ? 1500 : false })
 }
 export function resourceEnabled(row?: MatrixRow): boolean {
   if (!row) return true

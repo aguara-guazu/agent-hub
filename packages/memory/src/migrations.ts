@@ -2,7 +2,7 @@ import { availabilityMigration } from './connectors/calendar-window.js'
 import { scheduleArchiveMigration } from './schedules/project-archive.js'
 import { archiveMigration } from './projects/archive.js'
 import { assistantArchiveMigration, assistantMigration, portfolioMigration, notificationMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit } from './assistants/schema.js'
-import { MEDIA_EMBEDDING_PENDING } from './media-embedding.js'
+import { MEDIA_EMBEDDING_PENDING } from "./media-embedding.js"
 // SQLite schema. Equivalent to PostgreSQL schema version 4 (see legacy-postgres.ts for the import).
 // Conventions: ids are TEXT uuids; timestamps are ISO-8601 UTC TEXT ('YYYY-MM-DDTHH:MM:SS.sssZ') so they
 // compare as strings; JSON/BOOLEAN declared types drive result conversion in database-engine.ts.
@@ -1430,4 +1430,82 @@ CREATE TABLE IF NOT EXISTS p2p_signer_positions (
   updated_at TIMESTAMP NOT NULL DEFAULT ${NOW},
   PRIMARY KEY(signer,kind)
 );
+`, String.raw`
+-- F2d P4: materialized hidden-entity index. Counts and review queries avoid correlated archive scans.
+CREATE TABLE IF NOT EXISTS archived_entity_index (id TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO archived_entity_index SELECT id FROM archived_only_entities;
+
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_archive_ai AFTER INSERT ON project_archive_state BEGIN
+  DELETE FROM archived_entity_index;
+  INSERT OR IGNORE INTO archived_entity_index SELECT id FROM archived_only_entities;
+END;
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_archive_au AFTER UPDATE ON project_archive_state BEGIN
+  DELETE FROM archived_entity_index;
+  INSERT OR IGNORE INTO archived_entity_index SELECT id FROM archived_only_entities;
+END;
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_archive_ad AFTER DELETE ON project_archive_state BEGIN
+  DELETE FROM archived_entity_index;
+  INSERT OR IGNORE INTO archived_entity_index SELECT id FROM archived_only_entities;
+END;
+
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_link_ai AFTER INSERT ON links WHEN NEW.type='project' BEGIN
+  DELETE FROM archived_entity_index WHERE id=NEW.from_id;
+  INSERT OR IGNORE INTO archived_entity_index
+  SELECT NEW.from_id WHERE NEW.from_id IN (SELECT project_id FROM archived_projects)
+    OR (NEW.to_id IN (SELECT project_id FROM archived_projects)
+      AND NOT EXISTS (SELECT 1 FROM links other WHERE other.from_id=NEW.from_id AND other.type='project'
+        AND other.to_id NOT IN (SELECT project_id FROM archived_projects)))
+    OR EXISTS (SELECT 1 FROM entities e WHERE e.id=NEW.from_id AND e.kind='fact' AND e.data->>'category'='project_match'
+      AND e.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects));
+END;
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_link_ad AFTER DELETE ON links WHEN OLD.type='project' BEGIN
+  DELETE FROM archived_entity_index WHERE id=OLD.from_id;
+  INSERT OR IGNORE INTO archived_entity_index
+  SELECT OLD.from_id WHERE OLD.from_id IN (SELECT project_id FROM archived_projects)
+    OR (EXISTS (SELECT 1 FROM links l WHERE l.from_id=OLD.from_id AND l.type='project' AND l.to_id IN (SELECT project_id FROM archived_projects))
+      AND NOT EXISTS (SELECT 1 FROM links other WHERE other.from_id=OLD.from_id AND other.type='project'
+        AND other.to_id NOT IN (SELECT project_id FROM archived_projects)))
+    OR EXISTS (SELECT 1 FROM entities e WHERE e.id=OLD.from_id AND e.kind='fact' AND e.data->>'category'='project_match'
+      AND e.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects));
+END;
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_link_au AFTER UPDATE OF from_id,to_id,type ON links BEGIN
+  DELETE FROM archived_entity_index WHERE id=OLD.from_id;
+  INSERT OR IGNORE INTO archived_entity_index
+  SELECT OLD.from_id WHERE OLD.from_id IN (SELECT project_id FROM archived_projects)
+    OR (EXISTS (SELECT 1 FROM links l WHERE l.from_id=OLD.from_id AND l.type='project' AND l.to_id IN (SELECT project_id FROM archived_projects))
+      AND NOT EXISTS (SELECT 1 FROM links other WHERE other.from_id=OLD.from_id AND other.type='project'
+        AND other.to_id NOT IN (SELECT project_id FROM archived_projects)))
+    OR EXISTS (SELECT 1 FROM entities e WHERE e.id=OLD.from_id AND e.kind='fact' AND e.data->>'category'='project_match'
+      AND e.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects));
+  DELETE FROM archived_entity_index WHERE id=NEW.from_id;
+  INSERT OR IGNORE INTO archived_entity_index
+  SELECT NEW.from_id WHERE NEW.from_id IN (SELECT project_id FROM archived_projects)
+    OR (NEW.type='project' AND NEW.to_id IN (SELECT project_id FROM archived_projects)
+      AND NOT EXISTS (SELECT 1 FROM links other WHERE other.from_id=NEW.from_id AND other.type='project'
+        AND other.to_id NOT IN (SELECT project_id FROM archived_projects)))
+    OR EXISTS (SELECT 1 FROM entities e WHERE e.id=NEW.from_id AND e.kind='fact' AND e.data->>'category'='project_match'
+      AND e.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects));
+END;
+
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_entity_ai AFTER INSERT ON entities
+WHEN NEW.kind='fact' AND NEW.data->>'category'='project_match' AND NEW.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects) BEGIN
+  INSERT OR IGNORE INTO archived_entity_index(id) VALUES(NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_entity_ad AFTER DELETE ON entities BEGIN
+  DELETE FROM archived_entity_index WHERE id=OLD.id;
+  DELETE FROM archived_entity_index WHERE OLD.kind='project';
+  INSERT OR IGNORE INTO archived_entity_index SELECT id FROM archived_only_entities WHERE OLD.kind='project';
+END;
+CREATE TRIGGER IF NOT EXISTS archived_entity_index_entity_au AFTER UPDATE OF kind,data ON entities BEGIN
+  DELETE FROM archived_entity_index WHERE id=OLD.id;
+  INSERT OR IGNORE INTO archived_entity_index
+  SELECT NEW.id WHERE NEW.kind='fact' AND NEW.data->>'category'='project_match'
+    AND NEW.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects);
+  DELETE FROM archived_entity_index WHERE OLD.kind='project' OR NEW.kind='project';
+  INSERT OR IGNORE INTO archived_entity_index SELECT id FROM archived_only_entities WHERE OLD.kind='project' OR NEW.kind='project';
+END;
+CREATE INDEX IF NOT EXISTS assistant_profiles_active_project ON assistant_profiles(project_id) WHERE config->>'active'=1;
+CREATE INDEX IF NOT EXISTS entities_fact_pending_cover ON entities(kind,(data->>'review_state'),(data->>'category'),id) WHERE kind='fact' AND data->>'review_state'='pending';
+CREATE INDEX IF NOT EXISTS entities_fact_stale_cover ON entities(kind,(data->>'stale'),(data->>'category'),id) WHERE kind='fact' AND data->>'stale' IN (1,'true');
+CREATE INDEX IF NOT EXISTS entities_source_kind_id ON entities(kind,id) WHERE kind IN ('meeting','document','message','issue','note');
 `]

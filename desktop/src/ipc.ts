@@ -19,6 +19,10 @@ export const IPC = {
   getAutostart: "agenthub:autostart-get",
   /** invoke: renderer -> main, cambia autostart. */
   setAutostart: "agenthub:autostart-set",
+  /** invoke: renderer -> main, estado real de la ventana (visible y no minimizada). */
+  getWindowVisibility: "agenthub:window-visibility-get",
+  /** send: main -> renderer, cambió la visibilidad real de la ventana. */
+  windowVisibilityChanged: "agenthub:window-visibility-changed",
   /** send: main -> renderer, notifica cambios de estado del core. */
   coreStateChanged: "agenthub:core-state-changed",
   getSession: "agenthub:session",
@@ -123,6 +127,8 @@ export interface AgentHubBridge {
   getAutostart(): Promise<boolean>
   setAutostart(enabled: boolean): Promise<boolean>
   onCoreStateChanged(listener: (status: CoreStatus) => void): () => void
+  getWindowVisibility(): Promise<boolean>
+  onWindowVisibilityChanged(listener: (visible: boolean) => void): () => void
   readonly platform: NodeJS.Platform
   getSession(): Promise<string>
   syncNow(): Promise<void>
@@ -152,6 +158,7 @@ export const INVOKE_CHANNELS: readonly IpcChannel[] = [
   IPC.restartCore,
   IPC.getAutostart,
   IPC.setAutostart,
+  IPC.getWindowVisibility,
   IPC.getSession,
   IPC.syncNow,
   IPC.restartClient,
@@ -172,4 +179,4 @@ export const INVOKE_CHANNELS: readonly IpcChannel[] = [
   IPC.recordingDismiss,
 ]
 
-export const RECEIVE_CHANNELS: readonly IpcChannel[] = [IPC.coreStateChanged, IPC.navigate, IPC.recordingChanged]
+export const RECEIVE_CHANNELS: readonly IpcChannel[] = [IPC.coreStateChanged, IPC.windowVisibilityChanged, IPC.navigate, IPC.recordingChanged]

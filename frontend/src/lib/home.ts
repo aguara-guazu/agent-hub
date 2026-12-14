@@ -21,8 +21,6 @@ import type { McpServer } from "./types"
 /** Tamaño de página de cada fuente; Inicio muestra las primeras filas y el resto queda detrás de «Ver todos». */
 export const PENDING_PAGE = 50
 const REVIEW_PAGE = 100
-const PROPOSAL_CATEGORIES = new Set(["identity_match", "person_duplicate"])
-const SOURCE_KINDS = new Set(["meeting", "document", "message", "issue", "note"])
 
 export interface Connector { id: string; provider: string; name: string; enabled: boolean; last_error: string | null }
 export interface ProjectSuggestion {
@@ -99,7 +97,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
   const duplicates = useMemory<Page<MemoryEntity>>("list_duplicate_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, full && ready)
   const identities = useMemory<Page<MemoryEntity>>("list_identity_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, full && ready)
   const suggestions = useMemory<Page<ProjectSuggestion>>("list_project_suggestions", { limit: PENDING_PAGE, offset: 0 }, full && ready)
-  const review = useMemory<Page<MemoryEntity>>("review", { limit: REVIEW_PAGE, offset: 0 }, full && ready)
+  const review = useMemory<{ items: MemoryEntity[]; facts?: MemoryEntity[]; people?: MemoryEntity[]; sources?: MemoryEntity[] }>("review", { limit: REVIEW_PAGE, offset: 0 }, full && ready)
   const recording = useRecordingStatus()
   const showVoices = modules?.transcriptions !== false && memoryStatus.data?.ready === true && recording?.enabled !== false
   const voices = usePendingVoices(showVoices)
@@ -108,11 +106,10 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
   const decided = new Set(decisions.map(run => run.run_id))
   const unreadOther = (schedulesOn ? unread.data?.items ?? [] : []).filter(run => !decided.has(run.run_id)).length
   const gmail = schedulesOn && modules?.connections !== false ? schedules.data?.delivery_available?.gmail_self : undefined
-  const suggested = new Set((suggestions.data?.items ?? []).map(item => item.data.source_entity_id))
-  const reviewItems = ready && full ? review.data?.items ?? [] : []
-  const facts = reviewItems.filter(entity => entity.kind === "fact" && !PROPOSAL_CATEGORIES.has(String(entity.data.category)))
-  const unresolvedPeople = reviewItems.filter(entity => entity.kind === "person").length
-  const unassignedSources = reviewItems.filter(entity => SOURCE_KINDS.has(entity.kind) && !suggested.has(entity.id)).length
+  const reviewData = ready && full ? review.data : undefined
+  const facts = reviewData?.facts ?? []
+  const unresolvedPeople = reviewData?.people?.length ?? 0
+  const unassignedSources = reviewData?.sources?.length ?? 0
 
   const inbox: Omit<PendingInbox, "count" | "refetch"> = {
     loading: servers.isPending && overview.isPending && runs.isPending && memoryStatus.isPending,

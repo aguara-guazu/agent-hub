@@ -3,7 +3,7 @@ import { useModules } from '../modules/state'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from "react"
 import { api } from './api'
-import { useDocumentVisible } from './visibility'
+import { useDocumentVisible } from "./visibility"
 import { useToast } from '../components/Toast'
 
 export interface MemoryEntity { archived_at?: string | null; archive_version?: number; id: string; kind: string; title: string; data: Record<string, any>; created_at: string; updated_at: string }
@@ -37,18 +37,23 @@ export function useMemoryRevision() {
     let stopped = false
     let revision: number | undefined
     const pause = () => new Promise(resolve => setTimeout(resolve, 2_000))
-    const invalidate = () => {
-      void cache.invalidateQueries({ queryKey: ["memory"] })
-      void cache.invalidateQueries({ queryKey: ["memory-status"] })
+    const invalidate = (resources?: string[]) => {
+      const targets = resources?.length ? new Set(resources) : null
+      if (!targets || targets.has("memory")) void cache.invalidateQueries({ queryKey: ["memory"] })
+      if (!targets || targets.has("memory-status")) void cache.invalidateQueries({ queryKey: ["memory-status"] })
+      if (!targets || targets.has("local-overview")) void cache.invalidateQueries({ queryKey: ["local-overview"] })
+      if (!targets || targets.has("schedules")) void cache.invalidateQueries({ queryKey: ["schedules"] })
+      if (!targets || targets.has("schedule-runs")) void cache.invalidateQueries({ queryKey: ["schedule-runs"] })
+      if (!targets || targets.has("automations")) void cache.invalidateQueries({ queryKey: ["automations"] })
     }
     const loop = async () => {
       while (!stopped) {
         try {
-          const result = await api.get<{ revision: number }>(`/memory/revision?since=${revision ?? 0}`)
+          const result = await api.get<{ revision: number; resources?: string[] }>(`/memory/revision?since=${revision ?? 0}`)
           if (stopped) break
           if (result.revision !== revision) {
             // The first response is the baseline: queries may have read before it arrived.
-            if (revision === undefined || document.visibilityState === "visible") invalidate()
+            if (revision === undefined || visible) invalidate(revision === undefined ? undefined : result.resources)
             revision = result.revision
           }
         } catch {

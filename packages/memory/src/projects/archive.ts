@@ -43,18 +43,8 @@ export function visibleProject(column: string) {
   return includeSelected(`(${column} IS NULL OR ${column} NOT IN (SELECT project_id FROM archived_projects))`, p => `${column}=${p}`)
 }
 export function visibleEntity(column: string) {
-  const predicate = `NOT EXISTS (SELECT 1 FROM archived_projects ap WHERE ap.project_id=${column})
-    AND NOT EXISTS (
-      SELECT 1 FROM links al JOIN archived_projects ap ON ap.project_id=al.to_id
-      WHERE al.from_id=${column} AND al.type='project'
-        AND NOT EXISTS (SELECT 1 FROM links other WHERE other.from_id=al.from_id AND other.type='project'
-          AND other.to_id NOT IN (SELECT project_id FROM archived_projects))
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM entities match WHERE match.id=${column} AND match.kind='fact'
-        AND match.data->>'category'='project_match'
-        AND match.data->>'candidate_project_id' IN (SELECT project_id FROM archived_projects)
-    )`
+  // Materialized archive membership avoids correlated project/link scans on hot list/count paths.
+  const predicate = `${column} NOT IN (SELECT id FROM archived_entity_index)`
   return includeSelected(predicate, p =>
     `${column}=${p} OR EXISTS(SELECT 1 FROM links va WHERE va.from_id=${column} AND va.type='project' AND va.to_id=${p})`)
 }
@@ -65,7 +55,7 @@ export function visibleFragment(column: string) {
 /** Whole-source metadata can contain the original transcript of a source with differently assigned fragments. */
 export function containsHiddenFragments(version: string) {
   const project = archiveRead.getStore()
-  const outsideScope = project ? ` AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=hf.id AND fp.project_id='${project}')` : ''
+  const outsideScope = project ? ` AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=hf.id AND fp.project_id='${project}')` : ""
   return `EXISTS(SELECT 1 FROM archived_only_fragments h JOIN fragments hf ON hf.id=h.id WHERE hf.version_id=${version}${outsideScope})`
 }
 export async function projectReadEntities<T extends { id: string; data: Record<string, any> }>(sql: Sql, rows: T[]): Promise<T[]> {

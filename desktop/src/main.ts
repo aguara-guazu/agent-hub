@@ -606,7 +606,7 @@ async function applyThroughHubStop(update: Extract<UpdateStatus, { state: 'downl
       return postpone(update.version, [{ code: outcome.code }])
     }
     const cooldown = cooldownAfter(outcome, Date.now())
-    const view = outcome.kind === "postponed" || outcome.kind === "cancelled" ? outcome.view : outcome.kind === 'failed' ? outcome.view : null
+    const view = outcome.kind === "postponed" || outcome.kind === "cancelled" ? outcome.view : outcome.kind === "failed" ? outcome.view : null
     try { updateStore.writeStopIntent({ ...(updateStore.readStopIntent() ?? intent), ...(view ? { stop_id: view.stopId } : {}), cooldown_until: cooldown }) }
     catch (error) { updaterLog(`[updater] no se pudo guardar el enfriamiento: ${error instanceof Error ? error.message : String(error)}`) }
     updaterLog(`[updater] v${update.version}: parada coordinada ${outcome.kind}${outcome.kind === 'failed' ? ` (${outcome.code})` : ''}; sin nueva parada hasta ${cooldown}`)
@@ -855,7 +855,7 @@ async function cancelUpdateStops(): Promise<void> {
   if (run?.reason === 'update') {
     run.cancel('updates_disabled')
     const outcome = await Promise.race([run.done, new Promise<null>(resolve => { setTimeout(() => resolve(null), 10_000).unref() })])
-    if (outcome?.kind !== "cancelled") updaterLog(`[updater] no se confirmó la cancelación de la parada al desactivar (${outcome ? outcome.kind : 'sin respuesta'})`)
+    if (outcome?.kind !== "cancelled") updaterLog(`[updater] no se confirmó la cancelación de la parada al desactivar (${outcome ? outcome.kind : "sin respuesta"})`)
     return
   }
   const intent = updateStore.readStopIntent()
@@ -1327,17 +1327,20 @@ function consoleUrl(token: string): string {
   return url.toString()
 }
 function publishDesktopVisibility(visible: boolean) {
-  try { writeFileSync(join(stateDir, 'desktop-visibility.json'), JSON.stringify({ visible, at: Date.now() }), { mode: 0o600 }) } catch { /* best effort */ }
+  try { writeFileSync(join(stateDir, "desktop-visibility.json"), JSON.stringify({ visible, at: Date.now() }), { mode: 0o600 }) } catch { /* best effort */ }
+  const win = liveWindow()
+  if (!win) return
+  try { win.webContents.send(IPC.windowVisibilityChanged, visible) } catch { /* renderer no disponible */ }
 }
 function createWindow(token: string, hidden: boolean): void {
   const win = new BrowserWindow(windowOptions(paths.preloadPath, paths.iconPath))
   mainWindow = win
   const publishVisibility = () => publishDesktopVisibility(win.isVisible() && !win.isMinimized())
-  win.on('show', publishVisibility)
-  win.on('hide', publishVisibility)
-  win.on('minimize', publishVisibility)
-  win.on('restore', publishVisibility)
-  win.on('maximize', publishVisibility)
+  win.on("show", publishVisibility)
+  win.on("hide", publishVisibility)
+  win.on("minimize", publishVisibility)
+  win.on("restore", publishVisibility)
+  win.on("maximize", publishVisibility)
   win.on('unmaximize', publishVisibility)
   win.on('closed', () => publishDesktopVisibility(false))
   publishDesktopVisibility(false)
@@ -1401,6 +1404,10 @@ function registerIpc(): void {
   ipcMain.handle(IPC.getSession, waitForSession)
   ipcMain.handle(IPC.syncNow, syncNow)
   ipcMain.handle(IPC.getCoreStatus, coreStatus)
+  ipcMain.handle(IPC.getWindowVisibility, event => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized())
+  })
   ipcMain.handle(IPC.restartCore, restartCore)
   ipcMain.handle(IPC.openStoredPdf, (_event, versionId: unknown) => openStoredPdf(versionId).catch((error: unknown) =>
     ({ ok: false, detail: error instanceof Error ? error.message : String(error) })))
@@ -1538,9 +1545,9 @@ function quitStatusLine(): string | null {
   if (!quitRun || !quitView) return null
   const { phase, remainingMs } = quitPhaseOf(quitView, Date.now())
   const time = formatCountdown(remainingMs)
-  if (phase === 'waiting') return t('tray.quitWaiting', { time })
-  if (phase === 'grace') return t('tray.quitGrace', { time })
-  return t(phase === 'forced' ? 'tray.quitForced' : 'tray.quitClosing')
+  if (phase === "waiting") return t("tray.quitWaiting", { time })
+  if (phase === "grace") return t("tray.quitGrace", { time })
+  return t(phase === "forced" ? "tray.quitForced" : "tray.quitClosing")
 }
 
 async function boundedQuitStep(task: Promise<unknown>, ms: number): Promise<void> {
@@ -1617,7 +1624,7 @@ async function quit(): Promise<void> {
     if (!forceQuit) {
       await maintenance?.catch(() => undefined)
       // Flush the last saved switches before stopping the authority used by offline gateways.
-      if (coreSupervisor.state === "running") await syncNow().catch(error => console.error('[sync on quit]', error.message))
+      if (coreSupervisor.state === "running") await syncNow().catch(error => console.error("[sync on quit]", error.message))
       await daemonSupervisor.stop()
       await coreSupervisor.stop()
     } else {

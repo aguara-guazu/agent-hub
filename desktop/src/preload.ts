@@ -20,6 +20,14 @@ const bridge: AgentHubBridge = {
       ipcRenderer.removeListener(IPC.coreStateChanged, handler)
     }
   },
+  getWindowVisibility: () => ipcRenderer.invoke(IPC.getWindowVisibility) as Promise<boolean>,
+  onWindowVisibilityChanged: (listener: (visible: boolean) => void) => {
+    const handler = (_event: unknown, visible: unknown): void => { if (typeof visible === "boolean") listener(visible) }
+    ipcRenderer.on(IPC.windowVisibilityChanged, handler)
+    return () => {
+      ipcRenderer.removeListener(IPC.windowVisibilityChanged, handler)
+    }
+  },
   platform: process.platform,
   getSession: () => ipcRenderer.invoke(IPC.getSession) as Promise<string>,
   syncNow: () => ipcRenderer.invoke(IPC.syncNow) as Promise<void>,

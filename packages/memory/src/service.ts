@@ -122,6 +122,7 @@ export class MemoryService {
   private sharingChanged: (() => void) | undefined
   private revision = 0
   private readonly revisionWaiters = new Set<() => void>()
+  private readonly revisionLog: Array<{ revision: number; resources: string[] }> = []
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,
     readonly jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private orchestrationOwner = false, private collaborationEnabled: () => boolean = () => true,
     private automation: ScheduleAutomation = { enabled: () => true }, private startupTransaction?: string,
@@ -150,14 +151,26 @@ export class MemoryService {
   }
   kickJobs() { this.jobs?.kick() }
   markSharingDirty() { this.sharingChanged?.() }
-  notifyRevision() { this.noteRevision() }
-  private noteRevision() {
+  notifyRevision() { this.noteRevision("memory-status") }
+  private noteRevision(resources: string | string[] = "memory") {
     this.revision++
+    this.revisionLog.push({ revision: this.revision, resources: Array.isArray(resources) ? resources : [resources] })
+    if (this.revisionLog.length > 500) this.revisionLog.splice(0, this.revisionLog.length - 500)
     for (const wake of this.revisionWaiters) wake()
     this.revisionWaiters.clear()
   }
+  /** Resources changed after a revision; unknown or expired ranges fall back to a full refresh. */
+  revisionResourcesSince(since: number): string[] {
+    const oldest = this.revisionLog[0]?.revision ?? this.revision + 1
+    if (since !== 0 && since < oldest - 1) return ["memory", "memory-status", "local-overview", "schedules", "schedule-runs", "automations"]
+    const resources = new Set<string>()
+    for (const entry of this.revisionLog) if (entry.revision > since) for (const resource of entry.resources) resources.add(resource)
+    return [...resources]
+  }
   /** Long-poll for committed memory changes; the timeout is a ceiling, not the normal cadence. */
   async waitForRevision(since: number, timeoutMs = 25_000): Promise<number> {
+    // A first request starts at zero: return the current revision immediately instead of waiting for a change.
+    if (since === 0) return this.revision
     if (this.revision === since) {
       await new Promise<void>(resolve => {
         const timer = setTimeout(() => done(), Math.max(0, timeoutMs))
@@ -181,7 +194,7 @@ export class MemoryService {
         if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
           const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
           if (!stop) return null
-          if (typeof stop.apply_transaction_id !== 'string' || !stop.apply_transaction_id) throw new MemoryError(503, 'La actualización aplicada no tiene una transacción válida')
+          if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
           return stop.apply_transaction_id
         }
       } finally { reader.close() }
@@ -197,12 +210,12 @@ export class MemoryService {
     }
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
-      throw new MemoryError(503, migration?.state === 'failed' ? `La migración de la memoria está pendiente: ${migration.error}` : 'La memoria se está migrando a su nuevo formato')
+      throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
     }
     const db = new MemoryDatabase(databaseFile(this.directory))
     try { await db.migrate() } catch {
       await db.close().catch(() => undefined)
-      throw new MemoryError(503, 'No se pudo abrir la base de memoria local')
+      throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
     try { await recoverLegacyImports(db, this.directory) } catch (error) {
       await db.close().catch(() => undefined)
@@ -210,7 +223,7 @@ export class MemoryService {
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
-    const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision() })
+    const store = new MemoryStore(db, this.directory, (resource = "memory") => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision(resource) })
     const snapshots = new SnapshotStore(this.directory, this.vault, {
       store,
       hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
@@ -281,12 +294,12 @@ export class MemoryService {
     runtime.addPeriodic('reply_tick', async () => {
       const result = await automation.effects?.replyTick?.()
       const summary = summarizeReplyTick(result)
-      if (summary) await schedules.addEvent({ type: 'replies.processed', actor_kind: 'system', payload: summary })
+      if (summary) await schedules.addEvent({ type: "replies.processed", actor_kind: "system", payload: summary })
     }, REPLY_TICK_MS)
     // Approved intentions are executed by the core, never by a model; B owns the claim, the generation and the uncertain state, A owns when it runs.
     runtime.addPeriodic(ACTION_TICK, async () => {
       const summary = summarizeActionTick(await automation.effects?.actionTick?.())
-      if (summary) await schedules.addEvent({ type: 'action.receipt', actor_kind: 'system', payload: summary })
+      if (summary) await schedules.addEvent({ type: "action.receipt", actor_kind: "system", payload: summary })
     }, ACTION_TICK_MS)
     return { store: schedules, admin, runtime, attention: () => scheduleDeps(own, operations.projectAutomation, automation).attention! }
   }
@@ -329,11 +342,11 @@ export class MemoryService {
     await this.reconcileRestoredNetwork()
     const { schedules, db, operations } = await this.get()
     if (!schedules) return
-    await startClockThenRecover(schedules.runtime, this.moduleEnabled('agents') ? createFleetRecovery(db, operations.usage, operations.fleet, operations.usageNotices, operations.teams ? { restart: input => operations.teams!.continueMemberFresh(input.member_id, input.generation) } : undefined) : undefined)
+    await startClockThenRecover(schedules.runtime, this.moduleEnabled("agents") ? createFleetRecovery(db, operations.usage, operations.fleet, operations.usageNotices, operations.teams ? { restart: input => operations.teams!.continueMemberFresh(input.member_id, input.generation) } : undefined) : undefined)
   }
   async status() {
-    const configuration = { database_configured: true, google_client_configured: this.vault.has('google-client'),
-      deepseek_configured: this.vault.has('deepseek'), google_redirect_url: this.google.redirectUrl }
+    const configuration = { database_configured: true, google_client_configured: this.vault.has("google-client"),
+      deepseek_configured: this.vault.has("deepseek"), google_redirect_url: this.google.redirectUrl }
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === 'failed' ? 'migration_pending' as const : 'migrating' as const, ...configuration, counts: {}, pending_jobs: 0,

@@ -353,7 +353,7 @@ async function listFiles(root: string): Promise<string[]> {
 function databaseCounts(db: DatabaseSync): Record<string, number> {
   const counts: Record<string, number> = {}
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>
-  for (const { name } of tables) counts[name] = Number((db.prepare(`SELECT count(*) AS n FROM "${name.replaceAll('"', '""')}"`).get() as { n: number }).n)
+  for (const { name } of tables) counts[name] = Number((db.prepare(`SELECT count(*) AS n FROM "${name.replaceAll("\"", "\"\"")}"`).get() as { n: number }).n)
   return counts
 }
 function inspectDatabase(path: string): Omit<SnapshotDatabase, "name" | "entry" | "sha256" | "bytes" | "raw_sha256"> {

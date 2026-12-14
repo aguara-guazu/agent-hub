@@ -88,14 +88,15 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   app.get("/api/memory/revision", { preHandler: auth }, async request => {
     const { since } = parse(z.object({ since: z.coerce.number().int().nonnegative().default(0) }), request.query)
     await service.get()
-    return { revision: await service.waitForRevision(since) }
+    const revision = await service.waitForRevision(since)
+    return { revision, resources: service.revisionResourcesSince(since) }
   })
   // Public issue: kind, state, stage, model and the worker lines of this job only. Source titles and payloads stay out
   // because they name clients and projects.
   app.get('/api/memory/jobs/:id/report', { preHandler: auth }, async request => {
     const { id: jobId } = parse(z.object({ id }), request.params)
     const job = (await (await service.get()).db.query('SELECT * FROM jobs WHERE id=$1', [jobId]))[0]
-    check(job, 'El trabajo no existe', 404)
+    check(job, "El trabajo no existe", 404)
     const lines = tailLog(join(process.env.AGENTHUB_LOG_DIR || join(options.directory, "logs"), "core.log"), 5000)
     const progress = job.progress ?? {}
     return buildReport({
