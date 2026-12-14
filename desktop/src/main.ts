@@ -78,6 +78,9 @@ let stopped = false
 let maintenance: Promise<void> | null = null
 /** Tope para el apagado ordenado; pasado este tiempo la app sale igual. */
 const QUIT_DEADLINE_MS = 30_000
+/** Una señal del sistema no puede quedar esperando a servicios que ya no hacen falta. */
+const FORCED_STOP_GRACE_MS = 3_000
+const FORCED_RECORDING_STOP_MS = 1_000
 let relaunchAfterQuit = false
 /** Instaladores externos corren después de detener core y daemon. */
 let installOnQuit: Extract<UpdateStatus, { state: 'downloaded' }> | null = null
@@ -1238,8 +1241,10 @@ async function restartCore(): Promise<void> {
   maintenance = (async () => {
   await daemonSupervisor.stop()
   await coreSupervisor.stop()
+  if (quitting) return
   coreSupervisor.start()
   const token = await waitForSession()
+  if (quitting) return
   daemonSupervisor.start()
   const window = liveWindow()
   if (token && window) void window.loadURL(consoleUrl(token))
@@ -1250,6 +1255,7 @@ async function syncNow(): Promise<void> {
   if (maintenance) return maintenance
   maintenance = (async () => {
     await daemonSupervisor.stop()
+    if (forceQuit) return
     try {
       const daemon = new DaemonApp({ ...loadConfig({ stateDir, controlPlaneUrl: CORE_BASE_URL, local: true,
         home: process.env.AGENTHUBD_HOME_DIR ?? app.getPath('home') }), requestTimeout: 3 }, { maxAttempts: 1 })
@@ -1524,6 +1530,15 @@ function quitStatusLine(): string | null {
   return t(phase === 'forced' ? 'tray.quitForced' : 'tray.quitClosing')
 }
 
+async function boundedQuitStep(task: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([
+    task.catch(() => undefined),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, ms) }),
+  ])
+  if (timer) clearTimeout(timer)
+}
+
 /**
  * Un cierre de la persona pasa por la parada coordinada: el MCP sigue abierto mientras los líderes terminan, a los 30 min empieza
  * la gracia y a los 45 core fuerza el cierre ordenado. Se puede cancelar desde el tray hasta el commit. Una señal del sistema
@@ -1561,8 +1576,13 @@ async function quit(): Promise<void> {
     if (relaunchAfterQuit || installOnQuit) app.relaunch({ args: updateRelaunchArgs(process.argv.slice(1)) })
     app.exit(1)
   }, QUIT_DEADLINE_MS)
+  // Una señal del sistema no necesita la consola: cerrarla libera las conexiones que mantienen ocupado al core.
+  if (forceQuit) {
+    windowMayClose = true
+    for (const win of BrowserWindow.getAllWindows()) win.destroy()
+  }
   // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
-  if (reconcilePending) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
+  if (reconcilePending && !forceQuit) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
   // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
   if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === 'running') {
     if (await guardedQuitStop(stopHubForQuit, updaterLog) === "cancelled") {
@@ -1576,16 +1596,25 @@ async function quit(): Promise<void> {
   windowMayClose = true
   silentUpdates.stop()
   updateHints.stop()
-  await recordings.stopForQuit()
+  if (forceQuit) await boundedQuitStep(recordings.stopForQuit(), FORCED_RECORDING_STOP_MS)
+  else await recordings.stopForQuit()
   schedules.close()
   assistants.close()
   try {
-    await maintenance?.catch(() => undefined)
-    // Flush the last saved switches before stopping the authority used by offline gateways.
-    if (coreSupervisor.state === 'running') await syncNow().catch(error => console.error('[sync on quit]', error.message))
-    await daemonSupervisor.stop()
-    await coreSupervisor.stop()
-    if (installOnQuit) {
+    if (!forceQuit) {
+      await maintenance?.catch(() => undefined)
+      // Flush the last saved switches before stopping the authority used by offline gateways.
+      if (coreSupervisor.state === 'running') await syncNow().catch(error => console.error('[sync on quit]', error.message))
+      await daemonSupervisor.stop()
+      await coreSupervisor.stop()
+    } else {
+      // En SIGTERM/fin de sesión la consola ya está cerrada y no hay drenaje que esperar.
+      await Promise.all([
+        daemonSupervisor.stop(FORCED_STOP_GRACE_MS),
+        coreSupervisor.stop(FORCED_STOP_GRACE_MS),
+      ])
+    }
+    if (installOnQuit && !forceQuit) {
       try {
         // External installers relaunch themselves; release the lock only after services stop.
         app.releaseSingleInstanceLock()

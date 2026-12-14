@@ -79,10 +79,10 @@ if (workerData.checkRuntime) {
       WhisperForConditionalGeneration.from_pretrained(definition.repository, { ...options, device: "cpu", dtype: "q8", session_options }),
     ])
     const transcriber = new AutomaticSpeechRecognitionPipeline({ task: "automatic-speech-recognition", tokenizer, processor, model })
-    disposeModel = async () => { await model.dispose() }
     // Load and execute both ONNX sessions before marking the module ready.
     port.postMessage({ type: "validating" })
     await transcriber(new Float32Array(16000), { max_new_tokens: 8, language: "es" })
+    disposeModel = async () => { await model.dispose() }
     if (!closing) port.postMessage({ type: "ready" })
     port.on("message", message => {
       if (closing) return
@@ -114,7 +114,6 @@ if (workerData.checkRuntime) {
     const tokenizer = await AutoTokenizer.from_pretrained(definition.repository, options)
     const processor = profile === "text" ? null : await AutoProcessor.from_pretrained(definition.repository, options)
     const model = await AutoModel.from_pretrained(definition.repository, { ...options, config, device: "cpu", dtype: "q8", session_options })
-    disposeModel = async () => { await model.dispose() }
     const infer = async (inputs: any) => {
       if (inputs.input_ids.dims[1]! > MAX_INPUT_TOKENS) throw new Error(`El contenido supera el límite de ${MAX_INPUT_TOKENS} tokens de EmbeddingGemma 2`)
       let output: any
@@ -143,6 +142,7 @@ if (workerData.checkRuntime) {
     await embed(["Comprobación local del modelo de búsqueda."], false)
     if (profile === "vision") await embedMedia({ kind: "image", image: await sharp({ create: { width: 96, height: 96, channels: 3, background: "white" } }).png().toBuffer() })
     if (profile === "audio") await embedMedia({ kind: "audio", audio: new Float32Array(16000) })
+    disposeModel = async () => { await model.dispose() }
     if (!closing) port.postMessage({ type: "ready" })
     port.on("message", message => {
       if (closing) return
