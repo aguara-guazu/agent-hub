@@ -8,6 +8,8 @@ import { pipeline } from "node:stream/promises"
 import { promisify } from "node:util"
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite"
 import type { SnapshotTargets } from "./snapshot.js"
+import { acquireSharedLockSync, dataLockPath } from "./file-lock.js"
+import { restoreStateBlock } from "./restore-state.js"
 
 const execFileAsync = promisify(execFile)
 const RECORDING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -120,7 +122,19 @@ async function main() {
   const { targets, temp, deadline: wallClock, desktopRecordingIds } = workerData as SnapshotWorkerInput
   const deadline = deadlineFrom(wallClock)
   const lockFiles = [targets.memoryDb, targets.hubDb, targets.decisionsDb]
-  for (const file of lockFiles) if (!existsSync(file)) throw new Error(`snapshot_missing_database:${file}`)
+  const sharedReleases: Array<() => void> = []
+  for (const file of lockFiles) {
+    const release = acquireSharedLockSync(dataLockPath(file))
+    sharedReleases.push(release)
+    try {
+      const blocked = restoreStateBlock(file)
+      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      if (!existsSync(file)) throw new Error(`snapshot_missing_database:${file}`)
+    } catch (error) {
+      for (const release of sharedReleases.reverse()) release()
+      throw error
+    }
+  }
   const locks: DatabaseSync[] = []
   const readers: Array<{ db: DatabaseSync; name: string; journal_mode: string }> = []
   try {
@@ -190,6 +204,7 @@ async function main() {
       try { db.close() } catch { /* already closed */ }
     }
     for (const reader of readers) { try { reader.db.close() } catch { /* already closed */ } }
+    for (const release of sharedReleases.reverse()) release()
   }
 }
 

@@ -16,7 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
-import { probeFileLock } from "@agenthub/memory/file-lock"
+import { probeLockState } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -37,7 +37,6 @@ export function createDesktopRecording(host: RecordingHost) {
   const { stateDir, paths, showRetained, openRoute, liveNotifications, refreshTray, coreFetch } = host
   const RECORDING_SUPPORTED = ["darwin", "win32", "linux"].includes(process.platform)
   const recordingsDir = join(stateDir, "recordings")
-  const snapshotLock = join(stateDir, ".agenthub.lock")
   /** Evento del calendario de una grabación, guardado junto al audio para que el core conozca invitados y horario. */
   const RECORDING_EVENT_FILE = "event.json"
   let recordingAwake: number | null = null
@@ -422,17 +421,21 @@ export function createDesktopRecording(host: RecordingHost) {
     scanningBackupPauses = (async () => {
       const names = await readdir(recordingsDir).catch(() => [] as string[])
       const active = new Set<string>()
-      const ownerActive = names.some(name => /^\.backup-pause-(.+)$/.test(name)) ? probeFileLock(snapshotLock) : false
       for (const name of names) {
         const match = /^\.backup-pause-(.+)$/.exec(name)
         if (!match) continue
         const generation = match[1]!
+        const marker = join(recordingsDir, name)
         const ack = join(recordingsDir, `.backup-paused-${generation}`)
-        if (!ownerActive) {
-          await rm(join(recordingsDir, name), { force: true }).catch(() => undefined)
+        const data = await readFile(marker, "utf8").then(text => JSON.parse(text) as { lock?: unknown }).catch(() => null)
+        const lock = typeof data?.lock === "string" ? data.lock : null
+        const ownerState: "free" | "held" | "unknown" = lock ? probeLockState(lock) : "unknown"
+        if (ownerState === "free") {
+          await rm(marker, { force: true }).catch(() => undefined)
           await rm(ack, { force: true }).catch(() => undefined)
           continue
         }
+        if (ownerState === "unknown") host.log(`[backup] pausa de grabaciones ${generation}: estado del lock desconocido`)
         active.add(generation)
         if (backupPauses.has(generation)) continue
         // Stop new submissions before acknowledging; the one already running is allowed to finish.

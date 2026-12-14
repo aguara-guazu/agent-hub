@@ -1,6 +1,5 @@
 import type { ModuleEnabled } from '@agenthub/shared/modules'
 import { stat } from 'node:fs/promises'
-import { DatabaseSync } from 'node:sqlite'
 import { hubLog } from "./report.js"
 import { sweepIssueDrafts } from "./diagnostic-report.js"
 import { unavailableActivity, type FleetActivity } from './agents/fleet-activity.js'
@@ -40,7 +39,7 @@ import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, type SnapshotReceipt } from "./snapshot.js"
-import { acquireSharedLockSync, memoryDataLockPath } from "./file-lock.js"
+import { openDatabaseWithGate } from "./file-lock.js"
 import { recoverLegacyImports } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
@@ -190,10 +189,9 @@ export class MemoryService {
     })
     if (!metadata?.size && !needsMigration(this.directory, this.vault)) return null
     if (metadata?.size) {
-      const release = acquireSharedLockSync(memoryDataLockPath(file))
-      let reader: DatabaseSync | undefined
+      const gated = openDatabaseWithGate(file, { readOnly: true, timeout: 250 })
       try {
-        reader = new DatabaseSync(file, { readOnly: true, timeout: 250 })
+        const reader = gated.db
         if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
           const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
           if (!stop) return null
@@ -201,8 +199,7 @@ export class MemoryService {
           return stop.apply_transaction_id
         }
       } finally {
-        reader?.close()
-        release()
+        gated.release()
       }
     }
     // Older databases need their normal migrations before the stop evidence can be checked.

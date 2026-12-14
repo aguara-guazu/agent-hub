@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import pg from 'pg'
 import { renameRetrySync } from '@agenthub/gateway/platform'
 import { MemoryDatabase, storageConverter } from './database.js'
+import { acquireFileLockSync, dataLockPath } from './file-lock.js'
 import type { Vault } from './config.js'
 import { startManagedDatabase, stopManagedDatabase } from './runtime.js'
 
@@ -159,8 +160,13 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
     await source.end().catch(() => undefined); source = null
     for (const suffix of ['-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true })
     if (hasDatabase(directory)) throw new Error('Ya existe una memoria SQLite; la migración no la reemplaza')
-    for (const suffix of ['', '-wal', '-shm']) rmSync(`${databaseFile(directory)}${suffix}`, { force: true })
-    renameRetrySync(temp, databaseFile(directory))
+    const release = acquireFileLockSync(dataLockPath(databaseFile(directory)))
+    try {
+      for (const suffix of ['', '-wal', '-shm']) rmSync(`${databaseFile(directory)}${suffix}`, { force: true })
+      renameRetrySync(temp, databaseFile(directory))
+    } finally {
+      release()
+    }
     await stopManagedDatabase(directory).catch(() => undefined)
     const completed: MigrationState = { ...state, state: 'completed' }
     delete completed.table

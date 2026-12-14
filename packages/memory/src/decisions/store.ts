@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { acquireSharedLockSync, memoryDataLockPath } from '../file-lock.js'
+import { openDatabaseWithGate } from '../file-lock.js'
 import { codeHmac, deriveCode, formatCode, sameHmac } from './codes.js'
 import { MAX_FOLLOW_UP_CHARS } from './verifier.js'
 import {
@@ -180,9 +180,9 @@ export class DecisionStore {
 
   constructor(path: string, options: DecisionStoreOptions) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    const release = path === ':memory:' ? null : acquireSharedLockSync(memoryDataLockPath(path))
+    const gated = path === ':memory:' ? null : openDatabaseWithGate(path)
     try {
-      this.db = new DatabaseSync(path)
+      this.db = gated?.db ?? new DatabaseSync(path)
       this.key = Buffer.from(options.key)
       if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
       if (!options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
@@ -194,17 +194,17 @@ export class DecisionStore {
       this.db.exec(SCHEMA)
       this.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
     } catch (error) {
-      release?.()
+      gated?.release()
       throw error
     }
-    this.sharedLock = release
+    this.sharedLock = gated?.release ?? null
   }
 
   close(): void {
-    this.db.close()
     const release = this.sharedLock
     this.sharedLock = null
-    release?.()
+    if (release) release()
+    else this.db.close()
   }
 
   private tx<T>(work: () => T): T {

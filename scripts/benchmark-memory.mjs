@@ -1,5 +1,5 @@
 // Measures the compiled memory implementation on a private snapshot; never writes to the input DB.
-import { DatabaseSync, backup } from 'node:sqlite'
+import { backup } from 'node:sqlite'
 import { mkdtemp, rm, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -8,6 +8,7 @@ import { MemoryDatabase, vectorValues } from '../packages/memory/dist/database.j
 import { searchMemory } from '../packages/memory/dist/projects/search.js'
 import { globalSearch } from '../packages/memory/dist/projects/global-search.js'
 import { MemoryError } from '../packages/memory/dist/contracts.js'
+import { openDatabaseWithGate } from '../packages/memory/dist/file-lock.js'
 
 const args = process.argv.slice(2)
 const option = (name, fallback) => args.includes(name) ? args[args.indexOf(name) + 1] : fallback
@@ -16,9 +17,9 @@ if (!input || !Number.isInteger(runs) || runs < 1 || runs > 20) throw new Error(
 const directory = await mkdtemp(join(tmpdir(), 'agenthub-benchmark-'))
 let db
 try {
-  const source = new DatabaseSync(resolve(input), { readOnly: true })
+  const source = openDatabaseWithGate(resolve(input), { readOnly: true })
   const file = join(directory, 'memory.sqlite')
-  try { await backup(source, file) } finally { source.close() }
+  try { await backup(source.db, file) } finally { source.release() }
   await chmod(file, 0o600)
   db = new MemoryDatabase(file); await db.migrate()
   const [sample] = await db.query('SELECT model,embedding FROM embeddings LIMIT 1')

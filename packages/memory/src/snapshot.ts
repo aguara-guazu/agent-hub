@@ -13,7 +13,7 @@ import { canonical } from "./store.js"
 import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
-import { acquireFileLock, acquireFileLockSync, hubDataLockPath, acquireSharedLockSync, memoryDataLockPath } from "./file-lock.js"
+import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataLockPaths, openDatabaseWithGate, lockOwner } from "./file-lock.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
 const FORMAT = "agenthub-snapshot-v1"
@@ -350,9 +350,39 @@ function pendingRestore(directory: string): boolean {
   if (!existsSync(dir)) return false
   return readdirSync(dir).some(name => (/^\.restore-(?!source-)/.test(name) || name.startsWith(".rollback-")))
 }
-async function withSnapshotLock<T>(lockPath: string, action: () => Promise<T>): Promise<T> {
-  const release = await acquireFileLock(lockPath)
+function snapshotLockPath(directory: string): string {
+  return join(directory, "backups", ".snapshot.lock")
+}
+
+async function withSnapshotLock<T>(directory: string, action: () => Promise<T>): Promise<T> {
+  await mkdir(join(directory, "backups"), { recursive: true, mode: 0o700 })
+  const release = await acquireFileLock(snapshotLockPath(directory))
   try { return await action() } finally { await release() }
+}
+
+function withSnapshotLockSync<T>(directory: string, action: () => T): T {
+  mkdirSync(join(directory, "backups"), { recursive: true, mode: 0o700 })
+  const release = acquireFileLockSync(snapshotLockPath(directory))
+  try { return action() } finally { release() }
+}
+
+function dataLockFiles(targets: SnapshotTargets): string[] {
+  return [targets.memoryDb, targets.hubDb, targets.decisionsDb]
+}
+
+async function withSharedDataLocks<T>(targets: SnapshotTargets, action: () => Promise<T>): Promise<T> {
+  const release = await acquireSharedLocks(dataLockFiles(targets))
+  try { return await action() } finally { await release() }
+}
+
+async function withExclusiveDataLocks<T>(targets: SnapshotTargets, action: () => Promise<T>): Promise<T> {
+  const release = await acquireFileLocks(dataLockFiles(targets))
+  try { return await action() } finally { await release() }
+}
+
+function withExclusiveDataLocksSync<T>(targets: SnapshotTargets, action: () => T): T {
+  const release = acquireFileLocksSync(dataLockFiles(targets))
+  try { return action() } finally { release() }
 }
 function protectedSnapshots(directory: string, memoryDatabase?: string): Set<string> {
   const updates = readJournals(directory)
@@ -360,14 +390,15 @@ function protectedSnapshots(directory: string, memoryDatabase?: string): Set<str
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
   const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
   if (memoryDatabase && existsSync(memoryDatabase)) {
-    const db = new DatabaseSync(memoryDatabase, { readOnly: true })
+    const gated = openDatabaseWithGate(memoryDatabase, { readOnly: true })
     try {
+      const db = gated.db
       const hasStops = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()
       if (hasStops) {
         const applied = db.prepare("SELECT backup_id FROM hub_stops WHERE reason='update' AND state='applied' AND backup_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1").get() as { backup_id?: string } | undefined
         if (applied?.backup_id && /^[0-9a-f-]{36}$/.test(applied.backup_id)) protectedPaths.add(join(directory, "backups", `${applied.backup_id}.ahb`))
       }
-    } finally { db.close() }
+    } finally { gated.release() }
   }
   return protectedPaths
 }
@@ -506,7 +537,7 @@ export class SnapshotStore {
   private get backups(): string { return join(this.directory, "backups") }
 
   async create(opts: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; reason?: string } = {}): Promise<SnapshotReceipt> {
-    return withSnapshotLock(hubDataLockPath(this.targets.hubDb), async () => {
+    return withSnapshotLock(this.directory, () => withSharedDataLocks(this.targets, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
       await mkdir(this.backups, { recursive: true, mode: 0o700 })
       const id = randomUUID(), generation = randomUUID(), createdAt = now()
@@ -533,36 +564,44 @@ export class SnapshotStore {
       } finally {
         await rm(temp, { recursive: true, force: true }).catch(() => undefined)
       }
-    })
+    }))
   }
 
   private async pauseDesktopRecordings(generation: string): Promise<{ release: () => Promise<void>; finalized: string[] }> {
     const directory = this.targets.desktopRecordings
     if (!directory) return { release: async () => {}, finalized: [] }
     await mkdir(directory, { recursive: true, mode: 0o700 })
+    const captureLock = join(this.backups, `.capture-${generation}.lock`)
+    const releaseLock = await acquireFileLock(captureLock)
     const marker = join(directory, `.backup-pause-${generation}`)
     const ack = join(directory, `.backup-paused-${generation}`)
-    await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now() }), { mode: 0o600, flag: "wx" })
-    const deadline = Date.now() + CUT_TIMEOUT_MS
-    while (Date.now() < deadline) {
-      if (existsSync(ack)) {
-        const data = await readFile(ack, "utf8").then(text => JSON.parse(text) as { generation?: unknown; finalized?: unknown }).catch(() => null)
-        if (!data || data.generation !== generation || !Array.isArray(data.finalized) || data.finalized.some(id => typeof id !== "string" || !RECORDING_ID.test(id))) {
-          await rm(marker, { force: true }).catch(() => undefined)
-          throw new Error("desktop_recordings_pause_invalid")
-        }
-        return {
-          finalized: [...new Set(data.finalized as string[])],
-          release: async () => {
+    try {
+      await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now(), lock: captureLock }), { mode: 0o600, flag: "wx" })
+      const deadline = Date.now() + CUT_TIMEOUT_MS
+      while (Date.now() < deadline) {
+        if (existsSync(ack)) {
+          const data = await readFile(ack, "utf8").then(text => JSON.parse(text) as { generation?: unknown; finalized?: unknown }).catch(() => null)
+          if (!data || data.generation !== generation || !Array.isArray(data.finalized) || data.finalized.some(id => typeof id !== "string" || !RECORDING_ID.test(id))) {
             await rm(marker, { force: true }).catch(() => undefined)
-            await rm(ack, { force: true }).catch(() => undefined)
-          },
+            throw new Error("desktop_recordings_pause_invalid")
+          }
+          return {
+            finalized: [...new Set(data.finalized as string[])],
+            release: async () => {
+              await rm(marker, { force: true }).catch(() => undefined)
+              await rm(ack, { force: true }).catch(() => undefined)
+              await releaseLock()
+            },
+          }
         }
+        await new Promise(resolve => setTimeout(resolve, 25))
       }
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await rm(marker, { force: true }).catch(() => undefined)
+      throw new Error("desktop_recordings_pause_unconfirmed")
+    } catch (error) {
+      await releaseLock().catch(() => undefined)
+      throw error
     }
-    await rm(marker, { force: true }).catch(() => undefined)
-    throw new Error("desktop_recordings_pause_unconfirmed")
   }
 
   private async capture(temp: string, id: string, generation: string, createdAt: string, barrier?: () => Promise<() => Promise<void>>): Promise<SnapshotManifest> {
@@ -772,7 +811,7 @@ export class SnapshotStore {
   }
 
   async rotate(): Promise<RetentionReport> {
-    return withSnapshotLock(hubDataLockPath(this.targets.hubDb), () => this.rotateLocked())
+    return withSnapshotLock(this.directory, () => withSharedDataLocks(this.targets, () => this.rotateLocked()))
   }
 
   private async rotateLocked(): Promise<RetentionReport> {
@@ -950,7 +989,7 @@ export class SnapshotStore {
 
   /** Verifies, extracts and authenticates a snapshot into staging; activation happens on next startup. */
   async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
-    return withSnapshotLock(hubDataLockPath(this.targets.hubDb), async () => {
+    return withSnapshotLock(this.directory, () => withExclusiveDataLocks(this.targets, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
       const source = await this.stageSnapshotSource(snapshot)
       let staging: string | undefined
@@ -991,7 +1030,7 @@ export class SnapshotStore {
         if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
         throw error
       }
-    })
+    }))
   }
 
   private async currentSize(): Promise<number> {
@@ -1019,15 +1058,25 @@ function quarantineMoveSync(directory: string, path: string): void {
   fsyncDirectorySync(quarantine)
 }
 
-function withSnapshotLockSync<T>(lockPath: string, action: () => T): T {
-  const release = acquireFileLockSync(lockPath)
-  try { return action() } finally { release() }
+function withRecoveryLocksSync<T>(directory: string, targets: SnapshotTargets, action: () => T): T {
+  const files = dataLockFiles(targets)
+  const releaseShared = acquireSharedLocksSync(files)
+  let pending = false
+  try { pending = pendingRestore(directory) } finally { releaseShared() }
+  if (!pending) return action()
+  try {
+    return withExclusiveDataLocksSync(targets, action)
+  } catch (error) {
+    const owners = dataLockPaths(files).map(path => lockOwner(path)).filter(owner => owner !== null)
+    const detail = owners.length ? `;owners=${owners.map(owner => owner!.pid).join(",")}` : ""
+    throw new Error(`${error instanceof Error ? error.message : String(error)}${detail}`)
+  }
 }
 
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
 export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
-  return withSnapshotLockSync(hubDataLockPath(lockTargets.hubDb), () => recoverSnapshotsAtStartupLocked(directory, vault, options))
+  return withSnapshotLockSync(directory, () => withRecoveryLocksSync(directory, lockTargets, () => recoverSnapshotsAtStartupLocked(directory, vault, options)))
 }
 
 function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
@@ -2219,16 +2268,15 @@ export async function recordSequenceFloorFrom(sql: SequenceQuery, vault: Vault, 
 
 export async function recordSequenceFloor(dbPath: string, vault: Vault): Promise<{ shared_events: number; interhub_events: number }> {
   if (!existsSync(dbPath)) return recordSequenceFloorFrom({ query: async () => [] }, vault)
-  const release = acquireSharedLockSync(memoryDataLockPath(dbPath))
-  const db = new DatabaseSync(dbPath, { readOnly: true })
+  const gated = openDatabaseWithGate(dbPath, { readOnly: true })
   try {
+    const db = gated.db
     return await recordSequenceFloorFrom({ query: async <T,>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[] }, vault)
-  } finally { db.close(); release() }
+  } finally { gated.release() }
 }
 
 export function applySequenceFloor(dbPath: string, floor: SequenceFloor, positions?: SignerPositions): void {
   if (!existsSync(dbPath)) return
-  const release = acquireSharedLockSync(memoryDataLockPath(dbPath))
   const db = new DatabaseSync(dbPath)
   try {
     if (positions) {
@@ -2266,7 +2314,7 @@ export function applySequenceFloor(dbPath: string, floor: SequenceFloor, positio
       } else db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)").run(table, target)
     }
   } finally {
-    try { checkpointDatabase(db) } finally { db.close(); release() }
+    try { checkpointDatabase(db) } finally { db.close() }
   }
 }
 
