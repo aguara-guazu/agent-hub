@@ -1326,9 +1326,21 @@ function consoleUrl(token: string): string {
   url.searchParams.set('sso_token', token)
   return url.toString()
 }
+function publishDesktopVisibility(visible: boolean) {
+  try { writeFileSync(join(stateDir, 'desktop-visibility.json'), JSON.stringify({ visible, at: Date.now() }), { mode: 0o600 }) } catch { /* best effort */ }
+}
 function createWindow(token: string, hidden: boolean): void {
   const win = new BrowserWindow(windowOptions(paths.preloadPath, paths.iconPath))
   mainWindow = win
+  const publishVisibility = () => publishDesktopVisibility(win.isVisible() && !win.isMinimized())
+  win.on('show', publishVisibility)
+  win.on('hide', publishVisibility)
+  win.on('minimize', publishVisibility)
+  win.on('restore', publishVisibility)
+  win.on('maximize', publishVisibility)
+  win.on('unmaximize', publishVisibility)
+  win.on('closed', () => publishDesktopVisibility(false))
+  publishDesktopVisibility(false)
   win.on('close', (event) => {
     if (windowMayClose) return
     event.preventDefault()

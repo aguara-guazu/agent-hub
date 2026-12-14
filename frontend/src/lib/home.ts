@@ -123,7 +123,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
       oauthServers: (modules?.mcp === false ? [] : servers.data ?? []).filter(server => server.oauth_status === "required"),
       restartClients: (modules?.agents === false ? [] : overview.data?.clients ?? []).filter(client => client.cli_kind === "claude_desktop" && client.restart_pending),
       gmailScopeMissing: gmail?.reason === "scope_missing" ? { destination: gmail.destination ?? null } : null,
-      failingConnectors: (modules?.connections === false ? [] : connectors.data ?? []).filter(connector => connector.enabled && Boolean(connector.last_error)),
+      failingConnectors: (summaryOnly || modules?.connections === false ? [] : connectors.data ?? []).filter(connector => connector.enabled && Boolean(connector.last_error)),
     },
     agents: { decisions, unreadOther },
     memory: {

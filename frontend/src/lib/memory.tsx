@@ -3,6 +3,7 @@ import { useModules } from '../modules/state'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from "react"
 import { api } from './api'
+import { useDocumentVisible } from './visibility'
 import { useToast } from '../components/Toast'
 
 export interface MemoryEntity { archived_at?: string | null; archive_version?: number; id: string; kind: string; title: string; data: Record<string, any>; created_at: string; updated_at: string }
@@ -27,10 +28,12 @@ export function useMemoryStatus() {
     refetchInterval: query => query.state.data?.state === "migrating" ? 2_000 : false })
 }
 
-/** One long-poll per shell: the core pushes a revision after committing writes; no idle polling. */
+/** One long-poll per visible shell: the core pushes a revision after committing writes; hidden windows stay quiet. */
 export function useMemoryRevision() {
   const cache = useQueryClient()
+  const visible = useDocumentVisible()
   useEffect(() => {
+    if (!visible) return
     let stopped = false
     let revision: number | undefined
     const pause = () => new Promise(resolve => setTimeout(resolve, 2_000))
@@ -38,15 +41,16 @@ export function useMemoryRevision() {
       void cache.invalidateQueries({ queryKey: ["memory"] })
       void cache.invalidateQueries({ queryKey: ["memory-status"] })
     }
-    const onVisibility = () => { if (document.visibilityState === "visible") invalidate() }
-    document.addEventListener("visibilitychange", onVisibility)
     const loop = async () => {
       while (!stopped) {
         try {
           const result = await api.get<{ revision: number }>(`/memory/revision?since=${revision ?? 0}`)
           if (stopped) break
-          if (revision !== undefined && result.revision !== revision && document.visibilityState === "visible") invalidate()
-          revision = result.revision
+          if (result.revision !== revision) {
+            // The first response is the baseline: queries may have read before it arrived.
+            if (revision === undefined || document.visibilityState === "visible") invalidate()
+            revision = result.revision
+          }
         } catch {
           if (stopped) break
           await pause()
@@ -54,8 +58,8 @@ export function useMemoryRevision() {
       }
     }
     void loop()
-    return () => { stopped = true; document.removeEventListener("visibilitychange", onVisibility) }
-  }, [cache])
+    return () => { stopped = true }
+  }, [cache, visible])
 }
 export function entityPath(entity: { id: string; kind: string }, project?: string) {
   if (entity.kind === 'project') return `/projects/${entity.id}`

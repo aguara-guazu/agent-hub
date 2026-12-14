@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import type { ScheduleRestoreInfo } from "@agenthub/shared"
 import { api, ApiError } from "../../lib/api"
+import { useDocumentVisible } from "../../lib/visibility"
 import { useToast } from "../../components/Toast"
 import { useT } from "../../i18n"
 
@@ -210,7 +211,8 @@ export function useSaveAutomationSettings() {
 }
 
 export function useSchedules(enabled = true) {
-  return useQuery({ enabled, queryKey: automationKeys.schedules, queryFn: () => api.get<{ items: ScheduleView[]; delivery_available?: DeliveryAvailability } & Page>("/memory/schedules?limit=200"), refetchInterval: 5000 })
+  const visible = useDocumentVisible()
+  return useQuery({ enabled: enabled && visible, queryKey: automationKeys.schedules, queryFn: () => api.get<{ items: ScheduleView[]; delivery_available?: DeliveryAvailability } & Page>("/memory/schedules?limit=200"), refetchInterval: visible ? 5000 : false })
 }
 
 /** Mutaciones humanas sobre un schedule; todas devuelven el ScheduleView actualizado salvo `run_now` (`{ run_id }`). Los errores los muestra quien llama. */
@@ -253,14 +255,16 @@ export function isStaleRevision(error: unknown): boolean {
 export type RunFilters = { kind?: string; project_id?: string; schedule_id?: string; unread?: "true" | "false"; limit?: string; offset?: string }
 
 export function useRuns(filters: RunFilters = {}, enabled = true) {
+  const visible = useDocumentVisible()
   const params = new URLSearchParams()
   for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value)
   const query = params.toString()
-  return useQuery({ queryKey: automationKeys.runs(filters), queryFn: async () => normalizeRunList(await api.get<{ items: RawRunListItem[] } & Page>(`/memory/schedules/runs${query ? `?${query}` : ""}`)), refetchInterval: 5000, enabled })
+  return useQuery({ queryKey: automationKeys.runs(filters), queryFn: async () => normalizeRunList(await api.get<{ items: RawRunListItem[] } & Page>(`/memory/schedules/runs${query ? `?${query}` : ""}`)), refetchInterval: visible ? 5000 : false, enabled: enabled && visible })
 }
 
 export function useRun(runId: string) {
-  return useQuery({ queryKey: automationKeys.run(runId), queryFn: async () => normalizeRunDetail(await api.get<RawRunDetail>(`/memory/schedules/runs/${encodeURIComponent(runId)}`)), refetchInterval: 5000, enabled: runId !== "" })
+  const visible = useDocumentVisible()
+  return useQuery({ queryKey: automationKeys.run(runId), queryFn: async () => normalizeRunDetail(await api.get<RawRunDetail>(`/memory/schedules/runs/${encodeURIComponent(runId)}`)), refetchInterval: visible ? 5000 : false, enabled: runId !== "" && visible })
 }
 
 /** Estado de la solicitud de decisión de una entrega (`GET …/runs/:runId/decision`). Nunca trae el código de aprobación: ese viaja solo por el canal. */
