@@ -434,8 +434,18 @@ function importJournalPath(root: string): string {
 }
 
 async function fsyncDirectory(path: string): Promise<void> {
-  const handle = await open(path, "r")
-  try { await handle.sync() } finally { await handle.close() }
+  let handle
+  try { handle = await open(path, "r") } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP")) return
+    throw error
+  }
+  try {
+    try { await handle.sync() } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (!(process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP"))) throw error
+    }
+  } finally { await handle.close() }
 }
 
 async function writeImportJournal(root: string, journal: LegacyImportJournal): Promise<void> {
@@ -605,6 +615,66 @@ async function finalizeCommittedImport(root: string, journal: LegacyImportJourna
   await fsyncDirectory(root)
 }
 
+async function cleanupCommittedImport(root: string): Promise<void> {
+  const entries = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return []
+    throw error
+  })
+  for (const entry of entries) {
+    if (entry.isDirectory() && IMPORT_STAGING.test(entry.name)) {
+      await rm(join(root, entry.name), { recursive: true, force: true })
+    }
+  }
+  await rm(importJournalPath(root), { force: true })
+  await fsyncDirectory(root)
+}
+
+async function hasAnyCommitMarker(db: MemoryDatabase): Promise<boolean> {
+  const table = await db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'")
+  if (!table.length) return false
+  return (await db.query("SELECT 1 FROM legacy_import_commits LIMIT 1")).length > 0
+}
+
+export async function legacyImportCleanupPending(db: MemoryDatabase): Promise<boolean> {
+  return hasAnyCommitMarker(db)
+}
+
+const cleanupTimers = new Map<string, NodeJS.Timeout>()
+const CLEANUP_BACKOFF = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000]
+
+function cancelScheduledCleanup(directory: string): void {
+  const timer = cleanupTimers.get(directory)
+  if (!timer) return
+  clearTimeout(timer)
+  cleanupTimers.delete(directory)
+}
+
+function scheduleCommittedCleanup(db: MemoryDatabase, directory: string, journal: LegacyImportJournal | null): void {
+  const existing = cleanupTimers.get(directory)
+  if (existing) clearTimeout(existing)
+  let attempt = 0
+  const run = () => {
+    cleanupTimers.delete(directory)
+    void (async () => {
+      try {
+        if (journal) await finalizeCommittedImport(directory, journal)
+        else await cleanupCommittedImport(directory)
+        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits") })
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code ?? "error"
+        console.error(`[legacy-import] limpieza de commit pendiente (${code})`)
+        const delay = CLEANUP_BACKOFF[Math.min(attempt++, CLEANUP_BACKOFF.length - 1)]!
+        const timer = setTimeout(run, delay)
+        timer.unref()
+        cleanupTimers.set(directory, timer)
+      }
+    })()
+  }
+  const timer = setTimeout(run, CLEANUP_BACKOFF[0]!)
+  timer.unref()
+  cleanupTimers.set(directory, timer)
+}
+
 async function removeImportStaging(root: string, keep?: string): Promise<void> {
   for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
     if (!entry.isDirectory() || !IMPORT_STAGING.test(entry.name) || entry.name === keep) continue
@@ -634,25 +704,58 @@ async function rollbackImportFiles(root: string, journal: LegacyImportJournal): 
   await fsyncDirectory(root)
 }
 
+export interface LegacyImportRecovery {
+  action: "none" | "committed" | "rolled_back"
+  cleanup_pending?: boolean
+}
+
 /** Resolves an interrupted legacy import before the memory opens: the COMMIT marker decides SQL and files together. */
-export async function recoverLegacyImports(db: MemoryDatabase, directory: string): Promise<{ action: "none" | "committed" | "rolled_back" }> {
+export async function recoverLegacyImports(db: MemoryDatabase, directory: string): Promise<LegacyImportRecovery> {
   return withLegacyImportLock(directory, () => db.withOriginals(async () => {
-    const journal = await readImportJournal(directory)
-    if (!journal) {
-      await removeImportStaging(directory)
-      const table = await db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'").catch(() => [])
-      if (table.length) {
-        await fsyncDirectory(directory)
-        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits") })
+    let journal: LegacyImportJournal | null
+    try {
+      journal = await readImportJournal(directory)
+    } catch (error) {
+      if (await hasAnyCommitMarker(db)) {
+        scheduleCommittedCleanup(db, directory, null)
+        return { action: "committed", cleanup_pending: true }
       }
-      return { action: "none" }
+      throw error
+    }
+    if (!journal) {
+      const entries = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return []
+        throw error
+      })
+      const staging = entries.filter(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))
+      if (!(await hasAnyCommitMarker(db))) {
+        if (staging.length) throw new Error("legacy_import_state_uncertain")
+        return { action: "none" }
+      }
+      try {
+        await cleanupCommittedImport(directory)
+        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits") })
+        cancelScheduledCleanup(directory)
+        return { action: "committed" }
+      } catch {
+        scheduleCommittedCleanup(db, directory, null)
+        return { action: "committed", cleanup_pending: true }
+      }
     }
     await removeImportStaging(directory, journal.staging)
-    if (await hasCommitMarker(db, journal.id)) {
-      await finalizeCommittedImport(directory, journal)
-      await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
-      return { action: "committed" }
+    if (await hasAnyCommitMarker(db)) {
+      if (!(await hasCommitMarker(db, journal.id))) throw new Error("legacy_import_state_uncertain")
+      try {
+        await finalizeCommittedImport(directory, journal)
+        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
+        cancelScheduledCleanup(directory)
+        return { action: "committed" }
+      } catch {
+        scheduleCommittedCleanup(db, directory, journal)
+        return { action: "committed", cleanup_pending: true }
+      }
     }
+    if (journal.state === "committed" || journal.state === "rolled_back") throw new Error("legacy_import_state_uncertain")
     await rollbackImportFiles(directory, journal)
     return { action: "rolled_back" }
   }))
@@ -687,7 +790,8 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
   let committed = false
   let rollbackFailed = false
   try {
-    await recoverLegacyImports(store.db, store.directory)
+    const recovery = await recoverLegacyImports(store.db, store.directory)
+    if (recovery.cleanup_pending || await legacyImportCleanupPending(store.db)) throw new Error("legacy_import_cleanup_pending")
     return await withLegacyImportLock(store.directory, async () => {
       await mkdir(store.directory, { recursive: true, mode: 0o700 })
       const stagingDirectory = await mkdtemp(join(await realpath(store.directory), ".legacy-import-"))
