@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { CalendarEndReminder, type EndNotice } from "./calendar-end-reminder.js"
 import { showCalendarEndNotice } from "./calendar-end-notice.js"
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { join } from 'node:path'
 import { app, ipcMain, Menu, Notification, powerSaveBlocker, systemPreferences } from 'electron'
 
@@ -16,7 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
-import { probeLockState } from "@agenthub/memory/file-lock"
+import { lockOwner, probeLockState } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -407,7 +407,7 @@ export function createDesktopRecording(host: RecordingHost) {
   /** Finalized recordings at the instant of the ACK; active, incomplete or new IDs stay out of the snapshot. */
   async function frozenRecordingIds(): Promise<string[]> {
     const finalized: string[] = []
-    for (const entry of await readdir(recordingsDir, { withFileTypes: true }).catch(() => [])) {
+    for (const entry of await readdir(recordingsDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink() || !RECORDING_DIRECTORY.test(entry.name)) continue
       if (recording.state.id === entry.name) continue
       const meta = await readFile(join(recordingsDir, entry.name, RECORDING_META_FILE), "utf8").then(text => JSON.parse(text) as { ended_at?: string | null }).catch(() => null)
@@ -416,34 +416,73 @@ export function createDesktopRecording(host: RecordingHost) {
     return finalized.sort()
   }
 
+  interface AuthorizedPause { generation: string; lock: string }
+
+  async function authorizePauseMarker(name: string): Promise<AuthorizedPause | null> {
+    const match = /^\.backup-pause-(.+)$/.exec(name)
+    if (!match) return null
+    const generation = match[1]!
+    const marker = join(recordingsDir, name)
+    try {
+      const info = await lstat(marker)
+      if (!info.isFile() || info.isSymbolicLink()) return null
+      const [root, realMarker] = await Promise.all([realpath(recordingsDir), realpath(marker)])
+      if (realMarker !== join(root, name)) return null
+      const data = JSON.parse(await readFile(marker, "utf8")) as { generation?: unknown; lock?: unknown; owner?: { token?: unknown } }
+      const token = typeof data.owner?.token === "string" ? data.owner.token : null
+      const memoryDir = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
+      const expectedLock = join(memoryDir, "backups", `.capture-${generation}.lock`)
+      if (data.generation !== generation || data.lock !== expectedLock || !token) return null
+      if (lockOwner(expectedLock)?.token !== token) return null
+      return { generation, lock: expectedLock }
+    } catch {
+      return null
+    }
+  }
+
   async function scanBackupPauses(): Promise<void> {
     if (scanningBackupPauses) return scanningBackupPauses
     scanningBackupPauses = (async () => {
-      const names = await readdir(recordingsDir).catch(() => [] as string[])
+      let names: string[]
+      try { names = await readdir(recordingsDir) } catch (error) {
+        host.log(`[backup] no se pudieron enumerar las pausas: ${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
       const active = new Set<string>()
       for (const name of names) {
         const match = /^\.backup-pause-(.+)$/.exec(name)
         if (!match) continue
         const generation = match[1]!
-        const marker = join(recordingsDir, name)
         const ack = join(recordingsDir, `.backup-paused-${generation}`)
-        const data = await readFile(marker, "utf8").then(text => JSON.parse(text) as { lock?: unknown }).catch(() => null)
-        const lock = typeof data?.lock === "string" ? data.lock : null
-        const ownerState: "free" | "held" | "unknown" = lock ? probeLockState(lock) : "unknown"
+        const authorized = await authorizePauseMarker(name)
+        if (!authorized) {
+          host.log(`[backup] pausa de grabaciones ${generation}: marca no autorizada; se conserva`)
+          active.add(generation)
+          backupPauses.add(generation)
+          continue
+        }
+        const ownerState = probeLockState(authorized.lock, { create: false })
         if (ownerState === "free") {
-          await rm(marker, { force: true }).catch(() => undefined)
+          await rm(join(recordingsDir, name), { force: true }).catch(() => undefined)
           await rm(ack, { force: true }).catch(() => undefined)
           continue
         }
-        if (ownerState === "unknown") host.log(`[backup] pausa de grabaciones ${generation}: estado del lock desconocido`)
         active.add(generation)
-        if (backupPauses.has(generation)) continue
-        // Stop new submissions before acknowledging; the one already running is allowed to finish.
         backupPauses.add(generation)
+        if (ownerState === "unknown") {
+          host.log(`[backup] pausa de grabaciones ${generation}: estado del lock desconocido`)
+          continue
+        }
+        if (await readFile(ack, "utf8").then(() => true).catch(() => false)) continue
+        // Stop new submissions before acknowledging; the one already running is allowed to finish.
         await new Promise(resolve => setImmediate(resolve))
         await submittingRecordings?.catch(() => undefined)
-        const finalized = await frozenRecordingIds()
-        await writeFile(ack, JSON.stringify({ generation, at: new Date().toISOString(), finalized }), { mode: 0o600, flag: "wx" }).catch(() => undefined)
+        try {
+          const finalized = await frozenRecordingIds()
+          await writeFile(ack, JSON.stringify({ generation, at: new Date().toISOString(), finalized }), { mode: 0o600, flag: "wx" })
+        } catch (error) {
+          host.log(`[backup] pausa de grabaciones ${generation}: no se pudo confirmar: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
       for (const generation of backupPauses) if (!active.has(generation)) backupPauses.delete(generation)
     })().finally(() => { scanningBackupPauses = null })

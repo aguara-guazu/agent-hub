@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { openDatabaseWithGate } from '../file-lock.js'
+import { dataLockPath, openDatabaseWithGate, registerDataHandleProvider } from '../file-lock.js'
 import { codeHmac, deriveCode, formatCode, sameHmac } from './codes.js'
 import { MAX_FOLLOW_UP_CHARS } from './verifier.js'
 import {
@@ -169,42 +167,121 @@ const LIVE_INTENT = '(\'pending\',\'prepared\',\'dispatching\',\'uncertain\',\'s
  * los efectos sobre sistemas externos nunca ocurren dentro de una transacción de este archivo.
  */
 export class DecisionStore {
-  private readonly db: DatabaseSync
-  private readonly now: () => Date
-  private readonly key: Buffer
-  private readonly exclusions: ExclusionSink
-  private readonly publicState: PublicStateSink | undefined
-  private readonly validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
+  private _db!: DatabaseSync
+  private now!: () => Date
+  private key!: Buffer
+  private exclusions!: ExclusionSink
+  private publicState: PublicStateSink | undefined
+  private validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
   private readonly dirty = new Set<string>()
   private sharedLock: (() => void) | null = null
+  private pendingRelease: (() => void) | null = null
+  private suspended = false
+  private readonly memory: boolean
+  private readonly unregisterProvider: (() => void) | null
 
-  constructor(path: string, options: DecisionStoreOptions) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    const gated = path === ':memory:' ? null : openDatabaseWithGate(path)
+  constructor(private readonly path: string, private readonly options: DecisionStoreOptions) {
+    this.memory = path === ':memory:'
+    if (this.memory) {
+      this._db = new DatabaseSync(path)
+      this.configure()
+      this.unregisterProvider = null
+    } else {
+      this.openGated()
+      this.unregisterProvider = registerDataHandleProvider({
+        lockPath: dataLockPath(path),
+        sync: true,
+        suspend: async () => { this.suspendHandle() },
+        resume: async () => { this.resumeHandle() },
+        close: async () => { this.close() },
+        suspendSync: () => { this.suspendHandle() },
+        resumeSync: () => { this.resumeHandle() },
+      })
+    }
+  }
+
+  private get db(): DatabaseSync {
+    if (this.suspended) throw new Error('database_suspended')
+    return this._db
+  }
+
+  private configure(): void {
+    this.key = Buffer.from(this.options.key)
+    if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
+    if (!this.options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
+    this.now = this.options.now ?? (() => new Date())
+    this.exclusions = this.options.exclusions
+    this.publicState = this.options.publicState
+    this.validateEffect = this.options.validateEffect
+    this._db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;')
+    this._db.exec(SCHEMA)
+    this._db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
+  }
+
+  private openGated(): void {
+    const gated = openDatabaseWithGate(this.path)
     try {
-      this.db = gated?.db ?? new DatabaseSync(path)
-      this.key = Buffer.from(options.key)
-      if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
-      if (!options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
-      this.now = options.now ?? (() => new Date())
-      this.exclusions = options.exclusions
-      this.publicState = options.publicState
-      this.validateEffect = options.validateEffect
-      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;')
-      this.db.exec(SCHEMA)
-      this.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
+      this._db = gated.db
+      this.sharedLock = gated.release
+      this.configure()
+      this.suspended = false
     } catch (error) {
-      gated?.release()
+      gated.release()
       throw error
     }
-    this.sharedLock = gated?.release ?? null
+  }
+
+  private suspendHandle(): void {
+    if (this.memory || this.suspended) return
+    this.suspended = true
+    const release = this.sharedLock
+    if (!release) return
+    try {
+      release()
+      this.sharedLock = null
+    } catch (error) {
+      this.pendingRelease = release
+      throw error
+    }
+  }
+
+  private resumeHandle(): void {
+    if (this.memory) return
+    if (this.pendingRelease) {
+      const release = this.pendingRelease
+      this.pendingRelease = null
+      try {
+        release()
+        this.sharedLock = null
+      } catch {
+        this.sharedLock = release
+        this.suspended = false
+        return
+      }
+    }
+    if (this.sharedLock) {
+      this.suspended = false
+      return
+    }
+    this.openGated()
   }
 
   close(): void {
+    if (this.memory) {
+      this._db.close()
+      return
+    }
+    this.unregisterProvider?.()
+    if (this.pendingRelease) {
+      const release = this.pendingRelease
+      this.pendingRelease = null
+      release()
+    }
     const release = this.sharedLock
     this.sharedLock = null
     if (release) release()
-    else this.db.close()
+    else this._db.close()
+    this.suspended = true
   }
 
   private tx<T>(work: () => T): T {

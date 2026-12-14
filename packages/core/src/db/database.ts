@@ -7,7 +7,7 @@
  * timestamps se guardan como texto ISO-8601 UTC y los documentos como JSON canónico.
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
-import { openDatabaseWithGate } from '@agenthub/memory/file-lock'
+import { dataLockPath, openDatabaseWithGate, registerDataHandleProvider } from '@agenthub/memory/file-lock'
 
 export type SqlValue = string | number | bigint | null | Uint8Array
 
@@ -17,30 +17,93 @@ export interface Row {
 
 /** Conexión a la base con helpers tipados sobre `node:sqlite`. */
 export class Database {
-  readonly handle: DatabaseSync
-  private sharedLock: (() => void) | null
+  private _handle!: DatabaseSync
+  private sharedLock: (() => void) | null = null
+  private pendingRelease: (() => void) | null = null
+  private suspended = false
+  private readonly memory: boolean
+  private readonly unregisterProvider: (() => void) | null
 
-  constructor(path: string) {
-    if (path === ':memory:') {
-      this.handle = new DatabaseSync(path)
-      this.sharedLock = null
+  constructor(private readonly path: string) {
+    this.memory = path === ':memory:'
+    if (this.memory) {
+      this._handle = new DatabaseSync(path)
+      this.configure()
+      this.unregisterProvider = null
     } else {
-      const gated = openDatabaseWithGate(path)
-      this.handle = gated.db
+      this.openGated()
+      this.unregisterProvider = registerDataHandleProvider({
+        lockPath: dataLockPath(path),
+        sync: true,
+        suspend: async () => { this.suspendHandle() },
+        resume: async () => { this.resumeHandle() },
+        close: async () => { this.close() },
+        suspendSync: () => { this.suspendHandle() },
+        resumeSync: () => { this.resumeHandle() },
+      })
+    }
+  }
+
+  private get handle(): DatabaseSync {
+    if (this.suspended) throw new Error('database_suspended')
+    return this._handle
+  }
+
+  private configure(): void {
+    this._handle.exec('PRAGMA journal_mode = WAL')
+    this._handle.exec('PRAGMA foreign_keys = ON')
+    this._handle.exec('PRAGMA busy_timeout = 5000')
+  }
+
+  private openGated(): void {
+    const gated = openDatabaseWithGate(this.path)
+    try {
+      this._handle = gated.db
+      this.configure()
       this.sharedLock = gated.release
+      this.suspended = false
+    } catch (error) {
+      gated.release()
+      throw error
+    }
+  }
+
+  private suspendHandle(): void {
+    if (this.memory || this.suspended) return
+    this.suspended = true
+    const release = this.sharedLock
+    if (!release) return
+    try {
+      release()
+      this.sharedLock = null
+    } catch (error) {
+      this.pendingRelease = release
+      throw error
+    }
+  }
+
+  private resumeHandle(): void {
+    if (this.memory) return
+    if (this.pendingRelease) {
+      const release = this.pendingRelease
+      this.pendingRelease = null
       try {
-        this.handle.exec('PRAGMA journal_mode = WAL')
-        this.handle.exec('PRAGMA foreign_keys = ON')
-        this.handle.exec('PRAGMA busy_timeout = 5000')
+        release()
+        this.sharedLock = null
+      } catch {
+        // close() did not confirm. The original shared lease is still held and the
+        // original handle may still be usable; restore admission instead of leaving
+        // the service pointing at a half-closed provider.
+        this.sharedLock = release
+        this.suspended = false
         return
-      } catch (error) {
-        gated.release()
-        throw error
       }
     }
-    this.handle.exec('PRAGMA journal_mode = WAL')
-    this.handle.exec('PRAGMA foreign_keys = ON')
-    this.handle.exec('PRAGMA busy_timeout = 5000')
+    if (this.sharedLock) {
+      this.suspended = false
+      return
+    }
+    this.openGated()
   }
 
   exec(sql: string): void {
@@ -92,9 +155,20 @@ export class Database {
   }
 
   close(): void {
+    if (this.memory) {
+      this._handle.close()
+      return
+    }
+    this.unregisterProvider?.()
+    if (this.pendingRelease) {
+      const release = this.pendingRelease
+      this.pendingRelease = null
+      release()
+    }
     const release = this.sharedLock
     this.sharedLock = null
     if (release) release()
-    else this.handle.close()
+    else this._handle.close()
+    this.suspended = true
   }
 }

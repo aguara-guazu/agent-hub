@@ -1,13 +1,15 @@
 // One-way import of a PostgreSQL memory (schema versions 1–4) into the SQLite file.
 // The PostgreSQL cluster, its data directory and the `database` credential are never modified;
 // the SQLite file only appears at its final path after every table count and foreign key verifies.
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import pg from 'pg'
 import { renameRetrySync } from '@agenthub/gateway/platform'
 import { MemoryDatabase, storageConverter } from './database.js'
-import { acquireFileLockSync, dataLockPath } from './file-lock.js'
+import { acquireFileLocks } from './file-lock.js'
+import { restoreStateBlock } from './restore-state.js'
 import type { Vault } from './config.js'
 import { startManagedDatabase, stopManagedDatabase } from './runtime.js'
 
@@ -36,9 +38,40 @@ export function databaseFile(directory: string): string { return join(directory,
 export function legacyDatabaseUrl(vault: Vault): string | null {
   return process.env.AGENTHUB_MEMORY_DATABASE_URL || vault.read<{ url: string }>('database')?.url || null
 }
+interface DestinationEvidence {
+  exists: boolean
+  size: number
+  sha256?: string
+}
+
+function destinationEvidence(directory: string): DestinationEvidence {
+  const file = databaseFile(directory)
+  try {
+    const info = statSync(file)
+    const hash = createHash('sha256')
+    hash.update(readFileSync(file))
+    for (const suffix of ['-wal', '-shm']) {
+      try { hash.update(readFileSync(`${file}${suffix}`)) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }
+    return { exists: true, size: info.size, sha256: hash.digest('hex') }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false, size: 0 }
+    throw error
+  }
+}
+
+function sameDestination(left: DestinationEvidence, right: DestinationEvidence): boolean {
+  return left.exists === right.exists && (!left.exists || (left.size === right.size && left.sha256 === right.sha256))
+}
+
 /** The SQLite file only reaches its final path after a verified import; an empty file (opened too early) does not count. */
 function hasDatabase(directory: string): boolean {
-  try { return statSync(databaseFile(directory)).size > 0 } catch { return false }
+  try { return statSync(databaseFile(directory)).size > 0 } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
 }
 export function needsMigration(directory: string, vault: Vault): boolean {
   return !hasDatabase(directory) && Boolean(legacyDatabaseUrl(vault))
@@ -79,11 +112,14 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
   const state: MigrationState = { state: 'running', started_at: new Date().toISOString(), updated_at: '', attempts: (previous?.attempts ?? 0) + 1, copied: 0, total: 0, tables: {} }
   saveState(directory, state)
   const url = legacyDatabaseUrl(vault)
-  const temp = join(directory, MIGRATING_FILE)
-  for (const suffix of ['', '-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true })
+  const initialDestination = destinationEvidence(directory)
+  // Each operation owns its temporary. Never remove another migrator's fixed-name file.
+  const temp = join(directory, `${MIGRATING_FILE}-${process.pid}-${randomUUID()}`)
   let target: MemoryDatabase | null = null
   let source: pg.Client | null = null
+  let preserveTemp = false
   try {
+    closeSync(openSync(temp, 'wx', 0o600))
     if (!url) throw new Error('No hay una base PostgreSQL configurada para migrar')
     try { await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
     source = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5000, options: '-c search_path=agenthub_memory,public', application_name: 'agenthub-memory-migration' })
@@ -159,13 +195,30 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
     await target.close(); target = null
     await source.end().catch(() => undefined); source = null
     for (const suffix of ['-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true })
-    if (hasDatabase(directory)) throw new Error('Ya existe una memoria SQLite; la migración no la reemplaza')
-    const release = acquireFileLockSync(dataLockPath(databaseFile(directory)))
+    // Revalidate immediately before publication while holding the destination lock.
+    const release = await acquireFileLocks([databaseFile(directory)])
     try {
+      const blocked = restoreStateBlock(databaseFile(directory))
+      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      const current = destinationEvidence(directory)
+      const sidecarExists = ['-wal', '-shm'].some(suffix => {
+        try { statSync(`${databaseFile(directory)}${suffix}`); return true } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+          throw error
+        }
+      })
+      if (current.exists || sidecarExists) {
+        const relation = !initialDestination.exists ? 'apareció' : sameDestination(initialDestination, current) ? 'ya existía' : 'cambió'
+        throw Object.assign(new Error('legacy_import_conflict: la memoria SQLite de destino apareció o cambió durante la migración; se conservan ambas copias'), {
+          code: 'legacy_import_conflict', detail: `${relation}; temp=${temp}`,
+        })
+      }
+      // The destination and all sidecars are absent after the checks above; never
+      // remove a database that appeared during the migration.
       for (const suffix of ['', '-wal', '-shm']) rmSync(`${databaseFile(directory)}${suffix}`, { force: true })
       renameRetrySync(temp, databaseFile(directory))
     } finally {
-      release()
+      await release()
     }
     await stopManagedDatabase(directory).catch(() => undefined)
     const completed: MigrationState = { ...state, state: 'completed' }
@@ -173,6 +226,7 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
     saveState(directory, completed)
     return completed
   } catch (error) {
+    if ((error as { code?: string }).code === 'legacy_import_conflict') preserveTemp = true
     const failed: MigrationState = { ...state, state: 'failed', error: error instanceof Error ? error.message : String(error),
       next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString() }
     const detail = (error as { detail?: string }).detail
@@ -182,6 +236,8 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
   } finally {
     await target?.close().catch(() => undefined)
     if (source) await source.query('ROLLBACK').catch(() => undefined).finally(() => source!.end().catch(() => undefined))
-    if (!hasDatabase(directory)) for (const suffix of ['', '-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true })
+    if (!preserveTemp) {
+      try { if (!hasDatabase(directory)) for (const suffix of ['', '-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true }) } catch { /* preserve the original error */ }
+    }
   }
 }

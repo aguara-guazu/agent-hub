@@ -123,37 +123,33 @@ async function main() {
   const deadline = deadlineFrom(wallClock)
   const lockFiles = [targets.memoryDb, targets.hubDb, targets.decisionsDb]
   const sharedReleases: Array<() => void> = []
-  for (const file of lockFiles) {
-    const release = acquireSharedLockSync(dataLockPath(file))
-    sharedReleases.push(release)
-    try {
-      const blocked = restoreStateBlock(file)
-      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-      if (!existsSync(file)) throw new Error(`snapshot_missing_database:${file}`)
-    } catch (error) {
-      for (const release of sharedReleases.reverse()) release()
-      throw error
-    }
-  }
   const locks: DatabaseSync[] = []
   const readers: Array<{ db: DatabaseSync; name: string; journal_mode: string }> = []
   try {
     for (const file of lockFiles) {
+      const release = acquireSharedLockSync(dataLockPath(file))
+      sharedReleases.push(release)
+      const blocked = restoreStateBlock(file)
+      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      if (!existsSync(file)) throw new Error(`snapshot_missing_database:${file}`)
+    }
+    for (const file of lockFiles) {
       const remaining = deadline.remaining()
       if (remaining <= 0) throw new Error("snapshot_cut_timeout")
       const db = new DatabaseSync(file, { timeout: Math.max(1, Math.ceil(remaining)) })
+      locks.push(db)
       db.exec("BEGIN IMMEDIATE")
       db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
-      locks.push(db)
     }
     for (const [name, file] of [["memory.sqlite", targets.memoryDb], ["hub.db", targets.hubDb], ["decisions.sqlite", targets.decisionsDb]] as const) {
       const remaining = deadline.remaining()
       if (remaining <= 0) throw new Error("snapshot_cut_timeout")
       const db = new DatabaseSync(file, { readOnly: true, timeout: Math.max(1, Math.ceil(remaining)) })
+      const reader = { db, name, journal_mode: "" }
+      readers.push(reader)
       db.exec("BEGIN")
       db.prepare("SELECT count(*) AS n FROM sqlite_schema").get()
-      const journal = String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode)
-      readers.push({ db, name, journal_mode: journal })
+      reader.journal_mode = String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode)
     }
     const clones: SnapshotWorkerClone[] = []
     const originals = join(temp, "cut", "originals")

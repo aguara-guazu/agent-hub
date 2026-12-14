@@ -13,7 +13,8 @@ import { canonical } from "./store.js"
 import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
-import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataLockPaths, openDatabaseWithGate, lockOwner } from "./file-lock.js"
+import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataLockPaths, lockOwner, openDatabaseWithGate, probeLockState } from "./file-lock.js"
+import { clearRestoreMarkers, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
 const FORMAT = "agenthub-snapshot-v1"
@@ -345,10 +346,7 @@ function readJournals(directory: string): Array<{ path: string; state: SnapshotJ
   return journals
 }
 function pendingRestore(directory: string): boolean {
-  if (readJournals(directory).some(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring" || entry.state.state === "indeterminate")) return true
-  const dir = join(directory, "backups")
-  if (!existsSync(dir)) return false
-  return readdirSync(dir).some(name => (/^\.restore-(?!source-)/.test(name) || name.startsWith(".rollback-")))
+  return restorePendingReason(directory) !== null
 }
 function snapshotLockPath(directory: string): string {
   return join(directory, "backups", ".snapshot.lock")
@@ -576,7 +574,9 @@ export class SnapshotStore {
     const marker = join(directory, `.backup-pause-${generation}`)
     const ack = join(directory, `.backup-paused-${generation}`)
     try {
-      await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now(), lock: captureLock }), { mode: 0o600, flag: "wx" })
+      const owner = lockOwner(captureLock)
+      if (!owner) throw new Error("desktop_recordings_pause_owner_missing")
+      await writeFile(marker, JSON.stringify({ pid: process.pid, generation, at: now(), lock: captureLock, owner }), { mode: 0o600, flag: "wx" })
       const deadline = Date.now() + CUT_TIMEOUT_MS
       while (Date.now() < deadline) {
         if (existsSync(ack)) {
@@ -989,48 +989,58 @@ export class SnapshotStore {
 
   /** Verifies, extracts and authenticates a snapshot into staging; activation happens on next startup. */
   async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
-    return withSnapshotLock(this.directory, () => withExclusiveDataLocks(this.targets, async () => {
-      if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
+    return withSnapshotLock(this.directory, async () => {
+      // N30a: source I/O, authentication and archive hashes happen before any data handle is suspended.
       const source = await this.stageSnapshotSource(snapshot)
-      let staging: string | undefined
+      let manifest: SnapshotManifest, authenticated = true
       try {
-        let manifest: SnapshotManifest, authenticated = true
         try { manifest = await this.verify(source.path) }
         catch (error) {
           if (!options.allowUnauthenticated || backupAuthKeys(this.vault).length > 0) throw error
           manifest = await this.verify(source.path, false)
           authenticated = false
         }
-        staging = join(this.backups, `.restore-${manifest.generation}`)
-        if (existsSync(staging)) throw new Error("snapshot_restore_pending")
-        await mkdir(staging, { recursive: true, mode: 0o700 })
-        const free = await statfs(staging)
-        const current = await this.currentSize()
-        const needed = manifest.total_uncompressed + current
-        if (manifest.total_uncompressed > MAX_TOTAL_BYTES || free.bavail * free.bsize < needed) throw new Error("snapshot_insufficient_space")
-        await this.assertDestinationSpace(manifest)
-        for (const directory of manifest.directories) await secureDirectory(staging, [directory])
-        let total = 0
-        for (const entry of manifest.entries) {
-          if (entry.raw_bytes > MAX_ENTRY_BYTES) throw new Error("snapshot_entry_too_large")
-          total += entry.raw_bytes
-          if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
-          const parts = safeEntryName(entry.name)
-          const target = join(staging, ...parts)
-          await this.extractEntry(source.path, manifest, entry, target, staging)
-        }
-        await this.verifyStaged(staging, manifest)
-        await journal(this.directory, {
-          generation: manifest.generation, backup_id: manifest.id, state: "restore_prepared", snapshot: source.path, staging,
-          targets: this.targets, manifest, authenticated, updated_at: now(),
+      } catch (error) {
+        if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
+        throw error
+      }
+      let staging: string | undefined
+      try {
+        return await withExclusiveDataLocks(this.targets, async () => {
+          if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
+          staging = join(this.backups, `.restore-${manifest.generation}`)
+          if (existsSync(staging)) throw new Error("snapshot_restore_pending")
+          await mkdir(staging, { recursive: true, mode: 0o700 })
+          const free = await statfs(staging)
+          const current = await this.currentSize()
+          const needed = manifest.total_uncompressed + current
+          if (manifest.total_uncompressed > MAX_TOTAL_BYTES || free.bavail * free.bsize < needed) throw new Error("snapshot_insufficient_space")
+          await this.assertDestinationSpace(manifest)
+          for (const directory of manifest.directories) await secureDirectory(staging, [directory])
+          let total = 0
+          for (const entry of manifest.entries) {
+            if (entry.raw_bytes > MAX_ENTRY_BYTES) throw new Error("snapshot_entry_too_large")
+            total += entry.raw_bytes
+            if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
+            const parts = safeEntryName(entry.name)
+            const target = join(staging, ...parts)
+            await this.extractEntry(source.path, manifest, entry, target, staging)
+          }
+          await this.verifyStaged(staging, manifest)
+          await journal(this.directory, {
+            generation: manifest.generation, backup_id: manifest.id, state: "restore_prepared", snapshot: source.path, staging,
+            targets: this.targets, manifest, authenticated, updated_at: now(),
+          })
+          // N32b: the marker is durable before startup can transform any destination.
+          writeRestoreMarkers([this.targets.memoryDb, this.targets.hubDb, this.targets.decisionsDb], journalFile(this.directory, manifest.generation), manifest.generation)
+          return { restart_required: true, generation: manifest.generation, staging }
         })
-        return { restart_required: true, generation: manifest.generation, staging }
       } catch (error) {
         if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
         if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
         throw error
       }
-    }))
+    })
   }
 
   private async currentSize(): Promise<number> {
@@ -1058,29 +1068,49 @@ function quarantineMoveSync(directory: string, path: string): void {
   fsyncDirectorySync(quarantine)
 }
 
-function withRecoveryLocksSync<T>(directory: string, targets: SnapshotTargets, action: () => T): T {
-  const files = dataLockFiles(targets)
-  const releaseShared = acquireSharedLocksSync(files)
-  let pending = false
-  try { pending = pendingRestore(directory) } finally { releaseShared() }
-  if (!pending) return action()
+function withRecoveryLocksSync<T>(targets: SnapshotTargets, action: () => T): T {
   try {
+    // Recovery may close restore_complete/closed journals and remove their artifacts;
+    // it must therefore hold the same exclusive admission gate as an open.
     return withExclusiveDataLocksSync(targets, action)
   } catch (error) {
-    const owners = dataLockPaths(files).map(path => lockOwner(path)).filter(owner => owner !== null)
+    const owners = dataLockPaths(dataLockFiles(targets)).map(path => lockOwner(path)).filter(owner => owner !== null)
     const detail = owners.length ? `;owners=${owners.map(owner => owner!.pid).join(",")}` : ""
     throw new Error(`${error instanceof Error ? error.message : String(error)}${detail}`)
   }
 }
 
+/** Read-only triage under shared locks. A truly empty startup must not wait for exclusive access. */
+function recoveryNeeded(directory: string, options: SnapshotOptions): boolean {
+  const backups = join(directory, "backups")
+  const names = existsSync(backups) ? readdirSync(backups) : []
+  const journals = readJournals(directory)
+  for (const { state } of journals) {
+    const generation = state.generation
+    if (state.state === "restore_complete" || state.state === "restore_prepared" || state.state === "restoring" || state.state === "indeterminate" || state.state === "preparing") return true
+    if (state.state === "published" && existsSync(join(backups, `.tmp-${generation}`))) return true
+    if ((state.state === "failed" || state.state === "rolled_back") && (existsSync(join(backups, `.restore-${generation}`)) || existsSync(join(backups, `.rollback-${generation}`)))) return true
+  }
+  if (names.some(name => /^\.(tmp|restore|rollback)-/.test(name) || name.startsWith(".restore-source-"))) return true
+  if (options.desktopRecordings && existsSync(options.desktopRecordings)
+    && readdirSync(options.desktopRecordings).some(name => /^\.backup-pause-/.test(name))) return true
+  return false
+}
+
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
 export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
-  return withSnapshotLockSync(directory, () => withRecoveryLocksSync(directory, lockTargets, () => recoverSnapshotsAtStartupLocked(directory, vault, options)))
+  return withSnapshotLockSync(directory, () => {
+    const release = acquireSharedLocksSync(dataLockFiles(lockTargets))
+    let needed = false
+    try { needed = recoveryNeeded(directory, options) } finally { release() }
+    if (!needed) return { action: "none" }
+    return withRecoveryLocksSync(lockTargets, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
+  })
 }
 
 function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
-  sweepOrphanPauses(options.desktopRecordings)
+  sweepOrphanPauses(options.desktopRecordings, directory)
   const journals = readJournals(directory)
   const blocked = journals.find(entry => entry.state.state === "indeterminate")
   if (blocked) throw new Error(`snapshot_restore_indeterminate:${blocked.state.error ?? "unknown"}`)
@@ -1127,6 +1157,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       throw new Error(`snapshot_recovery_failed:interrupted;rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
     }
     journalSync(directory, { ...pending, state: "rolled_back", error: "restore_interrupted", updated_at: now() })
+    if (pending.targets) clearRestoreMarkers([pending.targets.memoryDb, pending.targets.hubDb, pending.targets.decisionsDb], pending.generation)
     throw new Error("snapshot_recovery_failed:interrupted")
   }
   let active: SnapshotJournal = pending
@@ -1144,6 +1175,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     consolidateRestoreDatabases(pending.targets)
     const restorePlan = buildRestorePlan(pending)
     active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
+    writeRestoreMarkers([pending.targets.memoryDb, pending.targets.hubDb, pending.targets.decisionsDb], journalFile(directory, pending.generation), pending.generation)
     journalSync(directory, active)
     vault.save("p2p-reconcile-pending", { at: now(), snapshot: pending.snapshot ?? null })
     applyStagedRestore(directory, active)
@@ -1169,6 +1201,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)};rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
     }
     journalSync(directory, { ...active, state: "rolled_back", error: error instanceof Error ? error.message : String(error), updated_at: now() })
+    if (active.targets) clearRestoreMarkers([active.targets.memoryDb, active.targets.hubDb, active.targets.decisionsDb], active.generation)
     throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)}`)
   }
 }
@@ -1295,16 +1328,39 @@ function cleanupRestoreArtifacts(directory: string, state: SnapshotJournal): voi
   for (const path of paths) {
     rmSync(path, { recursive: true, force: true })
   }
+  if (state.targets) {
+    clearRestoreMarkers([state.targets.memoryDb, state.targets.hubDb, state.targets.decisionsDb], state.generation)
+  }
 }
 
-function sweepOrphanPauses(directory?: string): void {
+function sweepOrphanPauses(directory: string | undefined, memoryDirectory: string): void {
   if (!directory || !existsSync(directory)) return
-  // Startup recovery already holds the snapshot lock, so no live owner can be pausing recordings.
+  const root = realpathSync(directory)
+  const backups = join(memoryDirectory, "backups")
   for (const name of readdirSync(directory)) {
     const match = /^\.backup-pause-(.+)$/.exec(name)
     if (!match) continue
-    rmSync(join(directory, name), { force: true })
-    rmSync(join(directory, `.backup-paused-${match[1]}`), { force: true })
+    const generation = match[1]!
+    const marker = join(directory, name)
+    const ack = join(directory, `.backup-paused-${generation}`)
+    try {
+      const info = lstatSync(marker)
+      const data = JSON.parse(readFileSync(marker, "utf8")) as { generation?: unknown; lock?: unknown; owner?: { token?: unknown } }
+      const ownerToken = typeof data.owner?.token === "string" ? data.owner.token : null
+      const lock = typeof data.lock === "string" ? data.lock : null
+      const expectedLock = join(backups, `.capture-${generation}.lock`)
+      if (!info.isFile() || info.isSymbolicLink()) continue
+      if (realpathSync(marker) !== join(root, name)) continue
+      if (data.generation !== generation) continue
+      if (!lock || lock !== expectedLock || !ownerToken) continue
+      if (lockOwner(lock)?.token !== ownerToken) continue
+      // Never creates the capture lock while checking an abandoned pause.
+      if (probeLockState(lock, { create: false }) !== "free") continue
+      rmSync(marker, { force: true })
+      rmSync(ack, { force: true })
+    } catch {
+      // Unreadable or ambiguous pause state is preserved; startup must not guess.
+    }
   }
 }
 
@@ -2319,4 +2375,4 @@ export function applySequenceFloor(dbPath: string, floor: SequenceFloor, positio
 }
 
 // Sync imports used by startup recovery (kept at the bottom to make the sync surface explicit).
-import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"

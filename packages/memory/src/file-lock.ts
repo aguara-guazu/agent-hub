@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { databaseLockPath, physicalDatabasePath, verifyDatabaseIdentity } from "./database-path.js"
 import { restoreStateBlock } from "./restore-state.js"
 
 export interface LockOwner {
@@ -27,12 +28,9 @@ interface LockState {
   token: string | null
 }
 
-/** Physical identity of a lock file next to the database it protects. */
+/** Physical identity of a lock file next to the resolved database it protects. */
 export function dataLockPath(file: string): string {
-  const directory = dirname(file)
-  let physical = directory
-  try { physical = realpathSync(directory) } catch { /* created by the caller */ }
-  return join(physical, ".agenthub.lock")
+  return databaseLockPath(file)
 }
 
 export function memoryDataLockPath(file: string): string {
@@ -79,7 +77,10 @@ function processBirth(pid: number): string | null | undefined {
   return result.stdout.trim().replace(/\s+/g, " ") || undefined
 }
 
-const selfStart = processBirth(process.pid) ?? `unknown:${process.pid}`
+let selfStart: string | undefined
+function processIdentity(): string {
+  return selfStart ??= processBirth(process.pid) ?? `unknown:${process.pid}`
+}
 
 function readOwner(path: string): LockOwner | null {
   try {
@@ -90,16 +91,12 @@ function readOwner(path: string): LockOwner | null {
 }
 
 function ownerAlive(owner: LockOwner): boolean | undefined {
-  if (owner.pid === process.pid) return owner.started === selfStart
+  if (owner.pid === process.pid) return owner.started === processIdentity()
   if (owner.started.startsWith("unknown:")) return undefined
   const birth = processBirth(owner.pid)
   if (birth === null) return false
   if (birth === undefined) return undefined
   return birth === owner.started
-}
-
-function ownerForSelf(): LockOwner {
-  return { pid: process.pid, started: selfStart, token: randomUUID() }
 }
 
 function writeOwner(path: string, owner: LockOwner): void {
@@ -196,30 +193,39 @@ function releaseDatabase(db: DatabaseSync): void {
 
 const states = new Map<string, LockState>()
 
-interface DataHandleRegistration {
-  close: () => void | Promise<void>
-  async: boolean
+export interface DataHandleProvider {
+  lockPath: string
+  sync: boolean
+  suspend(): Promise<void>
+  resume(): Promise<void>
+  close(): Promise<void>
+  suspendSync?(): void
+  resumeSync?(): void
 }
 
-const dataHandles = new Set<DataHandleRegistration>()
+const providers = new Map<string, Set<DataHandleProvider>>()
 
-export function registerDataHandleCloser(close: () => void | Promise<void>, async = false): () => void {
-  const registration: DataHandleRegistration = { close, async }
-  dataHandles.add(registration)
-  return () => { dataHandles.delete(registration) }
-}
-
-async function closeDataHandles(): Promise<void> {
-  for (const registration of [...dataHandles]) {
-    try { await registration.close() } catch { /* the handle is closed or the process is exiting */ }
+export function registerDataHandleProvider(provider: DataHandleProvider): () => void {
+  const key = resolve(provider.lockPath)
+  let set = providers.get(key)
+  if (!set) {
+    set = new Set()
+    providers.set(key, set)
+  }
+  set.add(provider)
+  return () => {
+    const current = providers.get(key)
+    current?.delete(provider)
+    if (current && current.size === 0) providers.delete(key)
   }
 }
 
-function closeDataHandlesSync(): void {
-  for (const registration of [...dataHandles]) {
-    if (registration.async) throw new Error("snapshot_lock_handles_open")
-    try { void registration.close() } catch { /* the handle is closed or the process is exiting */ }
+function providersFor(lockPaths: readonly string[]): DataHandleProvider[] {
+  const found = new Set<DataHandleProvider>()
+  for (const path of lockPaths) {
+    for (const provider of providers.get(resolve(path)) ?? []) found.add(provider)
   }
+  return [...found]
 }
 
 function stateFor(lockPath: string): LockState {
@@ -272,6 +278,11 @@ export function acquireSharedLockSync(path: string, options: LockOptions = {}): 
         state.mode = "free"
         state.db = null
         if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+        if (busy(error)) {
+          if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
+          sleepSync(Math.min(retry, Math.max(1, deadline - Date.now())))
+          continue
+        }
         throw error
       }
     }
@@ -306,6 +317,11 @@ export async function acquireSharedLock(path: string, options: LockOptions = {})
         state.mode = "free"
         state.db = null
         if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+        if (busy(error)) {
+          if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
+          await new Promise(resolve => setTimeout(resolve, Math.min(retry, Math.max(1, deadline - Date.now()))))
+          continue
+        }
         throw error
       }
     }
@@ -338,17 +354,19 @@ function acquireExclusiveSync(path: string, options: LockOptions = {}): () => vo
       try { db.exec("COMMIT") } catch { /* no transaction */ }
       beginExclusiveSync(db, Math.max(0, deadline - Date.now()), retry)
       state.db = db
-      state.token = randomUUID()
+      const token = randomUUID()
+      state.token = token
       state.mode = "exclusive"
-      const owner = ownerForSelf()
+      const owner: LockOwner = { pid: process.pid, started: processIdentity(), token }
       writeOwner(ownerPath, owner)
       let released = false
       return () => {
+        if (state.token !== token) throw new Error("snapshot_lock_token_mismatch")
         if (released) return
         released = true
         state.mode = "releasing"
         try { releaseDatabase(db!) } finally {
-          clearOwner(ownerPath, owner.token)
+          clearOwner(ownerPath, token)
           state.db = null
           state.token = null
           state.mode = "free"
@@ -361,6 +379,11 @@ function acquireExclusiveSync(path: string, options: LockOptions = {}): () => vo
       state.token = null
       state.mode = "free"
       states.delete(lockPath)
+      if (busy(error)) {
+        if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
+        sleepSync(Math.min(retry, Math.max(1, deadline - Date.now())))
+        continue
+      }
       throw error
     }
   }
@@ -390,17 +413,19 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
       try { db.exec("COMMIT") } catch { /* no transaction */ }
       await beginExclusive(db, Math.max(0, deadline - Date.now()), retry)
       state.db = db
-      state.token = randomUUID()
+      const token = randomUUID()
+      state.token = token
       state.mode = "exclusive"
-      const owner = ownerForSelf()
+      const owner: LockOwner = { pid: process.pid, started: processIdentity(), token }
       writeOwner(ownerPath, owner)
       let released = false
       return async () => {
+        if (state.token !== token) throw new Error("snapshot_lock_token_mismatch")
         if (released) return
         released = true
         state.mode = "releasing"
         try { releaseDatabase(db!) } finally {
-          clearOwner(ownerPath, owner.token)
+          clearOwner(ownerPath, token)
           state.db = null
           state.token = null
           state.mode = "free"
@@ -413,6 +438,11 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
       state.token = null
       state.mode = "free"
       states.delete(lockPath)
+      if (busy(error)) {
+        if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
+        await new Promise(resolve => setTimeout(resolve, Math.min(retry, Math.max(1, deadline - Date.now()))))
+        continue
+      }
       throw error
     }
   }
@@ -449,33 +479,103 @@ export async function acquireSharedLocks(paths: readonly string[], options: Lock
 }
 
 export function acquireFileLocksSync(paths: readonly string[], options: LockOptions = {}): () => void {
-  closeDataHandlesSync()
+  const lockPaths = dataLockPaths(paths)
+  const affected = providersFor(lockPaths)
+  if (affected.some(provider => !provider.sync || !provider.suspendSync || !provider.resumeSync)) throw new Error("snapshot_lock_handles_open")
   const releases: Array<() => void> = []
   try {
-    for (const path of dataLockPaths(paths)) releases.push(acquireExclusiveSync(path, options))
-    return () => { for (const release of releases.reverse()) release() }
+    for (const provider of affected) provider.suspendSync!()
+    for (const path of lockPaths) releases.push(acquireExclusiveSync(path, options))
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      let failure: unknown = null
+      for (const release of releases.reverse()) {
+        try { release() } catch (error) { failure ??= error }
+      }
+      for (const provider of [...affected].reverse()) {
+        try { provider.resumeSync!() } catch (error) { failure ??= error }
+      }
+      if (failure) throw failure
+    }
   } catch (error) {
-    for (const release of releases.reverse()) release()
+    for (const release of releases.reverse()) {
+      try { release() } catch { /* keep the acquisition failure */ }
+    }
+    for (const provider of [...affected].reverse()) {
+      try { provider.resumeSync!() } catch { /* keep the acquisition failure */ }
+    }
     throw error
   }
 }
 
 export async function acquireFileLocks(paths: readonly string[], options: LockOptions = {}): Promise<() => Promise<void>> {
-  await closeDataHandles()
+  const lockPaths = dataLockPaths(paths)
+  const affected = providersFor(lockPaths)
   const releases: Array<() => Promise<void>> = []
   try {
-    for (const path of dataLockPaths(paths)) releases.push(await acquireExclusive(path, options))
-    return async () => { for (const release of releases.reverse()) await release() }
+    for (const provider of affected) await provider.suspend()
+    for (const path of lockPaths) releases.push(await acquireExclusive(path, options))
+    let released = false
+    return async () => {
+      if (released) return
+      released = true
+      let failure: unknown = null
+      for (const release of releases.reverse()) {
+        try { await release() } catch (error) { failure ??= error }
+      }
+      for (const provider of [...affected].reverse()) {
+        try { await provider.resume() } catch (error) { failure ??= error }
+      }
+      if (failure) throw failure
+    }
   } catch (error) {
-    for (const release of releases.reverse()) await release()
+    for (const release of releases.reverse()) {
+      try { await release() } catch { /* keep the acquisition failure */ }
+    }
+    for (const provider of [...affected].reverse()) {
+      try { await provider.resume() } catch { /* keep the acquisition failure */ }
+    }
     throw error
   }
 }
 
-export function probeLockState(path: string): LockProbe {
+export interface LockProbeOptions {
+  /** When false, the probe only inspects existing state and never creates lock files. */
+  create?: boolean
+}
+
+function inspectExistingLock(path: string): LockProbe {
+  if (!existsSync(path)) return "free"
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(path, { timeout: 0 })
+    const journal = db.prepare("PRAGMA journal_mode").get() as Record<string, unknown> | undefined
+    if (String(Object.values(journal ?? {})[0] ?? "").toLowerCase() !== "delete") return "unknown"
+    if (existsSync(`${path}-wal`)) return "unknown"
+    db.exec("BEGIN EXCLUSIVE")
+    return "free"
+  } catch (error) {
+    return busy(error) ? "held" : "unknown"
+  } finally {
+    if (db) { try { releaseDatabase(db) } catch { /* already closed */ } }
+  }
+}
+
+export function probeLockState(path: string, options: LockProbeOptions = {}): LockProbe {
   const lockPath = lockDatabasePath(path)
   const state = states.get(lockPath)
   if (state && state.mode !== "free") return "held"
+  if (options.create === false) {
+    const owner = readOwner(resolve(path))
+    if (owner) {
+      const alive = ownerAlive(owner)
+      if (alive === true) return "held"
+      if (alive === undefined) return "unknown"
+    }
+    return inspectExistingLock(lockPath)
+  }
   let db: DatabaseSync | undefined
   try {
     db = openLockDatabase(lockPath)
@@ -502,27 +602,41 @@ export function lockOwner(path: string): LockOwner | null {
   return readOwner(path)
 }
 
+export function acquireDataOpenPermit(file: string): () => void {
+  const release = acquireSharedLockSync(databaseLockPath(file))
+  try {
+    const blocked = restoreStateBlock(file)
+    if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+    return release
+  } catch (error) {
+    release()
+    throw error
+  }
+}
+
 export function openDatabaseWithGate(file: string, options: { readOnly?: boolean; timeout?: number } = {}): { db: DatabaseSync; release: () => void } {
-  const releaseLock = acquireSharedLockSync(dataLockPath(file))
+  const expected = physicalDatabasePath(file)
+  const releaseLock = acquireDataOpenPermit(file)
   let db: DatabaseSync | null = null
   try {
     const blocked = restoreStateBlock(file)
     if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
     db = new DatabaseSync(file, options)
+    verifyDatabaseIdentity(file, expected)
     const handle = db
     let released = false
     const release = () => {
       if (released) return
+      let closed = false
+      handle.close()
+      closed = (handle as unknown as { isOpen?: boolean }).isOpen !== true
+      if (!closed) throw new Error("database_close_unconfirmed")
       released = true
-      try { handle.close() } finally { releaseLock() }
+      releaseLock()
     }
-    const unregister = registerDataHandleCloser(() => { release() }, false)
     return {
       db: handle,
-      release: () => {
-        unregister()
-        release()
-      },
+      release,
     }
   } catch (error) {
     if (db) { try { db.close() } catch { /* already closed */ } }

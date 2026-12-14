@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
+import { closeSync, existsSync, openSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { migrations } from './migrations.js'
 import type { EngineRequest, EngineResponse, EngineRole } from './database-engine.js'
-import { acquireSharedLockSync, memoryDataLockPath, registerDataHandleCloser } from './file-lock.js'
+import { acquireSharedLock, acquireSharedLockSync, memoryDataLockPath, registerDataHandleProvider } from './file-lock.js'
 import { restoreStateBlock } from './restore-state.js'
 
 export interface Sql {
@@ -121,36 +121,96 @@ export class MemoryDatabase implements Sql {
   private readers: Lane[] = []
   private lock: Lane | null = null
   private sharedLock: (() => void) | null = null
-  private unregisterCloser: (() => void) | null = null
+  private unregisterProvider: (() => void) | null = null
   private originalsTail: Promise<void> = Promise.resolve()
   private closed = false
+  private suspended = false
 
   constructor(readonly file: string, private readonly options: { readers?: number; busyTimeoutMs?: number } = {}) {
     this.directory = dirname(file)
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     if (file !== ':memory:') {
-      const release = acquireSharedLockSync(memoryDataLockPath(file))
-      try {
-        const blocked = restoreStateBlock(file)
-        if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-        // SQLite creates files with the process umask and gives -wal/-shm the database's mode: start private.
-        for (const path of [file, join(this.directory, 'memory.lock')]) {
-          try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
-        }
-        this.sharedLock = release
-      } catch (error) {
-        release()
-        throw error
-      }
+      this.openSharedSync()
+      this.unregisterProvider = registerDataHandleProvider({
+        lockPath: memoryDataLockPath(file),
+        sync: false,
+        suspend: () => this.suspend(),
+        resume: () => this.resume(),
+        close: () => this.close(),
+      })
     } else {
       for (const path of [file, join(this.directory, 'memory.lock')]) {
         try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
       }
     }
-    if (this.sharedLock) this.unregisterCloser = registerDataHandleCloser(() => this.close(), true)
+  }
+
+  private openSharedSync(): void {
+    const release = acquireSharedLockSync(memoryDataLockPath(this.file))
+    try {
+      const blocked = restoreStateBlock(this.file)
+      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      // SQLite creates files with the process umask and gives -wal/-shm the database's mode: start private.
+      for (const path of [this.file, join(this.directory, 'memory.lock')]) {
+        try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      }
+      this.sharedLock = release
+      this.suspended = false
+    } catch (error) {
+      release()
+      throw error
+    }
+  }
+
+  private async openShared(): Promise<void> {
+    const release = await acquireSharedLock(memoryDataLockPath(this.file))
+    try {
+      const blocked = restoreStateBlock(this.file)
+      if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      for (const path of [this.file, join(this.directory, 'memory.lock')]) {
+        try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      }
+      this.sharedLock = release
+      this.suspended = false
+    } catch (error) {
+      await release()
+      throw error
+    }
+  }
+
+  private async closeLanes(): Promise<void> {
+    const lanes = [...this.readers, this.writer, this.lock].filter((lane): lane is Lane => Boolean(lane))
+    this.readers = []; this.writer = null; this.lock = null
+    await Promise.all(lanes.map(lane => lane.close()))
+  }
+
+  private async suspend(): Promise<void> {
+    if (this.closed || this.suspended) return
+    try {
+      await this.closeLanes()
+      const release = this.sharedLock
+      this.sharedLock = null
+      release?.()
+      this.suspended = true
+    } catch (error) {
+      // The shared lease is only dropped after closeLanes succeeds. If the release
+      // itself failed, openShared() on resume establishes a fresh lease.
+      this.suspended = false
+      throw error
+    }
+  }
+
+  private async resume(): Promise<void> {
+    if (this.closed) return
+    if (!this.suspended && this.sharedLock) return
+    if (this.suspended && this.sharedLock) {
+      this.suspended = false
+      return
+    }
+    await this.openShared()
   }
 
   private lane(role: EngineRole): Lane {
+    if (this.suspended) throw new DatabaseError('La base de memoria está suspendida', 'database_suspended')
     if (this.closed) throw new DatabaseError('La base de memoria se cerró')
     const busy = this.options.busyTimeoutMs ?? 30_000
     if (role === 'writer') return this.writer ??= new Lane(this.file, 'writer', busy)
@@ -284,11 +344,9 @@ export class MemoryDatabase implements Sql {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
-    this.unregisterCloser?.()
-    this.unregisterCloser = null
-    const lanes = [...this.readers, this.writer, this.lock].filter((lane): lane is Lane => Boolean(lane))
-    this.readers = []; this.writer = null; this.lock = null
-    await Promise.all(lanes.map(lane => lane.close()))
+    this.unregisterProvider?.()
+    this.unregisterProvider = null
+    await this.closeLanes()
     const release = this.sharedLock
     this.sharedLock = null
     release?.()

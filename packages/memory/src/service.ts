@@ -39,7 +39,7 @@ import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, type SnapshotReceipt } from "./snapshot.js"
-import { openDatabaseWithGate } from "./file-lock.js"
+import { acquireDataOpenPermit, openDatabaseWithGate } from "./file-lock.js"
 import { recoverLegacyImports } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
@@ -183,27 +183,32 @@ export class MemoryService {
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
-    const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return undefined
-      throw error
-    })
-    if (!metadata?.size && !needsMigration(this.directory, this.vault)) return null
-    if (metadata?.size) {
-      const gated = openDatabaseWithGate(file, { readOnly: true, timeout: 250 })
-      try {
-        const reader = gated.db
-        if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
-          const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
-          if (!stop) return null
-          if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
-          return stop.apply_transaction_id
+    const permit = acquireDataOpenPermit(file)
+    try {
+      const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined
+        throw error
+      })
+      if (!metadata?.size && !needsMigration(this.directory, this.vault)) return null
+      if (metadata?.size) {
+        const gated = openDatabaseWithGate(file, { readOnly: true, timeout: 250 })
+        try {
+          const reader = gated.db
+          if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
+            const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
+            if (!stop) return null
+            if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
+            return stop.apply_transaction_id
+          }
+        } finally {
+          gated.release()
         }
-      } finally {
-        gated.release()
       }
+      // Older databases need their normal migrations before the stop evidence can be checked.
+      return (await this.get()).stop.appliedTransaction()
+    } finally {
+      permit()
     }
-    // Older databases need their normal migrations before the stop evidence can be checked.
-    return (await this.get()).stop.appliedTransaction()
   }
   private async initialize(): Promise<NonNullable<MemoryService['current']>> {
     if (this.orchestrationOwner) {

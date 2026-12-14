@@ -1,37 +1,157 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { databaseLockPath } from "./database-path.js"
 
 const BLOCKING = new Set(["restore_prepared", "restoring", "indeterminate"])
+const TERMINAL = new Set(["restore_complete", "rolled_back", "failed"])
+const JOURNAL = /^journal-[0-9a-f-]+\.json$/
 
-function stateDirectories(file: string): string[] {
+export interface RestoreMarker {
+  generation: string
+  journal: string
+  targets: string[]
+  updated_at: string
+}
+
+export function restoreMarkerPathForLock(lockPath: string): string {
+  return `${resolve(lockPath)}.restore.json`
+}
+
+export function restoreMarkerPathForFile(file: string): string {
+  return restoreMarkerPathForLock(databaseLockPath(file))
+}
+
+function fsyncDirectory(directory: string): void {
+  if (process.platform === "win32") return
+  let fd: number | null = null
+  try {
+    fd = openSync(directory, "r")
+    fsyncSync(fd)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EBADF") throw error
+  } finally {
+    if (fd !== null) closeSync(fd)
+  }
+}
+
+/** Writes one marker per physical lock. The caller must hold every affected exclusive lock. */
+export function writeRestoreMarkers(files: readonly string[], journal: string, generation: string): void {
+  const groups = new Map<string, { targets: string[]; directory: string }>()
+  for (const file of files) {
+    const marker = restoreMarkerPathForFile(file)
+    const current = groups.get(marker) ?? { targets: [], directory: dirname(marker) }
+    current.targets.push(file)
+    groups.set(marker, current)
+  }
+  for (const [marker, group] of groups) {
+    const value: RestoreMarker = {
+      generation,
+      journal,
+      targets: [...new Set(group.targets)].sort(),
+      updated_at: new Date().toISOString(),
+    }
+    const temporary = `${marker}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`
+    const fd = openSync(temporary, "wx", 0o600)
+    try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
+    try {
+      renameSync(temporary, marker)
+      fsyncDirectory(group.directory)
+    } catch (error) {
+      rmSync(temporary, { force: true })
+      throw error
+    }
+  }
+}
+
+/** Clears only markers belonging to the journal being closed. */
+export function clearRestoreMarkers(files: readonly string[], generation: string): void {
   const directories = new Set<string>()
-  if (process.env.AGENTHUB_MEMORY_DIR) directories.add(join(process.env.AGENTHUB_MEMORY_DIR, "backups"))
-  directories.add(join(dirname(file), "backups"))
-  directories.add(join(dirname(file), "memory", "backups"))
-  return [...directories]
+  for (const file of files) {
+    const marker = restoreMarkerPathForFile(file)
+    let current: RestoreMarker | null = null
+    try { current = JSON.parse(readFileSync(marker, "utf8")) as RestoreMarker } catch { /* absent or damaged markers stay blocking */ }
+    if (current?.generation !== generation) continue
+    rmSync(marker, { force: true })
+    directories.add(dirname(marker))
+  }
+  for (const directory of directories) fsyncDirectory(directory)
+}
+
+function readMarker(marker: string): RestoreMarker | null {
+  try {
+    const value = JSON.parse(readFileSync(marker, "utf8")) as Partial<RestoreMarker>
+    if (typeof value.generation !== "string" || typeof value.journal !== "string" || !Array.isArray(value.targets)) throw new Error("invalid")
+    return value as RestoreMarker
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    return { generation: "invalid", journal: "invalid", targets: [], updated_at: "" }
+  }
+}
+
+function entries(directory: string): string[] {
+  try { return readdirSync(directory) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+    throw error
+  }
+}
+
+/**
+ * Single pending-restore criterion shared by the open gate and snapshot recovery.
+ * `directory` is the memory data directory (the one containing `backups/`).
+ */
+export function restorePendingReason(directory: string): string | null {
+  const backups = join(directory, "backups")
+  const names = entries(backups)
+  const active = new Set<string>()
+  let reason: string | null = null
+  for (const name of names) {
+    if (name !== "journal.json" && !JOURNAL.test(name)) continue
+    let state: { state?: unknown; generation?: unknown; restore_intents?: unknown }
+    try { state = JSON.parse(readFileSync(join(backups, name), "utf8")) as typeof state } catch { return "journal_invalid" }
+    if (typeof state.state !== "string") return "journal_invalid"
+    if (BLOCKING.has(state.state)) {
+      if (typeof state.generation === "string") active.add(state.generation)
+      reason ??= state.state
+    } else if (state.restore_intents && !TERMINAL.has(state.state)) {
+      reason ??= "intent_pending"
+    }
+  }
+  for (const name of names) {
+    const rollback = /^\.rollback-(.+)$/.exec(name)
+    if (rollback && !active.has(rollback[1]!)) return "restore_orphan_rollback"
+    if (/^\.restore-(?!source-)/.test(name)) {
+      const generation = name.slice(".restore-".length)
+      if (!active.has(generation)) reason ??= "restore_pending"
+    }
+  }
+  return reason
+}
+
+function candidateMemoryDirectories(file: string): string[] {
+  const parent = dirname(resolve(file))
+  return [...new Set([
+    parent,
+    join(parent, "memory"),
+    resolve(parent, "..", "memory"),
+  ])]
 }
 
 /**
  * Returns a blocking restore state for a database file, if any. The shared data lock must
- * already be held by the caller so the answer cannot change before the open.
+ * already be held by the caller so the answer cannot change before the open. Environment
+ * variables are deliberately ignored: markers are tied to the physical lock, and the
+ * conventional memory directories are only a fallback for pre-marker journals.
  */
 export function restoreStateBlock(file: string): string | null {
-  for (const directory of stateDirectories(file)) {
-    if (!existsSync(directory)) continue
-    for (const name of readdirSync(directory)) {
-      if (name !== "journal.json" && !/^journal-[0-9a-f-]+\.json$/.test(name)) continue
-      let state: { state?: unknown; restore_intents?: unknown }
-      try {
-        state = JSON.parse(readFileSync(join(directory, name), "utf8")) as { state?: unknown; restore_intents?: unknown }
-      } catch {
-        return "journal_invalid"
-      }
-      if (typeof state.state !== "string") return "journal_invalid"
-      if (BLOCKING.has(state.state)) return state.state
-      if (state.restore_intents && state.state !== "restore_complete" && state.state !== "rolled_back" && state.state !== "failed") {
-        return "intent_pending"
-      }
-    }
+  const marker = readMarker(restoreMarkerPathForFile(file))
+  if (marker) {
+    if (marker.generation === "invalid") return "journal_invalid"
+    return "restore_pending"
+  }
+  for (const directory of candidateMemoryDirectories(file)) {
+    const reason = restorePendingReason(directory)
+    if (reason) return reason
   }
   return null
 }
