@@ -95,10 +95,12 @@ export class MemoryOperations {
   /** Set by the core service; absent in worker-only memory processes. */
   hubStop: HubStopCoordinator | undefined
   readonly projectAutomation: ProjectAutomationService
-  get sharing() { return new SharedPublications(this.store) }
+  private readonly sharedPublications: SharedPublications
+  get sharing() { return this.sharedPublications }
   constructor(readonly store: MemoryStore, ai: MemoryAI, google?: GoogleAuth, private vault?: Vault, fetcher: typeof fetch = fetch,
     jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private media?: import('./transcriptions/media-runtime.js').MediaRuntime,
     teamRuntime?: { catalog: TeamCatalog; orca: TeamOrca | ((chat:LocalChat)=>TeamOrca) }, readonly collaborationEnabled: () => boolean = () => true) {
+    this.sharedPublications = new SharedPublications(store)
     this.connections = new ConnectionOperations(store, google, vault)
     this.projects = {
       store, ai, fetcher, jiraMcp,
