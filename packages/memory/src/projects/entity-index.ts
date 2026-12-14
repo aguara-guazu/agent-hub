@@ -12,23 +12,6 @@ const INDEX_RETRY_MS = 5 * 60_000
 
 // Triggers record writes as hints. A model's first reconciliation is persisted; after that,
 // discovery reads only the hints instead of hashing the whole memory on every start.
-async function reconcile(store: MemoryStore, model: string) {
-  let cursor = ""
-  for (;;) {
-    const rows = await store.db.query<{ id: string }>(`SELECT e.id FROM entities e
-      WHERE e.id>$2 AND ${pending} ORDER BY e.id LIMIT ${RECONCILE_BATCH}`, [model, cursor])
-    if (!rows.length) break
-    await store.db.query(`INSERT INTO entity_index_dirty(entity_id,model)
-      SELECT value,$1 FROM json_each($2) WHERE true
-      ON CONFLICT(entity_id) DO UPDATE SET model=excluded.model,changed_at=excluded.changed_at`,
-    [model, JSON.stringify(rows.map(row => row.id))])
-    cursor = rows.at(-1)!.id
-    if (rows.length < RECONCILE_BATCH) break
-    await store.db.execute("PRAGMA shrink_memory")
-  }
-  await store.db.execute("PRAGMA shrink_memory")
-}
-
 /** One-time scan for versions that predate the dirty triggers; marked per model after completion. */
 async function reconcileVersions(store: MemoryStore, model: string) {
   let versionCursor = ""
@@ -50,39 +33,23 @@ async function reconcileVersions(store: MemoryStore, model: string) {
   await store.db.execute("PRAGMA shrink_memory")
 }
 
-async function discardIneligibleEntityHints(store: MemoryStore) {
-  await store.db.query(`DELETE FROM entity_index_dirty WHERE NOT EXISTS(
-    SELECT 1 FROM entities e WHERE e.id=entity_index_dirty.entity_id AND ${eligible})`)
-}
-
-async function discardInactiveVersionHints(store: MemoryStore) {
-  await store.db.query(`DELETE FROM version_index_dirty WHERE NOT EXISTS(
-    SELECT 1 FROM sources s WHERE s.current_version_id=version_index_dirty.version_id AND s.status='active')`)
-}
-
 /** Discovers writes through dirty hints, without a periodic scan of entities, sources or fragments. */
 export async function scheduleEntityIndex(store: MemoryStore, config: AIConfig): Promise<number | null> {
   if (!config.embeddings_enabled) return null
-  const entityReconciled = await store.db.query("SELECT 1 FROM entity_index_reconcile WHERE model=$1 LIMIT 1", [config.embedding_model])
-  if (!entityReconciled.length) {
-    await reconcile(store, config.embedding_model)
-    await store.db.query("INSERT INTO entity_index_reconcile(model) VALUES($1) ON CONFLICT(model) DO NOTHING", [config.embedding_model])
-  }
+  const needsEntityScan = !(await store.db.query("SELECT 1 FROM entity_index_reconcile WHERE model=$1 LIMIT 1", [config.embedding_model])).length
   const versionsReconciled = await store.db.query("SELECT 1 FROM version_index_reconcile WHERE model=$1 LIMIT 1", [config.embedding_model])
   if (!versionsReconciled.length) {
     await reconcileVersions(store, config.embedding_model)
     await store.db.query("INSERT INTO version_index_reconcile(model) VALUES($1) ON CONFLICT(model) DO NOTHING", [config.embedding_model])
   }
-  await discardIneligibleEntityHints(store)
-  await discardInactiveVersionHints(store)
   let retryAt: number | null = null
   const key = `entity-index:${config.embedding_model}`
   const recent = await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs WHERE dedupe_key=$1 AND
     (state IN ('queued','running','waiting') OR (state IN ('failed','cancelled') AND updated_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes'))) LIMIT 1`, [key])
   if (recent.length) {
     if (["failed", "cancelled"].includes(recent[0]!.state)) retryAt = Date.parse(recent[0]!.updated_at) + INDEX_RETRY_MS
-  } else if ((await store.db.query(`SELECT 1 FROM entity_index_dirty WHERE model IS NULL OR model=$1 LIMIT 1`, [config.embedding_model])).length) {
-    await store.db.query("UPDATE entity_index_dirty SET model=$1 WHERE model IS NULL", [config.embedding_model])
+  } else if (needsEntityScan || (await store.db.query(`SELECT 1 FROM entity_index_dirty WHERE model IS NULL OR model=$1 LIMIT 1`, [config.embedding_model])).length) {
+    if (!needsEntityScan) await store.db.query("UPDATE entity_index_dirty SET model=$1 WHERE model IS NULL", [config.embedding_model])
     await store.enqueue("index_entities", {}, key)
   }
   const sources = await store.db.query(`SELECT q.version_id AS id FROM version_index_dirty q
@@ -117,22 +84,35 @@ export async function indexEntities(store: MemoryStore, ai: MemoryAI, config: AI
     const result = await ai.embed(batch.map(r => r.text), signal)
     signal.throwIfAborted()
     await store.db.transaction(async sql => {
+      const embedded: string[] = []
       for (const [i, row] of batch.entries()) {
         const vector = result.vectors[i]!
         // An edit/deletion or a model change during inference cannot mark the new content as indexed.
-        await sql.query(`INSERT INTO entity_embeddings(entity_id,model,dimension,embedding,content_hash)
+        const inserted = await sql.query<{ entity_id: string }>(`INSERT INTO entity_embeddings(entity_id,model,dimension,embedding,content_hash)
           SELECT id,$2,$3,$4,$5 FROM entities WHERE id=$1 AND md5(memory_entity_text(title,data))=$5
           ON CONFLICT(entity_id,model) DO UPDATE SET dimension=excluded.dimension,embedding=excluded.embedding,
-            content_hash=excluded.content_hash,created_at=now()`, [row.id,result.model,vector.length,toVector(vector),row.hash])
-        await sql.query(`DELETE FROM entity_index_dirty WHERE entity_id=$1
-          AND (model IS NULL OR model=$3)
-          AND EXISTS(SELECT 1 FROM entities e WHERE e.id=$1 AND md5(memory_entity_text(e.title,e.data))=$2)
-          AND EXISTS(SELECT 1 FROM entity_embeddings emb WHERE emb.entity_id=$1 AND emb.model=$3 AND emb.content_hash=$2)`,
-        [row.id, row.hash, result.model])
+            content_hash=excluded.content_hash,created_at=now() RETURNING entity_id`, [row.id,result.model,vector.length,toVector(vector),row.hash])
+        if (inserted.length) embedded.push(row.id)
       }
+      if (embedded.length) await sql.query(`DELETE FROM entity_index_dirty
+        WHERE entity_id IN (SELECT value FROM json_each($1)) AND (model IS NULL OR model=$2)`, [JSON.stringify(embedded), result.model])
     })
     indexed += batch.length
     await progress({ embeddings: indexed })
+  }
+  const needsEntityScan = !(await store.db.query("SELECT 1 FROM entity_index_reconcile WHERE model=$1 LIMIT 1", [config.embedding_model])).length
+  if (needsEntityScan) {
+    const pendingRows = await store.db.query(`SELECT e.id,substr(memory_entity_text(e.title,e.data),1,6000) AS text,
+      md5(memory_entity_text(e.title,e.data)) AS hash FROM entities e
+      WHERE ${pending} ORDER BY e.updated_at,e.id LIMIT 64`, [config.embedding_model])
+    if (!pendingRows.length) {
+      await store.db.query("INSERT INTO entity_index_reconcile(model) VALUES($1) ON CONFLICT(model) DO NOTHING", [config.embedding_model])
+      return { stage: "complete", embeddings: indexed }
+    }
+    await progress({ source_title: "Índice de búsqueda local", provider: config.embedding_model === NATIVE_EMBEDDING_MODEL ? "EmbeddingGemma 2" : "ollama",
+      model: config.embedding_model, stage: "embeddings", embedding_total: pendingRows.length })
+    for (let offset = 0; offset < pendingRows.length; offset += 8) await processBatch(pendingRows.slice(offset, offset + 8))
+    return { stage: "complete", embeddings: indexed }
   }
   // Bounded batches let newly arrived transcripts and explicit user work advance through the queue.
   const rows = await store.db.query(`SELECT e.id,substr(memory_entity_text(e.title,e.data),1,6000) AS text,

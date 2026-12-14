@@ -18,7 +18,7 @@ const options = { revision: definition.revision, cache_dir: workerData.cache, lo
   progress_callback: (progress: any) => { if (progress.status === 'progress_total') return; if (progress.status !== 'progress' || Date.now() - lastProgress > 200) { lastProgress = Date.now(); parentPort!.postMessage({ type: 'progress', progress }) } } }
 // The CPU arena extends in power-of-two blocks; under Electron's allocator a block over ~2 GiB aborts the whole
 // process (SIGTRAP, not a catchable error). With the arena, EmbeddingGemma 2 crossed it at ~2.5k input tokens.
-const session_options = { intraOpNumThreads: 2, interOpNumThreads: 1, enableCpuMemArena: false }
+const session_options = { intraOpNumThreads: 1, interOpNumThreads: 1, enableCpuMemArena: false }
 /** Without the arena, 4096 tokens peak at ~2.6 GB RSS per engine and 8192 still aborts the process. */
 const MAX_INPUT_TOKENS = 4096
 /** A fragment holds ≤1800 characters (≈1300 tokens of prose); text tokenizing past this is invisible padding or encoded data. */

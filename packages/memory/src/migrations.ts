@@ -1164,4 +1164,35 @@ CREATE TABLE entity_index_reconcile (
  model TEXT PRIMARY KEY,
  completed_at TIMESTAMP NOT NULL DEFAULT ${NOW});
 INSERT INTO entity_index_reconcile(model) SELECT DISTINCT model FROM entity_embeddings;
+`, String.raw`
+-- F2d: dirty hints stay bounded through triggers instead of a cleanup scan on every schedule.
+DROP TRIGGER entities_index_dirty_insert;
+CREATE TRIGGER entities_index_dirty_insert AFTER INSERT ON entities
+WHEN NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL BEGIN
+ INSERT INTO entity_index_dirty(entity_id) VALUES(NEW.id)
+ ON CONFLICT(entity_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+DROP TRIGGER entities_index_dirty_update;
+CREATE TRIGGER entities_index_dirty_update AFTER UPDATE OF title,data ON entities
+WHEN OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data BEGIN
+ DELETE FROM entity_index_dirty WHERE entity_id=NEW.id;
+ INSERT INTO entity_index_dirty(entity_id)
+   SELECT NEW.id WHERE NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL
+   ON CONFLICT(entity_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+DROP TRIGGER sources_index_dirty_current;
+CREATE TRIGGER sources_index_dirty_current AFTER UPDATE OF current_version_id ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.current_version_id IS NOT NEW.current_version_id BEGIN
+ DELETE FROM version_index_dirty WHERE version_id=OLD.current_version_id;
+ INSERT INTO version_index_dirty(version_id) VALUES(NEW.current_version_id)
+ ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
+DROP TRIGGER sources_index_dirty_active;
+CREATE TRIGGER sources_index_dirty_active AFTER UPDATE OF status ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.status IS NOT NEW.status BEGIN
+ DELETE FROM version_index_dirty WHERE version_id=NEW.current_version_id AND NEW.status<>'active';
+ INSERT INTO version_index_dirty(version_id)
+   SELECT NEW.current_version_id WHERE NEW.status='active'
+   ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
+END;
 `]
