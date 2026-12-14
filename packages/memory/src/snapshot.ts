@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Transform } from "node:stream"
 import { Worker } from "node:worker_threads"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { constants as zlibConstants, createGunzip, createGzip, createZstdCompress, createZstdDecompress } from "node:zlib"
 import type { Vault } from "./config.js"
 import type { MemoryStore } from "./store.js"
@@ -82,6 +82,13 @@ export interface SnapshotJournal {
   targets?: SnapshotTargets
   manifest?: SnapshotManifest
   restore_plan?: SnapshotRestorePlan
+  /** Last durable component phase; recovery uses it with the on-disk group to converge. */
+  restore_step?: {
+    action: "install" | "rollback"
+    key: string
+    component: "database" | "wal" | "shm" | "done"
+    updated_at: string
+  }
   error?: string
   reason?: string
   authenticated?: boolean
@@ -352,7 +359,8 @@ function databaseCounts(db: DatabaseSync): Record<string, number> {
   return counts
 }
 function inspectDatabase(path: string): Omit<SnapshotDatabase, "name" | "entry" | "sha256" | "bytes" | "raw_sha256"> {
-  const db = new DatabaseSync(path, { readOnly: true })
+  // immutable=1 reads exactly the checkpointed file and never creates -wal/-shm in staging.
+  const db = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true })
   try {
     const quick = db.prepare("PRAGMA quick_check").get() as Record<string, unknown>
     const fk = db.prepare("PRAGMA foreign_key_check").all()
@@ -374,28 +382,31 @@ function compareCounts(expected: Record<string, number>, actual: Record<string, 
   return true
 }
 
-/** Every version in the restored memory must have its original, and zero originals is invalid when versions exist. */
-function verifyVersionReferences(staging: string, manifest: SnapshotManifest): void {
-  const memory = manifest.databases.find(db => db.name === "memory.sqlite")
-  if (!memory) throw new Error("snapshot_manifest_invalid")
-  const path = safeJoin(staging, memory.entry)
-  const db = new DatabaseSync(path, { readOnly: true })
+function verifyDatabaseVersionReferences(path: string, originals: Set<string>): void {
+  const db = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true })
   let rows: Array<{ original_path: string }>
   try {
     rows = db.prepare("SELECT DISTINCT original_path FROM versions").all() as Array<{ original_path: string }>
-  } catch {
-    return
   } finally {
     db.close()
   }
   if (!rows.length) return
-  const originals = new Set(manifest.entries.filter(entry => entry.kind === "original").map(entry => entry.name))
   if (!originals.size) throw new Error("snapshot_restore_originals_missing")
   for (const row of rows) {
     if (typeof row.original_path !== "string" || !row.original_path) throw new Error("snapshot_restore_integrity_failed")
     const parts = safeEntryName(`originals/${row.original_path}`)
     const entryName = parts.join("/")
     if (!originals.has(entryName)) throw new Error("snapshot_restore_originals_missing")
+  }
+}
+
+/** Every version in the restored memory must have its original, and zero originals is invalid when versions exist. */
+function verifyVersionReferences(staging: string, manifest: SnapshotManifest): void {
+  const memory = manifest.databases.find(db => db.name === "memory.sqlite")
+  if (!memory) throw new Error("snapshot_manifest_invalid")
+  const originals = new Set(manifest.entries.filter(entry => entry.kind === "original").map(entry => entry.name))
+  verifyDatabaseVersionReferences(safeJoin(staging, memory.entry), originals)
+  for (const entryName of originals) {
     const staged = safeJoin(staging, entryName)
     if (!existsSync(staged)) throw new Error("snapshot_restore_originals_missing")
   }
@@ -553,7 +564,7 @@ export class SnapshotStore {
           const error = new Error("snapshot_cut_timeout")
           cutReject(error); doneReject(error)
           void worker?.terminate()
-        }, CUT_TIMEOUT_MS + 250)
+        }, CUT_TIMEOUT_MS)
         worker.on("message", message => {
           if (message.type === "cut-complete") {
             cutSettled = true
@@ -617,7 +628,11 @@ export class SnapshotStore {
       }
       const auth = authKey(this.vault, true)
       if (!auth) throw new Error("snapshot_auth_key_unavailable")
-      return { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
+      const manifest: SnapshotManifest = { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
+      const memorySource = result.databases.find(db => db.name === "memory.sqlite")
+      if (!memorySource) throw new Error("snapshot_manifest_invalid")
+      verifyDatabaseVersionReferences(memorySource.path, new Set(entries.filter(entry => entry.kind === "original").map(entry => entry.name)))
+      return manifest
     } finally {
       if (timeout) clearTimeout(timeout)
       if (cutTimer) clearTimeout(cutTimer)
@@ -686,6 +701,9 @@ export class SnapshotStore {
       try {
         const info = inspectDatabase(temp)
         if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("snapshot_restore_integrity_failed")
+        if (db.name === "memory.sqlite") {
+          verifyDatabaseVersionReferences(temp, new Set(manifest.entries.filter(entry => entry.kind === "original").map(entry => entry.name)))
+        }
       } finally { await rm(temp, { force: true }).catch(() => undefined) }
     }
     return manifest
@@ -1015,6 +1033,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (!candidates.some(item => verifyAuth(manifest, item.key))) throw new Error("snapshot_auth_invalid")
     }
     verifyStagedSync(pending.staging, pending.manifest)
+    consolidateRestoreDatabases(pending.targets)
     const restorePlan = buildRestorePlan(pending)
     active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
     journalSync(directory, active)
@@ -1054,6 +1073,49 @@ function validateRestoreJournal(directory: string, state: SnapshotJournal, expec
   }
   if (resolve(state.staging) !== join(backups, `.restore-${state.generation}`)) throw new Error("snapshot_restore_pending")
   if (state.snapshot && !local(state.snapshot)) throw new Error("snapshot_restore_pending")
+}
+
+function fsyncDirectorySync(path: string): void {
+  try {
+    const fd = openSync(path, "r")
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+  } catch { /* directory fsync is unavailable on some platforms */ }
+}
+
+/** Renames one component and persists both directory entries; file contents are synced first. */
+function moveDurableSync(source: string, destination: string): void {
+  if (!existsSync(source)) return
+  if (lstatSync(source).isFile()) {
+    const fd = openSync(source, "r")
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+  }
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+  renameSync(source, destination)
+  fsyncDirectorySync(dirname(source))
+  fsyncDirectorySync(dirname(destination))
+}
+
+function removeDurableSync(path: string, recursive = false): void {
+  rmSync(path, { force: true, recursive })
+  fsyncDirectorySync(dirname(path))
+}
+
+function recordRestoreStep(directory: string, state: SnapshotJournal, action: "install" | "rollback", key: string, component: "database" | "wal" | "shm" | "done"): void {
+  const at = now()
+  journalSync(directory, { ...state, restore_step: { action, key, component, updated_at: at }, updated_at: at })
+}
+
+/** Consolidates committed WAL pages before any database file is moved. */
+function consolidateRestoreDatabases(targets: SnapshotTargets): void {
+  for (const path of [targets.memoryDb, targets.hubDb, targets.decisionsDb]) {
+    if (!existsSync(path)) continue
+    const db = new DatabaseSync(path, { timeout: 30_000 })
+    try {
+      db.exec("PRAGMA locking_mode=EXCLUSIVE")
+      const result = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy?: number } | undefined
+      if (Number(result?.busy ?? 0) !== 0) throw new Error("snapshot_restore_checkpoint_busy")
+    } finally { db.close() }
+  }
 }
 
 function cleanupRestoreArtifacts(directory: string, state: SnapshotJournal): void {
@@ -1212,11 +1274,6 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
   if (existsSync(rollback)) throw new Error("restore_rollback_pending")
   mkdirSync(rollback, { recursive: true, mode: 0o700 })
-  const move = (source: string, destination: string) => {
-    if (!existsSync(source)) return
-    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
-    renameSync(source, destination)
-  }
   for (const [key, destination] of Object.entries(plan.destinations)) {
     const target = restoreTarget(state.targets, key)
     if (!target) {
@@ -1231,12 +1288,17 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
     if (!destination) throw new Error("restore_journal_invalid")
     const staged = join(state.staging, "databases", name)
     if (destination.existed) {
-      move(target, join(rollback, `${key}.db`))
-      for (const suffix of ["-wal", "-shm"]) move(`${target}${suffix}`, join(rollback, `${key}.db${suffix}`))
+      recordRestoreStep(directory, state, "install", key, "database")
+      moveDurableSync(target, join(rollback, `${key}.db`))
+      recordRestoreStep(directory, state, "install", key, "wal")
+      moveDurableSync(`${target}-wal`, join(rollback, `${key}.db-wal`))
+      recordRestoreStep(directory, state, "install", key, "shm")
+      moveDurableSync(`${target}-shm`, join(rollback, `${key}.db-shm`))
     }
     if (destination.staged) {
       if (!existsSync(staged)) throw new Error("restore_journal_invalid")
-      move(staged, target)
+      recordRestoreStep(directory, state, "install", key, "database")
+      moveDurableSync(staged, target)
     }
   }
   for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
@@ -1245,10 +1307,10 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
     if (!target || !destination) continue
     const prefix = key === "desktopRecordings" ? "desktop-recordings" : key
     const staged = join(state.staging, prefix)
-    if (destination.existed) move(target, join(rollback, key))
+    if (destination.existed) moveDurableSync(target, join(rollback, key))
     if (destination.staged) {
       if (!existsSync(staged)) throw new Error("restore_journal_invalid")
-      move(staged, target)
+      moveDurableSync(staged, target)
     }
     if (key === "recordings" || key === "desktopRecordings") {
       const saved = join(rollback, key)
@@ -1257,7 +1319,7 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
       for (const name of readdirSync(saved)) {
         if (included.has(name)) continue
         mkdirSync(target, { recursive: true, mode: 0o700 })
-        move(join(saved, name), join(target, name))
+        moveDurableSync(join(saved, name), join(target, name))
       }
     }
   }
@@ -1272,23 +1334,25 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
   if (!existsSync(rollback) || !state.targets || !state.restore_plan) return
   const plan = state.restore_plan
-  const move = (source: string, destination: string) => {
-    if (!existsSync(source)) return
-    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
-    renameSync(source, destination)
-  }
   for (const [key] of DATABASE_TARGETS) {
     const target = state.targets[key]
     const destination = plan.destinations[key]
     const saved = join(rollback, `${key}.db`)
-    if (existsSync(saved)) {
-      rmSync(target, { force: true })
-      for (const suffix of ["-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true })
-      move(saved, target)
-      for (const suffix of ["-wal", "-shm"]) move(join(rollback, `${key}.db${suffix}`), `${target}${suffix}`)
-    } else if (destination && !destination.existed && destination.staged) {
-      rmSync(target, { force: true })
-      for (const suffix of ["-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true })
+    if (destination?.existed) {
+      recordRestoreStep(directory, state, "rollback", key, "database")
+      removeDurableSync(target)
+      moveDurableSync(saved, target)
+      recordRestoreStep(directory, state, "rollback", key, "wal")
+      removeDurableSync(`${target}-wal`)
+      moveDurableSync(`${saved}-wal`, `${target}-wal`)
+      recordRestoreStep(directory, state, "rollback", key, "shm")
+      removeDurableSync(`${target}-shm`)
+      moveDurableSync(`${saved}-shm`, `${target}-shm`)
+    } else if (destination?.staged) {
+      recordRestoreStep(directory, state, "rollback", key, "done")
+      removeDurableSync(target)
+      removeDurableSync(`${target}-wal`)
+      removeDurableSync(`${target}-shm`)
     }
   }
   for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
@@ -1299,13 +1363,13 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
     if (existsSync(saved)) {
       if ((key === "recordings" || key === "desktopRecordings") && existsSync(target)) {
         for (const name of readdirSync(target)) {
-          if (!existsSync(join(saved, name))) move(join(target, name), join(saved, name))
+          if (!existsSync(join(saved, name))) moveDurableSync(join(target, name), join(saved, name))
         }
       }
-      rmSync(target, { recursive: true, force: true })
-      move(saved, target)
+      removeDurableSync(target, true)
+      moveDurableSync(saved, target)
     } else if (!destination.existed && existsSync(target)) {
-      rmSync(target, { recursive: true, force: true })
+      removeDurableSync(target, true)
     }
   }
 }

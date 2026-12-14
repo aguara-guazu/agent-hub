@@ -89,12 +89,14 @@ async function cloneTree(source: string, destination: string, deadline: Deadline
       ? ["-cRP", `${source}/.`, `${destination}/.`]
       : ["-RP", "--reflink=auto", `${source}/.`, `${destination}/.`]
     try {
-      await execFileAsync("cp", args, { timeout: Math.max(1, deadline.remaining()), killSignal: "SIGKILL" })
+      await execFileAsync("cp", args, { timeout: Math.max(1, Math.floor(deadline.remaining())), killSignal: "SIGKILL" })
       check(deadline)
       return
     } catch (error) {
       if (error instanceof Error && error.message === "snapshot_cut_timeout") throw error
       if ((error as { killed?: boolean }).killed || deadline.expired()) throw new Error("snapshot_cut_timeout")
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === "ERR_OUT_OF_RANGE" || code === "ERR_INVALID_ARG_TYPE" || code === "ERR_INVALID_ARG_VALUE") throw error
       await rm(destination, { recursive: true, force: true })
       await mkdir(destination, { recursive: true, mode: 0o700 })
     }
