@@ -50,8 +50,9 @@ const definitions = {
 const scopedReads = new Set<string>([...projectReadOperations, ...sharingReadOperations, ...transcriptionReadOperations, ...projectAutomationReadOperations, ...scheduleReadOperations])
 // Writes that can make a queued job claimable without going through MemoryStore.enqueue.
 const JOB_WAKE_OPERATIONS = new Set([
-  'save_connector', 'sync_sources', 'sync_connector', 'repair_google',
-  'retry_job', 'cancel_job', 'reprocess', 'rebuild_embeddings', 'process_files',
+  "save_connector", "sync_sources", "sync_connector", "repair_google",
+  "retry_job", "cancel_job", "reprocess", "rebuild_embeddings", "process_files",
+  "review_duplicate", "review_identity", "merge_people",
 ])
 export const memoryTools = Object.entries(definitions).map(([name, [description, schema]]) => {
   const inputSchema = { ...z.toJSONSchema(schema), type: 'object' } as Record<string, any>

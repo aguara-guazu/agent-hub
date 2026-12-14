@@ -308,7 +308,11 @@ export class MemoryService {
     try {
       const { db } = await this.get()
       const counts = await db.query('SELECT kind,count(*) AS count FROM entities GROUP BY kind')
-      const worker = (await db.query("SELECT value FROM settings WHERE key='worker'"))[0]?.value ?? null
+      const loop = this.jobs?.status()
+      const worker = { ...((await db.query("SELECT value FROM settings WHERE key='worker'"))[0]?.value ?? {}),
+        state: loop?.state ?? "stopped", running_jobs: loop?.running_jobs ?? 0, next_wake_at: loop?.next_wake_at ?? null,
+        last_schedule_at: loop?.last_schedule_at ?? null, last_claim_at: loop?.last_claim_at ?? null,
+        last_error: loop?.last_error ?? null }
       const [sources] = await db.query('SELECT count(*) AS count,max(synced_at) AS last_import FROM sources')
       const [pending] = await db.query("SELECT count(*) AS count FROM jobs WHERE state IN ('queued','running','waiting')")
       const defaults = await this.defaults.status()
@@ -349,6 +353,7 @@ export class MemoryService {
       await sql.query("UPDATE settings SET value=json_set(value,'$.provider_state','preserved') WHERE key=$1", [DEFAULTS_KEY])
       await sql.query("INSERT INTO settings(key,value) VALUES('ai',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [JSON.stringify(stored)])
     })
+    this.jobs?.kick()
     if (deferred) void this.defaults.tick().catch(() => {})
     return config
   }

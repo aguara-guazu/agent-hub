@@ -49,7 +49,6 @@ import { ConnectionPool, UpstreamError, resultText, type CallResult, type Upstre
 import { JIRA_REREADS, MEMORY_META_KEY, isJiraTool, isJiraWrite, isMemorySpec, issuesIn, rereadArgs, residentReadAnnotations, siteFromArgs, writtenKey } from './memory-bridge.js'
 import { MemoryOutbox } from './memory-outbox.js'
 import { nativeSession, sessionForCall, type NativeSession } from './memory-lifecycle.js'
-import type { FSWatcher } from 'node:fs'
 
 export const SERVER_NAME = 'agenthub'
 export const SERVER_VERSION = '0.2.0'
@@ -213,7 +212,9 @@ export class GatewayServer {
   private workFolder: Promise<string | null> | undefined
   private readonly outbox: MemoryOutbox | undefined
   private deliveryTimer: ReturnType<typeof setTimeout> | undefined
-  private deliveryWatcher: FSWatcher | undefined
+  private deliveryWatcher: (() => void) | undefined
+  private closed = false
+  private flushingMemory = false
   private readonly memorySessions = new Map<string, Record<string, unknown>>()
 
   constructor(
@@ -244,6 +245,8 @@ export class GatewayServer {
     store.subscribe(() => {
       if (this.connected) {
         void this.server.sendToolListChanged().catch(() => undefined)
+        // A policy/module change can make a deferred delivery executable before its backstop.
+        if (this.outbox) void this.flushMemory(true).catch(() => undefined)
       }
     })
   }
@@ -261,14 +264,16 @@ export class GatewayServer {
     await this.server.connect(transport)
     this.connected = true
     if (this.outbox) {
-      this.deliveryWatcher = await this.outbox.watch(() => { void this.flushMemory().catch(() => undefined) })
+      await this.outbox.watch(() => { void this.flushMemory().catch(() => undefined) })
       void this.flushMemory().catch(() => undefined)
     }
   }
 
   async close(): Promise<void> {
+    this.closed = true
     clearTimeout(this.deliveryTimer)
-    this.deliveryWatcher?.close()
+    this.deliveryWatcher?.()
+    this.deliveryWatcher = undefined
     try {
       if (this.memoryUsed) await this.endMemorySession()
     } catch {
@@ -297,25 +302,43 @@ export class GatewayServer {
     return this.workFolder
   }
 
-  async flushMemory(): Promise<void> {
+  /** Delivers due entries and arms the next deadline. A one-shot caller uses drainMemoryOnce instead. */
+  async flushMemory(force = false): Promise<void> {
+    if (this.flushingMemory) return
+    const outbox = this.outbox
+    if (!outbox) return
+    this.flushingMemory = true
+    try {
+      const next = await outbox.nextAvailable()
+      if (next === null) return
+      if (!force && next > Date.now()) { this.scheduleDelivery(next - Date.now()); return }
+      this.store.refresh()
+      await this.refreshPolicy?.()
+      await outbox.flush(() => this.store.current, this.pool)
+    } finally {
+      this.flushingMemory = false
+      this.scheduleDelivery()
+    }
+  }
+
+  /** One-shot drain for the daemon; it never leaves a timer or watcher behind. */
+  async drainMemoryOnce(): Promise<void> {
     const outbox = this.outbox
     if (!outbox) return
     const next = await outbox.nextAvailable()
-    if (next === null) return
-    if (next > Date.now()) { this.scheduleDelivery(next - Date.now()); return }
+    if (next === null || next > Date.now()) return
     this.store.refresh()
     await this.refreshPolicy?.()
-    try { await outbox.flush(() => this.store.current, this.pool) }
-    finally { this.scheduleDelivery() }
+    await outbox.flush(() => this.store.current, this.pool)
   }
 
   /** Wake only for a real delivery or its retry deadline; an empty outbox needs no timer. */
   private scheduleDelivery(delayMs?: number) {
     clearTimeout(this.deliveryTimer)
     const outbox = this.outbox
-    if (!outbox) return
+    if (!outbox || this.closed) return
     const arm = (ms: number) => {
-      this.deliveryTimer = setTimeout(() => { void this.flushMemory().catch(() => undefined) }, Math.max(0, ms))
+      this.deliveryTimer = setTimeout(() => { void this.flushMemory().catch(() => undefined) }, Math.max(1_000, ms))
       this.deliveryTimer.unref?.()
     }
     if (delayMs !== undefined) { arm(delayMs); return }

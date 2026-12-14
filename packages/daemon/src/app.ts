@@ -542,7 +542,7 @@ export class DaemonApp {
     void collectInstalledQuota(this.state,agent.id,this.home).catch(()=>{})
     if (!this.deliveryRuns.has(agent.id)) {
       const delivery = buildHeadlessGateway({ agentInstanceId: agent.id, snapshotPath: this.state.snapshotPath(agent.id), oauthDir: join(this.config.stateDir, 'oauth'), detectContainers: false })
-      const running = delivery.gateway.flushMemory().catch(() => undefined).finally(async () => {
+      const running = delivery.gateway.drainMemoryOnce().catch(() => undefined).finally(async () => {
         delivery.store.stopWatching(); await delivery.pool.close(); this.deliveryRuns.delete(agent.id)
       })
       this.deliveryRuns.set(agent.id, running)

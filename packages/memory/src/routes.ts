@@ -8,10 +8,10 @@ import { z } from 'zod'
 import { MemoryService } from './service.js'
 import { memoryTools } from './operations.js'
 import { check, id, parse } from './contracts.js'
-import { workerLogPath } from './supervisor.js'
 import { buildReport, tailLog } from './report.js'
 import { createRequire } from 'node:module'
 import { homedir, release } from 'node:os'
+import { join } from 'node:path'
 import { requestMigrationRetry } from './legacy-postgres.js'
 import { registerScheduleRoutes } from './schedules/schedule-routes.js'
 import { registerDecisionRoutes } from './decision-routes.js'
@@ -91,7 +91,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     const { id: jobId } = parse(z.object({ id }), request.params)
     const job = (await (await service.get()).db.query('SELECT * FROM jobs WHERE id=$1', [jobId]))[0]
     check(job, 'El trabajo no existe', 404)
-    const lines = tailLog(workerLogPath(options.directory), 5000)
+    const lines = tailLog(join(process.env.AGENTHUB_LOG_DIR || join(options.directory, 'logs'), 'core.log'), 5000)
     const progress = job.progress ?? {}
     return buildReport({
       title: `Trabajo de memoria ${job.kind} falló: ${String(job.error ?? 'sin mensaje').slice(0, 120)}`,
@@ -146,7 +146,10 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
       if ((id === 'sharing' || id === 'memory') && options.worker && app.server.listening) {
         await service.refreshSharingNetwork()
       }
-      if (id === 'memory' && !enabled(id)) await service.nativeEmbeddings.cancelInstall()
+      if (id === 'memory' && !enabled(id)) {
+        await service.nativeEmbeddings.cancelInstall()
+        await service.nativeEmbeddings.unload()
+      }
       if (id === 'transcriptions' && !enabled(id)) {
         await Promise.all(ALL_MEDIA_MODULES.map(name => service.media[name].cancelInstall()))
       }

@@ -44,7 +44,7 @@ export async function nextImportAt(store: MemoryStore, google: GoogleAuth): Prom
     }
     if (connector.provider !== 'google') continue
     const gmail = connector.config?.gmail_enabled
-    if (gmail === 0 || gmail === 'false' || !google.granted(connector.id, GMAIL_SCOPE)) continue
+    if (gmail === false || gmail === 0 || gmail === "false" || !google.granted(connector.id, GMAIL_SCOPE)) continue
     const lastGmail = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
       WHERE kind='gmail' AND payload->>'connector_id'=$1 ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
     if (lastGmail && ['queued', 'running', 'waiting'].includes(lastGmail.state)) continue

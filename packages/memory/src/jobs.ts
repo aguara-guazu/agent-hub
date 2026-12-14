@@ -61,17 +61,32 @@ export class JobRunner {
       if (this.moduleEnabled('transcriptions')) next = earliest(next, await scheduleTranscriptions(this.store, this.media))
       await sweepNotes(this.store.db)
     }
-    await this.store.db.query(`INSERT INTO settings(key,value) VALUES('worker',json_object('heartbeat',now(),'id',$1)) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [this.workerId])
     return next
   }
 
   /** Next instant at which a queued job of an enabled module becomes claimable; events cover earlier changes. */
   async nextJobAt(): Promise<number | null> {
     if (!this.moduleEnabled('memory')) return null
+    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
+    const gateUntil = Number(gate?.until ?? 0)
+    if (gateUntil > Date.now()) return gateUntil
     const blocked = appModules.filter(module => !this.moduleEnabled(module.id)).flatMap(module => [...module.jobs] as string[])
     const row = (await this.store.db.query<{ at: string | null }>(`SELECT MIN(available_at) AS at FROM jobs
       WHERE state IN ('queued','waiting') AND kind NOT IN (SELECT value FROM json_each($1))`, [JSON.stringify(blocked)]))[0]
     return row?.at ? Date.parse(row.at) : null
+  }
+
+  /** A dead owner's lease is the recovery deadline even while other jobs keep running. */
+  async nextLeaseAt(): Promise<number | null> {
+    if (!this.moduleEnabled('memory')) return null
+    const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(lease_until) AS at FROM jobs WHERE state='running' AND lease_until IS NOT NULL"))[0]
+    return row?.at ? Date.parse(row.at) : null
+  }
+
+  /** Puts back a job claimed in the small window between an awaited claim and shutdown. */
+  async requeueClaimed(job: Record<string, any>) {
+    await this.store.db.query(`UPDATE jobs SET state='queued',attempts=max(0,attempts-1),lease_until=NULL,lease_owner=NULL,
+      available_at=now(),updated_at=now() WHERE id=$1 AND lease_owner=$2 AND state='running'`, [job.id, this.workerId])
   }
 
   async once(signal: AbortSignal): Promise<boolean> {
@@ -131,7 +146,6 @@ export class JobRunner {
     const heartbeat = setInterval(() => {
       if (renewing) return
       renewing = true
-      void this.store.db.query("UPDATE settings SET value=json_object('heartbeat',now(),'id',$1) WHERE key='worker'", [this.workerId]).catch(() => undefined)
       void jobQuery("UPDATE jobs SET lease_until=strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes') WHERE id=$1 AND lease_owner=$2 AND state='running' RETURNING id", [job.id, this.workerId])
         .then(rows => { if (!rows.length) controller.abort() }).catch(() => controller.abort())
         .finally(() => { renewing = false })

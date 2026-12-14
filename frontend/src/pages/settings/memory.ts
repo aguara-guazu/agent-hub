@@ -53,8 +53,10 @@ export function useMemoryAction<T = unknown>(operation: string, errorTitle: stri
   })
 }
 
-/** `true` si el trabajador de la memoria reportó un latido en el último minuto. */
+/** `true` si el bucle de trabajos del proceso está disponible; en reposo también sigue activo. */
 export function workerActive(status: any): boolean {
+  const state = status?.worker?.state
+  if (typeof state === "string") return state !== "stopped"
   const heartbeat = status?.worker?.heartbeat
   return Boolean(heartbeat) && Date.now() - Date.parse(heartbeat) < 60_000
 }

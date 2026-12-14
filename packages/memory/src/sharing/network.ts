@@ -69,6 +69,7 @@ export class SharedNetwork {
   private running: Promise<void> | null = null
   private stopped = false
   private lastError: string | null = null
+  private nextSourceSyncAt: number | null = null
   private extension: NetworkExtension | null = null
   constructor(readonly sharing: SharedPublications, private enabled = () => true) {}
   async resume() { this.stopped = false; await this.start() }
@@ -123,8 +124,16 @@ export class SharedNetwork {
     return this.running
   }
   private async update() {
-    if (this.sharing.consumeDirty()) {
-      try { await this.sharing.syncSources() } catch (error) { this.sharing.markDirty(); throw error }
+    const retryDue = this.nextSourceSyncAt !== null && Date.now() >= this.nextSourceSyncAt
+    if (this.sharing.consumeDirty() || retryDue) {
+      try {
+        const result = await this.sharing.syncSources()
+        this.nextSourceSyncAt = result.retryAt
+      } catch (error) {
+        this.sharing.markDirty()
+        this.nextSourceSyncAt = Date.now() + 60_000
+        throw error
+      }
     }
     const settings = await this.settings()
     const projects = await this.sharing.store.db.query<{ id: string }>('SELECT id FROM shared_projects WHERE enabled=1')

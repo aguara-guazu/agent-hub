@@ -9,6 +9,7 @@ const content = (p: Publication) => { const { previous: _previous, agent: _agent
 const versionContent = (p: Publication) => { const { facts: _facts, processing_key: _processing, ...value } = content(p); return value }
 const factKey = (f: Publication['facts'][number]) => digest({ text: f.text.trim().replace(/\s+/g, ' '), category: f.category, evidence: [...f.evidence].sort((a, b) => a - b) })
 const inputHash = (p: Publication) => digest({ ...content(p), facts: [...p.facts].sort((a, b) => factKey(a).localeCompare(factKey(b))) })
+const SOURCE_RETRY_MS = 60_000
 export class SharedPublications extends SharedEvents {
   private dirty = true
   markDirty() { this.dirty = true }
@@ -18,42 +19,57 @@ export class SharedPublications extends SharedEvents {
    * never overwrite remote changes or implicitly resolve concurrent versions. */
   async syncSources(projectId?: string, limit = 50) {
     const db = this.store.db, projects = await db.query('SELECT id FROM shared_projects WHERE enabled=1 AND ($1 IS NULL OR id=$1) ORDER BY id', [projectId ?? null])
-    let published = 0
+    let published = 0, retryAt: number | null = null
     for (const project of projects) {
       try { await this.member(project.id, true) }
       catch (error) { if (error instanceof MemoryError && [403, 409].includes(error.statusCode)) continue; throw error }
-      const sources = await db.query(`SELECT s.entity_id FROM sources s JOIN links l ON l.from_id=s.entity_id AND l.type='project' AND l.to_id=$1
-        LEFT JOIN shared_source_sync c ON c.project_id=$1 AND c.entity_id=s.entity_id
-        WHERE s.current_version_id IS NOT NULL ORDER BY COALESCE(c.checked_at,''),s.entity_id LIMIT $2`, [project.id, limit])
-      for (const source of sources) {
-        try {
-          await db.withOriginals(() => db.transaction(async () => {
-            await this.member(project.id, true)
-            const previous = (await db.query('SELECT * FROM shared_source_sync WHERE project_id=$1 AND entity_id=$2', [project.id, source.entity_id]))[0]
-            const payload = await this.source(project.id, source.entity_id, previous?.item_key ?? undefined), fingerprint = inputHash(payload)
-            const result = fingerprint === previous?.input_hash ? null
-              : await this.publish(project.id, source.entity_id, payload.key, undefined, previous?.heads ?? [])
-            await this.sourceCheckpoint(project.id, source.entity_id, payload.key, fingerprint,
-              result ? [result.event_id] : previous?.heads ?? payload.previous)
-            if (result && !result.duplicate) published++
-          }))
-        } catch (error) {
-          // One source still being prepared or too large must not prevent sharing the others.
-          const message = error instanceof MemoryError ? error.message : 'No se pudo preparar esta fuente para compartir'
-          await db.query(`INSERT INTO shared_source_sync(project_id,entity_id,error) VALUES($1,$2,$3)
-            ON CONFLICT(project_id,entity_id) DO UPDATE SET checked_at=now(),error=excluded.error`, [project.id, source.entity_id, message])
+      // Keyset pages make one call complete a full pass even with more sources than the batch size.
+      let cursor = ""
+      for (;;) {
+        const sources = await db.query(`SELECT s.entity_id FROM sources s JOIN links l ON l.from_id=s.entity_id AND l.type='project' AND l.to_id=$1
+          LEFT JOIN shared_source_sync c ON c.project_id=$1 AND c.entity_id=s.entity_id
+          WHERE s.current_version_id IS NOT NULL AND s.entity_id>$3
+            AND (c.next_retry_at IS NULL OR c.next_retry_at<=now())
+          ORDER BY s.entity_id LIMIT $2`, [project.id, limit, cursor])
+        if (!sources.length) break
+        for (const source of sources) {
+          try {
+            await db.withOriginals(() => db.transaction(async () => {
+              await this.member(project.id, true)
+              const previous = (await db.query('SELECT * FROM shared_source_sync WHERE project_id=$1 AND entity_id=$2', [project.id, source.entity_id]))[0]
+              const payload = await this.source(project.id, source.entity_id, previous?.item_key ?? undefined), fingerprint = inputHash(payload)
+              const result = fingerprint === previous?.input_hash ? null
+                : await this.publish(project.id, source.entity_id, payload.key, undefined, previous?.heads ?? [])
+              await this.sourceCheckpoint(project.id, source.entity_id, payload.key, fingerprint,
+                result ? [result.event_id] : previous?.heads ?? payload.previous)
+              if (result && !result.duplicate) published++
+            }))
+          } catch (error) {
+            // A source still being prepared or too large must not prevent sharing the others; retry it later.
+            const message = error instanceof MemoryError ? error.message : 'No se pudo preparar esta fuente para compartir'
+            const retryAt = new Date(Date.now() + SOURCE_RETRY_MS).toISOString()
+            await db.query(`INSERT INTO shared_source_sync(project_id,entity_id,error,next_retry_at) VALUES($1,$2,$3,$4)
+              ON CONFLICT(project_id,entity_id) DO UPDATE SET checked_at=now(),error=excluded.error,next_retry_at=excluded.next_retry_at`, [project.id, source.entity_id, message, retryAt])
+          }
         }
+        cursor = sources.at(-1)!.entity_id
+        if (sources.length < limit) break
+      }
+      const next = (await db.query<{ at: string | null }>('SELECT MIN(next_retry_at) AS at FROM shared_source_sync WHERE project_id=$1 AND next_retry_at IS NOT NULL', [project.id]))[0]?.at
+      if (next) {
+        const at = Date.parse(next)
+        if (Number.isFinite(at)) retryAt = retryAt === null ? at : Math.min(retryAt, at)
       }
     }
-    return { published }
+    return { published, retryAt }
   }
   private async sourceCheckpoint(projectId: string, entityId: string, key: string, fingerprint: string, heads: string[]) {
     await this.store.db.query(`INSERT INTO shared_source_sync(project_id,entity_id,item_key,input_hash,heads) VALUES($1,$2,$3,$4,$5)
-      ON CONFLICT(project_id,entity_id) DO UPDATE SET item_key=excluded.item_key,input_hash=excluded.input_hash,heads=excluded.heads,checked_at=now(),error=NULL`,
+      ON CONFLICT(project_id,entity_id) DO UPDATE SET item_key=excluded.item_key,input_hash=excluded.input_hash,heads=excluded.heads,checked_at=now(),error=NULL,next_retry_at=NULL`,
     [projectId, entityId, key, fingerprint, JSON.stringify(heads)])
   }
   async sourceSyncStatus(projectId: string) {
-    return this.store.db.query(`SELECT e.id,e.title,c.error,c.checked_at FROM sources s JOIN entities e ON e.id=s.entity_id
+    return this.store.db.query(`SELECT e.id,e.title,c.error,c.checked_at,c.next_retry_at FROM sources s JOIN entities e ON e.id=s.entity_id
       JOIN links l ON l.from_id=e.id AND l.type='project' AND l.to_id=$1
       LEFT JOIN shared_source_sync c ON c.project_id=$1 AND c.entity_id=e.id
       WHERE c.input_hash IS NULL OR c.error IS NOT NULL ORDER BY e.title LIMIT 100`, [projectId])

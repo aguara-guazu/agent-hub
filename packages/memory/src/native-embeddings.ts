@@ -31,6 +31,7 @@ export class NativeEmbeddings {
     } catch { return false }
   }
   status() { return { model: modelProfile(this.profile).id, state: this.installing ? 'downloading' : this.installed() ? 'ready' : this.error ? 'error' : 'missing',
+    loaded: this.loaded, active_requests: this.requests, idle_ms: NATIVE_EMBEDDING_IDLE_MS,
     ...this.progress, error: this.error } }
   install() {
     if (this.closed) throw new MemoryError(503, 'El motor de embeddings está cerrado')
@@ -111,7 +112,7 @@ export class NativeEmbeddings {
         return await result
       } finally {
         signal?.removeEventListener('abort', abort)
-        this.idle = setTimeout(() => { void this.stop() }, 60_000)
+        this.idle = setTimeout(() => { void this.stop() }, NATIVE_EMBEDDING_IDLE_MS)
         this.idle.unref()
       }
     })
@@ -151,7 +152,8 @@ export class NativeEmbeddings {
 }
 
 /** Text embedding engines run in parallel. Each worker uses two ONNX threads and loads the model only while it has work. */
-export const NATIVE_EMBEDDING_ENGINES = 4
+export const NATIVE_EMBEDDING_ENGINES = 1
+export const NATIVE_EMBEDDING_IDLE_MS = 30_000
 export type TextEmbeddings = Pick<NativeEmbeddings, 'embed'>
 
 /** Text embeddings spread over several engines that share one model cache; installation and status go through the first engine. */

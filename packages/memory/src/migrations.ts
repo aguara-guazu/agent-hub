@@ -1144,4 +1144,13 @@ WHEN NEW.status='active' AND NEW.current_version_id IS NOT NULL BEGIN
  INSERT INTO version_index_dirty(version_id) VALUES(NEW.current_version_id)
  ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
 END;
+`, String.raw`
+-- F2b: hints are owned by the embedding model that may clear them. A different model
+-- can reconcile the same row without an older inference deleting the newer model's work.
+ALTER TABLE entity_index_dirty ADD COLUMN model TEXT;
+ALTER TABLE version_index_dirty ADD COLUMN model TEXT;
+CREATE INDEX entity_index_dirty_model ON entity_index_dirty(model,changed_at);
+CREATE INDEX version_index_dirty_model ON version_index_dirty(model,changed_at);
+ALTER TABLE shared_source_sync ADD COLUMN next_retry_at TIMESTAMP;
+CREATE INDEX shared_source_sync_retry ON shared_source_sync(project_id,next_retry_at);
 `]
