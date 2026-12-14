@@ -1405,4 +1405,11 @@ END;
 CREATE TRIGGER IF NOT EXISTS entity_embeddings_index_models AFTER INSERT ON entity_embeddings BEGIN
   INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
 END;
+`, String.raw`
+-- F2d P2: targeted plans for Gmail cleanup, suggestion/participant joins and project listings.
+CREATE INDEX IF NOT EXISTS jobs_gmail_cleanup ON jobs(updated_at)
+  WHERE kind='gmail' AND state='completed' AND COALESCE(progress->>'imported',0)=0;
+CREATE INDEX IF NOT EXISTS links_to_type_from ON links(to_id,type,from_id);
+CREATE INDEX IF NOT EXISTS entities_kind_order ON entities(kind,COALESCE(data->>'occurred_at',created_at) DESC,id);
+CREATE INDEX IF NOT EXISTS assistant_profiles_active_scan ON assistant_profiles(last_scan,project_id) WHERE config->>'active'=1;
 `]

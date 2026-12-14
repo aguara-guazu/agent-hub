@@ -315,11 +315,11 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
     }
     case "pending_summary": {
       const sourceKinds = ["meeting","document","message","issue","note"]
-      const unassignedSources = sourceKinds.map(kind => `SELECT count(*) AS n FROM entities e
-        WHERE e.kind='${kind}' AND ${visibleEntity("e.id")}
+      const unassignedSources = `SELECT count(*) AS n FROM entities e
+        WHERE e.kind IN (${sourceKinds.map(kind => `'${kind}'`).join(",")}) AND ${visibleEntity("e.id")}
           AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')
           AND NOT EXISTS(SELECT 1 FROM entities ps WHERE ps.kind='fact' AND ps.data->>'category'='project_match'
-            AND ps.data->>'review_state'='pending' AND ps.data->>'source_entity_id'=e.id)`).join(" UNION ALL ")
+            AND ps.data->>'review_state'='pending' AND ps.data->>'source_entity_id'=e.id)`
       const connectorsEnabled = deps.moduleEnabled('connections')
       const [duplicates, identities, suggestions, facts, people, sources, connectors] = await Promise.all([
         db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
@@ -329,13 +329,9 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
         db.query(`SELECT count(*) AS total FROM entities e JOIN entities src ON src.id=e.data->>'source_entity_id'
           WHERE ${visibleEntity("src.id")} AND ${visibleProject("e.data->>'candidate_project_id'")}
             AND e.kind='fact' AND e.data->>'category'='project_match' AND e.data->>'review_state'='pending'`),
-        db.query(`SELECT
-          (SELECT count(*) FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
-            AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
-            AND e.data->>'review_state'='pending')
-          + (SELECT count(*) FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
-            AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
-            AND e.data->>'stale' IN (1,'true') AND COALESCE(e.data->>'review_state','')<>'pending') AS total`),
+        db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
+          AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
+          AND (e.data->>'review_state'='pending' OR (e.data->>'stale' IN (1,'true') AND COALESCE(e.data->>'review_state','')<>'pending'))`),
         db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='person' AND ${visibleEntity("e.id")}
           AND e.data->>'merged_into' IS NULL
           AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL)`),

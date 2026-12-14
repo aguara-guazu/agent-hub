@@ -203,6 +203,7 @@ export class MemoryDatabase implements Sql {
   }
 
   async migrate(): Promise<void> {
+    let appliedCount = 0
     await this.transaction(async sql => {
       await sql.query('CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\')))')
       const applied = new Set((await sql.query<{ version: number }>('SELECT version FROM schema_versions')).map(row => row.version))
@@ -210,8 +211,17 @@ export class MemoryDatabase implements Sql {
         if (applied.has(i + 1)) continue
         await this.lane('writer').send({ op: 'exec', sql: migrations[i]! })
         await sql.query('INSERT INTO schema_versions(version) VALUES($1)', [i + 1])
+        appliedCount++
       }
     })
+    if (appliedCount) await this.recycleWriter()
+  }
+
+  /** Drops the writer's large migration working set before the service opens admission. */
+  private async recycleWriter(): Promise<void> {
+    const writer = this.writer
+    this.writer = null
+    if (writer) await writer.close()
   }
 
   /**
