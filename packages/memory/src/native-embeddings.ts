@@ -1,4 +1,5 @@
-import { Worker } from 'node:worker_threads'
+import { fork, type ChildProcess } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { mkdirSync, readFileSync, writeFileSync, statSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { renameRetrySync } from '@agenthub/gateway/platform'
@@ -6,7 +7,7 @@ import { isSpeechProfile, modelProfile, type InferenceProfile, type MediaEmbeddi
 import { MemoryError } from './contracts.js'
 
 export class NativeEmbeddings {
-  private worker: Worker | undefined
+  private worker: ChildProcess | undefined
   private idle?: NodeJS.Timeout
   private pending: { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | undefined
   private queue: Promise<unknown> = Promise.resolve()
@@ -69,8 +70,12 @@ export class NativeEmbeddings {
         if (install) this.stalled = setTimeout(() => { void this.stop(new Error('La descarga no avanzó durante 90 segundos. Revisá la conexión y reintentá.')) }, 90_000)
       }
       touch()
-      this.worker = new Worker(new URL('./embedding-worker.js', import.meta.url), { workerData: { cache: this.cache, install, profile: this.profile } })
-      this.worker.on('message', message => {
+      this.worker = fork(fileURLToPath(new URL('./embedding-worker.js', import.meta.url)), [], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENTHUB_EMBEDDING_WORKER_DATA: JSON.stringify({ cache: this.cache, install, profile: this.profile }) },
+        execArgv: ['--max-old-space-size=192'],
+        stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      })
+      this.worker.on('message', (message: any) => {
         if (message.type === 'progress') {
           touch()
           const p = message.progress
@@ -108,7 +113,7 @@ export class NativeEmbeddings {
         }
         signal?.throwIfAborted()
         const result = this.wait(isSpeechProfile(this.profile) ? 10 * 60_000 : 180_000)
-        this.worker!.postMessage(payload)
+        this.worker!.send(payload)
         return await result
       } finally {
         signal?.removeEventListener('abort', abort)
@@ -142,10 +147,10 @@ export class NativeEmbeddings {
         const finish = () => { clearTimeout(timer); resolve() }
         const timer = setTimeout(finish, 5000)
         worker.once('error', finish); worker.once('exit', finish)
-        worker.on('message', message => { if (message.type === 'stopped') finish() })
-        try { worker.postMessage({ shutdown: true }) } catch { finish() }
+        worker.on('message', (message: any) => { if (message.type === 'stopped') finish() })
+        try { worker.send({ shutdown: true }) } catch { finish() }
       })
-      worker.removeAllListeners(); await worker.terminate()
+      worker.removeAllListeners(); worker.kill()
     }
   }
   async close() { this.closed = true; await this.stop(); await this.queue }

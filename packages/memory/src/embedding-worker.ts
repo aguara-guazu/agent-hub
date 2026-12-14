@@ -1,10 +1,20 @@
 import { prepareModelFiles } from './model-download.js'
-import { parentPort, workerData } from 'node:worker_threads'
+import { parentPort, workerData as threadWorkerData } from 'node:worker_threads'
 import { AutoConfig, AutoModel, AutoTokenizer, AutoProcessor, RawImage, RawVideo, Tensor, matmul, WhisperForConditionalGeneration, AutomaticSpeechRecognitionPipeline, env } from '@huggingface/transformers'
 import sharp from 'sharp'
 import { deflateSync } from 'node:zlib'
 import { embeddingInput } from './embedding-model.js'
 import { isSpeechProfile, modelProfile, type MediaEmbedding, type InferenceProfile } from './transcriptions/media-models.js'
+
+type WorkerPort = { postMessage(value: any): void; on(event: 'message', listener: (message: any) => void): void; close(): void }
+const workerData = threadWorkerData ?? JSON.parse(process.env.AGENTHUB_EMBEDDING_WORKER_DATA ?? '{}')
+const processPort: WorkerPort = {
+  postMessage: value => { process.send?.(value) },
+  on: (_event, listener) => { process.on('message', listener) },
+  close: () => { process.exit(0) },
+}
+const port: WorkerPort = (parentPort as WorkerPort | null) ?? processPort
+if (!parentPort) process.on('disconnect', () => process.exit(0))
 
 const profile: InferenceProfile = workerData.profile ?? 'text', definition = modelProfile(profile)
 env.allowRemoteModels = workerData.install === true
@@ -15,7 +25,7 @@ env.useBrowserCache = false
 env.useFSCache = true
 let lastProgress = 0
 const options = { revision: definition.revision, cache_dir: workerData.cache, local_files_only: !workerData.install,
-  progress_callback: (progress: any) => { if (progress.status === 'progress_total') return; if (progress.status !== 'progress' || Date.now() - lastProgress > 200) { lastProgress = Date.now(); parentPort!.postMessage({ type: 'progress', progress }) } } }
+  progress_callback: (progress: any) => { if (progress.status === 'progress_total') return; if (progress.status !== 'progress' || Date.now() - lastProgress > 200) { lastProgress = Date.now(); port.postMessage({ type: 'progress', progress }) } } }
 // The CPU arena extends in power-of-two blocks; under Electron's allocator a block over ~2 GiB aborts the whole
 // process (SIGTRAP, not a catchable error). With the arena, EmbeddingGemma 2 crossed it at ~2.5k input tokens.
 const session_options = { intraOpNumThreads: 1, interOpNumThreads: 1, enableCpuMemArena: false }
@@ -23,7 +33,7 @@ const session_options = { intraOpNumThreads: 1, interOpNumThreads: 1, enableCpuM
 const MAX_INPUT_TOKENS = 4096
 /** A fragment holds ≤1800 characters (≈1300 tokens of prose); text tokenizing past this is invisible padding or encoded data. */
 const MAX_TEXT_TOKENS = 2048
-const failure = (error: unknown) => parentPort!.postMessage({ type: 'error', error: error instanceof Error ? error.message : 'No se pudo cargar el modelo local' })
+const failure = (error: unknown) => port.postMessage({ type: 'error', error: error instanceof Error ? error.message : 'No se pudo cargar el modelo local' })
 async function decodeImage(data: Uint8Array) {
   const { data: pixels, info } = await sharp(Buffer.from(data), { limitInputPixels: 40_000_000 }).rotate().removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true })
   return new RawImage(new Uint8ClampedArray(pixels), info.width, info.height, info.channels)
@@ -33,7 +43,7 @@ if (workerData.checkRuntime) {
   const input = new Tensor('float32', [2], [1, 1]), output = await matmul(input, input)
   if (Number(output.data[0]) !== 4) throw new Error('El motor ONNX no pudo ejecutar una operación local')
   input.dispose(); output.dispose()
-  parentPort!.postMessage({ type: 'runtime-ready' }); parentPort!.close()
+  port.postMessage({ type: 'runtime-ready' }); port.close()
 } else try {
   await prepareModelFiles(workerData.cache, profile, workerData.install === true, options.progress_callback)
   if (isSpeechProfile(profile)) {
@@ -43,11 +53,11 @@ if (workerData.checkRuntime) {
     ])
     const transcriber = new AutomaticSpeechRecognitionPipeline({ task: 'automatic-speech-recognition', tokenizer, processor, model })
     // Load and execute both ONNX sessions before marking the module ready.
-    parentPort!.postMessage({ type: 'validating' })
+    port.postMessage({ type: 'validating' })
     await transcriber(new Float32Array(16000), { max_new_tokens: 8, language: 'es' })
-    parentPort!.postMessage({ type: 'ready' })
-    parentPort!.on('message', async ({ audio, language, shutdown }) => {
-      if (shutdown) { await model.dispose(); parentPort!.postMessage({ type: 'stopped' }); parentPort!.close(); return }
+    port.postMessage({ type: 'ready' })
+    port.on('message', async ({ audio, language, shutdown }) => {
+      if (shutdown) { await model.dispose(); port.postMessage({ type: 'stopped' }); port.close(); return }
       try {
         // The caller/pipeline already windows the audio. Transformers.js's seek loop also visits the padded
         // silence and may invent repeated speech there. One bounded decode per window avoids that second pass.
@@ -58,7 +68,7 @@ if (workerData.checkRuntime) {
           // Retry a pathological decode once. Ordinary repeated greetings are not edited or deduplicated.
           result = await transcriber(audio, { ...config, no_repeat_ngram_size: 6 })
         }
-        parentPort!.postMessage({ type: 'result', result })
+        port.postMessage({ type: 'result', result })
       }
       catch (error) { failure(error) }
     })
@@ -93,14 +103,14 @@ if (workerData.checkRuntime) {
       for (const text of texts) vectors.push(await infer(tokenizer(embeddingInput(text, query), { truncation: true, max_length: MAX_TEXT_TOKENS })))
       return vectors
     }
-    parentPort!.postMessage({ type: 'validating' })
+    port.postMessage({ type: 'validating' })
     await embed(['Comprobación local del modelo de búsqueda.'], false)
     if (profile === 'vision') await embedMedia({ kind: 'image', image: await sharp({ create: { width: 96, height: 96, channels: 3, background: 'white' } }).png().toBuffer() })
     if (profile === 'audio') await embedMedia({ kind: 'audio', audio: new Float32Array(16000) })
-    parentPort!.postMessage({ type: 'ready' })
-    parentPort!.on('message', async ({ texts, query, media, shutdown }) => {
-      if (shutdown) { await model.dispose(); parentPort!.postMessage({ type: 'stopped' }); parentPort!.close(); return }
-      try { parentPort!.postMessage({ type: 'result', vectors: media ? [await embedMedia(media)] : await embed(texts, query) }) }
+    port.postMessage({ type: 'ready' })
+    port.on('message', async ({ texts, query, media, shutdown }) => {
+      if (shutdown) { await model.dispose(); port.postMessage({ type: 'stopped' }); port.close(); return }
+      try { port.postMessage({ type: 'result', vectors: media ? [await embedMedia(media)] : await embed(texts, query) }) }
       catch (error) { failure(error) }
     })
   }
