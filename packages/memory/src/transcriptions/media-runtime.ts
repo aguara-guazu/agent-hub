@@ -18,6 +18,7 @@ export const MEDIA_MODULES = ['ocr','decoder','vision','audio','speech'] as cons
 export const RECORDING_MODULES = ['speech_small','diarization'] as const
 export const ALL_MEDIA_MODULES = [...MEDIA_MODULES, ...RECORDING_MODULES] as const
 export const MEDIA_MAX_SECONDS = 1800, VIDEO_FRAME_INTERVAL = 5, MEDIA_REVISION = 'media-v1'
+const MEDIA_MAX_VIDEO_BYTES = 512 * 1024 * 1024
 export type MediaPart = { text: string; offset_ms?: number | undefined; metadata: Record<string, any>; vector?: number[] }
 export type MediaInput = { data: Buffer; mime_type: string; filename: string }
 // This module is on the core's startup path: a static import would let a native libvips load failure (missing DLL,
@@ -127,10 +128,14 @@ export class MediaRuntime {
           const times = [...timestamps.matchAll(/\bpts_time:([\d.e+-]+)/g)].map(m => Number(m[1]))
           const frames = (await readdir(directory)).filter(f => /^frame-\d+\.png$/.test(f)).sort()
           check(frames.length === times.length && times.every(Number.isFinite), 'No se pudieron conservar los timestamps del video', 422)
+          let decodedBytes = 0
           for (let i = 0; i < frames.length; i += 6) {
             const images: Buffer[] = []
             for (let j = i; j < Math.min(frames.length, i + 6); j++) {
-              signal.throwIfAborted(); const image = await readFile(join(directory, frames[j]!)); images.push(image)
+              signal.throwIfAborted(); const image = await readFile(join(directory, frames[j]!))
+              decodedBytes += image.byteLength
+              check(decodedBytes <= MEDIA_MAX_VIDEO_BYTES, 'El video decodificado supera el límite local', 422)
+              images.push(image)
               if (settings.ocr) { await report({ stage: 'ocr', media_frame: j + 1, media_frames: frames.length }); await ocr(image, Math.round(times[j]! * 1000)) }
             }
             if (settings.vision && images.length) {

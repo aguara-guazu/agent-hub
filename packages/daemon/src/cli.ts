@@ -27,7 +27,7 @@ import { runChatTerminal } from './chat-terminal.js'
 import { runChatBridge } from './chat-bridge.js'
 import { runHeadless, recordLifecycle, integrationDirectory } from '@agenthub/gateway'
 
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -414,6 +414,14 @@ function cmdWhy(app: DaemonApp, args: ParsedArgs): number {
   return EXIT_OK
 }
 
+/** The desktop writes this file; a standalone daemon has no file and keeps syncing. */
+function desktopVisible(stateDir: string): boolean {
+  try {
+    const value = JSON.parse(readFileSync(join(stateDir, 'desktop-visibility.json'), 'utf8')) as { visible?: unknown }
+    return value.visible !== false
+  } catch { return true }
+}
+
 async function cmdRun(app: DaemonApp, args: ParsedArgs): Promise<number> {
   if (app.config.local && app.state.loadCredentials() === null) {
     const bootstrap = process.env.AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN ?? ''
@@ -453,6 +461,10 @@ async function cmdRun(app: DaemonApp, args: ParsedArgs): Promise<number> {
   let cycles = 1
   while (!stop.aborted) {
     if (args.maxCycles && cycles >= args.maxCycles) break
+    if (!desktopVisible(app.config.stateDir)) {
+      await new Promise<void>(resolve => setTimeout(resolve, 1000))
+      continue
+    }
     const pass = await app.syncOnce({ apply: true, wait: 0 })
     printExternalSkills(pass)
     await new Promise<void>(resolve => setTimeout(resolve, 1000))

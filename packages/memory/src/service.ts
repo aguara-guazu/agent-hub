@@ -150,6 +150,7 @@ export class MemoryService {
   }
   kickJobs() { this.jobs?.kick() }
   markSharingDirty() { this.sharingChanged?.() }
+  notifyRevision() { this.noteRevision() }
   private noteRevision() {
     this.revision++
     for (const wake of this.revisionWaiters) wake()

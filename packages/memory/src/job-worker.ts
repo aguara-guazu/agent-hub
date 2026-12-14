@@ -108,7 +108,9 @@ export class MemoryJobLoop {
           this.nextLeaseAt = null
           const next = await runner.schedule()
           this.lastScheduleAt = Date.now()
+          const recovered = this.lastError !== null
           this.lastError = null
+          if (recovered) this.service.notifyRevision()
           this.nextScheduleAt = next === null ? now + RECOVERY_MS : Math.min(next, now + RECOVERY_MS)
         }
         while (!signal.aborted && this.running.size < MAX_PARALLEL_JOBS) {
@@ -123,6 +125,7 @@ export class MemoryJobLoop {
             this.running.delete(task)
             // A finished job may have created sources, entities or connector cursors that need discovery.
             this.kick()
+            this.service.notifyRevision()
             if (SHARING_JOB_KINDS.has(String(job.kind)) && !job.payload?.index_only) this.service.markSharingDirty()
           })
           this.running.add(task)
@@ -135,12 +138,16 @@ export class MemoryJobLoop {
         const [nextJob, nextLease] = await Promise.all([runner.nextJobAt(), runner.nextLeaseAt()])
         this.nextLeaseAt = nextLease
         // A past job that was not claimed is blocked by a running job; its lease or completion wakes us.
-        const untilJob = nextJob === null || nextJob <= current ? Number.POSITIVE_INFINITY : nextJob - current
+        const untilJob = nextJob === null ? Number.POSITIVE_INFINITY : Math.max(0, nextJob - current)
         const untilLease = nextLease === null ? Number.POSITIVE_INFINITY : Math.max(0, nextLease - current)
         const wait = untilLease === 0 ? 0 : Math.max(MIN_WAIT_MS, Math.min(untilSchedule, untilJob, untilLease, RECOVERY_MS))
         await this.wait(wait, this.observedGeneration)
       } catch (error) {
-        this.lastError = error instanceof Error ? error.message : "No se pudo ejecutar el bucle de trabajos"
+        const message = error instanceof Error ? error.message : "No se pudo ejecutar el bucle de trabajos"
+        if (this.lastError !== message) {
+          this.lastError = message
+          this.service.notifyRevision()
+        }
         if (!signal.aborted) await this.wait(10_000, this.observedGeneration, false)
       }
     }

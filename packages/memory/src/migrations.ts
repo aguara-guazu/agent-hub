@@ -2,6 +2,7 @@ import { availabilityMigration } from './connectors/calendar-window.js'
 import { scheduleArchiveMigration } from './schedules/project-archive.js'
 import { archiveMigration } from './projects/archive.js'
 import { assistantArchiveMigration, assistantMigration, portfolioMigration, notificationMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit } from './assistants/schema.js'
+import { MEDIA_EMBEDDING_PENDING } from './media-embedding.js'
 // SQLite schema. Equivalent to PostgreSQL schema version 4 (see legacy-postgres.ts for the import).
 // Conventions: ids are TEXT uuids; timestamps are ISO-8601 UTC TEXT ('YYYY-MM-DDTHH:MM:SS.sssZ') so they
 // compare as strings; JSON/BOOLEAN declared types drive result conversion in database-engine.ts.
@@ -1329,7 +1330,7 @@ WHERE model IN (
   SELECT 1 FROM sources s JOIN versions v ON v.id=s.current_version_id
     JOIN fragments f ON f.version_id=v.id
   WHERE s.status='active' AND s.current_version_id IS NOT NULL
-    AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
+    AND ${MEDIA_EMBEDDING_PENDING}
     AND NOT EXISTS (SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=m.model)
  ));
 `, String.raw`
@@ -1369,4 +1370,39 @@ CREATE VIEW archived_only_fragments AS
   SELECT DISTINCT fp.fragment_id AS id FROM archived_projects a CROSS JOIN fragment_projects fp ON fp.project_id=a.project_id
   WHERE NOT EXISTS (SELECT 1 FROM fragment_projects other WHERE other.fragment_id=fp.fragment_id
     AND other.project_id NOT IN (SELECT project_id FROM archived_projects));
+`, String.raw`
+-- F2d: media_embedding may be the integer 1 through ->>; repair generations and catalog models.
+UPDATE version_index_dirty SET generation=COALESCE((SELECT generation FROM version_index_generation WHERE version_id=version_index_dirty.version_id),0);
+UPDATE entity_index_dirty SET generation=COALESCE((SELECT generation FROM entity_index_generation WHERE entity_id=entity_index_dirty.entity_id),0);
+DELETE FROM entity_index_reconcile
+WHERE EXISTS (
+  SELECT 1 FROM entities e
+  WHERE e.data->>'memory_state' IS NOT 'archived' AND e.data->>'merged_into' IS NULL
+    AND NOT EXISTS (SELECT 1 FROM entity_embeddings emb
+      WHERE emb.entity_id=e.id AND emb.model=entity_index_reconcile.model
+        AND emb.content_hash=md5(memory_entity_text(e.title,e.data)))
+);
+DELETE FROM version_index_reconcile
+WHERE EXISTS (
+  SELECT 1 FROM sources s JOIN versions v ON v.id=s.current_version_id
+    JOIN fragments f ON f.version_id=v.id
+  WHERE s.status='active' AND s.current_version_id IS NOT NULL
+    AND ${MEDIA_EMBEDDING_PENDING}
+    AND NOT EXISTS (SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=version_index_reconcile.model)
+);
+CREATE TABLE IF NOT EXISTS index_models (
+  model TEXT PRIMARY KEY,
+  created_at TIMESTAMP NOT NULL DEFAULT ${NOW}
+);
+INSERT OR IGNORE INTO index_models(model)
+SELECT model FROM entity_index_reconcile
+UNION SELECT model FROM version_index_reconcile
+UNION SELECT DISTINCT model FROM entity_embeddings
+UNION SELECT DISTINCT model FROM embeddings;
+CREATE TRIGGER IF NOT EXISTS embeddings_index_models AFTER INSERT ON embeddings BEGIN
+  INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
+END;
+CREATE TRIGGER IF NOT EXISTS entity_embeddings_index_models AFTER INSERT ON entity_embeddings BEGIN
+  INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
+END;
 `]

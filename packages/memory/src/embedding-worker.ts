@@ -41,7 +41,12 @@ const requestShutdown = (notify: boolean) => {
     } catch { process.exit(0) }
   })
 }
-process.on("disconnect", () => requestShutdown(false))
+process.on("disconnect", () => {
+  // A native call can block the message queue; disconnect must not wait behind it indefinitely.
+  const timer = setTimeout(() => process.exit(0), 5_000)
+  timer.unref?.()
+  requestShutdown(false)
+})
 
 const profile: InferenceProfile = workerData.profile ?? "text", definition = modelProfile(profile)
 env.allowRemoteModels = workerData.install === true

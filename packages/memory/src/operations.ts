@@ -106,6 +106,7 @@ export class MemoryOperations {
     this.connections = new ConnectionOperations(store, google, vault)
     this.projects = {
       store, ai, fetcher, jiraMcp,
+      moduleEnabled: id => this.moduleEnabled(id),
       scheduleContext: id => this.moduleEnabled('schedules') ? scheduleContext(store.db, id) : Promise.resolve({}),
       mediaCapabilities: () => this.moduleEnabled('transcriptions') ? mediaCapabilities(store) : Promise.resolve({}),
       requireVault: () => this.requireVault(),

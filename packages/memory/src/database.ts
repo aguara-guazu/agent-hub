@@ -8,12 +8,16 @@ import type { EngineRequest, EngineResponse, EngineRole } from './database-engin
 
 export interface Sql {
   query<T = Record<string, any>>(sql: string, params?: unknown[]): Promise<T[]>
+  /** Present on transaction handles; runs after the outermost commit. */
+  afterCommit?(fn: () => void): void
 }
 /** A transaction handle; `batches` streams large result sets on the same connection and snapshot. */
 export interface TransactionSql extends Sql {
   batches<T = Record<string, any>>(sql: string, params?: unknown[], size?: number): AsyncGenerator<T[]>
   /** Executes `sql` once per parameter list inside the worker thread (bulk import). */
   many(sql: string, rows: unknown[][]): Promise<number>
+  /** Runs after the outermost transaction commits; discarded on rollback. */
+  afterCommit(fn: () => void): void
 }
 export class DatabaseError extends Error {
   constructor(message: string, readonly code?: string, readonly errcode?: number) { super(message) }
@@ -97,7 +101,7 @@ class Lane {
   }
 }
 
-interface ActiveTransaction { db: MemoryDatabase; lane: Lane; sql: TransactionSql; closed: boolean; savepoints: number }
+interface ActiveTransaction { db: MemoryDatabase; lane: Lane; sql: TransactionSql; closed: boolean; savepoints: number; afterCommit: Array<() => void> }
 const activeTransaction = new AsyncLocalStorage<ActiveTransaction>()
 const READ_ONLY = /^\s*(SELECT|WITH)\b/i
 const WRITES = /\b(INSERT|UPDATE|DELETE|REPLACE)\b/i
@@ -165,17 +169,20 @@ export class MemoryDatabase implements Sql {
     }
     const lane = this.lane(mode === 'write' ? 'writer' : 'reader')
     return lane.hold(async () => {
-      const tx: ActiveTransaction = { db: this, lane, closed: false, savepoints: 0, sql: {
+      const tx: ActiveTransaction = { db: this, lane, closed: false, savepoints: 0, afterCommit: [], sql: {
         query: <R>(sql: string, params: unknown[] = []) => lane.send<R[]>({ op: 'query', sql, params }),
         batches: <R>(sql: string, params: unknown[] = [], size = 128) => batches<R>(lane, sql, params, size),
         many: (sql: string, rows: unknown[][]) => lane.send<number>({ op: 'many', sql, rows }),
+        afterCommit: (fn: () => void) => { tx.afterCommit.push(fn) },
       } }
       await lane.send({ op: 'exec', sql: mode === 'write' ? 'BEGIN IMMEDIATE' : 'BEGIN' })
       try {
         const result = await activeTransaction.run(tx, () => fn(tx.sql))
         await lane.send({ op: 'exec', sql: 'COMMIT' })
+        for (const hook of tx.afterCommit.splice(0)) { try { hook() } catch { /* post-commit notifications are best effort */ } }
         return result
       } catch (error) {
+        tx.afterCommit.length = 0
         await lane.send({ op: 'exec', sql: 'ROLLBACK' }).catch(() => undefined)
         throw error
       } finally { tx.closed = true }

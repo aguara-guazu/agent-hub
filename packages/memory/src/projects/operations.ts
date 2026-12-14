@@ -103,6 +103,7 @@ export const projectDefinitions = {
 export interface ProjectServices extends ContextServices {
   store: MemoryStore
   ai: MemoryAI
+  moduleEnabled(id: 'connections'): boolean
   requireVault(): Vault
   fetcher: typeof fetch
   jiraMcp: import('./tasks.js').JiraTaskReader | undefined
@@ -319,6 +320,7 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
           AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')
           AND NOT EXISTS(SELECT 1 FROM entities ps WHERE ps.kind='fact' AND ps.data->>'category'='project_match'
             AND ps.data->>'review_state'='pending' AND ps.data->>'source_entity_id'=e.id)`).join(" UNION ALL ")
+      const connectorsEnabled = deps.moduleEnabled('connections')
       const [duplicates, identities, suggestions, facts, people, sources, connectors] = await Promise.all([
         db.query(`SELECT count(*) AS total FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}
           AND e.data->>'category'='person_duplicate' AND e.data->>'review_state'='pending'`),
@@ -338,7 +340,7 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
           AND e.data->>'merged_into' IS NULL
           AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL)`),
         db.query(`SELECT COALESCE(SUM(n),0) AS total FROM (${unassignedSources})`),
-        db.query("SELECT count(*) AS total FROM connectors WHERE enabled=1 AND last_error IS NOT NULL"),
+        connectorsEnabled ? db.query("SELECT count(*) AS total FROM connectors WHERE enabled=1 AND last_error IS NOT NULL") : Promise.resolve([{ total: 0 }]),
       ])
       return {
         duplicates: Number(duplicates[0]?.total ?? 0),

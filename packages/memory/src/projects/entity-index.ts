@@ -3,6 +3,7 @@ import type { MemoryStore } from "../store.js"
 import { vector as toVector } from "../database.js"
 import type { MemoryAI } from "../ai.js"
 import type { AIConfig } from "../config.js"
+import { MEDIA_EMBEDDING_PENDING, catalogModels } from "../media-embedding.js"
 
 const eligible = `e.data->>'memory_state' IS NOT 'archived' AND e.data->>'merged_into' IS NULL`
 const pending = `${eligible} AND NOT EXISTS(SELECT 1 FROM entity_embeddings emb
@@ -11,7 +12,7 @@ const RECONCILE_BATCH = 250
 const INDEX_RETRY_MS = 5 * 60_000
 
 /** Distinct indexed models via index seeks, not a periodic scan of every embedding row. */
-const indexedModels = (table: 'embeddings' | 'entity_embeddings') => `(WITH RECURSIVE model_list(model) AS (
+export const indexedModels = (table: 'embeddings' | 'entity_embeddings') => `(WITH RECURSIVE model_list(model) AS (
   SELECT min(model) FROM ${table}
   UNION ALL
   SELECT (SELECT min(e.model) FROM ${table} e WHERE e.model > model_list.model)
@@ -20,19 +21,18 @@ const indexedModels = (table: 'embeddings' | 'entity_embeddings') => `(WITH RECU
 
 /** Fan wildcard hints out to every model that has already reconciled or embedded rows. */
 async function materializeDirty(store: MemoryStore, model: string) {
+  await catalogModels(store, [model])
   await store.db.transaction(async sql => {
     await sql.query(`INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
       SELECT d.entity_id,m.model,d.generation,d.changed_at FROM entity_index_dirty d
       JOIN (SELECT $1 AS model
-      UNION SELECT model FROM ${indexedModels('entity_embeddings')}
-      UNION SELECT model FROM entity_index_reconcile) m
+      UNION ALL SELECT model FROM index_models WHERE model<>$1) m
       WHERE d.model='*'
       ON CONFLICT(entity_id,model) DO UPDATE SET generation=MAX(entity_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`, [model])
     await sql.query(`INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
       SELECT d.version_id,m.model,d.generation,d.changed_at FROM version_index_dirty d
       JOIN (SELECT $1 AS model
-      UNION SELECT model FROM ${indexedModels('embeddings')}
-      UNION SELECT model FROM version_index_reconcile) m
+      UNION ALL SELECT model FROM index_models WHERE model<>$1) m
       WHERE d.model='*'
       ON CONFLICT(version_id,model) DO UPDATE SET generation=MAX(version_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`, [model])
     await sql.query("DELETE FROM entity_index_dirty WHERE model='*'")
@@ -49,12 +49,12 @@ async function reconcileVersions(store: MemoryStore, model: string) {
     const rows = await store.db.query<{ id: string }>(`SELECT DISTINCT s.current_version_id AS id FROM sources s
       WHERE s.current_version_id>$2 AND s.status='active' AND s.current_version_id IS NOT NULL
         AND EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=s.current_version_id
-          AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
+          AND ${MEDIA_EMBEDDING_PENDING}
           AND NOT EXISTS(SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$1))
       ORDER BY s.current_version_id LIMIT ${RECONCILE_BATCH}`, [model, versionCursor])
     if (!rows.length) break
     await store.db.query(`INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
-      SELECT value,$1,COALESCE((SELECT generation FROM version_index_generation WHERE version_id=value),0)+1,now()
+      SELECT value,$1,COALESCE((SELECT generation FROM version_index_generation WHERE version_id=value),0),now()
       FROM json_each($2) WHERE true
       ON CONFLICT(version_id,model) DO UPDATE SET generation=MAX(version_index_dirty.generation,excluded.generation),changed_at=excluded.changed_at`,
     [model, JSON.stringify(rows.map(row => row.id))])
@@ -88,7 +88,7 @@ export async function scheduleEntityIndex(store: MemoryStore, config: AIConfig):
     JOIN sources s ON s.current_version_id=q.version_id AND s.status='active'
     WHERE q.model=$1
       AND EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=q.version_id
-        AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
+        AND ${MEDIA_EMBEDDING_PENDING}
         AND NOT EXISTS(SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$1))
       AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.payload->>'version_id'=q.version_id
         AND (j.state IN ('queued','running','waiting') OR (j.state IN ('failed','cancelled') AND j.updated_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes'))))
@@ -129,6 +129,7 @@ export async function indexEntities(store: MemoryStore, ai: MemoryAI, config: AI
         }
       }
     })
+    await catalogModels(store, [result.model])
     indexed += batch.length
     await progress({ embeddings: indexed })
   }

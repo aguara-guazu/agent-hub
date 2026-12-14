@@ -205,7 +205,7 @@ export class NativeEmbeddings {
     clearTimeout(this.stalled)
     this.failPending(error)
     if (!worker) return Promise.resolve()
-    const run = this.stopWorker(worker, wasLoaded && !hadPending).catch(() => undefined)
+    const run = this.stopWorker(worker, wasLoaded && !hadPending).then(() => undefined).catch(() => undefined)
     this.stopPromise = run
     void run.finally(() => { if (this.stopPromise === run) this.stopPromise = undefined })
     return run
@@ -249,15 +249,16 @@ export class NativeEmbeddings {
       try { worker.send({ shutdown: true }, error => { if (error) finish(false) }) } catch { finish(false) }
     })
   }
-  private async stopWorker(worker: ChildProcess, graceful: boolean) {
+  private async stopWorker(worker: ChildProcess, graceful: boolean): Promise<boolean> {
     worker.removeAllListeners()
-    if (worker.exitCode !== null || worker.signalCode !== null) return
-    if (graceful && await this.requestStop(worker, 5_000)) return
+    if (worker.exitCode !== null || worker.signalCode !== null) return true
+    if (graceful && await this.requestStop(worker, 5_000)) return true
     try { worker.kill() } catch { /* already gone */ }
-    if (await this.waitForExit(worker, 2_000)) return
+    if (await this.waitForExit(worker, 2_000)) return true
     try { worker.kill("SIGKILL") } catch { /* already gone */ }
-    await this.waitForExit(worker, 2_000)
-    worker.removeAllListeners()
+    const exited = await this.waitForExit(worker, 2_000)
+    if (exited) worker.removeAllListeners()
+    return exited
   }
   async close() {
     this.closed = true

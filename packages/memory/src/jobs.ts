@@ -42,17 +42,16 @@ export class JobRunner {
     private settings: () => Promise<AIConfig>, private fetcher: typeof fetch = fetch, private media?: MediaRuntime, private moduleEnabled: ModuleEnabled = () => true) {}
 
   async schedule(): Promise<number | null> {
-    // The core publishes a closed barrier in settings; a worker must not enqueue or mutate work while it is active.
-    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
-    if (gate && Number(gate.until ?? 0) > Date.now()) return Number(gate.until)
-    // An expired lease of another owner means that worker died mid-job (native crash, kill). Without the attempts cap a job
-    // that aborts the process is claimed again on every restart and takes the other running jobs down with it.
-    // Leases of this worker also expire across a macOS sleep; those jobs are still running here and renew on the next heartbeat.
+    // Recover dead owners before honoring a closed admission barrier: the lease deadline must not stall until reopening.
     const orphaned = await this.store.db.query(`UPDATE jobs SET state=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
       error=CASE WHEN attempts>=max_attempts THEN 'El proceso de trabajos se cerró inesperadamente en cada intento de este trabajo' ELSE error END,
       lease_until=NULL,lease_owner=NULL,available_at=now(),updated_at=now()
       WHERE state='running' AND lease_until<now() AND lease_owner IS NOT $1 RETURNING id,kind,state,attempts,max_attempts`, [this.workerId])
     for (const job of orphaned) console.error(`[job ${job.id}] ${job.kind} intento ${job.attempts}/${job.max_attempts}: el worker anterior se cerró con el trabajo en curso; queda ${job.state === 'failed' ? 'fallido' : 'en cola'}`)
+    if (orphaned.length) this.store.changed()
+    // The core publishes a closed barrier in settings; a worker must not enqueue or mutate work while it is active.
+    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
+    if (gate && Number(gate.until ?? 0) > Date.now()) return Number(gate.until)
     const earliest = (a: number | null, b: number | null) => a === null ? b : b === null ? a : Math.min(a, b)
     let next: number | null = null
     if (this.moduleEnabled('memory')) {
@@ -64,6 +63,27 @@ export class JobRunner {
     return next
   }
 
+  /** SQL predicate shared by claim and scheduling so the same boundary decides both. */
+  private claimableWhere(alias: string, p: { blocked: string; exclusive: string; single: string; max: string; imports: string; alongside: string; cut: string }): string {
+    const j = alias
+    return `${j}.state IN ('queued','waiting') AND ${j}.available_at<=${p.cut}
+      AND ${j}.kind NOT IN (SELECT value FROM json_each(${p.blocked}))
+      AND NOT EXISTS(SELECT 1 FROM jobs r WHERE r.state='running' AND (
+        ((r.kind IN (SELECT value FROM json_each(${p.exclusive})) OR ${j}.kind IN (SELECT value FROM json_each(${p.exclusive})))
+          AND NOT ((${j}.kind IN (SELECT value FROM json_each(${p.imports})) AND r.kind IN (SELECT value FROM json_each(${p.alongside})))
+            OR (r.kind IN (SELECT value FROM json_each(${p.imports})) AND ${j}.kind IN (SELECT value FROM json_each(${p.alongside})))))
+        OR (r.kind=${j}.kind AND ${j}.kind IN (SELECT value FROM json_each(${p.single})))
+        OR (r.payload->>'version_id' IS NOT NULL AND r.payload->>'version_id'=${j}.payload->>'version_id')
+        OR (${j}.kind IN ('sync','gmail') AND r.kind IN ('sync','gmail') AND r.payload->>'connector_id'=${j}.payload->>'connector_id'
+          AND NOT ((${j}.kind='gmail' AND r.payload->>'since' IS NOT NULL) OR (r.kind='gmail' AND ${j}.payload->>'since' IS NOT NULL)))))
+      AND NOT (COALESCE(${j}.payload->>'index_only',0) IN (1,'true') AND (SELECT count(*) FROM jobs r WHERE r.state='running'
+        AND COALESCE(r.payload->>'index_only',0) IN (1,'true'))>=${p.max})
+      AND NOT EXISTS(SELECT 1 FROM jobs x WHERE x.kind IN (SELECT value FROM json_each(${p.exclusive})) AND x.state IN ('queued','waiting')
+        AND x.kind NOT IN (SELECT value FROM json_each(${p.blocked})) AND x.available_at<=${p.cut} AND x.created_at<${j}.created_at
+        AND NOT (${j}.kind IN (SELECT value FROM json_each(${p.imports})) AND x.kind IN (SELECT value FROM json_each(${p.alongside})))
+        AND NOT EXISTS(SELECT 1 FROM jobs y WHERE y.state IN ('queued','waiting') AND y.kind NOT IN (SELECT value FROM json_each(${p.blocked})) AND y.available_at<=${p.cut} AND y.created_at<x.created_at))`
+  }
+
   /** Next instant at which a queued job of an enabled module becomes claimable; events cover earlier changes. */
   async nextJobAt(): Promise<number | null> {
     if (!this.moduleEnabled("memory")) return null
@@ -71,14 +91,22 @@ export class JobRunner {
     const gateUntil = Number(gate?.until ?? 0)
     if (gateUntil > Date.now()) return gateUntil
     const blocked = appModules.filter(module => !this.moduleEnabled(module.id)).flatMap(module => [...module.jobs] as string[])
-    const row = (await this.store.db.query<{ at: string | null }>(`SELECT MIN(available_at) AS at FROM jobs
-      WHERE state IN ('queued','waiting') AND available_at>now() AND kind NOT IN (SELECT value FROM json_each($1))`, [JSON.stringify(blocked)]))[0]
+    const cut = new Date().toISOString()
+    const params = [JSON.stringify(blocked), JSON.stringify(EXCLUSIVE_KINDS), JSON.stringify(SINGLE_KINDS), MAX_EMBEDDING_ONLY_JOBS, JSON.stringify(IMPORT_KINDS), JSON.stringify(IMPORTS_ALONGSIDE), cut]
+    const where = this.claimableWhere("j", { blocked: "$1", exclusive: "$2", single: "$3", max: "$4", imports: "$5", alongside: "$6", cut: "$7" })
+    const claimable = await this.store.db.query(`SELECT 1 FROM jobs j WHERE ${where} LIMIT 1`, params)
+    if (claimable.length) return 0
+    const row = (await this.store.db.query<{ at: string | null }>(`SELECT MIN(j.available_at) AS at FROM jobs j
+      WHERE j.state IN ('queued','waiting') AND j.available_at>$7 AND j.kind NOT IN (SELECT value FROM json_each($1))`, params))[0]
     return row?.at ? Date.parse(row.at) : null
   }
 
   /** A dead owner's lease is the recovery deadline even while other jobs keep running. */
   async nextLeaseAt(): Promise<number | null> {
     if (!this.moduleEnabled("memory")) return null
+    const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
+    const gateUntil = Number(gate?.until ?? 0)
+    if (gateUntil > Date.now()) return gateUntil
     const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(lease_until) AS at FROM jobs WHERE state='running' AND lease_until IS NOT NULL AND (lease_owner IS NULL OR lease_owner<>$1)", [this.workerId]))[0]
     return row?.at ? Date.parse(row.at) : null
   }
@@ -101,27 +129,14 @@ export class JobRunner {
   async claim(): Promise<Record<string, any> | undefined> {
     if (!this.moduleEnabled('memory')) return undefined
     const blocked = appModules.filter(module => !this.moduleEnabled(module.id)).flatMap(module => [...module.jobs] as string[])
+    const cut = new Date().toISOString()
+    const where = this.claimableWhere("j", { blocked: "$7", exclusive: "$2", single: "$3", max: "$4", imports: "$5", alongside: "$6", cut: "$8" })
     // The core publishes a closed barrier in settings; the job loop refuses claims inside the same statement.
     return (await this.store.db.query(`UPDATE jobs SET state='running',lease_owner=$1,lease_until=strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'),attempts=attempts+1,updated_at=now()
-      WHERE NOT EXISTS(SELECT 1 FROM settings g WHERE g.key='${ADMISSION_SETTING}' AND CAST(g.value->>'until' AS INTEGER)>CAST(strftime('%s','now') AS INTEGER)*1000)
-        AND id=(SELECT j.id FROM jobs j WHERE j.state IN ('queued','waiting') AND j.available_at<=now()
-        AND j.kind NOT IN (SELECT value FROM json_each($7))
-        AND NOT EXISTS(SELECT 1 FROM jobs r WHERE r.state='running' AND (
-          ((r.kind IN (SELECT value FROM json_each($2)) OR j.kind IN (SELECT value FROM json_each($2)))
-            AND NOT ((j.kind IN (SELECT value FROM json_each($5)) AND r.kind IN (SELECT value FROM json_each($6)))
-              OR (r.kind IN (SELECT value FROM json_each($5)) AND j.kind IN (SELECT value FROM json_each($6)))))
-          OR (r.kind=j.kind AND j.kind IN (SELECT value FROM json_each($3)))
-          OR (r.payload->>'version_id' IS NOT NULL AND r.payload->>'version_id'=j.payload->>'version_id')
-          OR (j.kind IN ('sync','gmail') AND r.kind IN ('sync','gmail') AND r.payload->>'connector_id'=j.payload->>'connector_id'
-            AND NOT ((j.kind='gmail' AND r.payload->>'since' IS NOT NULL) OR (r.kind='gmail' AND j.payload->>'since' IS NOT NULL)))))
-        AND NOT (COALESCE(j.payload->>'index_only',0) IN (1,'true') AND (SELECT count(*) FROM jobs r WHERE r.state='running'
-          AND COALESCE(r.payload->>'index_only',0) IN (1,'true'))>=$4)
-        AND NOT EXISTS(SELECT 1 FROM jobs x WHERE x.kind IN (SELECT value FROM json_each($2)) AND x.state IN ('queued','waiting')
-          AND x.kind NOT IN (SELECT value FROM json_each($7)) AND x.available_at<=now() AND x.created_at<j.created_at
-          AND NOT (j.kind IN (SELECT value FROM json_each($5)) AND x.kind IN (SELECT value FROM json_each($6)))
-          AND NOT EXISTS(SELECT 1 FROM jobs y WHERE y.state IN ('queued','waiting') AND y.kind NOT IN (SELECT value FROM json_each($7)) AND y.available_at<=now() AND y.created_at<x.created_at))
+      WHERE NOT EXISTS(SELECT 1 FROM settings g WHERE g.key='${ADMISSION_SETTING}' AND CAST(g.value->>'until' AS INTEGER)>(CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4) AS INTEGER)))
+        AND id=(SELECT j.id FROM jobs j WHERE ${where}
         ORDER BY CASE WHEN j.kind IN ('gmail','sync') THEN 0 ELSE 1 END,j.created_at LIMIT 1) RETURNING *`,
-      [this.workerId, JSON.stringify(EXCLUSIVE_KINDS), JSON.stringify(SINGLE_KINDS), MAX_EMBEDDING_ONLY_JOBS, JSON.stringify(IMPORT_KINDS), JSON.stringify(IMPORTS_ALONGSIDE), JSON.stringify(blocked)]))[0]
+      [this.workerId, JSON.stringify(EXCLUSIVE_KINDS), JSON.stringify(SINGLE_KINDS), MAX_EMBEDDING_ONLY_JOBS, JSON.stringify(IMPORT_KINDS), JSON.stringify(IMPORTS_ALONGSIDE), JSON.stringify(blocked), cut]))[0]
   }
 
   async run(job: Record<string, any>, signal: AbortSignal): Promise<boolean> {

@@ -213,6 +213,7 @@ export class GatewayServer {
   private readonly outbox: MemoryOutbox | undefined
   private deliveryTimer: ReturnType<typeof setTimeout> | undefined
   private deliveryWatcher: (() => void) | undefined
+  private deliveryGeneration = 0
   private closed = false
   private flushingMemory = false
   private readonly memorySessions = new Map<string, Record<string, unknown>>()
@@ -262,19 +263,24 @@ export class GatewayServer {
 
   async connect(transport: Transport): Promise<void> {
     await this.server.connect(transport)
+    if (this.closed) return
     this.connected = true
     if (this.outbox) {
-      await this.outbox.watch(() => { if (!this.closed) void this.flushMemory().catch(() => undefined) })
-      this.deliveryWatcher = () => this.outbox?.closeWatch()
+      const outbox = this.outbox
+      await outbox.watch(() => { if (!this.closed) void this.flushMemory().catch(() => undefined) })
+      if (this.closed) { outbox.closeWatch(); return }
+      this.deliveryWatcher = () => outbox.closeWatch()
       void this.flushMemory().catch(() => undefined)
     }
   }
 
   async close(): Promise<void> {
     this.closed = true
+    this.deliveryGeneration++
     clearTimeout(this.deliveryTimer)
     this.deliveryWatcher?.()
     this.deliveryWatcher = undefined
+    this.outbox?.closeWatch()
     try {
       if (this.memoryUsed) await this.endMemorySession()
     } catch {
@@ -338,15 +344,20 @@ export class GatewayServer {
   /** Wake only for a real delivery or its retry deadline; an empty outbox needs no timer. */
   private scheduleDelivery(delayMs?: number) {
     clearTimeout(this.deliveryTimer)
+    const generation = ++this.deliveryGeneration
     const outbox = this.outbox
     if (!outbox || this.closed) return
     const arm = (ms: number) => {
-      this.deliveryTimer = setTimeout(() => { void this.flushMemory().catch(() => undefined) }, Math.max(1_000, ms))
+      if (this.closed || generation !== this.deliveryGeneration) return
+      this.deliveryTimer = setTimeout(() => {
+        if (this.closed || generation !== this.deliveryGeneration) return
+        void this.flushMemory().catch(() => undefined)
+      }, Math.max(1_000, ms))
       this.deliveryTimer.unref?.()
     }
     if (delayMs !== undefined) { arm(delayMs); return }
     void outbox.nextAvailable().then(next => {
-      if (this.closed || next === null) return
+      if (this.closed || generation !== this.deliveryGeneration || next === null) return
       arm(next - Date.now())
     }).catch(() => undefined)
   }

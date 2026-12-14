@@ -28,6 +28,19 @@ const BLOCKED_BACKSTOP_MS = 5 * 60_000
 const LOCK_BACKOFF_MAX_MS = 30_000
 const EMPTY_SNAPSHOT = "<empty>"
 
+function validEntry(value: unknown): value is Entry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const entry = value as Partial<Entry>
+  if (typeof entry.id !== "string" || !/^[\da-f-]{36}$/.test(entry.id)) return false
+  if (entry.operation !== "sync_tasks" && entry.operation !== "finish_notes") return false
+  if (!entry.args || typeof entry.args !== "object" || Array.isArray(entry.args)) return false
+  if (!entry.meta || typeof entry.meta !== "object" || Array.isArray(entry.meta)) return false
+  if (typeof entry.attempts !== "number" || !Number.isSafeInteger(entry.attempts) || entry.attempts < 0) return false
+  if (typeof entry.available_at !== "number" || !Number.isFinite(entry.available_at)) return false
+  if (entry.blocked_hash !== undefined && typeof entry.blocked_hash !== "string") return false
+  return true
+}
+
 export class MemoryOutbox {
   private running: Promise<void> | undefined
   private watcher: FSWatcher | null = null
@@ -35,6 +48,7 @@ export class MemoryOutbox {
   private watchTimer: ReturnType<typeof setTimeout> | undefined
   private watchCallback: (() => void) | undefined
   private watchRetries = 0
+  private generation = 0
   private lockRetryAt = 0
   private lockFailures = 0
   constructor(readonly directory: string) {}
@@ -49,9 +63,10 @@ export class MemoryOutbox {
 
   private async openWatcher(): Promise<void> {
     if (this.watchClosed) return
+    const generation = this.generation
     try {
       await mkdir(this.directory, { recursive: true, mode: 0o700 })
-      if (this.watchClosed) return
+      if (this.watchClosed || generation !== this.generation) return
       const watcher = watch(this.directory, { persistent: false }, (_event, name) => {
         if (name === null || name.endsWith(".json")) this.watchCallback?.()
       })
@@ -69,21 +84,24 @@ export class MemoryOutbox {
       watcher.on("error", reopen)
       watcher.on("close", reopen)
     } catch {
-      this.scheduleWatchReopen()
+      if (generation === this.generation) this.scheduleWatchReopen()
     }
   }
 
   private scheduleWatchReopen() {
     if (this.watchClosed || this.watchTimer) return
+    const generation = this.generation
     const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.watchRetries++, 5))
     this.watchTimer = setTimeout(() => {
       this.watchTimer = undefined
-      void this.openWatcher().then(() => { if (!this.watchClosed) this.watchCallback?.() }).catch(() => this.scheduleWatchReopen())
+      if (this.watchClosed || generation !== this.generation) return
+      void this.openWatcher().then(() => { if (!this.watchClosed && generation === this.generation) this.watchCallback?.() }).catch(() => this.scheduleWatchReopen())
     }, delay)
     this.watchTimer.unref?.()
   }
 
   closeWatch() {
+    this.generation++
     this.watchClosed = true
     this.watchCallback = undefined
     clearTimeout(this.watchTimer)
@@ -165,7 +183,9 @@ export class MemoryOutbox {
       this.lockFailures = 0
       let entry: Entry | undefined
       try {
-        entry = JSON.parse(await readFile(path, "utf8")) as Entry
+        const parsed: unknown = JSON.parse(await readFile(path, "utf8"))
+        if (!validEntry(parsed)) throw new Error("invalid_entry")
+        entry = parsed
         const current = view()
         if (entry.available_at > Date.now() && (!entry.blocked_hash || entry.blocked_hash === (current.snapshotHash || EMPTY_SNAPSHOT))) continue
         const memory = current.upstreams().find(isMemorySpec)

@@ -18,7 +18,7 @@ export const memory = {
     'review_duplicate', 'timeline', 'list_tasks', 'get_task',
     'save_task', 'task_stats', 'list_notes', 'write_note',
     'finish_notes', 'list_project_suggestions', 'review_project_suggestion', 'infer_projects',
-    'review', 'export_backup', 'delete_entity',
+    'review', 'export_backup', 'delete_entity', 'pending_summary',
     'sync_tasks', 'sync_sources', 'sync_connector', 'repair_google', 'process_files', 'assign_fragment',
     'project_automation_status', 'project_automation_activate', 'push_propose', 'publish_source'],
   operationPrefixes: [],

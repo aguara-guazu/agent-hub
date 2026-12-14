@@ -8,6 +8,7 @@ import { lenientItems, type MemoryAI } from '../ai.js'
 import { usesRemoteExtraction, type AIConfig } from '../config.js'
 import { inferIdentities } from './identity-inference.js'
 import { extractionHash, inferProject } from './project-inference.js'
+import { MEDIA_EMBEDDING_PENDING, catalogModels, hasMediaEmbedding } from '../media-embedding.js'
 
 const factSchema = z.object({ category: z.enum(['summary', 'decision', 'commitment', 'finding', 'risk']),
   text: z.string().min(1).max(3000), evidence_ids: z.array(z.string().uuid()).min(1).max(30),
@@ -50,7 +51,7 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
   }
   if (config.embeddings_enabled && !identityOnly) {
     const existing = new Set((await store.db.query('SELECT fragment_id FROM embeddings WHERE model=$1 AND fragment_id IN (SELECT value FROM json_each($2))', [config.embedding_model, fragments.map(f => f.id)])).map(r => r.fragment_id))
-    const pending = fragments.filter(f => !f.metadata?.media_embedding && (force || !existing.has(f.id)))
+    const pending = fragments.filter(f => !hasMediaEmbedding(f.metadata?.media_embedding) && (force || !existing.has(f.id)))
     for (let offset = 0; offset < pending.length; offset += 8) {
       signal.throwIfAborted()
       const batch = pending.slice(offset, offset + 8)
@@ -61,12 +62,13 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
         for (const [index, vector] of result.vectors.entries()) await sql.query(`INSERT INTO embeddings(fragment_id,model,dimension,embedding) VALUES($1,$2,$3,$4)
           ON CONFLICT(fragment_id,model) DO UPDATE SET dimension=excluded.dimension,embedding=excluded.embedding,created_at=now()`, [batch[index]!.id, result.model, vector.length, toVector(vector)])
       })
+      await catalogModels(store, [result.model])
       embeddings += batch.length
       await progress({ stage: 'embeddings', embeddings, total_fragments: fragments.length })
     }
     await store.db.query(`DELETE FROM version_index_dirty WHERE version_id=$1 AND model=$2 AND generation=$3
       AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=$1
-        AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
+        AND ${MEDIA_EMBEDDING_PENDING}
         AND NOT EXISTS(SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$2))`,
       [versionId, config.embedding_model, indexGeneration])
   }
