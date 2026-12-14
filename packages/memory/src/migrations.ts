@@ -1345,4 +1345,28 @@ CREATE INDEX entities_project_match_source ON entities((data->>'source_entity_id
   WHERE kind='fact' AND data->>'category'='project_match';
 CREATE INDEX connectors_enabled_error ON connectors(enabled,last_error);
 ALTER TABLE recordings ADD COLUMN audio_retry_at TIMESTAMP;
+`, String.raw`
+-- F4: exact candidate indexes for search, publication heads and model discovery.
+-- entities_substrings only prunes candidates; callers keep their original ILIKE residual checks.
+CREATE VIRTUAL TABLE entities_substrings USING fts5(text, content='', contentless_delete=1, tokenize='trigram case_sensitive 1');
+INSERT INTO entities_substrings(rowid,text) SELECT rid,lower(memory_entity_text(title,data)) FROM entities;
+CREATE TRIGGER entities_substrings_insert AFTER INSERT ON entities BEGIN
+  INSERT INTO entities_substrings(rowid,text) VALUES(new.rid,lower(memory_entity_text(new.title,new.data)));
+END;
+CREATE TRIGGER entities_substrings_delete AFTER DELETE ON entities BEGIN
+  DELETE FROM entities_substrings WHERE rowid=old.rid;
+END;
+CREATE TRIGGER entities_substrings_update AFTER UPDATE OF title,data ON entities BEGIN
+  DELETE FROM entities_substrings WHERE rowid=old.rid;
+  INSERT INTO entities_substrings(rowid,text) VALUES(new.rid,lower(memory_entity_text(new.title,new.data)));
+END;
+CREATE INDEX embeddings_model_dimension ON embeddings(model,dimension,fragment_id);
+CREATE INDEX entity_embeddings_model_dimension ON entity_embeddings(model,dimension,entity_id,content_hash);
+CREATE INDEX shared_events_payload_key ON shared_events(project_id,(payload->>'key'),id);
+-- The archived set is normally empty; force it to drive the join instead of scanning all fragment_projects.
+DROP VIEW IF EXISTS archived_only_fragments;
+CREATE VIEW archived_only_fragments AS
+  SELECT DISTINCT fp.fragment_id AS id FROM archived_projects a CROSS JOIN fragment_projects fp ON fp.project_id=a.project_id
+  WHERE NOT EXISTS (SELECT 1 FROM fragment_projects other WHERE other.fragment_id=fp.fragment_id
+    AND other.project_id NOT IN (SELECT project_id FROM archived_projects));
 `]

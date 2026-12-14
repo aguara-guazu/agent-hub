@@ -36,6 +36,16 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
   const substring = substringMatch(input.query)
   const substringParam = substring && !matches.operators ? (lexicalParams.push(substring), `$${lexicalParams.length}`) : null
   const textMatch = `ilike(f.text,'%' || $8 || '%')`
+  // The title fallback uses the entity trigram index as a candidate superset, then keeps the exact title ILIKE.
+  // Driving from entities also avoids walking every current fragment when the title does not match.
+  const titleCandidates = substringParam ? `FROM entities_substrings
+    CROSS JOIN entities e ON e.rid=entities_substrings.rowid
+    CROSS JOIN sources s ON s.entity_id=e.id AND s.status='active'
+    CROSS JOIN fragments f ON f.version_id=s.current_version_id
+    WHERE entities_substrings MATCH ${substringParam} AND ${filters.where} AND ilike(e.title,'%' || $8 || '%')`
+    : `FROM entities e CROSS JOIN sources s ON s.entity_id=e.id AND s.status='active'
+    CROSS JOIN fragments f ON f.version_id=s.current_version_id
+    WHERE ${filters.where} AND ilike(e.title,'%' || $8 || '%')`
   const lexical = input.mode === 'semantic' ? [] : await db.query(`WITH fts AS MATERIALIZED (${matches.sql}),
     candidates AS (
       SELECT f.id,fts.rank/(1+fts.rank) + CASE WHEN ${textMatch} THEN 1 ELSE 0 END AS score
@@ -48,7 +58,7 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
         WHERE ${filters.where} AND ${textMatch} ${substringParam ? `AND fragments_substrings MATCH ${substringParam}` : ''}
         UNION ALL
         SELECT f.id,CASE WHEN ${textMatch} THEN 1 ELSE 0 END AS score
-        ${currentJoins} WHERE ${filters.where} AND ilike(e.title,'%' || $8 || '%')`}
+        ${titleCandidates}`}
     ) SELECT id,max(score) AS score FROM candidates GROUP BY id ORDER BY score DESC,id LIMIT 200`, lexicalParams)
 
   const scores = new Map<string, number>()

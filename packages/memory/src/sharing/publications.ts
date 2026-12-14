@@ -276,17 +276,79 @@ export class SharedPublications extends SharedEvents {
       await sql.query("UPDATE shared_events SET applied=1 WHERE project_id=$1 AND payload->>'kind'='object' AND payload->>'key'=$2", [projectId, key])
     })
   }
+  /** Batched form of publicationHeads/objectHeads for list views; same ordering and supersession rules. */
+  private async headsForKeys<T extends Publication | SharedObject>(projectId: string, keys: string[], kind: 'publication' | 'object') {
+    const heads = new Map<string, { id: string; payload: T }[]>()
+    if (!keys.length) return heads
+    const rows = await this.store.db.query<{ id: string; payload: T; item_key: string }>(`SELECT id,payload,payload->>'key' AS item_key
+      FROM shared_events WHERE project_id=$1 AND payload->>'kind'=$2
+        AND payload->>'key' IN (SELECT value FROM json_each($3)) ORDER BY id`, [projectId, kind, JSON.stringify(keys)])
+    const grouped = new Map<string, { id: string; payload: T }[]>()
+    for (const row of rows) {
+      const list = grouped.get(row.item_key) ?? []
+      list.push({ id: row.id, payload: row.payload })
+      grouped.set(row.item_key, list)
+    }
+    for (const key of keys) {
+      const candidates = grouped.get(key) ?? []
+      const superseded = new Set(candidates.flatMap(r => r.payload.previous))
+      heads.set(key, candidates.filter(r => !superseded.has(r.id)))
+    }
+    return heads
+  }
+  /** One indexed query for all listed keys, preserving contributors' per-key seq order. */
+  private async contributorsForKeys(projectId: string, keys: string[]) {
+    const contributors = new Map<string, Record<string, any>[]>()
+    if (!keys.length) return contributors
+    const project = await this.get(projectId)
+    const rows = await this.store.db.query<Record<string, any>>(`SELECT e.id,e.document->>'author' AS author,
+      e.payload->>'agent' AS agent,e.received_from,e.document->>'created_at' AS created_at,
+      CASE WHEN e.payload->>'kind'='observation' THEN (
+        SELECT target.payload->>'key' FROM shared_events target
+        WHERE target.project_id=e.project_id AND target.id=e.payload->>'publication'
+      ) ELSE e.payload->>'key' END AS item_key
+      FROM shared_events e
+      WHERE e.project_id=$1 AND (
+        e.payload->>'key' IN (SELECT value FROM json_each($2))
+        OR (e.payload->>'kind'='observation' AND e.payload->>'publication' IN (
+          SELECT id FROM shared_events WHERE project_id=$1
+            AND payload->>'key' IN (SELECT value FROM json_each($2))
+        ))
+      ) ORDER BY e.seq`, [projectId, JSON.stringify(keys)])
+    for (const row of rows) {
+      const { item_key, ...contributor } = row
+      if (!item_key) continue
+      const list = contributors.get(item_key) ?? []
+      list.push({ ...contributor, name: project.policy.members.find(m => m.identity.id === row.author)?.identity.name ?? row.author })
+      contributors.set(item_key, list)
+    }
+    return contributors
+  }
   async publications(projectId: string) {
-    const rows = await this.store.db.query('SELECT * FROM shared_items WHERE project_id=$1 ORDER BY item_key', [projectId])
+    const db = this.store.db
+    const [rows, objectRows] = await Promise.all([
+      db.query('SELECT * FROM shared_items WHERE project_id=$1 ORDER BY item_key', [projectId]),
+      db.query('SELECT * FROM shared_objects WHERE project_id=$1', [projectId]),
+    ])
+    const publicationKeys = [...new Set(rows.map(row => row.item_key as string))]
+    const objectKeys = [...new Set(objectRows.map(row => row.item_key as string))]
+    const keys = [...new Set([...publicationKeys, ...objectKeys])]
+    const [publicationHeads, objectHeads, contributors] = await Promise.all([
+      this.headsForKeys<Publication>(projectId, publicationKeys, 'publication'),
+      this.headsForKeys<SharedObject>(projectId, objectKeys, 'object'),
+      this.contributorsForKeys(projectId, keys),
+    ])
     const items = []
     for (const row of rows) {
-      const heads = await this.publicationHeads(projectId, row.item_key)
-      items.push({ key: row.item_key, entity_id: row.entity_id, contributors: await this.contributors(projectId, row.item_key), conflict: new Set(heads.map(h => digest(versionContent(h.payload)))).size > 1,
+      const heads = publicationHeads.get(row.item_key) ?? []
+      items.push({ key: row.item_key, entity_id: row.entity_id, contributors: contributors.get(row.item_key) ?? [],
+        conflict: new Set(heads.map(h => digest(versionContent(h.payload)))).size > 1,
         versions: heads.map(h => ({ event_id: h.id, title: h.payload.title, facts: h.payload.facts, fragments: h.payload.fragments.length })) })
     }
-    for (const row of await this.store.db.query('SELECT * FROM shared_objects WHERE project_id=$1', [projectId])) {
-      const heads = await this.objectHeads(projectId, row.item_key)
-      items.push({ key: row.item_key, entity_id: row.local_id, contributors: await this.contributors(projectId, row.item_key), conflict: new Set(heads.map(h => digest(h.payload.value))).size > 1,
+    for (const row of objectRows) {
+      const heads = objectHeads.get(row.item_key) ?? []
+      items.push({ key: row.item_key, entity_id: row.local_id, contributors: contributors.get(row.item_key) ?? [],
+        conflict: new Set(heads.map(h => digest(h.payload.value))).size > 1,
         versions: heads.map(h => ({ event_id: h.id, title: h.payload.value.title, facts: [], fragments: 0 })) })
     }
     return items
