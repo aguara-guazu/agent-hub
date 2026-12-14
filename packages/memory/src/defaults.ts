@@ -90,6 +90,7 @@ export class MemoryDefaults {
           await store.enqueue('index_entities', {}, `entity-index:${NATIVE_EMBEDDING_MODEL}`, sql)
           await sql.query('UPDATE settings SET value=$1 WHERE key=$2', [JSON.stringify({ ...current, embedding_state: 'ready', completed_at: new Date().toISOString() }), DEFAULTS_KEY])
         })
+        this.service.kickJobs()
       } else if (status.state === 'error') {
         await db.query("UPDATE settings SET value=json_set(value,'$.embedding_state','error','$.error',$1) WHERE key=$2 AND value->>'embedding_state' IN ('pending','downloading')", [status.error ?? 'No se pudo descargar Gemma', DEFAULTS_KEY])
       } else if (status.state !== 'downloading') {

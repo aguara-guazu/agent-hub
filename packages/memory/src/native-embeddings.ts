@@ -151,7 +151,7 @@ export class NativeEmbeddings {
   async close() { this.closed = true; await this.stop(); await this.queue }
 }
 
-/** Text embedding engines run in parallel. Each worker uses two ONNX threads and loads the model only while it has work. */
+/** Un único motor de embeddings carga el modelo bajo demanda y lo descarga tras inactividad. */
 export const NATIVE_EMBEDDING_ENGINES = 1
 export const NATIVE_EMBEDDING_IDLE_MS = 30_000
 export type TextEmbeddings = Pick<NativeEmbeddings, 'embed'>

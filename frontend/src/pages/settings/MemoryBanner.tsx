@@ -8,7 +8,7 @@ import { workerActive } from "./memory"
 
 /**
  * El único aviso de página de una sección que depende de la memoria. Prioridad: memoria caída o migrando,
- * después `own` (el aviso propio de la sección) y por último el trabajador detenido. Devuelve `null` si no hay nada.
+ * después `own` (el aviso propio de la sección) y por último el bucle de trabajos detenido. Devuelve `null` si no hay nada.
  */
 export function useMemoryBanner(own: ReactNode = null): ReactNode {
   const { t } = useT("settings")

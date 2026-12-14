@@ -52,7 +52,7 @@ const scopedReads = new Set<string>([...projectReadOperations, ...sharingReadOpe
 const JOB_WAKE_OPERATIONS = new Set([
   "save_connector", "sync_sources", "sync_connector", "repair_google",
   "retry_job", "cancel_job", "reprocess", "rebuild_embeddings", "process_files",
-  "review_duplicate", "review_identity", "merge_people",
+  "review_duplicate", "review_identity", "merge_people", "assign_fragment",
 ])
 export const memoryTools = Object.entries(definitions).map(([name, [description, schema]]) => {
   const inputSchema = { ...z.toJSONSchema(schema), type: 'object' } as Record<string, any>
@@ -88,12 +88,12 @@ export class MemoryOperations {
   readonly interhubTools: InterhubTools
   readonly teams: TeamOrchestration | undefined
   readonly fleet: TeamOrca | undefined
-  /** Set by the service once the schedule runtime exists; absent in worker processes, where schedule tools are unavailable. */
+  /** Set by the service once the schedule runtime exists; absent in standalone job loops, where schedule tools are unavailable. */
   schedules: ScheduleAdmin | undefined
   setSharedPaused: ((projectId: string, paused: boolean) => Promise<{ paused: boolean }>) | undefined
   /** Set by the service: backups run inside it so a stop never cuts one. */
   admission: AdmissionGate | undefined
-  /** Set by the core service; absent in worker-only memory processes. */
+  /** Set by the core service; absent in standalone memory job loops. */
   hubStop: HubStopCoordinator | undefined
   readonly projectAutomation: ProjectAutomationService
   private readonly sharedPublications: SharedPublications

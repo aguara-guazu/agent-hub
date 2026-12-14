@@ -101,8 +101,7 @@ export class JobRunner {
   async claim(): Promise<Record<string, any> | undefined> {
     if (!this.moduleEnabled('memory')) return undefined
     const blocked = appModules.filter(module => !this.moduleEnabled(module.id)).flatMap(module => [...module.jobs] as string[])
-    // The worker is a separate process: core publishes the closed admission gate of a silent update in `settings`, and a claim
-    // is refused in the same statement that would take the job. Queued jobs wait; running ones are counted by core as blockers.
+    // The core publishes a closed barrier in settings; the job loop refuses claims inside the same statement.
     return (await this.store.db.query(`UPDATE jobs SET state='running',lease_owner=$1,lease_until=strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'),attempts=attempts+1,updated_at=now()
       WHERE NOT EXISTS(SELECT 1 FROM settings g WHERE g.key='${ADMISSION_SETTING}' AND CAST(g.value->>'until' AS INTEGER)>CAST(strftime('%s','now') AS INTEGER)*1000)
         AND id=(SELECT j.id FROM jobs j WHERE j.state IN ('queued','waiting') AND j.available_at<=now()
@@ -177,7 +176,7 @@ export class JobRunner {
         await jobQuery("UPDATE jobs SET state='queued',attempts=max(0,attempts-1),lease_until=NULL,lease_owner=NULL,available_at=now(),updated_at=now() WHERE id=$1 AND lease_owner=$2", [job.id, this.workerId])
         return true
       }
-      // The stored message is user-facing and generic; worker.log keeps the stack for the job's failure report.
+      // The stored message is user-facing and generic; core.log keeps the stack for the job's failure report.
       const diagnostic = error instanceof Error ? error.stack ?? error.message : String(error)
       console.error(diagnostic.split(/\r?\n/).map(line => `[job ${job.id}] ${job.kind} intento ${job.attempts}/${job.max_attempts}: ${line}`).join('\n'))
       const message = error instanceof MemoryError ? error.message : controller.signal.aborted ? 'Trabajo interrumpido; se puede reanudar' : 'No se pudo completar el trabajo; revisá disponibilidad y configuración de la fuente'

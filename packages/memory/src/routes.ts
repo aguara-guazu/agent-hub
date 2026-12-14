@@ -101,8 +101,8 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
       details: { Tipo: job.kind, Estado: job.state, Etapa: String(progress.stage ?? '-'), Intentos: `${job.attempts}/${job.max_attempts}`,
         ...(progress.provider ? { Proveedor: `${progress.provider}${progress.model ? ` / ${progress.model}` : ''}` } : {}),
         Creado: String(job.created_at), Actualizado: String(job.updated_at) },
-      logs: [{ name: 'worker, este trabajo', lines: lines.filter(line => line.includes(job.id)).slice(-60) },
-        { name: 'worker, cierres del proceso', lines: lines.filter(line => line.includes('[supervisor]')).slice(-10) }],
+      logs: [{ name: 'core, este trabajo', lines: lines.filter(line => line.includes(job.id)).slice(-60) },
+        { name: 'core, cierres del bucle de trabajos', lines: lines.filter(line => line.includes('[supervisor]')).slice(-10) }],
       home: homedir(),
     })
   })

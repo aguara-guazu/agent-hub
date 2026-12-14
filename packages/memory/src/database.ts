@@ -202,8 +202,8 @@ export class MemoryDatabase implements Sql {
   }
 
   /**
-   * Serializes original-file IO with the database changes that reference it, across the HTTP and
-   * worker processes. Must be entered before any transaction, never from inside one.
+   * Serializes original-file IO with the database changes that reference it, across HTTP and job-loop
+   * operations. Must be entered before any transaction, never from inside one.
    */
   async withOriginals<T>(fn: () => Promise<T>): Promise<T> {
     if (this.current()) throw new Error('withOriginals no puede usarse dentro de una transacción')

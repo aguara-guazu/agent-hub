@@ -578,7 +578,8 @@ export class MemoryStore {
   async enqueue(kind: string, payload: unknown, key: string, sql: Sql = this.db) {
     const row = (await sql.query(`INSERT INTO jobs(id,kind,payload,dedupe_key) VALUES($1,$2,$3,$4)
       ON CONFLICT(dedupe_key) WHERE state IN ('queued','running','waiting') DO UPDATE SET dedupe_key=excluded.dedupe_key RETURNING *`, [randomUUID(), kind, JSON.stringify(payload), key]))[0]!
-    this.changed()
+    // Inside an explicit transaction the caller wakes the loop after commit; waking now could be observed before it.
+    if (sql === this.db) this.changed()
     return row
   }
 }

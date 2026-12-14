@@ -232,7 +232,7 @@ export class MemoryService {
     if (this.orchestrationOwner) this.current.schedules = this.createSchedules(db, store, ai, operations)
     return this.current
   }
-  /** Clock and admission of schedules; they live only where the orchestration owner runs, never in the worker process. */
+  /** Clock and admission of schedules; they live only where the orchestration owner runs. */
   private createSchedules(db: MemoryDatabase, store: MemoryStore, ai: MemoryAI, operations: MemoryOperations) {
     const schedules = new ScheduleStore(db), automation = this.automation
     // Readers of this area; the decision store readers come through `automation.effects` and those of the project automation from its service, both resolved on each run.
@@ -370,7 +370,7 @@ export class MemoryService {
     const fleet=(await this.get()).operations.fleet
     return fleet instanceof HubTeamRuntime ? fleet.liveCount() : 0
   }
-  /** Mirrors the gate into `settings` so the worker process refuses claims inside the statement that would take a job. */
+  /** Mirrors the gate into `settings` so the in-process job loop refuses claims inside the statement that would take a job. */
   private async publishAdmission(state: { token: string; until: number } | null): Promise<void> {
     const db = this.admissionDb ?? (await this.get()).db
     if (state) await db.query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [ADMISSION_SETTING, JSON.stringify(state)])

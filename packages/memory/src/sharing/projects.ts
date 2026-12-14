@@ -18,8 +18,8 @@ export class SharedProjects {
   async identity(): Promise<Identity> {
     let stored = this.vault.read<{ seed: string; name: string }>('sharing-identity')
     if (!stored) stored = await this.store.db.transaction(async () => {
-      // The UI and worker run in separate processes. Serialize first creation so
-      // neither can overwrite the other's identity after it has signed an event.
+      // HTTP requests and job-loop tasks can race the first identity creation; serialize it
+      // so neither can overwrite the other's identity after it has signed an event.
       const existing = this.vault.read<{ seed: string; name: string }>('sharing-identity')
       if (existing) return existing
       const created = { seed: randomKey(), name: 'Mi Hub' }; this.vault.save('sharing-identity', created); return created
