@@ -259,11 +259,10 @@ async function withSnapshotLock<T>(directory: string, action: () => Promise<T>):
   try { return await action() } finally { await rm(lock, { force: true }).catch(() => undefined) }
 }
 function protectedSnapshots(directory: string): Set<string> {
-  const ids = new Set<string>()
-  for (const { state } of readJournals(directory)) {
-    if (state.reason === "update" && state.state === "published" && state.snapshot) ids.add(state.snapshot)
-  }
-  return ids
+  const updates = readJournals(directory)
+    .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
+    .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
+  return new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
 }
 function targets(directory: string, hubDatabase?: string, desktopRecordings?: string): SnapshotTargets {
   return {
@@ -601,7 +600,7 @@ export class SnapshotStore {
     const quarantine = join(this.backups, "quarantine")
     const uid = typeof process.getuid === "function" ? process.getuid() : null
     for (const name of await readdir(this.backups)) {
-      if (!(name.endsWith(".tmp") || name.startsWith(".tmp-")) || name === ".lock") continue
+      if (!(name.endsWith(".tmp") || name.startsWith(".tmp-") || name.startsWith(".verify-")) || name === ".lock") continue
       const path = join(this.backups, name)
       const info = await lstat(path).catch(() => null)
       if (!info || info.isSymbolicLink()) continue
@@ -887,8 +886,7 @@ function reconcileRestoredMemory(path: string, exportedAt: string): void {
     run("chat_sessions", `UPDATE chat_sessions SET key_hash='restored-'||id,lease_until=NULL,process_id=NULL,process_started=NULL,gateway_session_id=NULL,
       native_id=NULL,state='offline',closed_at=COALESCE(closed_at,'${quoted}'),capability='next_turn'`)
     run("chat_deliveries", `UPDATE chat_deliveries SET attempts=5,next_attempt_at='9999-12-31T23:59:59.999Z',
-      error='restored_delivery_uncertain' WHERE handled_at IS NULL AND cancelled_at IS NULL AND notified_at IS NULL`)
-    run("chat_deliveries", `UPDATE chat_deliveries SET error='restored_delivery_uncertain' WHERE handled_at IS NULL AND cancelled_at IS NULL`)
+      error='restored_delivery_uncertain' WHERE handled_at IS NULL AND cancelled_at IS NULL`)
     run("chat_team_members", `UPDATE chat_team_members SET runtime=NULL,invitation_hash=NULL,invitation_expires_at=NULL,
       state=CASE WHEN state IN ('prepared','workspace_intent','workspace_created','launch_intent','accepted','unknown') THEN 'paused' ELSE state END`)
     run("chat_team_plans", `UPDATE chat_team_plans SET state='paused' WHERE state NOT IN ('completed','cancelled')`)
@@ -909,31 +907,39 @@ function reconcileRestoredMemory(path: string, exportedAt: string): void {
   } catch (error) { try { db.exec("ROLLBACK") } catch { /* no transaction */ } throw error } finally { db.close() }
 }
 
-/** Raises the local P2P sequence floor outside the snapshot set and persists it in Vault. */
-export async function recordSequenceFloor(dbPath: string, vault: Vault): Promise<{ shared_events: number; interhub_events: number }> {
+export interface SequenceQuery {
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>
+}
+
+/** Records the emitted P2P sequence floor through the same connection, including an active transaction. */
+export async function recordSequenceFloorFrom(sql: SequenceQuery, vault: Vault): Promise<{ shared_events: number; interhub_events: number }> {
   const previous = vault.read<{ shared_events?: number; interhub_events?: number }>("p2p-sequence-floor") ?? {}
   const floor = { shared_events: previous.shared_events ?? 0, interhub_events: previous.interhub_events ?? 0 }
-  if (existsSync(dbPath)) {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
+  const perSigner = vault.read<Record<string, { shared_events?: number; interhub_events?: number }>>("p2p-sequence-floors") ?? {}
+  for (const table of ["shared_events", "interhub_events"] as const) {
     try {
-      for (const table of ["shared_events", "interhub_events"] as const) {
-        try {
-          floor[table] = Math.max(floor[table], Number((db.prepare(`SELECT COALESCE(MAX(seq),0) AS seq FROM ${table}`).get() as { seq: number }).seq))
-          const column = table === "shared_events" ? "document->>'author'" : "origin_hub_id"
-          const rows = db.prepare(`SELECT ${column} AS signer,MAX(seq) AS seq FROM ${table} GROUP BY ${column}`).all() as Array<{ signer: string; seq: number }>
-          const perSigner = vault.read<Record<string, { shared_events?: number; interhub_events?: number }>>("p2p-sequence-floors") ?? {}
-          for (const row of rows) {
-            const current = perSigner[row.signer] ?? {}
-            current[table] = Math.max(current[table] ?? 0, Number(row.seq))
-            perSigner[row.signer] = current
-          }
-          vault.save("p2p-sequence-floors", perSigner)
-        } catch { /* table absent */ }
+      const row = (await sql.query<{ seq: number }>(`SELECT COALESCE(MAX(seq),0) AS seq FROM ${table}`))[0]
+      floor[table] = Math.max(floor[table], Number(row?.seq ?? 0))
+      const column = table === "shared_events" ? "COALESCE(document->>'author','')" : "origin_hub_id"
+      const rows = await sql.query<{ signer: string; seq: number }>(`SELECT ${column} AS signer,MAX(seq) AS seq FROM ${table} GROUP BY ${column}`)
+      for (const signer of rows) {
+        const current = perSigner[signer.signer] ?? {}
+        current[table] = Math.max(current[table] ?? 0, Number(signer.seq))
+        perSigner[signer.signer] = current
       }
-    } finally { db.close() }
+    } catch { /* table absent in an older schema */ }
   }
+  vault.save("p2p-sequence-floors", perSigner)
   vault.save("p2p-sequence-floor", floor)
   return floor
+}
+
+export async function recordSequenceFloor(dbPath: string, vault: Vault): Promise<{ shared_events: number; interhub_events: number }> {
+  if (!existsSync(dbPath)) return recordSequenceFloorFrom({ query: async () => [] }, vault)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    return await recordSequenceFloorFrom({ query: async <T,>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[] }, vault)
+  } finally { db.close() }
 }
 
 export function applySequenceFloor(dbPath: string, floor: { shared_events?: number; interhub_events?: number }): void {

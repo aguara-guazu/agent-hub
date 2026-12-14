@@ -1,8 +1,8 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button, ConfirmDialog, Input, List, SkeletonRows, useToast } from "../../components/ui"
 import { useT } from "../../i18n"
-import { api } from "../../lib/api"
+import { api, pickSaveFile, type SaveFileHandle } from "../../lib/api"
 import { useMemoryStatus } from "../../lib/memory"
 import { useMemoryBanner } from "../../pages/settings/MemoryBanner"
 import { SettingRow, SettingsSection, useErrorDetail } from "../../pages/settings/SettingRow"
@@ -25,20 +25,24 @@ export default function Respaldos() {
   const [restorePath, setRestorePath] = useState("")
   const [legacyPath, setLegacyPath] = useState("")
   const [pending, setPending] = useState<string | null>(null)
+  const saveTarget = useRef<SaveFileHandle | null>(null)
   const backup = useMemoryAction<SnapshotReceipt>("export_backup", t("backups.createFailed"), async result => {
     try {
-      const file = await api.download(`/memory/backups/${result.id}/download`)
-      const url = URL.createObjectURL(file)
-      const link = document.createElement("a")
-      link.href = url
-      link.download = `agenthub-snapshot-${result.id}.ahb`
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
+      const target = saveTarget.current
+      saveTarget.current = null
+      if (!target) throw new Error(t("backups.downloadFailed"))
+      await api.downloadTo(`/memory/backups/${result.id}/download`, `agenthub-snapshot-${result.id}.ahb`, target)
       toast.success(t("backups.created"))
     } catch (error) {
       toast.error(t("backups.downloadFailed"), detail(error))
     }
   })
+  const createBackup = () => {
+    void pickSaveFile("agenthub-snapshot.ahb").then(target => {
+      saveTarget.current = target
+      backup.mutate({})
+    }).catch(error => toast.error(t("backups.downloadFailed"), detail(error)))
+  }
   const restore = useMutation({
     mutationFn: (path: string) => api.post("/memory/restore", { path }),
     onSuccess: () => { setPending(null); void cache.invalidateQueries(); toast.success(t("backups.restorePrepared")) },
@@ -55,7 +59,7 @@ export default function Respaldos() {
       {status.isPending ? <SkeletonRows count={3} avatar={false} /> : (
         <List>
           <SettingRow label={t("backups.memory.label")} hint={t("backups.memory.hint")}>
-            <Button small disabled={!ready || backup.isPending} onClick={() => backup.mutate({})}>{backup.isPending ? t("backups.creating") : t("backups.create")}</Button>
+            <Button small disabled={!ready || backup.isPending} onClick={createBackup}>{backup.isPending ? t("backups.creating") : t("backups.create")}</Button>
           </SettingRow>
           <SettingRow label={t("backups.restore.label")} hint={t("backups.restore.hint")} htmlFor="restore-snapshot-path">
             <Input id="restore-snapshot-path" mono value={restorePath} onChange={event => setRestorePath(event.target.value)}

@@ -23,13 +23,14 @@ type Message = { type: "cut-complete" } | { type: "done"; result: SnapshotWorker
 const post = (message: Message) => parentPort!.postMessage(message)
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
-async function cloneTree(source: string, destination: string): Promise<void> {
+async function cloneTree(source: string, destination: string, deadline: number): Promise<void> {
   if (!existsSync(source)) return
   await mkdir(destination, { recursive: true, mode: 0o700 })
   for (const entry of await readdir(source, { withFileTypes: true })) {
+    if (Date.now() > deadline) throw new Error("snapshot_cut_timeout")
     const from = join(source, entry.name), to = join(destination, entry.name)
     if (entry.isSymbolicLink()) throw new Error("snapshot_symlink_unsupported")
-    if (entry.isDirectory()) await cloneTree(from, to)
+    if (entry.isDirectory()) await cloneTree(from, to, deadline)
     else if (entry.isFile()) {
       await mkdir(dirname(to), { recursive: true, mode: 0o700 })
       // CoW where the platform supports it; a regular copy is still safe and never a hardlink.
@@ -38,10 +39,11 @@ async function cloneTree(source: string, destination: string): Promise<void> {
   }
 }
 
-async function recordingInventory(root: string): Promise<{ finalized: string[]; excluded: string[] }> {
+async function recordingInventory(root: string, deadline: number): Promise<{ finalized: string[]; excluded: string[] }> {
   const finalized: string[] = [], excluded: string[] = []
   if (!existsSync(root)) return { finalized, excluded }
   for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (Date.now() > deadline) throw new Error("snapshot_cut_timeout")
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue
     const meta = await readFile(join(root, entry.name, "meta.json"), "utf8").then(text => JSON.parse(text) as { ended_at?: string | null }).catch(() => null)
     if (meta?.ended_at) finalized.push(entry.name)
@@ -76,18 +78,18 @@ async function main() {
     }
     const clones: SnapshotWorkerClone[] = []
     const originals = join(temp, "cut", "originals")
-    await cloneTree(targets.originals, originals)
+    await cloneTree(targets.originals, originals, deadline)
     clones.push({ kind: "original", root: originals, prefix: "originals" })
     const recordings = join(temp, "cut", "recordings")
-    await cloneTree(targets.recordings, recordings)
+    await cloneTree(targets.recordings, recordings, deadline)
     clones.push({ kind: "recording", root: recordings, prefix: "recordings" })
     const excluded: string[] = []
     if (targets.desktopRecordings) {
       const desktop = join(temp, "cut", "desktop-recordings")
-      const inventory = await recordingInventory(targets.desktopRecordings)
+      const inventory = await recordingInventory(targets.desktopRecordings, deadline)
       excluded.push(...inventory.excluded)
       await mkdir(desktop, { recursive: true, mode: 0o700 })
-      for (const id of inventory.finalized) await cloneTree(join(targets.desktopRecordings, id), join(desktop, id))
+      for (const id of inventory.finalized) await cloneTree(join(targets.desktopRecordings, id), join(desktop, id), deadline)
       clones.push({ kind: "desktop-recording", root: desktop, prefix: "desktop-recordings" })
     }
     for (const db of locks.reverse()) {

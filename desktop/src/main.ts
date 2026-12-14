@@ -150,6 +150,7 @@ const coreEnv: NodeJS.ProcessEnv = {
     AGENTHUB_HUB_PORT: String(CORE_PORT),
     AGENTHUB_LOCAL_MODE: '1',
     AGENTHUB_DATABASE_PATH: join(stateDir, 'hub.db'),
+    AGENTHUB_RECORDINGS_DIR: join(stateDir, 'recordings'),
     AGENTHUB_JWT_SECRET: jwtSecret,
     AGENTHUB_UPDATE_DRAIN_SECRET: updateDrainSecret,
     AGENTHUB_CONSOLE_DIST: dirname(paths.rendererIndex),

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { CalendarEndReminder, type EndNotice } from "./calendar-end-reminder.js"
 import { showCalendarEndNotice } from "./calendar-end-notice.js"
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app, ipcMain, Menu, Notification, powerSaveBlocker, systemPreferences } from 'electron'
 
@@ -400,8 +400,38 @@ export function createDesktopRecording(host: RecordingHost) {
    * Un rechazo definitivo del core no se reintenta: la carpeta se aparta con `RECORDING_REJECTED` y se avisa a la persona.
    */
   let submittingRecordings: Promise<void> | null = null
+  const backupPauses = new Set<string>()
+  let scanningBackupPauses: Promise<void> | null = null
+
+  async function scanBackupPauses(): Promise<void> {
+    if (scanningBackupPauses) return scanningBackupPauses
+    scanningBackupPauses = (async () => {
+      const names = await readdir(recordingsDir).catch(() => [] as string[])
+      const active = new Set<string>()
+      for (const name of names) {
+        const match = /^\.backup-pause-(.+)$/.exec(name)
+        if (!match) continue
+        const generation = match[1]!
+        active.add(generation)
+        if (backupPauses.has(generation)) continue
+        // Stop new submissions before acknowledging; the one already running is allowed to finish.
+        backupPauses.add(generation)
+        await new Promise(resolve => setImmediate(resolve))
+        await submittingRecordings?.catch(() => undefined)
+        await writeFile(join(recordingsDir, `.backup-paused-${generation}`), JSON.stringify({ generation, at: new Date().toISOString() }), { mode: 0o600, flag: "wx" }).catch(() => undefined)
+      }
+      for (const generation of backupPauses) if (!active.has(generation)) backupPauses.delete(generation)
+    })().finally(() => { scanningBackupPauses = null })
+    return scanningBackupPauses
+  }
+
+  async function waitWhileBackupPaused(): Promise<void> {
+    while (backupPauses.size) await new Promise(resolve => setTimeout(resolve, 50))
+  }
+
   function submitRecordings(): Promise<void> {
-    submittingRecordings ??= (async () => {
+    return waitWhileBackupPaused().then(() => {
+      submittingRecordings ??= (async () => {
       for (const name of await readdir(recordingsDir).catch(() => [] as string[])) {
         const directory = join(recordingsDir, name)
         if (name.endsWith(RECORDING_REJECTED)) {
@@ -439,8 +469,9 @@ export function createDesktopRecording(host: RecordingHost) {
           host.log(`[recording] entrega de ${name} pendiente: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-    })().finally(() => { submittingRecordings = null })
-    return submittingRecordings
+      })().finally(() => { submittingRecordings = null })
+      return submittingRecordings
+    })
   }
 
   function storedRecordingEvent({ key: _key, ...event }: UpcomingEvent): Omit<UpcomingEvent, "key"> { return event }
@@ -482,10 +513,12 @@ export function createDesktopRecording(host: RecordingHost) {
       if (!RECORDING_SUPPORTED || timers.length) return
       void refreshRecordingEnabled()
       void submitRecordings()
+      void scanBackupPauses()
       timers.push(
         setInterval(() => void pollRecordingOffers(), RECORDING_OFFERS_POLL_MS).unref(),
         setInterval(recordingTick, RECORDING_TICK_MS).unref(),
         setInterval(() => void submitRecordings(), RECORDING_SUBMIT_RETRY_MS).unref(),
+        setInterval(() => void scanBackupPauses(), 100).unref(),
       )
       void pollRecordingOffers()
     },

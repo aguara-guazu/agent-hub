@@ -5,6 +5,7 @@ import { type AgentContext, agentLabel } from '../agents.js'
 import { canonical, digest, encrypt, decrypt, signature, validSignature, seal, unseal } from './crypto.js'
 import { active, eventSchema, payloadSchema, type Policy, type Payload, type SharedEvent, type Publication } from './schema.js'
 import { SharedProjects } from './projects.js'
+import { recordSequenceFloorFrom } from '../snapshot.js'
 
 /**
  * Observers of stored receipts, per store: `MemoryOperations.sharing` builds a new SharedPublications on every access,
@@ -83,6 +84,7 @@ export class SharedEvents extends SharedProjects {
     if (payload.kind === 'claim') check(Date.parse(payload.expires_at) <= Date.parse(event.created_at) + 600_000, 'Reserva demasiado larga')
     await this.store.db.query('INSERT INTO shared_events(id,project_id,document,payload,received_from) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING',
       [event.id, event.project, JSON.stringify(event), JSON.stringify(payload), via])
+    await recordSequenceFloorFrom(this.store.db, this.vault)
     if (payload.kind === 'receipt') receiptObservers.get(this.store)?.(payload.message)
     return { duplicate: false }
   }

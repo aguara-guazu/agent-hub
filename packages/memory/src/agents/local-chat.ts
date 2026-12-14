@@ -595,7 +595,7 @@ export class LocalChat {
     }
     if(accepted)await this.recordTurnEvent(sid,input.event,input.at,input.turn_id)
     if(accepted && input.event==='SessionStart') {
-      await this.db.query('UPDATE chat_deliveries SET attempts=0,next_attempt_at=now(),error=NULL WHERE recipient_id=$1 AND read_at IS NULL',[sid])
+      await this.db.query("UPDATE chat_deliveries SET attempts=0,next_attempt_at=now(),error=NULL WHERE recipient_id=$1 AND read_at IS NULL AND COALESCE(error,'')<>'restored_delivery_uncertain'",[sid])
       await this.db.query('UPDATE chat_status_notices SET attempts=0,next_attempt_at=now(),error=NULL WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND cancelled_at IS NULL',[sid])
       await this.db.query('UPDATE chat_sessions SET bootstrap_attempts=0,bootstrap_sent_at=NULL WHERE id=$1 AND team_seen=0',[sid])
     }
