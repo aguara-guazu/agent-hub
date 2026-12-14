@@ -434,7 +434,7 @@ export function createDesktopRecording(host: RecordingHost) {
         const data = await readFile(marker, "utf8").then(text => JSON.parse(text) as { pid?: unknown }).catch(() => null)
         const info = await stat(marker).catch(() => null)
         const stale = !info || Date.now() - info.mtimeMs > 5 * 60_000
-        const orphan = data && typeof data.pid === "number" ? !processAlive(data.pid) : stale
+        const orphan = stale || (data && typeof data.pid === "number" ? !processAlive(data.pid) : false)
         if (orphan) {
           await rm(marker, { force: true }).catch(() => undefined)
           await rm(ack, { force: true }).catch(() => undefined)

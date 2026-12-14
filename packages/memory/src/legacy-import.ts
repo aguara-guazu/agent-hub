@@ -610,7 +610,7 @@ async function rollbackImportFiles(root: string, journal: LegacyImportJournal): 
 
 /** Resolves an interrupted legacy import before the memory opens: the COMMIT marker decides SQL and files together. */
 export async function recoverLegacyImports(db: MemoryDatabase, directory: string): Promise<{ action: "none" | "committed" | "rolled_back" }> {
-  return withLegacyImportLock(directory, async () => {
+  return withLegacyImportLock(directory, () => db.withOriginals(async () => {
     const journal = await readImportJournal(directory)
     if (!journal) {
       await removeImportStaging(directory)
@@ -629,7 +629,7 @@ export async function recoverLegacyImports(db: MemoryDatabase, directory: string
     }
     await rollbackImportFiles(directory, journal)
     return { action: "rolled_back" }
-  })
+  }))
 }
 
 interface PendingBatch {

@@ -24,6 +24,7 @@ const CUT_TIMEOUT_MS = 3_000
 const BACKUP_TIMEOUT_MS = 10 * 60_000
 const SNAPSHOT_DATABASES = ["memory.sqlite", "hub.db", "decisions.sqlite"] as const
 const RECORDING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const SNAPSHOT_ID = RECORDING_ID
 
 export type SnapshotCompression = "zstd" | "gzip"
 export type SnapshotEntryKind = "database" | "original" | "recording"
@@ -197,8 +198,8 @@ function verifyAuth(manifest: SnapshotManifest, key: Buffer | null): boolean {
   const left = Buffer.from(expected), right = Buffer.from(manifest.auth.value)
   return left.length === right.length && timingSafeEqual(left, right)
 }
-async function readHeader(path: string): Promise<{ manifest: SnapshotManifest; dataStart: number }> {
-  const handle = await open(path, "r")
+async function readHeader(path: string, existing?: Awaited<ReturnType<typeof open>>): Promise<{ manifest: SnapshotManifest; dataStart: number }> {
+  const handle = existing ?? await open(path, "r")
   try {
     const magic = Buffer.alloc(MAGIC.length)
     await handle.read(magic, 0, MAGIC.length, 0)
@@ -213,7 +214,7 @@ async function readHeader(path: string): Promise<{ manifest: SnapshotManifest; d
     if (manifest.format !== FORMAT || manifest.version !== 1 || !Array.isArray(manifest.entries) || !Array.isArray(manifest.databases)) throw new Error("snapshot_manifest_invalid")
     if (manifest.compression !== "zstd" && manifest.compression !== "gzip") throw new Error("snapshot_manifest_invalid")
     if (!Array.isArray(manifest.directories)) throw new Error("snapshot_manifest_invalid")
-    if (typeof manifest.id !== "string" || !manifest.id || typeof manifest.generation !== "string" || !manifest.generation) throw new Error("snapshot_manifest_invalid")
+    if (typeof manifest.id !== "string" || !SNAPSHOT_ID.test(manifest.id) || typeof manifest.generation !== "string" || !SNAPSHOT_ID.test(manifest.generation)) throw new Error("snapshot_manifest_invalid")
     if (typeof manifest.created_at !== "string" || !Number.isFinite(Date.parse(manifest.created_at))) throw new Error("snapshot_manifest_invalid")
     if (!Number.isSafeInteger(manifest.total_bytes) || manifest.total_bytes < 0 || !Number.isSafeInteger(manifest.total_uncompressed) || manifest.total_uncompressed < 0) throw new Error("snapshot_manifest_invalid")
     const allowedDirectories = new Set(["originals", "recordings", "desktop-recordings"])
@@ -232,6 +233,8 @@ async function readHeader(path: string): Promise<{ manifest: SnapshotManifest; d
       if (typeof entry.sha256 !== "string" || typeof entry.raw_sha256 !== "string") throw new Error("snapshot_manifest_invalid")
     }
     if (manifest.databases.length !== SNAPSHOT_DATABASES.length) throw new Error("snapshot_manifest_invalid")
+    if (manifest.total_bytes !== manifest.entries.reduce((sum, entry) => sum + entry.length, 0)) throw new Error("snapshot_manifest_invalid")
+    if (manifest.total_uncompressed !== manifest.entries.reduce((sum, entry) => sum + entry.raw_bytes, 0)) throw new Error("snapshot_manifest_invalid")
     const databaseNames = manifest.databases.map(db => db?.name).sort()
     if (databaseNames.some((name, index) => name !== [...SNAPSHOT_DATABASES].sort()[index])) throw new Error("snapshot_manifest_invalid")
     for (const db of manifest.databases) {
@@ -240,12 +243,13 @@ async function readHeader(path: string): Promise<{ manifest: SnapshotManifest; d
       if (db.entry !== `databases/${db.name}`) throw new Error("snapshot_manifest_invalid")
     }
     return { manifest, dataStart: MAGIC.length + 4 + length }
-  } finally { await handle.close() }
+  } finally { if (!existing) await handle.close() }
 }
 function journalFile(directory: string, generation: string): string {
   return join(directory, "backups", `journal-${generation}.json`)
 }
 async function journal(directory: string, value: SnapshotJournal): Promise<void> {
+  if (!SNAPSHOT_ID.test(value.generation) || !SNAPSHOT_ID.test(value.backup_id)) throw new Error("snapshot_journal_invalid")
   const dir = join(directory, "backups")
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${randomUUID()}.tmp`
@@ -255,6 +259,7 @@ async function journal(directory: string, value: SnapshotJournal): Promise<void>
   await fsyncDir(dir)
 }
 function journalSync(directory: string, value: SnapshotJournal): void {
+  if (!SNAPSHOT_ID.test(value.generation) || !SNAPSHOT_ID.test(value.backup_id)) throw new Error("snapshot_journal_invalid")
   const dir = join(directory, "backups")
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const path = journalFile(directory, value.generation), temp = `${path}.${process.pid}.${randomUUID()}.tmp`
@@ -276,7 +281,8 @@ function readJournals(directory: string): Array<{ path: string; state: SnapshotJ
     const path = join(dir, name)
     let state: SnapshotJournal
     try { state = JSON.parse(readFileSync(path, "utf8")) as SnapshotJournal } catch { throw new Error("snapshot_journal_invalid") }
-    if (!state || typeof state.generation !== "string" || !state.generation || !states.has(state.state)) throw new Error("snapshot_journal_invalid")
+    if (!state || typeof state.generation !== "string" || !SNAPSHOT_ID.test(state.generation) || !states.has(state.state)) throw new Error("snapshot_journal_invalid")
+    if (typeof state.backup_id !== "string" || !SNAPSHOT_ID.test(state.backup_id)) throw new Error("snapshot_journal_invalid")
     journals.push({ path, state })
   }
   return journals
@@ -627,7 +633,7 @@ export class SnapshotStore {
       if (!info.isFile()) throw new Error("snapshot_format_invalid")
       const named = await stat(path)
       if (info.dev !== named.dev || info.ino !== named.ino) throw new Error("snapshot_path_changed")
-      const { manifest, dataStart } = await readHeader(path)
+      const { manifest, dataStart } = await readHeader(path, handle)
       const key = authKey(this.vault, false)
       const authenticated = verifyAuth(manifest, key)
       if (requireAuth && !authenticated) throw new Error("snapshot_auth_invalid")
@@ -782,12 +788,20 @@ export class SnapshotStore {
       } finally { await handle.close() }
     }
     let found = 0
+    const expectedDirectories = new Set<string>(manifest.directories)
+    for (const entry of manifest.entries) {
+      const parts = safeEntryName(entry.name)
+      for (let index = 1; index < parts.length; index++) expectedDirectories.add(parts.slice(0, index).join("/"))
+    }
     const walk = async (dir: string): Promise<void> => {
       for (const entry of await readdir(dir, { withFileTypes: true })) {
         const path = join(dir, entry.name)
         if (entry.isSymbolicLink()) throw new Error("snapshot_restore_hash_mismatch")
-        if (entry.isDirectory()) await walk(path)
-        else if (entry.isFile()) {
+        if (entry.isDirectory()) {
+          const name = relative(staging, path).split(sep).join("/")
+          if (!expectedDirectories.has(name)) throw new Error("snapshot_restore_unexpected_entry")
+          await walk(path)
+        } else if (entry.isFile()) {
           const name = relative(staging, path).split(sep).join("/")
           if (!expected.has(name)) throw new Error("snapshot_restore_unexpected_entry")
           found++
@@ -1042,7 +1056,7 @@ function sweepOrphanPauses(directory?: string): void {
     if (data && typeof data.pid === "number" && Number.isSafeInteger(data.pid) && data.pid > 0) {
       try { process.kill(data.pid, 0); alive = true } catch (error) { alive = (error as NodeJS.ErrnoException).code === "EPERM" }
     }
-    if (alive === false || (alive === undefined && stale)) {
+    if (stale || alive === false) {
       rmSync(marker, { force: true })
       rmSync(join(directory, `.backup-paused-${match[1]}`), { force: true })
     }
@@ -1098,12 +1112,20 @@ function verifyStagedSync(staging: string, manifest: SnapshotManifest): void {
     } finally { closeSync(fd) }
   }
   let found = 0
+  const expectedDirectories = new Set<string>(manifest.directories)
+  for (const entry of manifest.entries) {
+    const parts = safeEntryName(entry.name)
+    for (let index = 1; index < parts.length; index++) expectedDirectories.add(parts.slice(0, index).join("/"))
+  }
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name)
       if (entry.isSymbolicLink()) throw new Error("snapshot_restore_hash_mismatch")
-      if (entry.isDirectory()) walk(path)
-      else if (entry.isFile()) {
+      if (entry.isDirectory()) {
+        const name = relative(staging, path).split(sep).join("/")
+        if (!expectedDirectories.has(name)) throw new Error("snapshot_restore_unexpected_entry")
+        walk(path)
+      } else if (entry.isFile()) {
         const name = relative(staging, path).split(sep).join("/")
         if (!expected.has(name)) throw new Error("snapshot_restore_unexpected_entry")
         found++
@@ -1240,7 +1262,7 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
       for (const suffix of ["-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true })
       move(saved, target)
       for (const suffix of ["-wal", "-shm"]) move(join(rollback, `${key}.db${suffix}`), `${target}${suffix}`)
-    } else if (destination && !destination.existed) {
+    } else if (destination && !destination.existed && destination.staged) {
       rmSync(target, { force: true })
       for (const suffix of ["-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true })
     }

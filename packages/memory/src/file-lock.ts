@@ -89,7 +89,7 @@ function acquireSync(path: string, options: LockOptions): () => void {
       const alive = ownerAlive(current)
       if (alive === false) { rmSync(path, { force: true }); continue }
       if (alive === undefined && stale(path, staleMs)) { rmSync(path, { force: true }); continue }
-    } else if (stale(path, staleMs)) {
+    } else if (stale(path, Math.min(staleMs, 5_000))) {
       rmSync(path, { force: true })
       continue
     }
@@ -119,7 +119,7 @@ async function acquire(path: string, options: LockOptions): Promise<() => Promis
       const alive = ownerAlive(current)
       if (alive === false) { await rm(path, { force: true }); continue }
       if (alive === undefined && stale(path, staleMs)) { await rm(path, { force: true }); continue }
-    } else if (stale(path, staleMs)) {
+    } else if (stale(path, Math.min(staleMs, 5_000))) {
       await rm(path, { force: true })
       continue
     }
