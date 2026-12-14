@@ -192,7 +192,7 @@ export class MemoryDatabase implements Sql {
   /** Release page caches on the writer and every reader after a large reconciliation. */
   async shrinkMemory(): Promise<void> {
     const lanes = [this.writer, ...this.readers].filter((lane): lane is Lane => Boolean(lane))
-    await Promise.all(lanes.map(lane => lane.send({ op: 'exec', sql: 'PRAGMA shrink_memory' }).catch(() => undefined)))
+    await Promise.all(lanes.map(lane => lane.send({ op: "exec", sql: "PRAGMA shrink_memory" }).catch(() => undefined)))
   }
 
   async migrate(): Promise<void> {

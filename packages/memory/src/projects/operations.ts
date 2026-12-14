@@ -40,7 +40,7 @@ export const projectReadOperations = [
   'list_memories', 'health', 'get_file', 'suggest_projects', 'draft_profile', 'context', 'list_entities',
   'get_entity', 'search', 'get_evidence', 'list_versions', 'list_records', 'list_rules', 'timeline', 'review',
   'list_identity_proposals', 'list_duplicate_proposals', 'list_tasks', 'get_task', 'task_stats', 'list_notes',
-  'list_project_suggestions', 'pending_summary',
+  "list_project_suggestions", "pending_summary",
 ] as const satisfies readonly (keyof typeof projectDefinitions)[]
 
 export const projectDefinitions = {
@@ -92,7 +92,7 @@ export const projectDefinitions = {
   write_note: ['Short work note for other agents: what you will do or did. Tied to the current folder\'s project; a new working note replaces your session\'s previous one. With id, edits your own note.', writeNoteInput],
   finish_notes: ['Close this session\'s open notes at task/turn end (state done|blocked, optional summary). Notes of closed or idle sessions auto-close.', finishNotesInput],
   list_project_suggestions: ['Project-less meetings/documents with AI suggestion: candidate or proposed name, confidence, reason, participants, extracted facts.', z.object({ state: z.enum(['pending','accepted','rejected','superseded']).default('pending'), ...page }).strict()],
-  pending_summary: ['Lightweight pending counters for Home and the shell; no full proposal or review pages.', z.object({}).strict()],
+  pending_summary: ["Lightweight pending counters for Home and the shell; no full proposal or review pages.", z.object({}).strict()],
   review_project_suggestion: ['Resolve a project suggestion: assign (to project_id), create (new project from title, assigned) or none (stays unassigned, never re-suggested).', projectSuggestionReview],
   infer_projects: ['Infer projects for unassigned meetings/documents. High confidence auto-assigns if enabled; the rest become suggestions.', z.object({ entity_id: id.optional() }).strict()],
   review: ['Unresolved identities, unassigned sources, pending facts.', z.object({ ...page }).strict()],
@@ -247,7 +247,7 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       await sql.query("UPDATE entities SET data=jsonb_merge(data,json_object('review_state',$2,'reviewed_by',$3,'applied',$4)),updated_at=now() WHERE id=$1", [input.id, input.decision, actor, input.decision === 'accepted' ? 'merged' : null])
       await sql.query("INSERT INTO changes(entity_id,action,actor,after_value) VALUES($1,'duplicate.reviewed',$2,$3)", [input.id, actor, JSON.stringify({ decision: input.decision })])
       return { reviewed: true, person_id: personId }
-    }).then(result => { if (input.decision === 'accepted') deps.changed(); return result })
+    }).then(result => { if (input.decision === "accepted") deps.changed(); return result })
     case 'list_duplicate_proposals': {
       const where = `e.kind='fact' AND e.data->>'category'='person_duplicate' AND e.data->>'review_state'=$1
         AND ($2 IS NULL OR e.data->>'from_id'=$2 OR e.data->>'into_id'=$2)`
@@ -300,7 +300,7 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       const [project] = await store.db.query(`SELECT data->'notion_contracts' AS "contracts:json" FROM entities WHERE id=$1 AND kind='project'`, [input.project_id])
       return project?.contracts ? { ...activity, contracts: project.contracts } : activity
     }
-    case 'review': {
+    case "review": {
       const visible = visibleEntity("e.id")
       const union = [
         `SELECT e.* FROM entities e WHERE ${visible} AND e.kind='fact'
@@ -312,8 +312,8 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       ].join(" UNION ALL ")
       return { items: await db.query(`SELECT * FROM (${union}) ORDER BY updated_at DESC LIMIT $1 OFFSET $2`, [input.limit, input.offset]) }
     }
-    case 'pending_summary': {
-      const sourceKinds = ['meeting','document','message','issue','note']
+    case "pending_summary": {
+      const sourceKinds = ["meeting","document","message","issue","note"]
       const unassignedSources = sourceKinds.map(kind => `SELECT count(*) AS n FROM entities e
         WHERE e.kind='${kind}' AND ${visibleEntity("e.id")}
           AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')

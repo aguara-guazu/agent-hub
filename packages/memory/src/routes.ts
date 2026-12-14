@@ -1,4 +1,4 @@
-import { operationModules, type ModuleEnabled, type ModuleId } from '@agenthub/shared/modules'
+import { operationModules, type ModuleEnabled, type ModuleId } from "@agenthub/shared/modules"
 import { registerUpdateDrain, updateSecretAuthorizer } from './update-drain.js'
 import { sharingRoutes } from './sharing/routes.js'
 import { interhubRoutes } from './interhub/routes.js'
@@ -11,7 +11,7 @@ import { check, id, parse } from './contracts.js'
 import { buildReport, tailLog } from './report.js'
 import { createRequire } from 'node:module'
 import { homedir, release } from 'node:os'
-import { join } from 'node:path'
+import { join } from "node:path"
 import { requestMigrationRetry } from './legacy-postgres.js'
 import { registerScheduleRoutes } from './schedules/schedule-routes.js'
 import { registerDecisionRoutes } from './decision-routes.js'
@@ -85,7 +85,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   registerProjectAutomationRoutes(app, async () => (await service.get()).operations.projectAutomation, options.authorize)
   sharingRoutes(app, service, options.authorize)
   app.get('/api/memory/status', { preHandler: auth }, () => service.status())
-  app.get('/api/memory/revision', { preHandler: auth }, async request => {
+  app.get("/api/memory/revision", { preHandler: auth }, async request => {
     const { since } = parse(z.object({ since: z.coerce.number().int().nonnegative().default(0) }), request.query)
     await service.get()
     return { revision: await service.waitForRevision(since) }
@@ -96,7 +96,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     const { id: jobId } = parse(z.object({ id }), request.params)
     const job = (await (await service.get()).db.query('SELECT * FROM jobs WHERE id=$1', [jobId]))[0]
     check(job, 'El trabajo no existe', 404)
-    const lines = tailLog(join(process.env.AGENTHUB_LOG_DIR || join(options.directory, 'logs'), 'core.log'), 5000)
+    const lines = tailLog(join(process.env.AGENTHUB_LOG_DIR || join(options.directory, "logs"), "core.log"), 5000)
     const progress = job.progress ?? {}
     return buildReport({
       title: `Trabajo de memoria ${job.kind} falló: ${String(job.error ?? 'sin mensaje').slice(0, 120)}`,
@@ -106,8 +106,8 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
       details: { Tipo: job.kind, Estado: job.state, Etapa: String(progress.stage ?? '-'), Intentos: `${job.attempts}/${job.max_attempts}`,
         ...(progress.provider ? { Proveedor: `${progress.provider}${progress.model ? ` / ${progress.model}` : ''}` } : {}),
         Creado: String(job.created_at), Actualizado: String(job.updated_at) },
-      logs: [{ name: 'core, este trabajo', lines: lines.filter(line => line.includes(job.id)).slice(-60) },
-        { name: 'core, cierres del bucle de trabajos', lines: lines.filter(line => line.includes('[supervisor]')).slice(-10) }],
+      logs: [{ name: "core, este trabajo", lines: lines.filter(line => line.includes(job.id)).slice(-60) },
+        { name: "core, cierres del bucle de trabajos", lines: lines.filter(line => line.includes("[supervisor]")).slice(-10) }],
       home: homedir(),
     })
   })
@@ -151,7 +151,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
       if ((id === 'sharing' || id === 'memory') && options.worker && app.server.listening) {
         await service.refreshSharingNetwork()
       }
-      if (id === 'memory' && !enabled(id)) {
+      if (id === "memory" && !enabled(id)) {
         await service.nativeEmbeddings.cancelInstall()
         await service.nativeEmbeddings.unload()
       }

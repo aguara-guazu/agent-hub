@@ -1565,10 +1565,10 @@ async function quit(): Promise<void> {
   if (reconcilePending) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
   // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
   if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === 'running') {
-    if (await guardedQuitStop(stopHubForQuit, updaterLog) === 'cancelled') {
+    if (await guardedQuitStop(stopHubForQuit, updaterLog) === "cancelled") {
       clearTimeout(deadline)
       quitting = false
-      updaterLog('[quit] cierre cancelado')
+      updaterLog("[quit] cierre cancelado")
       refreshTray()
       return
     }

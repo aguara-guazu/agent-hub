@@ -10,7 +10,7 @@
  * para que el modelo lea el motivo y pueda explicarlo.
  */
 
-import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs'
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs"
 import { basename, dirname } from 'node:path'
 import type { PolicySnapshot } from '@agenthub/shared'
 import { argsDigest as sharedArgsDigest } from '@agenthub/shared'
@@ -379,7 +379,7 @@ export class PolicyStore {
 export class DiskPolicyStore extends PolicyStore {
   private readonly path: string
   private lastContent = ''
-  private lastStamp = ''
+  private lastStamp = ""
   private watcher: FSWatcher | null = null
   private refreshTimer: ReturnType<typeof setInterval> | null = null
 

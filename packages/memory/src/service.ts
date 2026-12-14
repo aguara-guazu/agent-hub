@@ -24,7 +24,7 @@ import { CliExtractionRuntime, extractionClis, isExtractionCli, validCliModel } 
 import { TeamCatalog } from './agents/team-catalog.js'
 import { HubTeamRuntime } from './agents/team-hub.js'
 import { JobRunner } from './jobs.js'
-import { MemoryJobLoop } from './job-worker.js'
+import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
 import { databaseFile, migrationState, needsMigration } from './legacy-postgres.js'

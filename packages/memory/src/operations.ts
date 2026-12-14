@@ -119,7 +119,7 @@ export class MemoryOperations {
       },
       backup: () => this.admission ? this.admission.track('backup', () => exportMemory(store)) : exportMemory(store),
       beforeProjectDelete: id => this.schedules?.beforeProjectDelete(id),
-      changed: () => { this.sharedPublications.markDirty(); this.chat.events.emit('change'); this.onChanged() },
+      changed: () => { this.sharedPublications.markDirty(); this.chat.events.emit("change"); this.onChanged() },
     }
     this.chat = new LocalChat(store, 60_000, id => this.moduleEnabled(id))
     this.interhubTools = new InterhubTools(this.chat, () => this.interhub)
@@ -169,7 +169,7 @@ export class MemoryOperations {
     const disabled = required.find(id => !this.moduleEnabled(id))
     if (disabled) throw new MemoryError(409, 'El módulo «' + moduleDefinition(disabled).label + '» está desactivado en Ajustes', false, 'module_disabled')
     const result = scopedReads.has(operation)
-      ? await projectReadScope(this.store.db, operation, raw, actor !== 'mcp', input => this.dispatch(operation, input, actor, agent, signal))
+      ? await projectReadScope(this.store.db, operation, raw, actor !== "mcp", input => this.dispatch(operation, input, actor, agent, signal))
       : await this.dispatch(operation, raw, actor, agent, signal)
     if (JOB_WAKE_OPERATIONS.has(operation)) this.jobsChanged()
     return result

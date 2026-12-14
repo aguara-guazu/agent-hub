@@ -1,7 +1,7 @@
 import { operationModules } from '@agenthub/shared/modules'
 import { useModules } from '../modules/state'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect } from 'react'
+import { useEffect } from "react"
 import { api } from './api'
 import { useToast } from '../components/Toast'
 
@@ -14,7 +14,7 @@ export function useMemory<T = any>(operation: string, input: unknown = {}, enabl
   enabled = enabled && operationModules(operation).every(id => modules?.[id] !== false)
   return useQuery({ queryKey: ['memory', operation, input], queryFn: () => memoryCall<T>(operation, input), enabled,
     // Writes are pushed by the core's revision long-poll; visible queries also refresh on focus.
-    refetchInterval: false, refetchIntervalInBackground: false, refetchOnWindowFocus: 'always' })
+    refetchInterval: false, refetchIntervalInBackground: false, refetchOnWindowFocus: "always" })
 }
 export function useMemoryMutation<T = any>(operation: string, onSuccess?: (data: T) => void) {
   const cache = useQueryClient(), toast = useToast()
@@ -24,7 +24,7 @@ export function useMemoryMutation<T = any>(operation: string, onSuccess?: (data:
 }
 export function useMemoryStatus() {
   return useQuery({ queryKey: ['memory-status'], queryFn: () => api.get<any>('/memory/status'),
-    refetchInterval: query => query.state.data?.state === 'migrating' ? 2_000 : false })
+    refetchInterval: query => query.state.data?.state === "migrating" ? 2_000 : false })
 }
 
 /** One long-poll per shell: the core pushes a revision after committing writes; no idle polling. */
@@ -35,17 +35,17 @@ export function useMemoryRevision() {
     let revision: number | undefined
     const pause = () => new Promise(resolve => setTimeout(resolve, 2_000))
     const invalidate = () => {
-      void cache.invalidateQueries({ queryKey: ['memory'] })
-      void cache.invalidateQueries({ queryKey: ['memory-status'] })
+      void cache.invalidateQueries({ queryKey: ["memory"] })
+      void cache.invalidateQueries({ queryKey: ["memory-status"] })
     }
-    const onVisibility = () => { if (document.visibilityState === 'visible') invalidate() }
-    document.addEventListener('visibilitychange', onVisibility)
+    const onVisibility = () => { if (document.visibilityState === "visible") invalidate() }
+    document.addEventListener("visibilitychange", onVisibility)
     const loop = async () => {
       while (!stopped) {
         try {
           const result = await api.get<{ revision: number }>(`/memory/revision?since=${revision ?? 0}`)
           if (stopped) break
-          if (revision !== undefined && result.revision !== revision && document.visibilityState === 'visible') invalidate()
+          if (revision !== undefined && result.revision !== revision && document.visibilityState === "visible") invalidate()
           revision = result.revision
         } catch {
           if (stopped) break
@@ -54,7 +54,7 @@ export function useMemoryRevision() {
       }
     }
     void loop()
-    return () => { stopped = true; document.removeEventListener('visibilitychange', onVisibility) }
+    return () => { stopped = true; document.removeEventListener("visibilitychange", onVisibility) }
   }, [cache])
 }
 export function entityPath(entity: { id: string; kind: string }, project?: string) {

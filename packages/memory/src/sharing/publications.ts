@@ -36,7 +36,7 @@ export class SharedPublications extends SharedEvents {
           try {
             await db.withOriginals(() => db.transaction(async () => {
               await this.member(project.id, true)
-              const previous = (await db.query('SELECT * FROM shared_source_sync WHERE project_id=$1 AND entity_id=$2', [project.id, source.entity_id]))[0]
+              const previous = (await db.query("SELECT * FROM shared_source_sync WHERE project_id=$1 AND entity_id=$2", [project.id, source.entity_id]))[0]
               const payload = await this.source(project.id, source.entity_id, previous?.item_key ?? undefined), fingerprint = inputHash(payload)
               const result = fingerprint === previous?.input_hash ? null
                 : await this.publish(project.id, source.entity_id, payload.key, undefined, previous?.heads ?? [])
@@ -46,7 +46,7 @@ export class SharedPublications extends SharedEvents {
             }))
           } catch (error) {
             // A source still being prepared or too large must not prevent sharing the others; retry it later.
-            const message = error instanceof MemoryError ? error.message : 'No se pudo preparar esta fuente para compartir'
+            const message = error instanceof MemoryError ? error.message : "No se pudo preparar esta fuente para compartir"
             const retryAt = new Date(Date.now() + SOURCE_RETRY_MS).toISOString()
             await db.query(`INSERT INTO shared_source_sync(project_id,entity_id,error,next_retry_at) VALUES($1,$2,$3,$4)
               ON CONFLICT(project_id,entity_id) DO UPDATE SET checked_at=now(),error=excluded.error,next_retry_at=excluded.next_retry_at`, [project.id, source.entity_id, message, retryAt])

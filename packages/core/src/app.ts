@@ -352,13 +352,13 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       jiraMcp: createJiraTaskReader(store, owner.id, jiraPool, oauthStore),
       notionRead: notionReader(store, owner.id, jiraPool, oauthStore),
       residentReadTools: provider => assistantReadTools(store, owner.id, hostname(), provider, baseUrl),
-      usageAgentEnabled: agentId => !!store.agent(agentId) && cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='usage_status')),
-      chatAgentEnabled: agentId => !!store.agent(agentId) && cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='chat_join') && s.tools.some(t=>t.name==='chat_inbox')),
+      usageAgentEnabled: agentId => !!store.agent(agentId) && cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==="usage_status")),
+      chatAgentEnabled: agentId => !!store.agent(agentId) && cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==="chat_join") && s.tools.some(t=>t.name==="chat_inbox")),
       authorizeUsageAgent: async (request, agentId) => {
         const principal=currentDaemon(request),agent=store.agent(agentId)
         if(!agent || principal.user.id!==owner.id || agent.machine_id!==principal.machine.id || (principal.agent && principal.agent.id!==agentId))
           throw new HttpError(403,'El cliente no pertenece a este daemon local')
-        if(!cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='usage_status')))
+        if(!cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==="usage_status")))
           throw new HttpError(403,'La consulta de cuotas está deshabilitada para este cliente')
         return {cli_kind:agent.cli_kind}
       },
@@ -366,7 +366,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
         const principal = currentDaemon(request), agent = store.agent(agentId)
         if (!agent || principal.user.id !== owner.id || agent.machine_id !== principal.machine.id || (principal.agent && principal.agent.id !== agentId))
           throw new HttpError(403, 'La sesión no pertenece a este daemon local')
-        if (!cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==='chat_join')))
+        if (!cachedSnapshot(agentId).servers.some(s=>s.id===store.setting(MEMORY_CATALOG_SERVER_SETTING) && s.tools.some(t=>t.name==="chat_join")))
           throw new HttpError(403, 'La colaboración local está deshabilitada para este agente')
         return { cli_kind: agent.cli_kind }
       },
@@ -403,7 +403,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       store.setSetting(COLLABORATION_ENABLED_SETTING, input.enabled ? '1' : '0')
       snapshotCache.clear()
       publishPolicyChange(bus, store, 'user', owner.id)
-      if (!input.enabled) await memory.service.suspendFleet().finally(() => publishPolicyChange(bus, store, 'user', owner.id))
+      if (!input.enabled) await memory.service.suspendFleet().finally(() => publishPolicyChange(bus, store, "user", owner.id))
       return { enabled: collaborationEnabled(store) }
     })
     fastify.get('/api/automations', async request => {
@@ -767,7 +767,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     return { exposed: decision.exposed, source: decision.source, detail: decision.detail }
   })
 
-  fastify.get('/api/policy/snapshot/:agentId', async (request, reply) => {
+  fastify.get("/api/policy/snapshot/:agentId", async (request, reply) => {
     const user = await currentUserOrDaemon(request)
     const { agentId } = request.params as { agentId: string }
     const { known_hash: knownHash } = (request.query ?? {}) as { known_hash?: string }

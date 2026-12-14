@@ -56,9 +56,9 @@ export class JobRunner {
     const earliest = (a: number | null, b: number | null) => a === null ? b : b === null ? a : Math.min(a, b)
     let next: number | null = null
     if (this.moduleEnabled('memory')) {
-      if (this.moduleEnabled('connections')) next = earliest(next, await scheduleImports(this.store, this.google))
+      if (this.moduleEnabled("connections")) next = earliest(next, await scheduleImports(this.store, this.google))
       next = earliest(next, await scheduleEntityIndex(this.store, await this.settings()))
-      if (this.moduleEnabled('transcriptions')) next = earliest(next, await scheduleTranscriptions(this.store, this.media))
+      if (this.moduleEnabled("transcriptions")) next = earliest(next, await scheduleTranscriptions(this.store, this.media))
       await sweepNotes(this.store.db)
     }
     return next
@@ -66,7 +66,7 @@ export class JobRunner {
 
   /** Next instant at which a queued job of an enabled module becomes claimable; events cover earlier changes. */
   async nextJobAt(): Promise<number | null> {
-    if (!this.moduleEnabled('memory')) return null
+    if (!this.moduleEnabled("memory")) return null
     const gate = (await this.store.db.query<{ value: { until?: number } }>("SELECT value FROM settings WHERE key=$1", [ADMISSION_SETTING]))[0]?.value
     const gateUntil = Number(gate?.until ?? 0)
     if (gateUntil > Date.now()) return gateUntil
@@ -78,7 +78,7 @@ export class JobRunner {
 
   /** A dead owner's lease is the recovery deadline even while other jobs keep running. */
   async nextLeaseAt(): Promise<number | null> {
-    if (!this.moduleEnabled('memory')) return null
+    if (!this.moduleEnabled("memory")) return null
     const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(lease_until) AS at FROM jobs WHERE state='running' AND lease_until IS NOT NULL AND (lease_owner IS NULL OR lease_owner<>$1)", [this.workerId]))[0]
     return row?.at ? Date.parse(row.at) : null
   }

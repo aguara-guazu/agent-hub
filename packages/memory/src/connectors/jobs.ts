@@ -39,19 +39,19 @@ export async function nextImportAt(store: MemoryStore, google: GoogleAuth): Prom
   for (const connector of connectors) {
     const lastSync = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
       WHERE kind='sync' AND payload->>'connector_id'=$1 AND payload->>'since' IS NULL ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
-    if (!lastSync || !['queued', 'running', 'waiting'].includes(lastSync.state)) {
+    if (!lastSync || !["queued", "running", "waiting"].includes(lastSync.state)) {
       const interval = Number(connector.interval_minutes) * 60_000
       const successAt = connector.last_success_at ? Date.parse(connector.last_success_at) + interval : 0
       const jobAt = lastSync ? Date.parse(lastSync.updated_at) + interval : 0
       consider(Math.max(successAt, jobAt))
     }
-    if (connector.provider !== 'google') continue
+    if (connector.provider !== "google") continue
     const gmail = connector.config?.gmail_enabled
     if (gmail === false || gmail === 0 || gmail === "false" || !google.granted(connector.id, GMAIL_SCOPE)) continue
     const lastGmail = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
       WHERE kind='gmail' AND payload->>'connector_id'=$1 ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
-    if (lastGmail && ['queued', 'running', 'waiting'].includes(lastGmail.state)) continue
-    const seconds = lastGmail?.state === 'completed' ? GMAIL_POLL_SECONDS : GMAIL_RETRY_SECONDS
+    if (lastGmail && ["queued", "running", "waiting"].includes(lastGmail.state)) continue
+    const seconds = lastGmail?.state === "completed" ? GMAIL_POLL_SECONDS : GMAIL_RETRY_SECONDS
     consider(lastGmail ? Date.parse(lastGmail.updated_at) + seconds * 1000 : 0)
   }
   return next
