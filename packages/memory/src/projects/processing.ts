@@ -63,6 +63,9 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
       embeddings += batch.length
       await progress({ stage: 'embeddings', embeddings, total_fragments: fragments.length })
     }
+    await store.db.query(`DELETE FROM version_index_dirty WHERE version_id=$1 AND (model IS NULL OR model=$2)
+      AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=$1 AND NOT EXISTS(
+        SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$2))`, [versionId, config.embedding_model])
   }
   if (extractionAllowed) {
     const identities = await inferIdentities(store, ai, source, usesRemoteExtraction(config), config.extraction_model, async p => {

@@ -26,6 +26,7 @@ export const integrationDirectory = (stateDir: string, agentId: string) => join(
 
 const BLOCKED_BACKSTOP_MS = 5 * 60_000
 const LOCK_BACKOFF_MAX_MS = 30_000
+const EMPTY_SNAPSHOT = "<empty>"
 
 export class MemoryOutbox {
   private running: Promise<void> | undefined
@@ -119,7 +120,7 @@ export class MemoryOutbox {
   }
 
   private async defer(entry: Entry, snapshotHash: string) {
-    entry.blocked_hash = snapshotHash
+    entry.blocked_hash = snapshotHash || EMPTY_SNAPSHOT
     entry.available_at = Date.now() + BLOCKED_BACKSTOP_MS
     await this.save(entry).catch(() => undefined)
   }
@@ -153,7 +154,7 @@ export class MemoryOutbox {
       try {
         entry = JSON.parse(await readFile(path, "utf8")) as Entry
         const current = view()
-        if (entry.available_at > Date.now() && (!entry.blocked_hash || entry.blocked_hash === current.snapshotHash)) continue
+        if (entry.available_at > Date.now() && (!entry.blocked_hash || entry.blocked_hash === (current.snapshotHash || EMPTY_SNAPSHOT))) continue
         const memory = current.upstreams().find(isMemorySpec)
         if (!memory || !current.tools.some(t => t.serverSlug === memory.slug && t.toolName === entry!.operation)) {
           await this.defer(entry, current.snapshotHash)

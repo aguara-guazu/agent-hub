@@ -1153,4 +1153,15 @@ CREATE INDEX entity_index_dirty_model ON entity_index_dirty(model,changed_at);
 CREATE INDEX version_index_dirty_model ON version_index_dirty(model,changed_at);
 ALTER TABLE shared_source_sync ADD COLUMN next_retry_at TIMESTAMP;
 CREATE INDEX shared_source_sync_retry ON shared_source_sync(project_id,next_retry_at);
+`, String.raw`
+-- F2c: version embeddings predate the dirty triggers. A model that already has vectors only
+-- needs the one-time scan when the scan never completed; new writes are covered by triggers.
+CREATE TABLE version_index_reconcile (
+ model TEXT PRIMARY KEY,
+ completed_at TIMESTAMP NOT NULL DEFAULT ${NOW});
+INSERT INTO version_index_reconcile(model) SELECT DISTINCT model FROM embeddings;
+CREATE TABLE entity_index_reconcile (
+ model TEXT PRIMARY KEY,
+ completed_at TIMESTAMP NOT NULL DEFAULT ${NOW});
+INSERT INTO entity_index_reconcile(model) SELECT DISTINCT model FROM entity_embeddings;
 `]

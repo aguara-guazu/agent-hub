@@ -66,9 +66,8 @@ export class MemoryJobLoop {
     return this.finished
   }
 
-  private wait(ms: number): Promise<void> {
+  private wait(ms: number, expectedGeneration = this.generation): Promise<void> {
     const signal = this.controller.signal
-    const generation = this.generation
     if (signal.aborted) return Promise.resolve()
     return new Promise(resolve => {
       let settled = false
@@ -78,6 +77,7 @@ export class MemoryJobLoop {
         clearTimeout(timer)
         signal.removeEventListener("abort", done)
         if (this.wake === done) this.wake = undefined
+        this.nextWakeAt = null
         resolve()
       }
       const timer = setTimeout(done, Math.max(0, ms))
@@ -85,7 +85,7 @@ export class MemoryJobLoop {
       signal.addEventListener("abort", done, { once: true })
       this.wake = done
       this.nextWakeAt = Date.now() + Math.max(0, ms)
-      if (generation !== this.generation || signal.aborted) done()
+      if (expectedGeneration !== this.generation || signal.aborted) done()
     })
   }
 
@@ -96,7 +96,7 @@ export class MemoryJobLoop {
         // The legacy import runs before MemoryService can open its database; HTTP reports the same migration state.
         if (needsMigration(this.directory, this.service.vault)) {
           if (migrationDue(this.directory)) await migrateLegacyMemory(this.directory, this.service.vault, signal)
-          else await this.wait(2_000)
+          else await this.wait(2_000, this.observedGeneration)
           continue
         }
         const { runner } = await this.service.get()
@@ -105,6 +105,7 @@ export class MemoryJobLoop {
           this.observedGeneration = this.generation
           const next = await runner.schedule()
           this.lastScheduleAt = Date.now()
+          this.lastError = null
           this.nextScheduleAt = next === null ? now + RECOVERY_MS : Math.min(next, now + RECOVERY_MS)
         }
         while (!signal.aborted && this.running.size < MAX_PARALLEL_JOBS) {
@@ -133,10 +134,10 @@ export class MemoryJobLoop {
         const untilJob = nextJob === null || nextJob <= current ? Number.POSITIVE_INFINITY : nextJob - current
         const untilLease = nextLease === null ? Number.POSITIVE_INFINITY : Math.max(0, nextLease - current)
         const wait = Math.max(MIN_WAIT_MS, Math.min(untilSchedule, untilJob, untilLease, RECOVERY_MS))
-        await this.wait(wait)
+        await this.wait(wait, this.observedGeneration)
       } catch (error) {
         this.lastError = error instanceof Error ? error.message : "No se pudo ejecutar el bucle de trabajos"
-        if (!signal.aborted) await this.wait(10_000)
+        if (!signal.aborted) await this.wait(10_000, this.observedGeneration)
       }
     }
     await Promise.allSettled(this.running)
