@@ -161,7 +161,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   // F1: finish or roll back an interrupted snapshot restore before hub.db or memory.sqlite opens.
   const recoveryMemoryDir = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), 'memory')
   try {
-    const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath })
+    const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
     if (recovery.action === "rolled_back") console.error(`[backup] restauración revertida: ${recovery.error ?? "error desconocido"}`)
   } catch (error) {
     throw new Error(`[backup] no se pudo completar la recuperación de respaldos: ${error instanceof Error ? error.message : String(error)}`)

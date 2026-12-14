@@ -403,6 +403,23 @@ export function createDesktopRecording(host: RecordingHost) {
   const backupPauses = new Set<string>()
   let scanningBackupPauses: Promise<void> | null = null
 
+  function processAlive(pid: number): boolean {
+    if (!Number.isSafeInteger(pid) || pid < 1) return false
+    try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM" }
+  }
+
+  /** Finalized recordings at the instant of the ACK; active, incomplete or new IDs stay out of the snapshot. */
+  async function frozenRecordingIds(): Promise<string[]> {
+    const finalized: string[] = []
+    for (const entry of await readdir(recordingsDir, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !RECORDING_DIRECTORY.test(entry.name)) continue
+      if (recording.state.id === entry.name) continue
+      const meta = await readFile(join(recordingsDir, entry.name, RECORDING_META_FILE), "utf8").then(text => JSON.parse(text) as { ended_at?: string | null }).catch(() => null)
+      if (meta?.ended_at) finalized.push(entry.name)
+    }
+    return finalized.sort()
+  }
+
   async function scanBackupPauses(): Promise<void> {
     if (scanningBackupPauses) return scanningBackupPauses
     scanningBackupPauses = (async () => {
@@ -412,13 +429,25 @@ export function createDesktopRecording(host: RecordingHost) {
         const match = /^\.backup-pause-(.+)$/.exec(name)
         if (!match) continue
         const generation = match[1]!
+        const marker = join(recordingsDir, name)
+        const ack = join(recordingsDir, `.backup-paused-${generation}`)
+        const data = await readFile(marker, "utf8").then(text => JSON.parse(text) as { pid?: unknown }).catch(() => null)
+        const info = await stat(marker).catch(() => null)
+        const stale = !info || Date.now() - info.mtimeMs > 5 * 60_000
+        const orphan = data && typeof data.pid === "number" ? !processAlive(data.pid) : stale
+        if (orphan) {
+          await rm(marker, { force: true }).catch(() => undefined)
+          await rm(ack, { force: true }).catch(() => undefined)
+          continue
+        }
         active.add(generation)
         if (backupPauses.has(generation)) continue
         // Stop new submissions before acknowledging; the one already running is allowed to finish.
         backupPauses.add(generation)
         await new Promise(resolve => setImmediate(resolve))
         await submittingRecordings?.catch(() => undefined)
-        await writeFile(join(recordingsDir, `.backup-paused-${generation}`), JSON.stringify({ generation, at: new Date().toISOString() }), { mode: 0o600, flag: "wx" }).catch(() => undefined)
+        const finalized = await frozenRecordingIds()
+        await writeFile(ack, JSON.stringify({ generation, at: new Date().toISOString(), finalized }), { mode: 0o600, flag: "wx" }).catch(() => undefined)
       }
       for (const generation of backupPauses) if (!active.has(generation)) backupPauses.delete(generation)
     })().finally(() => { scanningBackupPauses = null })

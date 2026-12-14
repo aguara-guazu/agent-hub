@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
-import { lstat, mkdir, open, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises"
+import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Transform } from "node:stream"
@@ -12,6 +12,7 @@ import type { MemoryStore } from "./store.js"
 import { canonical } from "./store.js"
 import { backupAuthKey } from "./os-secret.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
+import { acquireFileLock, acquireFileLockSync } from "./file-lock.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
 const FORMAT = "agenthub-snapshot-v1"
@@ -21,6 +22,8 @@ const MAX_ENTRY_BYTES = 8 * 1024 ** 3
 const MAX_TOTAL_BYTES = 64 * 1024 ** 3
 const CUT_TIMEOUT_MS = 3_000
 const BACKUP_TIMEOUT_MS = 10 * 60_000
+const SNAPSHOT_DATABASES = ["memory.sqlite", "hub.db", "decisions.sqlite"] as const
+const RECORDING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export type SnapshotCompression = "zstd" | "gzip"
 export type SnapshotEntryKind = "database" | "original" | "recording"
@@ -77,6 +80,7 @@ export interface SnapshotJournal {
   rollback?: string
   targets?: SnapshotTargets
   manifest?: SnapshotManifest
+  restore_plan?: SnapshotRestorePlan
   error?: string
   reason?: string
   authenticated?: boolean
@@ -90,6 +94,19 @@ export interface SnapshotTargets {
   originals: string
   recordings: string
   desktopRecordings?: string
+}
+
+export interface SnapshotRestoreDestination {
+  /** The destination existed before applying; false is a durable absence. */
+  existed: boolean
+  /** The staged tree contains this component. */
+  staged: boolean
+}
+
+export interface SnapshotRestorePlan {
+  destinations: Record<string, SnapshotRestoreDestination>
+  /** Top-level entries present in each staged recordings directory. */
+  recording_entries: Record<string, string[]>
 }
 
 export interface SnapshotOptions {
@@ -146,7 +163,7 @@ function safeJoin(root: string, name: string): string {
   return target
 }
 function safeEntryName(name: string): string[] {
-  if (!name || name.startsWith("/") || name.includes("\0") || /^[a-zA-Z]:/.test(name)) throw new Error("snapshot_path_escape")
+  if (!name || name.startsWith("/") || name.includes("\0") || name.includes("\\") || /^[a-zA-Z]:/.test(name)) throw new Error("snapshot_path_escape")
   const parts = name.split("/")
   if (parts.some(part => !part || part === "." || part === "..")) throw new Error("snapshot_path_escape")
   return parts
@@ -196,6 +213,32 @@ async function readHeader(path: string): Promise<{ manifest: SnapshotManifest; d
     if (manifest.format !== FORMAT || manifest.version !== 1 || !Array.isArray(manifest.entries) || !Array.isArray(manifest.databases)) throw new Error("snapshot_manifest_invalid")
     if (manifest.compression !== "zstd" && manifest.compression !== "gzip") throw new Error("snapshot_manifest_invalid")
     if (!Array.isArray(manifest.directories)) throw new Error("snapshot_manifest_invalid")
+    if (typeof manifest.id !== "string" || !manifest.id || typeof manifest.generation !== "string" || !manifest.generation) throw new Error("snapshot_manifest_invalid")
+    if (typeof manifest.created_at !== "string" || !Number.isFinite(Date.parse(manifest.created_at))) throw new Error("snapshot_manifest_invalid")
+    if (!Number.isSafeInteger(manifest.total_bytes) || manifest.total_bytes < 0 || !Number.isSafeInteger(manifest.total_uncompressed) || manifest.total_uncompressed < 0) throw new Error("snapshot_manifest_invalid")
+    const allowedDirectories = new Set(["originals", "recordings", "desktop-recordings"])
+    if (manifest.directories.some(directory => !allowedDirectories.has(directory)) || new Set(manifest.directories).size !== manifest.directories.length) throw new Error("snapshot_manifest_invalid")
+    const entryNames = new Set<string>()
+    for (const entry of manifest.entries) {
+      if (!entry || typeof entry.name !== "string" || (entry.kind !== "database" && entry.kind !== "original" && entry.kind !== "recording")) throw new Error("snapshot_manifest_invalid")
+      safeEntryName(entry.name)
+      if (entry.kind === "database" && !entry.name.startsWith("databases/")) throw new Error("snapshot_manifest_invalid")
+      if (entry.kind === "original" && !entry.name.startsWith("originals/")) throw new Error("snapshot_manifest_invalid")
+      if (entry.kind === "recording" && !entry.name.startsWith("recordings/") && !entry.name.startsWith("desktop-recordings/")) throw new Error("snapshot_manifest_invalid")
+      if (entry.kind !== "database" && !manifest.directories.some(directory => entry.name.startsWith(`${directory}/`))) throw new Error("snapshot_manifest_invalid")
+      if (entryNames.has(entry.name)) throw new Error("snapshot_manifest_invalid")
+      entryNames.add(entry.name)
+      if (!Number.isSafeInteger(entry.length) || entry.length < 0 || !Number.isSafeInteger(entry.raw_bytes) || entry.raw_bytes < 0) throw new Error("snapshot_manifest_invalid")
+      if (typeof entry.sha256 !== "string" || typeof entry.raw_sha256 !== "string") throw new Error("snapshot_manifest_invalid")
+    }
+    if (manifest.databases.length !== SNAPSHOT_DATABASES.length) throw new Error("snapshot_manifest_invalid")
+    const databaseNames = manifest.databases.map(db => db?.name).sort()
+    if (databaseNames.some((name, index) => name !== [...SNAPSHOT_DATABASES].sort()[index])) throw new Error("snapshot_manifest_invalid")
+    for (const db of manifest.databases) {
+      const entry = manifest.entries.find(item => item.name === db?.entry)
+      if (!entry || entry.kind !== "database" || !db || typeof db.sha256 !== "string" || typeof db.raw_sha256 !== "string") throw new Error("snapshot_manifest_invalid")
+      if (db.entry !== `databases/${db.name}`) throw new Error("snapshot_manifest_invalid")
+    }
     return { manifest, dataStart: MAGIC.length + 4 + length }
   } finally { await handle.close() }
 }
@@ -228,37 +271,27 @@ function readJournals(directory: string): Array<{ path: string; state: SnapshotJ
   if (!existsSync(dir)) return []
   const names = readdirSync(dir).filter(name => name === "journal.json" || /^journal-[0-9a-f-]+\.json$/.test(name))
   const journals: Array<{ path: string; state: SnapshotJournal }> = []
+  const states = new Set(["preparing", "published", "restore_prepared", "restoring", "restore_complete", "rolled_back", "failed"])
   for (const name of names) {
     const path = join(dir, name)
     let state: SnapshotJournal
     try { state = JSON.parse(readFileSync(path, "utf8")) as SnapshotJournal } catch { throw new Error("snapshot_journal_invalid") }
-    if (!state || typeof state.generation !== "string" || !state.generation) throw new Error("snapshot_journal_invalid")
+    if (!state || typeof state.generation !== "string" || !state.generation || !states.has(state.state)) throw new Error("snapshot_journal_invalid")
     journals.push({ path, state })
   }
   return journals
 }
 function pendingRestore(directory: string): boolean {
-  return readJournals(directory).some(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring")
+  if (readJournals(directory).some(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring")) return true
+  const dir = join(directory, "backups")
+  if (!existsSync(dir)) return false
+  return readdirSync(dir).some(name => (/^\.restore-(?!source-)/.test(name) || name.startsWith(".rollback-")))
 }
 async function withSnapshotLock<T>(directory: string, action: () => Promise<T>): Promise<T> {
   const dir = join(directory, "backups")
   await mkdir(dir, { recursive: true, mode: 0o700 })
-  const lock = join(dir, ".lock")
-  const started = Date.now()
-  for (;;) {
-    try {
-      const handle = await open(lock, "wx", 0o600)
-      try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } finally { await handle.close() }
-      break
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      const info = await stat(lock).catch(() => null)
-      if (info && Date.now() - info.mtimeMs > 15 * 60_000) await rm(lock, { force: true }).catch(() => undefined)
-      if (Date.now() - started > 30_000) throw new Error("snapshot_lock_timeout")
-      await new Promise(resolve => setTimeout(resolve, 100))
-    }
-  }
-  try { return await action() } finally { await rm(lock, { force: true }).catch(() => undefined) }
+  const release = await acquireFileLock(join(dir, ".lock"))
+  try { return await action() } finally { await release() }
 }
 function protectedSnapshots(directory: string): Set<string> {
   const updates = readJournals(directory)
@@ -316,6 +349,33 @@ function compareCounts(expected: Record<string, number>, actual: Record<string, 
   const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
   for (const key of keys) if ((expected[key] ?? 0) !== (actual[key] ?? 0)) return false
   return true
+}
+
+/** Every version in the restored memory must have its original, and zero originals is invalid when versions exist. */
+function verifyVersionReferences(staging: string, manifest: SnapshotManifest): void {
+  const memory = manifest.databases.find(db => db.name === "memory.sqlite")
+  if (!memory) throw new Error("snapshot_manifest_invalid")
+  const path = safeJoin(staging, memory.entry)
+  const db = new DatabaseSync(path, { readOnly: true })
+  let rows: Array<{ original_path: string }>
+  try {
+    rows = db.prepare("SELECT DISTINCT original_path FROM versions").all() as Array<{ original_path: string }>
+  } catch {
+    return
+  } finally {
+    db.close()
+  }
+  if (!rows.length) return
+  const originals = new Set(manifest.entries.filter(entry => entry.kind === "original").map(entry => entry.name))
+  if (!originals.size) throw new Error("snapshot_restore_originals_missing")
+  for (const row of rows) {
+    if (typeof row.original_path !== "string" || !row.original_path) throw new Error("snapshot_restore_integrity_failed")
+    const parts = safeEntryName(`originals/${row.original_path}`)
+    const entryName = parts.join("/")
+    if (!originals.has(entryName)) throw new Error("snapshot_restore_originals_missing")
+    const staged = safeJoin(staging, entryName)
+    if (!existsSync(staged)) throw new Error("snapshot_restore_originals_missing")
+  }
 }
 async function writeAll(handle: Awaited<ReturnType<typeof open>>, data: Buffer): Promise<void> {
   let offset = 0
@@ -400,9 +460,9 @@ export class SnapshotStore {
     })
   }
 
-  private async pauseDesktopRecordings(generation: string): Promise<() => Promise<void>> {
+  private async pauseDesktopRecordings(generation: string): Promise<{ release: () => Promise<void>; finalized: string[] }> {
     const directory = this.targets.desktopRecordings
-    if (!directory) return async () => {}
+    if (!directory) return { release: async () => {}, finalized: [] }
     await mkdir(directory, { recursive: true, mode: 0o700 })
     const marker = join(directory, `.backup-pause-${generation}`)
     const ack = join(directory, `.backup-paused-${generation}`)
@@ -410,12 +470,20 @@ export class SnapshotStore {
     const deadline = Date.now() + CUT_TIMEOUT_MS
     while (Date.now() < deadline) {
       if (existsSync(ack)) {
-        return async () => {
+        const data = await readFile(ack, "utf8").then(text => JSON.parse(text) as { generation?: unknown; finalized?: unknown }).catch(() => null)
+        if (!data || data.generation !== generation || !Array.isArray(data.finalized) || data.finalized.some(id => typeof id !== "string" || !RECORDING_ID.test(id))) {
           await rm(marker, { force: true }).catch(() => undefined)
-          await rm(ack, { force: true }).catch(() => undefined)
+          throw new Error("desktop_recordings_pause_invalid")
+        }
+        return {
+          finalized: [...new Set(data.finalized as string[])],
+          release: async () => {
+            await rm(marker, { force: true }).catch(() => undefined)
+            await rm(ack, { force: true }).catch(() => undefined)
+          },
         }
       }
-      await new Promise(resolve => setTimeout(resolve, 50))
+      await new Promise(resolve => setTimeout(resolve, 25))
     }
     await rm(marker, { force: true }).catch(() => undefined)
     throw new Error("desktop_recordings_pause_unconfirmed")
@@ -430,38 +498,73 @@ export class SnapshotStore {
     const databases: SnapshotDatabase[] = []
     let worker: Worker | undefined
     let timeout: NodeJS.Timeout | undefined
+    let cutTimer: NodeJS.Timeout | undefined
     let cutResolve!: () => void, cutReject!: (error: Error) => void
     let doneResolve!: (value: SnapshotWorkerDone) => void, doneReject!: (error: Error) => void
+    let exitedResolve!: () => void
     let settled = false
+    let cutSettled = false
     const cut = new Promise<void>((resolve, reject) => { cutResolve = resolve; cutReject = reject })
     const done = new Promise<SnapshotWorkerDone>((resolve, reject) => { doneResolve = resolve; doneReject = reject })
+    const exited = new Promise<void>(resolve => { exitedResolve = resolve })
     done.catch(() => undefined)
     cut.catch(() => undefined)
     let releaseBarrier = async () => {}
     let releaseRecordings = async () => {}
     try {
-      releaseRecordings = await this.pauseDesktopRecordings(generation)
+      const pause = await this.pauseDesktopRecordings(generation)
+      releaseRecordings = pause.release
       releaseBarrier = barrier ? await barrier() : async () => {}
-      worker = new Worker(fileURLToPath(new URL("./snapshot-worker.js", import.meta.url)), {
-        workerData: { targets: this.targets, temp, deadline: Date.now() + CUT_TIMEOUT_MS } satisfies SnapshotWorkerInput,
-      })
-      timeout = setTimeout(() => {
-        if (settled) return
-        const error = new Error("snapshot_backup_timeout")
-        cutReject(error); doneReject(error)
-        void worker?.terminate()
-      }, this.options.backupTimeoutMs ?? BACKUP_TIMEOUT_MS)
-      worker.on("message", message => {
-        if (message.type === "cut-complete") cutResolve()
-        else if (message.type === "done") { settled = true; if (timeout) clearTimeout(timeout); doneResolve(message.result) }
-        else if (message.type === "error") { const error = new Error(message.error); cutReject(error); doneReject(error); void worker?.terminate() }
-      })
-      worker.on("error", error => { cutReject(error); doneReject(error) })
-      worker.on("exit", code => {
-        if (!settled && code !== 0) { const error = new Error(`snapshot_worker_exit:${code}`); cutReject(error); doneReject(error) }
-      })
-      if (this.options.store) await this.options.store.db.withOriginals(() => cut)
-      else await cut
+      const startWorker = async () => {
+        worker = new Worker(fileURLToPath(new URL("./snapshot-worker.js", import.meta.url)), {
+          workerData: { targets: this.targets, temp, deadline: Date.now() + CUT_TIMEOUT_MS, desktopRecordingIds: pause.finalized } satisfies SnapshotWorkerInput,
+        })
+        timeout = setTimeout(() => {
+          if (settled) return
+          const error = new Error("snapshot_backup_timeout")
+          cutReject(error); doneReject(error)
+          void worker?.terminate()
+        }, this.options.backupTimeoutMs ?? BACKUP_TIMEOUT_MS)
+        cutTimer = setTimeout(() => {
+          if (cutSettled) return
+          const error = new Error("snapshot_cut_timeout")
+          cutReject(error); doneReject(error)
+          void worker?.terminate()
+        }, CUT_TIMEOUT_MS + 250)
+        worker.on("message", message => {
+          if (message.type === "cut-complete") {
+            cutSettled = true
+            if (cutTimer) clearTimeout(cutTimer)
+            cutResolve()
+          } else if (message.type === "done") {
+            settled = true
+            if (timeout) clearTimeout(timeout)
+            if (cutTimer) clearTimeout(cutTimer)
+            doneResolve(message.result)
+          } else if (message.type === "error") {
+            const error = new Error(message.error)
+            cutSettled = true
+            if (cutTimer) clearTimeout(cutTimer)
+            cutReject(error); doneReject(error)
+            void worker?.terminate()
+          }
+        })
+        worker.on("error", error => { cutSettled = true; cutReject(error); doneReject(error) })
+        worker.on("exit", code => {
+          exitedResolve()
+          if (!settled) { const error = new Error(`snapshot_worker_exit:${code}`); cutReject(error); doneReject(error) }
+        })
+        try { await cut } catch (error) {
+          // The originals lock must not be released while the worker can still touch the clones.
+          await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 1_000))])
+          throw error
+        } finally {
+          if (cutTimer) clearTimeout(cutTimer)
+        }
+      }
+      // The lock is taken before the worker exists and held until cut-complete (or confirmed exit).
+      if (this.options.store) await this.options.store.db.withOriginals(startWorker)
+      else await startWorker()
       await releaseBarrier()
       releaseBarrier = async () => {}
       await releaseRecordings()
@@ -494,6 +597,7 @@ export class SnapshotStore {
       return { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, key) } }
     } finally {
       if (timeout) clearTimeout(timeout)
+      if (cutTimer) clearTimeout(cutTimer)
       await releaseBarrier().catch(() => undefined)
       await releaseRecordings().catch(() => undefined)
       await worker?.terminate().catch(() => undefined)
@@ -517,28 +621,34 @@ export class SnapshotStore {
   }
 
   async verify(path: string, requireAuth = true): Promise<SnapshotManifest> {
-    const { manifest, dataStart } = await readHeader(path)
-    const key = authKey(this.vault, false)
-    const authenticated = verifyAuth(manifest, key)
-    if (requireAuth && !authenticated) throw new Error("snapshot_auth_invalid")
-    const info = await stat(path)
-    let offset = 0
-    for (const entry of manifest.entries) {
-      safeEntryName(entry.name)
-      if (!Number.isSafeInteger(entry.offset) || !Number.isSafeInteger(entry.length) || !Number.isSafeInteger(entry.raw_bytes)) throw new Error("snapshot_entry_invalid")
-      if (entry.offset !== offset || entry.length < 0 || entry.raw_bytes < 0 || dataStart + offset + entry.length > info.size) throw new Error("snapshot_entry_invalid")
-      const hash = createHash("sha256")
-      let length = 0
-      if (entry.length > 0) {
-        for await (const chunk of createReadStream(path, { start: dataStart + entry.offset, end: dataStart + entry.offset + entry.length - 1 })) {
-          hash.update(chunk); length += (chunk as Buffer).length
+    const handle = await open(path, "r")
+    try {
+      const info = await handle.stat()
+      if (!info.isFile()) throw new Error("snapshot_format_invalid")
+      const named = await stat(path)
+      if (info.dev !== named.dev || info.ino !== named.ino) throw new Error("snapshot_path_changed")
+      const { manifest, dataStart } = await readHeader(path)
+      const key = authKey(this.vault, false)
+      const authenticated = verifyAuth(manifest, key)
+      if (requireAuth && !authenticated) throw new Error("snapshot_auth_invalid")
+      let offset = 0
+      for (const entry of manifest.entries) {
+        safeEntryName(entry.name)
+        if (!Number.isSafeInteger(entry.offset) || !Number.isSafeInteger(entry.length) || !Number.isSafeInteger(entry.raw_bytes)) throw new Error("snapshot_entry_invalid")
+        if (entry.offset !== offset || entry.length < 0 || entry.raw_bytes < 0 || dataStart + offset + entry.length > info.size) throw new Error("snapshot_entry_invalid")
+        const hash = createHash("sha256")
+        let length = 0
+        if (entry.length > 0) {
+          for await (const chunk of handle.createReadStream({ start: dataStart + entry.offset, end: dataStart + entry.offset + entry.length - 1, autoClose: false })) {
+            hash.update(chunk); length += (chunk as Buffer).length
+          }
         }
+        if (length !== entry.length || hash.digest("hex") !== entry.sha256) throw new Error("snapshot_entry_hash_mismatch")
+        offset += entry.length
       }
-      if (length !== entry.length || hash.digest("hex") !== entry.sha256) throw new Error("snapshot_entry_hash_mismatch")
-      offset += entry.length
-    }
-    if (dataStart + offset !== info.size) throw new Error("snapshot_trailing_data")
-    return manifest
+      if (dataStart + offset !== info.size) throw new Error("snapshot_trailing_data")
+      return manifest
+    } finally { await handle.close() }
   }
 
   private async verifyGood(path: string): Promise<SnapshotManifest> {
@@ -595,18 +705,27 @@ export class SnapshotStore {
       await rm(item.path, { force: true }).then(() => removed.push(item.id), error => errors.push(`${item.id}: ${error instanceof Error ? error.message : String(error)}`))
     }
     const bytes = verified.filter(item => keep.has(item.path)).reduce((sum, item) => sum + item.bytes, 0)
-    const quarantined = await this.quarantineTemps()
+    const active = readJournals(this.directory).filter(({ state }) => state.state === "restore_prepared" || state.state === "restoring" || state.state === "restore_complete")
+    const protectedNames = new Set<string>()
+    for (const { state } of active) {
+      protectedNames.add(`.restore-${state.generation}`)
+      protectedNames.add(`.rollback-${state.generation}`)
+      protectedNames.add(`.tmp-${state.generation}`)
+      if (state.snapshot) protectedNames.add(state.snapshot.split(sep).at(-1)!)
+    }
+    const quarantined = await this.quarantineTemps(protectedNames)
     return { kept: keep.size, removed, bytes, cap, excess: Math.max(0, bytes - cap), errors, quarantined }
   }
 
   /** Quarantines abandoned temporary files. It never purges them automatically. */
-  private async quarantineTemps(): Promise<string[]> {
+  private async quarantineTemps(protectedNames: Set<string>): Promise<string[]> {
     const moved: string[] = []
     if (!existsSync(this.backups)) return moved
     const quarantine = join(this.backups, "quarantine")
     const uid = typeof process.getuid === "function" ? process.getuid() : null
     for (const name of await readdir(this.backups)) {
       if (!(name.endsWith(".tmp") || name.startsWith(".tmp-") || name.startsWith(".verify-") || name.startsWith(".restore-") || name.startsWith(".rollback-")) || name === ".lock") continue
+      if (protectedNames.has(name)) continue
       const path = join(this.backups, name)
       const info = await lstat(path).catch(() => null)
       if (!info || info.isSymbolicLink()) continue
@@ -644,21 +763,89 @@ export class SnapshotStore {
 
   private async verifyStaged(staging: string, manifest: SnapshotManifest): Promise<void> {
     let total = 0
+    const expected = new Set<string>()
     for (const entry of manifest.entries) {
       const parts = safeEntryName(entry.name)
       const path = safeJoin(staging, parts.join("/"))
-      const info = await lstat(path).catch(() => null)
-      if (!info?.isFile() || info.isSymbolicLink()) throw new Error("snapshot_restore_hash_mismatch")
-      total += entry.raw_bytes
-      if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
-      const raw = createHash("sha256")
-      for await (const chunk of createReadStream(path)) raw.update(chunk)
-      if (raw.digest("hex") !== entry.raw_sha256) throw new Error("snapshot_restore_hash_mismatch")
+      const handle = await open(path, "r").catch(() => null)
+      if (!handle) throw new Error("snapshot_restore_hash_mismatch")
+      try {
+        const info = await handle.stat()
+        const named = await lstat(path).catch(() => null)
+        if (!info.isFile() || !named?.isFile() || named.isSymbolicLink() || info.dev !== named.dev || info.ino !== named.ino) throw new Error("snapshot_restore_hash_mismatch")
+        total += entry.raw_bytes
+        if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
+        const raw = createHash("sha256")
+        for await (const chunk of handle.createReadStream({ autoClose: false })) raw.update(chunk)
+        if (raw.digest("hex") !== entry.raw_sha256) throw new Error("snapshot_restore_hash_mismatch")
+        expected.add(entry.name)
+      } finally { await handle.close() }
     }
+    let found = 0
+    const walk = async (dir: string): Promise<void> => {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name)
+        if (entry.isSymbolicLink()) throw new Error("snapshot_restore_hash_mismatch")
+        if (entry.isDirectory()) await walk(path)
+        else if (entry.isFile()) {
+          const name = relative(staging, path).split(sep).join("/")
+          if (!expected.has(name)) throw new Error("snapshot_restore_unexpected_entry")
+          found++
+        }
+      }
+    }
+    await walk(staging)
+    if (found !== expected.size) throw new Error("snapshot_restore_hash_mismatch")
     for (const db of manifest.databases) {
       const path = safeJoin(staging, db.entry)
       const info = inspectDatabase(path)
       if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("snapshot_restore_integrity_failed")
+    }
+    verifyVersionReferences(staging, manifest)
+  }
+
+  private async stageSnapshotSource(snapshot: string): Promise<{ path: string; temporary: boolean }> {
+    const target = resolve(snapshot)
+    const root = resolve(this.backups)
+    if (target === root || target.startsWith(root + sep)) return { path: target, temporary: false }
+    await mkdir(this.backups, { recursive: true, mode: 0o700 })
+    const local = join(this.backups, `.restore-source-${randomUUID()}`)
+    const source = await open(target, "r")
+    try {
+      const info = await source.stat()
+      if (!info.isFile()) throw new Error("snapshot_format_invalid")
+      const out = await open(local, "wx", 0o600)
+      try {
+        for await (const chunk of source.createReadStream({ autoClose: false })) await writeAll(out, chunk as Buffer)
+        await out.sync()
+      } finally { await out.close() }
+    } catch (error) {
+      await rm(local, { force: true }).catch(() => undefined)
+      throw error
+    } finally { await source.close() }
+    return { path: local, temporary: true }
+  }
+
+  private async assertDestinationSpace(manifest: SnapshotManifest): Promise<void> {
+    const required = new Map<string, number>()
+    const add = (target: string | undefined, bytes: number) => {
+      if (!target || bytes <= 0) return
+      required.set(target, (required.get(target) ?? 0) + bytes)
+    }
+    const databaseTargets: Record<string, string> = { "memory.sqlite": this.targets.memoryDb, "hub.db": this.targets.hubDb, "decisions.sqlite": this.targets.decisionsDb }
+    for (const db of manifest.databases) {
+      const entry = manifest.entries.find(item => item.name === db.entry)
+      add(databaseTargets[db.name], entry?.raw_bytes ?? 0)
+    }
+    const directoryTargets: Record<string, string | undefined> = { originals: this.targets.originals, recordings: this.targets.recordings, "desktop-recordings": this.targets.desktopRecordings }
+    for (const directory of manifest.directories) {
+      const bytes = manifest.entries.filter(entry => entry.name.startsWith(`${directory}/`)).reduce((sum, entry) => sum + entry.raw_bytes, 0)
+      add(directoryTargets[directory], bytes)
+    }
+    for (const [target, bytes] of required) {
+      const probe = existsSync(target) ? target : dirname(target)
+      const free = await statfs(probe).catch(() => null)
+      if (free && free.bavail * free.bsize < bytes) throw new Error("snapshot_insufficient_space")
     }
   }
 
@@ -666,36 +853,45 @@ export class SnapshotStore {
   async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
     return withSnapshotLock(this.directory, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
-      let manifest: SnapshotManifest, authenticated = true
-      try { manifest = await this.verify(snapshot) }
-      catch (error) {
-        if (!options.allowUnauthenticated || authKey(this.vault, false)) throw error
-        manifest = await this.verify(snapshot, false)
-        authenticated = false
+      const source = await this.stageSnapshotSource(snapshot)
+      let staging: string | undefined
+      try {
+        let manifest: SnapshotManifest, authenticated = true
+        try { manifest = await this.verify(source.path) }
+        catch (error) {
+          if (!options.allowUnauthenticated || authKey(this.vault, false)) throw error
+          manifest = await this.verify(source.path, false)
+          authenticated = false
+        }
+        staging = join(this.backups, `.restore-${manifest.generation}`)
+        if (existsSync(staging)) throw new Error("snapshot_restore_pending")
+        await mkdir(staging, { recursive: true, mode: 0o700 })
+        const free = await statfs(staging)
+        const current = await this.currentSize()
+        const needed = manifest.total_uncompressed + current
+        if (manifest.total_uncompressed > MAX_TOTAL_BYTES || free.bavail * free.bsize < needed) throw new Error("snapshot_insufficient_space")
+        await this.assertDestinationSpace(manifest)
+        for (const directory of manifest.directories) await secureDirectory(staging, [directory])
+        let total = 0
+        for (const entry of manifest.entries) {
+          if (entry.raw_bytes > MAX_ENTRY_BYTES) throw new Error("snapshot_entry_too_large")
+          total += entry.raw_bytes
+          if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
+          const parts = safeEntryName(entry.name)
+          const target = join(staging, ...parts)
+          await this.extractEntry(source.path, manifest, entry, target, staging)
+        }
+        await this.verifyStaged(staging, manifest)
+        await journal(this.directory, {
+          generation: manifest.generation, backup_id: manifest.id, state: "restore_prepared", snapshot: source.path, staging,
+          targets: this.targets, manifest, authenticated, updated_at: now(),
+        })
+        return { restart_required: true, generation: manifest.generation, staging }
+      } catch (error) {
+        if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+        if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
+        throw error
       }
-      const staging = join(this.backups, `.restore-${manifest.generation}`)
-      if (existsSync(staging)) throw new Error("snapshot_restore_pending")
-      await mkdir(staging, { recursive: true, mode: 0o700 })
-      const free = await statfs(staging)
-      const current = await this.currentSize()
-      const needed = manifest.total_uncompressed + current
-      if (manifest.total_uncompressed > MAX_TOTAL_BYTES || free.bavail * free.bsize < needed) throw new Error("snapshot_insufficient_space")
-      for (const directory of manifest.directories) await secureDirectory(staging, [directory])
-      let total = 0
-      for (const entry of manifest.entries) {
-        if (entry.raw_bytes > MAX_ENTRY_BYTES) throw new Error("snapshot_entry_too_large")
-        total += entry.raw_bytes
-        if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
-        const parts = safeEntryName(entry.name)
-        const target = join(staging, ...parts)
-        await this.extractEntry(snapshot, manifest, entry, target, staging)
-      }
-      await this.verifyStaged(staging, manifest)
-      await journal(this.directory, {
-        generation: manifest.generation, backup_id: manifest.id, state: "restore_prepared", snapshot, staging,
-        targets: this.targets, manifest, authenticated, updated_at: now(),
-      })
-      return { restart_required: true, generation: manifest.generation, staging }
     })
   }
 
@@ -725,25 +921,8 @@ function quarantineMoveSync(directory: string, path: string): void {
 function withSnapshotLockSync<T>(directory: string, action: () => T): T {
   const dir = join(directory, "backups")
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const lock = join(dir, ".lock")
-  const started = Date.now()
-  const sleeper = new Int32Array(new SharedArrayBuffer(4))
-  for (;;) {
-    try {
-      const fd = openSync(lock, "wx", 0o600)
-      try { writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() })) } finally { closeSync(fd) }
-      break
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      try {
-        const info = lstatSync(lock)
-        if (Date.now() - info.mtimeMs > 15 * 60_000) rmSync(lock, { force: true })
-      } catch { /* lock disappeared */ }
-      if (Date.now() - started > 30_000) throw new Error("snapshot_lock_timeout")
-      Atomics.wait(sleeper, 0, 0, 100)
-    }
-  }
-  try { return action() } finally { rmSync(lock, { force: true }) }
+  const release = acquireFileLockSync(join(dir, ".lock"))
+  try { return action() } finally { release() }
 }
 
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
@@ -751,89 +930,239 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, optio
   return withSnapshotLockSync(directory, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
 }
 
-function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, _options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
+  sweepOrphanPauses(options.desktopRecordings)
   const journals = readJournals(directory)
-  const restores = journals.filter(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring")
-  if (restores.length > 1) throw new Error("snapshot_restore_pending")
+  const expectedTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
+  const restores = journals.filter(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring" || entry.state.state === "restore_complete")
+  const pendingRestores = restores.filter(entry => entry.state.state !== "restore_complete")
+  if (pendingRestores.length > 1) throw new Error("snapshot_restore_pending")
+  let changed = false
   for (const entry of journals) {
     const state = entry.state
     const temp = join(directory, "backups", `.tmp-${state.generation}`)
     const staging = join(directory, "backups", `.restore-${state.generation}`)
     if (state.state === "preparing") {
-      if (existsSync(temp)) quarantineMoveSync(directory, temp)
-      if (state.snapshot && existsSync(state.snapshot)) quarantineMoveSync(directory, state.snapshot)
+      if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
+      if (state.snapshot && existsSync(state.snapshot)) { quarantineMoveSync(directory, state.snapshot); changed = true }
       journalSync(directory, { ...state, state: "failed", error: "capture_interrupted", updated_at: now() })
     } else if (state.state === "published") {
-      if (existsSync(temp)) quarantineMoveSync(directory, temp)
+      if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
     } else if (state.state === "restore_complete") {
-      if (existsSync(staging)) rmSync(staging, { recursive: true, force: true })
-      const rollback = join(directory, "backups", `.rollback-${state.generation}`)
-      if (existsSync(rollback)) rmSync(rollback, { recursive: true, force: true })
+      // The commit is durable: cleanup is idempotent and must never roll back.
+      cleanupRestoreArtifacts(directory, state)
     } else if (state.state === "failed" || state.state === "rolled_back") {
-      if (existsSync(staging)) quarantineMoveSync(directory, staging)
+      if (existsSync(staging)) { quarantineMoveSync(directory, staging); changed = true }
       const rollback = join(directory, "backups", `.rollback-${state.generation}`)
-      if (existsSync(rollback)) quarantineMoveSync(directory, rollback)
+      if (existsSync(rollback)) { quarantineMoveSync(directory, rollback); changed = true }
     }
   }
-  const pending = restores[0]?.state
-  if (!pending) return { action: journals.some(entry => entry.state.state === "preparing") ? "discarded" : "none" }
+  if (sweepOrphanRestoreArtifacts(directory, journals)) changed = true
+  const pending = pendingRestores[0]?.state
+  if (!pending) return { action: changed ? "discarded" : "none" }
   if (!pending.targets || !pending.manifest || !pending.staging) throw new Error("snapshot_restore_pending")
+  validateRestoreJournal(directory, pending, expectedTargets)
+  if (pending.state === "restoring") {
+    if (!pending.restore_plan) throw new Error("snapshot_restore_pending")
+    try { rollbackStagedRestore(directory, pending) } catch (rollbackError) {
+      throw new Error(`snapshot_recovery_failed:interrupted;rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
+    }
+    journalSync(directory, { ...pending, state: "rolled_back", error: "restore_interrupted", updated_at: now() })
+    throw new Error("snapshot_recovery_failed:interrupted")
+  }
+  let active: SnapshotJournal = pending
   try {
     if (pending.authenticated !== false) {
       const key = authKey(vault, false)
       if (!key || !verifyAuth(pending.manifest, key)) throw new Error("snapshot_auth_invalid")
     }
     verifyStagedSync(pending.staging, pending.manifest)
-    journalSync(directory, { ...pending, state: "restoring", updated_at: now() })
+    const restorePlan = buildRestorePlan(pending)
+    active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
+    journalSync(directory, active)
     vault.save("p2p-reconcile-pending", { at: now(), snapshot: pending.snapshot ?? null })
-    applyStagedRestore(directory, pending)
+    applyStagedRestore(directory, active)
     const floor = vault.read<{ shared_events?: number; interhub_events?: number }>("p2p-sequence-floor") ?? {}
     applySequenceFloor(join(directory, "memory.sqlite"), floor)
     reconcileRestoredMemory(join(directory, "memory.sqlite"), pending.manifest.created_at)
-    journalSync(directory, { ...pending, state: "restore_complete", updated_at: now() })
-    const rollback = join(directory, "backups", `.rollback-${pending.generation}`)
-    if (existsSync(pending.staging)) rmSync(pending.staging, { recursive: true, force: true })
-    if (existsSync(rollback)) rmSync(rollback, { recursive: true, force: true })
+    const complete: SnapshotJournal = { ...active, state: "restore_complete", updated_at: now() }
+    journalSync(directory, complete)
+    cleanupRestoreArtifacts(directory, complete)
     return { action: "restored" }
   } catch (error) {
-    try { rollbackStagedRestore(directory, pending) } catch (rollbackError) {
+    const committed = readJournals(directory).find(entry => entry.state.generation === pending.generation && entry.state.state === "restore_complete")
+    if (committed) {
+      cleanupRestoreArtifacts(directory, committed.state)
+      return { action: "restored" }
+    }
+    try { rollbackStagedRestore(directory, active) } catch (rollbackError) {
       throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)};rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
     }
-    journalSync(directory, { ...pending, state: "rolled_back", error: error instanceof Error ? error.message : String(error), updated_at: now() })
+    journalSync(directory, { ...active, state: "rolled_back", error: error instanceof Error ? error.message : String(error), updated_at: now() })
     throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
+function validateRestoreJournal(directory: string, state: SnapshotJournal, expected: SnapshotTargets): void {
+  if (!state.targets || !state.staging) throw new Error("snapshot_restore_pending")
+  const same = state.targets.memoryDb === expected.memoryDb && state.targets.hubDb === expected.hubDb && state.targets.decisionsDb === expected.decisionsDb
+    && state.targets.originals === expected.originals && state.targets.recordings === expected.recordings
+    && (state.targets.desktopRecordings ?? null) === (expected.desktopRecordings ?? null)
+  if (!same) throw new Error("snapshot_restore_pending")
+  const backups = join(directory, "backups")
+  const local = (path: string) => {
+    const target = resolve(path)
+    return target === resolve(backups) || target.startsWith(resolve(backups) + sep)
+  }
+  if (resolve(state.staging) !== join(backups, `.restore-${state.generation}`)) throw new Error("snapshot_restore_pending")
+  if (state.snapshot && !local(state.snapshot)) throw new Error("snapshot_restore_pending")
+}
+
+function cleanupRestoreArtifacts(directory: string, state: SnapshotJournal): void {
+  const backups = join(directory, "backups")
+  const paths = [join(backups, `.restore-${state.generation}`), join(backups, `.rollback-${state.generation}`)]
+  if (state.snapshot && resolve(dirname(state.snapshot)) === resolve(backups) && state.snapshot.split(sep).at(-1)?.startsWith(".restore-source-")) paths.push(state.snapshot)
+  for (const path of paths) {
+    try { rmSync(path, { recursive: true, force: true }) } catch { /* retried on next startup */ }
+  }
+}
+
+function sweepOrphanPauses(directory?: string): void {
+  if (!directory || !existsSync(directory)) return
+  for (const name of readdirSync(directory)) {
+    const match = /^\.backup-pause-(.+)$/.exec(name)
+    if (!match) continue
+    const marker = join(directory, name)
+    const info = existsSync(marker) ? lstatSync(marker) : null
+    if (!info || !info.isFile() || info.isSymbolicLink()) continue
+    let data: { pid?: unknown } | null = null
+    try { data = JSON.parse(readFileSync(marker, "utf8")) as { pid?: unknown } } catch { /* being written */ }
+    const stale = Date.now() - info.mtimeMs > 5 * 60_000
+    let alive: boolean | undefined
+    if (data && typeof data.pid === "number" && Number.isSafeInteger(data.pid) && data.pid > 0) {
+      try { process.kill(data.pid, 0); alive = true } catch (error) { alive = (error as NodeJS.ErrnoException).code === "EPERM" }
+    }
+    if (alive === false || (alive === undefined && stale)) {
+      rmSync(marker, { force: true })
+      rmSync(join(directory, `.backup-paused-${match[1]}`), { force: true })
+    }
+  }
+}
+
+function sweepOrphanRestoreArtifacts(directory: string, entries: Array<{ state: SnapshotJournal }>): boolean {
+  const journals = entries.map(entry => entry.state)
+  const backups = join(directory, "backups")
+  if (!existsSync(backups)) return false
+  const restoreGenerations = new Set(journals.filter(state => state.state === "restore_prepared" || state.state === "restoring" || state.state === "restore_complete").map(state => state.generation))
+  const journalGenerations = new Set(journals.map(state => state.generation))
+  const sources = new Set(journals.map(state => state.snapshot).filter((path): path is string => Boolean(path && resolve(dirname(path)) === resolve(backups) && path.split(sep).at(-1)?.startsWith(".restore-source-"))))
+  let moved = false
+  for (const name of readdirSync(backups)) {
+    const path = join(backups, name)
+    let orphan = false
+    const restore = /^\.restore-(.+)$/.exec(name)
+    const rollback = /^\.rollback-(.+)$/.exec(name)
+    const temp = /^\.tmp-(.+)$/.exec(name)
+    if (restore && !name.startsWith(".restore-source-")) orphan = !restoreGenerations.has(restore[1]!)
+    else if (rollback) orphan = !restoreGenerations.has(rollback[1]!)
+    else if (temp) orphan = !journalGenerations.has(temp[1]!)
+    else if (name.startsWith(".restore-source-")) orphan = !sources.has(path)
+    if (orphan) { quarantineMoveSync(directory, path); moved = true }
+  }
+  return moved
+}
+
 function verifyStagedSync(staging: string, manifest: SnapshotManifest): void {
   let total = 0
+  const expected = new Set<string>()
   for (const entry of manifest.entries) {
     const parts = safeEntryName(entry.name)
     const path = safeJoin(staging, parts.join("/"))
-    const info = existsSync(path) ? lstatSync(path) : null
-    if (!info?.isFile() || info.isSymbolicLink()) throw new Error("snapshot_restore_hash_mismatch")
-    total += entry.raw_bytes
-    if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
-    const raw = createHash("sha256")
+    if (!existsSync(path)) throw new Error("snapshot_restore_hash_mismatch")
     const fd = openSync(path, "r")
     try {
+      const info = fstatSync(fd)
+      const named = lstatSync(path)
+      if (!info.isFile() || !named.isFile() || named.isSymbolicLink() || info.dev !== named.dev || info.ino !== named.ino) throw new Error("snapshot_restore_hash_mismatch")
+      total += entry.raw_bytes
+      if (total > MAX_TOTAL_BYTES) throw new Error("snapshot_too_large")
+      const raw = createHash("sha256")
       const buffer = Buffer.alloc(1024 * 1024)
       for (;;) {
         const read = readSync(fd, buffer, 0, buffer.length, null)
         if (read <= 0) break
         raw.update(buffer.subarray(0, read))
       }
+      if (raw.digest("hex") !== entry.raw_sha256) throw new Error("snapshot_restore_hash_mismatch")
+      expected.add(entry.name)
     } finally { closeSync(fd) }
-    if (raw.digest("hex") !== entry.raw_sha256) throw new Error("snapshot_restore_hash_mismatch")
   }
+  let found = 0
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name)
+      if (entry.isSymbolicLink()) throw new Error("snapshot_restore_hash_mismatch")
+      if (entry.isDirectory()) walk(path)
+      else if (entry.isFile()) {
+        const name = relative(staging, path).split(sep).join("/")
+        if (!expected.has(name)) throw new Error("snapshot_restore_unexpected_entry")
+        found++
+      }
+    }
+  }
+  walk(staging)
+  if (found !== expected.size) throw new Error("snapshot_restore_hash_mismatch")
   for (const db of manifest.databases) {
     const path = safeJoin(staging, db.entry)
     const info = inspectDatabase(path)
     if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("snapshot_restore_integrity_failed")
   }
+  verifyVersionReferences(staging, manifest)
+}
+
+const DATABASE_TARGETS = [["memoryDb", "memory.sqlite"], ["hubDb", "hub.db"], ["decisionsDb", "decisions.sqlite"]] as const
+
+function restoreTarget(targets: SnapshotTargets, key: string): string | undefined {
+  if (key === "memoryDb") return targets.memoryDb
+  if (key === "hubDb") return targets.hubDb
+  if (key === "decisionsDb") return targets.decisionsDb
+  if (key === "originals") return targets.originals
+  if (key === "recordings") return targets.recordings
+  if (key === "desktopRecordings") return targets.desktopRecordings
+  return undefined
+}
+
+function destinationPresent(key: string, target: string): boolean {
+  if (key === "memoryDb" || key === "hubDb" || key === "decisionsDb") return [target, `${target}-wal`, `${target}-shm`].some(path => existsSync(path))
+  return existsSync(target)
+}
+
+function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
+  if (!state.staging || !state.targets) throw new Error("restore_journal_invalid")
+  const destinations: Record<string, SnapshotRestoreDestination> = {}
+  const recordingEntries: Record<string, string[]> = {}
+  for (const [key, name] of DATABASE_TARGETS) {
+    destinations[key] = {
+      existed: destinationPresent(key, state.targets[key]),
+      staged: existsSync(join(state.staging, "databases", name)),
+    }
+  }
+  for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
+    const target = state.targets[key]
+    const prefix = key === "desktopRecordings" ? "desktop-recordings" : key
+    const staged = join(state.staging, prefix)
+    const stagedExists = existsSync(staged)
+    destinations[key] = { existed: target ? existsSync(target) : false, staged: stagedExists }
+    if (key === "recordings" || key === "desktopRecordings") {
+      recordingEntries[key] = stagedExists ? readdirSync(staged).sort() : []
+    }
+  }
+  return { destinations, recording_entries: recordingEntries }
 }
 
 function applyStagedRestore(directory: string, state: SnapshotJournal): void {
-  if (!state.staging || !state.targets || !state.manifest) throw new Error("restore_journal_invalid")
+  if (!state.staging || !state.targets || !state.manifest || !state.restore_plan) throw new Error("restore_journal_invalid")
+  const plan = state.restore_plan
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
   if (existsSync(rollback)) throw new Error("restore_rollback_pending")
   mkdirSync(rollback, { recursive: true, mode: 0o700 })
@@ -842,73 +1171,96 @@ function applyStagedRestore(directory: string, state: SnapshotJournal): void {
     mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
     renameSync(source, destination)
   }
-  const installed: string[] = []
-  try {
-    for (const [key, target] of [["memoryDb", state.targets.memoryDb], ["hubDb", state.targets.hubDb], ["decisionsDb", state.targets.decisionsDb]] as const) {
-      const name = key === "memoryDb" ? "memory.sqlite" : key === "hubDb" ? "hub.db" : "decisions.sqlite"
-      const staged = join(state.staging, "databases", name)
+  for (const [key, destination] of Object.entries(plan.destinations)) {
+    const target = restoreTarget(state.targets, key)
+    if (!target) {
+      if (destination.existed) throw new Error("restore_destination_changed")
+      continue
+    }
+    if (destinationPresent(key, target) !== destination.existed) throw new Error("restore_destination_changed")
+  }
+  for (const [key, name] of DATABASE_TARGETS) {
+    const target = state.targets[key]
+    const destination = plan.destinations[key]
+    if (!destination) throw new Error("restore_journal_invalid")
+    const staged = join(state.staging, "databases", name)
+    if (destination.existed) {
       move(target, join(rollback, `${key}.db`))
       for (const suffix of ["-wal", "-shm"]) move(`${target}${suffix}`, join(rollback, `${key}.db${suffix}`))
-      if (existsSync(staged)) { move(staged, target); installed.push(target) }
     }
-    for (const key of ["originals", "recordings"] as const) {
-      const target = state.targets[key]
-      move(target, join(rollback, key))
-      const staged = join(state.staging, key)
-      if (existsSync(staged)) { move(staged, target); installed.push(target) }
-      else { mkdirSync(target, { recursive: true, mode: 0o700 }); installed.push(target) }
+    if (destination.staged) {
+      if (!existsSync(staged)) throw new Error("restore_journal_invalid")
+      move(staged, target)
     }
-    if (state.targets.desktopRecordings) {
-      const target = state.targets.desktopRecordings
-      move(target, join(rollback, "desktop-recordings"))
-      const staged = join(state.staging, "desktop-recordings")
-      if (existsSync(staged)) { move(staged, target); installed.push(target) }
-      else { mkdirSync(target, { recursive: true, mode: 0o700 }); installed.push(target) }
+  }
+  for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
+    const target = state.targets[key]
+    const destination = plan.destinations[key]
+    if (!target || !destination) continue
+    const prefix = key === "desktopRecordings" ? "desktop-recordings" : key
+    const staged = join(state.staging, prefix)
+    if (destination.existed) move(target, join(rollback, key))
+    if (destination.staged) {
+      if (!existsSync(staged)) throw new Error("restore_journal_invalid")
+      move(staged, target)
     }
-    for (const db of state.manifest.databases) {
-      const target = db.name === "memory.sqlite" ? state.targets.memoryDb : db.name === "hub.db" ? state.targets.hubDb : state.targets.decisionsDb
-      const info = inspectDatabase(target)
-      if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("restore_verify_failed")
-    }
-  } catch (error) {
-    for (const target of installed) rmSync(target, { recursive: true, force: true })
-    for (const [key, target] of [["memoryDb", state.targets.memoryDb], ["hubDb", state.targets.hubDb], ["decisionsDb", state.targets.decisionsDb]] as const) {
-      const saved = join(rollback, `${key}.db`)
-      if (existsSync(saved)) move(saved, target)
-      for (const suffix of ["-wal", "-shm"]) {
-        const extra = join(rollback, `${key}.db${suffix}`)
-        if (existsSync(extra)) move(extra, `${target}${suffix}`)
+    if (key === "recordings" || key === "desktopRecordings") {
+      const saved = join(rollback, key)
+      if (!existsSync(saved)) continue
+      const included = new Set(plan.recording_entries[key] ?? [])
+      for (const name of readdirSync(saved)) {
+        if (included.has(name)) continue
+        mkdirSync(target, { recursive: true, mode: 0o700 })
+        move(join(saved, name), join(target, name))
       }
     }
-    for (const key of ["originals", "recordings", "desktop-recordings"] as const) {
-      const saved = join(rollback, key)
-      const target = key === "desktop-recordings" ? state.targets.desktopRecordings : state.targets[key]
-      if (saved && target && existsSync(saved)) { rmSync(target, { recursive: true, force: true }); move(saved, target) }
-    }
-    throw error
+  }
+  for (const db of state.manifest.databases) {
+    const target = db.name === "memory.sqlite" ? state.targets.memoryDb : db.name === "hub.db" ? state.targets.hubDb : state.targets.decisionsDb
+    const info = inspectDatabase(target)
+    if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("restore_verify_failed")
   }
 }
 
 function rollbackStagedRestore(directory: string, state: SnapshotJournal): void {
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
-  if (!existsSync(rollback) || !state.targets) return
+  if (!existsSync(rollback) || !state.targets || !state.restore_plan) return
+  const plan = state.restore_plan
   const move = (source: string, destination: string) => {
     if (!existsSync(source)) return
     mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
     renameSync(source, destination)
   }
-  for (const [key, target] of [["memoryDb", state.targets.memoryDb], ["hubDb", state.targets.hubDb], ["decisionsDb", state.targets.decisionsDb]] as const) {
+  for (const [key] of DATABASE_TARGETS) {
+    const target = state.targets[key]
+    const destination = plan.destinations[key]
     const saved = join(rollback, `${key}.db`)
-    if (existsSync(saved)) { rmSync(target, { force: true }); move(saved, target) }
-    for (const suffix of ["-wal", "-shm"]) {
-      const extra = join(rollback, `${key}.db${suffix}`)
-      if (existsSync(extra)) { rmSync(`${target}${suffix}`, { force: true }); move(extra, `${target}${suffix}`) }
+    if (existsSync(saved)) {
+      rmSync(target, { force: true })
+      for (const suffix of ["-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true })
+      move(saved, target)
+      for (const suffix of ["-wal", "-shm"]) move(join(rollback, `${key}.db${suffix}`), `${target}${suffix}`)
+    } else if (destination && !destination.existed) {
+      rmSync(target, { force: true })
+      for (const suffix of ["-wal", "-shm"]) rmSync(`${target}${suffix}`, { force: true })
     }
   }
-  for (const key of ["originals", "recordings", "desktop-recordings"] as const) {
+  for (const key of ["originals", "recordings", "desktopRecordings"] as const) {
+    const target = state.targets[key]
+    const destination = plan.destinations[key]
+    if (!target || !destination) continue
     const saved = join(rollback, key)
-    const target = key === "desktop-recordings" ? state.targets.desktopRecordings : state.targets[key]
-    if (saved && target && existsSync(saved)) { rmSync(target, { recursive: true, force: true }); move(saved, target) }
+    if (existsSync(saved)) {
+      if ((key === "recordings" || key === "desktopRecordings") && existsSync(target)) {
+        for (const name of readdirSync(target)) {
+          if (!existsSync(join(saved, name))) move(join(target, name), join(saved, name))
+        }
+      }
+      rmSync(target, { recursive: true, force: true })
+      move(saved, target)
+    } else if (!destination.existed && existsSync(target)) {
+      rmSync(target, { recursive: true, force: true })
+    }
   }
 }
 
@@ -996,4 +1348,4 @@ export function applySequenceFloor(dbPath: string, floor: { shared_events?: numb
 }
 
 // Sync imports used by startup recovery (kept at the bottom to make the sync surface explicit).
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"

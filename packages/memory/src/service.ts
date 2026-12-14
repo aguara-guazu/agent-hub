@@ -40,6 +40,7 @@ import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, type SnapshotReceipt } from "./snapshot.js"
+import { recoverLegacyImports } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
 
@@ -189,7 +190,7 @@ export class MemoryService {
   }
   private async initialize(): Promise<NonNullable<MemoryService['current']>> {
     if (this.orchestrationOwner) {
-      const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH })
+      const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
       if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
       else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
     }
@@ -201,6 +202,10 @@ export class MemoryService {
     try { await db.migrate() } catch {
       await db.close().catch(() => undefined)
       throw new MemoryError(503, 'No se pudo abrir la base de memoria local')
+    }
+    try { await recoverLegacyImports(db, this.directory) } catch (error) {
+      await db.close().catch(() => undefined)
+      throw new MemoryError(503, `No se pudo recuperar la importación heredada: ${error instanceof Error ? error.message : String(error)}`)
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
