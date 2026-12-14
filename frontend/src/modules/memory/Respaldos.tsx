@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button, ConfirmDialog, Input, List, SkeletonRows, useToast } from "../../components/ui"
 import { useT } from "../../i18n"
 import { api, pickSaveFile, type SaveFileHandle } from "../../lib/api"
@@ -9,21 +9,6 @@ import { SettingRow, SettingsSection, useErrorDetail } from "../../pages/setting
 import { useMemoryAction } from "../../pages/settings/memory"
 
 type SnapshotReceipt = { id: string; generation: string; bytes: number; retention?: { excess: number } }
-type RestorePreparation = {
-  restart_required: true
-  generation: string
-  staging: string
-  sessions_closed: number
-  credentials_preserved?: number
-  credential_warnings?: Array<{ name: string; error: string }>
-}
-type RestoreReport = {
-  sessions_closed?: number
-  credentials?: {
-    entries?: Array<{ name: string; connector_id: string; at: string }>
-    warnings?: Array<{ name: string; error: string }>
-  }
-}
 
 /**
  * Respaldos locales: snapshot autenticado del conjunto (bases, originales y grabaciones) con rotación de tres.
@@ -37,10 +22,6 @@ export default function Respaldos() {
   const status = useMemoryStatus()
   const ready = status.data?.ready === true
   const banner = useMemoryBanner()
-  const restoreReport = useQuery({
-    queryKey: ["memory-restore-report"],
-    queryFn: () => api.get<RestoreReport>("/memory/restore/report"),
-  })
   const [restorePath, setRestorePath] = useState("")
   const [legacyPath, setLegacyPath] = useState("")
   const [pending, setPending] = useState<string | null>(null)
@@ -65,13 +46,8 @@ export default function Respaldos() {
     }).catch(error => toast.error(t("backups.downloadFailed"), detail(error)))
   }
   const restore = useMutation({
-    mutationFn: ({ path, allowUnauthenticated }: { path: string; allowUnauthenticated?: boolean }) => api.post<RestorePreparation>("/memory/restore", { path, allow_unauthenticated: allowUnauthenticated === true }),
-    onSuccess: result => {
-      setPending(null)
-      setAuthPending(null)
-      void cache.invalidateQueries()
-      toast.success(t("backups.restorePreparedDetail", { sessions: result.sessions_closed, credentials: result.credentials_preserved ?? 0 }))
-    },
+    mutationFn: ({ path, allowUnauthenticated }: { path: string; allowUnauthenticated?: boolean }) => api.post("/memory/restore", { path, allow_unauthenticated: allowUnauthenticated === true }),
+    onSuccess: () => { setPending(null); setAuthPending(null); void cache.invalidateQueries(); toast.success(t("backups.restorePrepared")) },
     onError: (error, input) => {
       if (error instanceof Error && error.message.includes("snapshot_auth_invalid")) {
         setPending(null)
@@ -102,15 +78,6 @@ export default function Respaldos() {
               {t("backups.restore.action")}
             </Button>
           </SettingRow>
-          {restoreReport.data?.sessions_closed !== undefined && (
-            <SettingRow label={t("backups.lastRestore.label")} hint={t("backups.lastRestore.hint", { sessions: restoreReport.data.sessions_closed })} />
-          )}
-          {!!restoreReport.data?.credentials?.entries?.length && (
-            <SettingRow label={t("backups.preserved.label")} hint={t("backups.preserved.hint", { count: restoreReport.data.credentials.entries.length })} />
-          )}
-          {!!restoreReport.data?.credentials?.warnings?.length && (
-            <SettingRow label={t("backups.preservedWarnings.label")} hint={restoreReport.data.credentials.warnings.map(item => `${item.name}: ${item.error}`).join(" · ")} />
-          )}
           <SettingRow label={t("backups.legacy.label")} hint={t("backups.legacy.hint")} htmlFor="legacy-backup-path">
             <Input id="legacy-backup-path" mono value={legacyPath} onChange={event => setLegacyPath(event.target.value)}
               placeholder={t("backups.legacy.placeholder")} style={{ width: 280 }} />

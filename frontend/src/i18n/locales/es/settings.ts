@@ -714,18 +714,6 @@ const settings = {
       unauthenticatedConfirm: "Restaurar sin verificar",
     },
     restorePrepared: "Restauración preparada: reiniciá el Hub para aplicarla",
-    restorePreparedDetail: "Restauración preparada: al reiniciar se cerrarán {{sessions}} sesiones y se conservarán {{credentials}} credenciales en el llavero. Reiniciá el Hub para aplicarla.",
-    lastRestore: {
-      label: "Última restauración",
-      hint: "Se cerraron {{sessions}} sesiones al aplicar el respaldo.",
-    },
-    preserved: {
-      label: "Credenciales conservadas",
-      hint: "Hay {{count}} credenciales de conectores en el llavero del sistema. Al reanudar cada conector, decidí si las usás o las descartás.",
-    },
-    preservedWarnings: {
-      label: "No se pudieron conservar credenciales",
-    },
     restored: "Memoria restaurada",
     restoreFailed: "No se restauró el respaldo",
     invalid: "El archivo no es un respaldo válido",

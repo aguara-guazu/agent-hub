@@ -10,7 +10,7 @@ import { constants as zlibConstants, createGunzip, createGzip, createZstdCompres
 import type { Vault } from "./config.js"
 import type { MemoryStore } from "./store.js"
 import { canonical } from "./store.js"
-import { backupAuthKey, backupAuthKeys, preserveOsSecret, type BackupAuthKey } from "./os-secret.js"
+import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
 import { acquireFileLock, acquireFileLockSync } from "./file-lock.js"
 
@@ -68,15 +68,6 @@ export interface SnapshotManifest {
   counts: Record<string, number>
   total_bytes: number
   total_uncompressed: number
-  sessions_sanitized?: number
-  local_plan?: {
-    version: 1
-    app_version: string
-    databases: Array<{ name: string; entry: string; schema_version: number; sha256: string; raw_sha256: string }>
-    directories: Array<"originals" | "recordings" | "desktop-recordings">
-    entries: Array<{ name: string; kind: SnapshotEntryKind; sha256: string; raw_sha256: string; raw_bytes: number }>
-    versions: Array<{ original_path: string; entry: string; sha256: string; raw_sha256: string }>
-  }
   excluded_recordings?: string[]
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
@@ -101,7 +92,6 @@ export interface SnapshotJournal {
   error?: string
   reason?: string
   authenticated?: boolean
-  sessions_closed?: number
   updated_at: string
 }
 
@@ -263,39 +253,9 @@ async function readHeader(path: string, existing?: Awaited<ReturnType<typeof ope
       if (!entry || entry.kind !== "database" || !db || typeof db.sha256 !== "string" || typeof db.raw_sha256 !== "string") throw new Error("snapshot_manifest_invalid")
       if (db.entry !== `databases/${db.name}`) throw new Error("snapshot_manifest_invalid")
     }
-    if (manifest.sessions_sanitized !== undefined && (!Number.isSafeInteger(manifest.sessions_sanitized) || manifest.sessions_sanitized < 0)) throw new Error("snapshot_manifest_invalid")
-    if (manifest.local_plan !== undefined) validateLocalPlan(manifest)
     return { manifest, dataStart: MAGIC.length + 4 + length }
   } finally { if (!existing) await handle.close() }
 }
-function validateLocalPlan(manifest: SnapshotManifest): void {
-  const plan = manifest.local_plan
-  if (!plan || plan.version !== 1 || plan.app_version !== manifest.app_version) throw new Error("snapshot_plan_invalid")
-  if (!Array.isArray(plan.databases) || !Array.isArray(plan.directories) || !Array.isArray(plan.entries) || !Array.isArray(plan.versions)) throw new Error("snapshot_plan_invalid")
-  if (plan.directories.length !== manifest.directories.length || plan.directories.some(directory => !manifest.directories.includes(directory))) throw new Error("snapshot_plan_invalid")
-  if (plan.databases.length !== manifest.databases.length) throw new Error("snapshot_plan_invalid")
-  for (const db of manifest.databases) {
-    const planned = plan.databases.find(item => item?.name === db.name)
-    if (!planned || planned.entry !== db.entry || planned.schema_version !== db.schema_version || planned.sha256 !== db.sha256 || planned.raw_sha256 !== db.raw_sha256) throw new Error("snapshot_plan_invalid")
-  }
-  const entries = new Map(manifest.entries.map(entry => [entry.name, entry]))
-  if (plan.entries.length !== entries.size) throw new Error("snapshot_plan_invalid")
-  const seen = new Set<string>()
-  for (const planned of plan.entries) {
-    const entry = entries.get(planned?.name)
-    if (!entry || seen.has(planned.name) || planned.kind !== entry.kind || planned.sha256 !== entry.sha256 || planned.raw_sha256 !== entry.raw_sha256 || planned.raw_bytes !== entry.raw_bytes) throw new Error("snapshot_plan_invalid")
-    seen.add(planned.name)
-  }
-  const versionPaths = new Set<string>()
-  for (const reference of plan.versions) {
-    if (!reference || typeof reference.original_path !== "string" || typeof reference.entry !== "string" || versionPaths.has(reference.original_path)) throw new Error("snapshot_plan_invalid")
-    const entry = entries.get(reference.entry)
-    if (!entry || entry.kind !== "original" || entry.sha256 !== reference.sha256 || entry.raw_sha256 !== reference.raw_sha256) throw new Error("snapshot_plan_invalid")
-    if (safeEntryName(`originals/${reference.original_path}`).join("/") !== reference.entry) throw new Error("snapshot_plan_invalid")
-    versionPaths.add(reference.original_path)
-  }
-}
-
 function journalFile(directory: string, generation: string): string {
   return join(directory, "backups", `journal-${generation}.json`)
 }
@@ -416,87 +376,10 @@ function inspectDatabase(path: string): Omit<SnapshotDatabase, "name" | "entry" 
     }
   } finally { db.close() }
 }
-function countSessions(path: string): number {
-  if (!existsSync(path)) return 0
-  const db = new DatabaseSync(path, { readOnly: true })
-  try {
-    const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='chat_sessions'").get()
-    if (!table) return 0
-    return Number((db.prepare("SELECT count(*) AS n FROM chat_sessions").get() as { n: number }).n)
-  } catch { return 0 } finally { db.close() }
-}
-
-export interface PreservedCredentialReport {
-  entries: Array<{ name: string; connector_id: string; at: string }>
-  warnings: Array<{ name: string; error: string }>
-}
-
-function connectorIds(path: string): string[] {
-  if (!existsSync(path)) return []
-  const db = new DatabaseSync(path, { readOnly: true })
-  try {
-    const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connectors'").get()
-    if (!table) return []
-    return (db.prepare("SELECT id FROM connectors").all() as Array<{ id: string }>).map(row => String(row.id))
-  } catch { return [] } finally { db.close() }
-}
-
-function countConnectorCredentials(path: string, vault: Vault): number {
-  let count = 0
-  for (const id of connectorIds(path)) {
-    try { if (vault.read(id)) count++ } catch { /* reported during preservation */ }
-  }
-  return count
-}
-
-function preserveConnectorCredentials(path: string, vault: Vault): PreservedCredentialReport {
-  const report: PreservedCredentialReport = { entries: [], warnings: [] }
-  for (const id of connectorIds(path)) {
-    const name = `connector-${id}`
-    try {
-      const secret = vault.read<Record<string, unknown>>(id)
-      if (!secret) continue
-      preserveOsSecret(name, JSON.stringify(secret))
-      report.entries.push({ name, connector_id: id, at: now() })
-    } catch (error) {
-      report.warnings.push({ name, error: error instanceof Error ? error.message : String(error) })
-    }
-  }
-  vault.save("restore-preserved-credentials", { ...report, at: now() })
-  return report
-}
-
 function compareCounts(expected: Record<string, number>, actual: Record<string, number>): boolean {
   const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
   for (const key of keys) if ((expected[key] ?? 0) !== (actual[key] ?? 0)) return false
   return true
-}
-
-function buildLocalPlan(manifest: Omit<SnapshotManifest, "auth">, memoryPath: string): NonNullable<SnapshotManifest["local_plan"]> {
-  const entries = new Map(manifest.entries.map(entry => [entry.name, entry]))
-  const db = new DatabaseSync(`${pathToFileURL(memoryPath).href}?immutable=1`, { readOnly: true })
-  let rows: Array<{ original_path: string }>
-  try {
-    rows = db.prepare("SELECT DISTINCT original_path FROM versions").all() as Array<{ original_path: string }>
-  } finally { db.close() }
-  const versions: NonNullable<SnapshotManifest["local_plan"]>["versions"] = []
-  const seen = new Set<string>()
-  for (const row of rows) {
-    if (typeof row.original_path !== "string" || !row.original_path || seen.has(row.original_path)) continue
-    const entryName = safeEntryName(`originals/${row.original_path}`).join("/")
-    const entry = entries.get(entryName)
-    if (!entry || entry.kind !== "original") throw new Error("snapshot_restore_originals_missing")
-    versions.push({ original_path: row.original_path, entry: entryName, sha256: entry.sha256, raw_sha256: entry.raw_sha256 })
-    seen.add(row.original_path)
-  }
-  return {
-    version: 1,
-    app_version: manifest.app_version,
-    databases: manifest.databases.map(db => ({ name: db.name, entry: db.entry, schema_version: db.schema_version, sha256: db.sha256, raw_sha256: db.raw_sha256 })),
-    directories: [...manifest.directories],
-    entries: manifest.entries.map(entry => ({ name: entry.name, kind: entry.kind, sha256: entry.sha256, raw_sha256: entry.raw_sha256, raw_bytes: entry.raw_bytes })),
-    versions,
-  }
 }
 
 function verifyDatabaseVersionReferences(path: string, originals: Set<string>): void {
@@ -547,20 +430,13 @@ async function addFile(payload: PayloadState, name: string, source: string, kind
   payload.offset += length
   return { name, kind, offset: start, length, sha256: compressed.digest("hex"), raw_sha256: raw.digest("hex"), raw_bytes: rawBytes }
 }
-function sanitizeDatabase(path: string): number {
+function sanitizeDatabase(path: string): void {
   const db = new DatabaseSync(path)
-  let sessions = 0
   try {
     const tables = new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name))
     const now = new Date().toISOString()
-    if (tables.has("api_tokens")) {
-      const columns = new Set((db.prepare("PRAGMA table_info(api_tokens)").all() as Array<{ name: string }>).map(row => row.name))
-      const assignments = ["token_hash='restored-'||id", "revoked_at=COALESCE(revoked_at,?)", "last_used_at=NULL"]
-      if (columns.has("revoke_reason")) assignments.push("revoke_reason=COALESCE(revoke_reason,'restore')")
-      db.prepare(`UPDATE api_tokens SET ${assignments.join(",")}`).run(now)
-    }
+    if (tables.has("api_tokens")) db.prepare("UPDATE api_tokens SET token_hash='restored-'||id, revoked_at=COALESCE(revoked_at,?), last_used_at=NULL").run(now)
     if (tables.has("chat_sessions")) {
-      sessions = Number((db.prepare("SELECT count(*) AS n FROM chat_sessions").get() as { n: number }).n)
       const columns = new Set((db.prepare("PRAGMA table_info(chat_sessions)").all() as Array<{ name: string }>).map(row => row.name))
       const assignments = ["key_hash='restored-'||id", "state='offline'", "closed_at=COALESCE(closed_at,?)"]
       if (columns.has("native_id")) assignments.push("native_id=NULL")
@@ -577,7 +453,6 @@ function sanitizeDatabase(path: string): number {
     }
     if (tables.has("settings")) db.prepare("DELETE FROM settings WHERE key IN ('update_admission','update_hint')").run()
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
-    return sessions
   } finally { db.close() }
 }
 
@@ -729,9 +604,8 @@ export class SnapshotStore {
       await releaseRecordings()
       releaseRecordings = async () => {}
       const result = await done
-      let sessionsSanitized = 0
       for (const db of result.databases) {
-        sessionsSanitized += sanitizeDatabase(db.path)
+        sanitizeDatabase(db.path)
         const info = inspectDatabase(db.path)
         const entry = await addFile(payload, `databases/${db.name}`, db.path, "database", compression)
         entries.push(entry)
@@ -747,12 +621,11 @@ export class SnapshotStore {
       const directories = result.clones.map(clone => clone.prefix) as SnapshotManifest["directories"]
       const unsigned: Omit<SnapshotManifest, "auth"> = {
         format: FORMAT, version: 1, id, generation, created_at: createdAt, app_version: this.options.appVersion ?? "1.0.0",
-        sqlite_version: memory?.sqlite_version ?? process.versions.sqlite ?? "unknown", compression, directories, sessions_sanitized: sessionsSanitized,
+        sqlite_version: memory?.sqlite_version ?? process.versions.sqlite ?? "unknown", compression, directories,
         entries, databases, counts: memory?.counts ?? {}, total_bytes: payload.offset,
         total_uncompressed: entries.reduce((sum, entry) => sum + entry.raw_bytes, 0),
         ...(result.excluded_recordings.length ? { excluded_recordings: result.excluded_recordings } : {}),
       }
-      unsigned.local_plan = buildLocalPlan(unsigned, result.databases.find(db => db.name === "memory.sqlite")!.path)
       const auth = authKey(this.vault, true)
       if (!auth) throw new Error("snapshot_auth_key_unavailable")
       const manifest: SnapshotManifest = { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
@@ -935,7 +808,6 @@ export class SnapshotStore {
   }
 
   private async verifyStaged(staging: string, manifest: SnapshotManifest): Promise<void> {
-    validateLocalPlan(manifest)
     let total = 0
     const expected = new Set<string>()
     for (const entry of manifest.entries) {
@@ -1032,7 +904,7 @@ export class SnapshotStore {
   }
 
   /** Verifies, extracts and authenticates a snapshot into staging; activation happens on next startup. */
-  async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string; sessions_closed: number; credentials_preserved: number; credential_warnings: Array<{ name: string; error: string }> }> {
+  async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
     return withSnapshotLock(this.directory, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
       const source = await this.stageSnapshotSource(snapshot)
@@ -1064,13 +936,11 @@ export class SnapshotStore {
           await this.extractEntry(source.path, manifest, entry, target, staging)
         }
         await this.verifyStaged(staging, manifest)
-        const sessionsClosed = countSessions(this.targets.memoryDb)
-        const credentialsPreserved = countConnectorCredentials(this.targets.memoryDb, this.vault)
         await journal(this.directory, {
           generation: manifest.generation, backup_id: manifest.id, state: "restore_prepared", snapshot: source.path, staging,
-          targets: this.targets, manifest, authenticated, sessions_closed: sessionsClosed, updated_at: now(),
+          targets: this.targets, manifest, authenticated, updated_at: now(),
         })
-        return { restart_required: true, generation: manifest.generation, staging, sessions_closed: sessionsClosed, credentials_preserved: credentialsPreserved, credential_warnings: [] }
+        return { restart_required: true, generation: manifest.generation, staging }
       } catch (error) {
         if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
         if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
@@ -1110,11 +980,11 @@ function withSnapshotLockSync<T>(directory: string, action: () => T): T {
 }
 
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
-export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string; sessions_closed?: number; credentials_preserved?: number; credential_warnings?: Array<{ name: string; error: string }> } {
+export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
   return withSnapshotLockSync(directory, () => recoverSnapshotsAtStartupLocked(directory, vault, options))
 }
 
-function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string; sessions_closed?: number; credentials_preserved?: number; credential_warnings?: Array<{ name: string; error: string }> } {
+function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}): { action: "none" | "discarded" | "restored" | "rolled_back"; error?: string } {
   sweepOrphanPauses(options.desktopRecordings)
   const journals = readJournals(directory)
   const expectedTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
@@ -1122,7 +992,6 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   const pendingRestores = restores.filter(entry => entry.state.state !== "restore_complete")
   if (pendingRestores.length > 1) throw new Error("snapshot_restore_pending")
   let changed = false
-  let completedSessions: number | undefined
   for (const entry of journals) {
     const state = entry.state
     const temp = join(directory, "backups", `.tmp-${state.generation}`)
@@ -1135,9 +1004,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
     } else if (state.state === "restore_complete") {
       // The commit is durable: cleanup is idempotent and must never roll back.
-      completedSessions = state.sessions_closed
       cleanupRestoreArtifacts(directory, state)
-      if (state.sessions_closed !== undefined) vault.save("last-restore-report", { sessions_closed: state.sessions_closed, at: now(), snapshot: state.snapshot ?? null })
     } else if (state.state === "failed" || state.state === "rolled_back") {
       if (existsSync(staging)) { quarantineMoveSync(directory, staging); changed = true }
       const rollback = join(directory, "backups", `.rollback-${state.generation}`)
@@ -1146,7 +1013,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   }
   if (sweepOrphanRestoreArtifacts(directory, journals)) changed = true
   const pending = pendingRestores[0]?.state
-  if (!pending) return { action: changed ? "discarded" : "none", ...(completedSessions !== undefined && changed ? { sessions_closed: completedSessions } : {}) }
+  if (!pending) return { action: changed ? "discarded" : "none" }
   if (!pending.targets || !pending.manifest || !pending.staging) throw new Error("snapshot_restore_pending")
   validateRestoreJournal(directory, pending, expectedTargets)
   if (pending.state === "restoring") {
@@ -1166,11 +1033,9 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (!candidates.some(item => verifyAuth(manifest, item.key))) throw new Error("snapshot_auth_invalid")
     }
     verifyStagedSync(pending.staging, pending.manifest)
-    const sessionsClosed = countSessions(pending.targets.memoryDb)
     consolidateRestoreDatabases(pending.targets)
-    const preserved = preserveConnectorCredentials(pending.targets.memoryDb, vault)
     const restorePlan = buildRestorePlan(pending)
-    active = { ...pending, state: "restoring", restore_plan: restorePlan, sessions_closed: sessionsClosed, updated_at: now() }
+    active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
     journalSync(directory, active)
     vault.save("p2p-reconcile-pending", { at: now(), snapshot: pending.snapshot ?? null })
     applyStagedRestore(directory, active)
@@ -1178,22 +1043,15 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     const positions = vault.read<SignerPositions>("p2p-sequence-positions") ?? {}
     applySequenceFloor(join(directory, "memory.sqlite"), floor, positions)
     reconcileRestoredMemory(join(directory, "memory.sqlite"), pending.manifest.created_at)
-    const complete: SnapshotJournal = { ...active, state: "restore_complete", sessions_closed: sessionsClosed, updated_at: now() }
+    const complete: SnapshotJournal = { ...active, state: "restore_complete", updated_at: now() }
     journalSync(directory, complete)
-    vault.save("last-restore-report", { sessions_closed: sessionsClosed, credentials_preserved: preserved.entries.length, credential_warnings: preserved.warnings, at: now(), snapshot: pending.snapshot ?? null })
-    try { writeFileSync(join(directory, "gateway-token-rotate"), JSON.stringify({ at: now() }), { mode: 0o600 }) } catch { /* the daemon rotates on its next start if the marker cannot be written */ }
     cleanupRestoreArtifacts(directory, complete)
-    return { action: "restored", sessions_closed: sessionsClosed, credentials_preserved: preserved.entries.length, credential_warnings: preserved.warnings }
+    return { action: "restored" }
   } catch (error) {
     const committed = readJournals(directory).find(entry => entry.state.generation === pending.generation && entry.state.state === "restore_complete")
     if (committed) {
       cleanupRestoreArtifacts(directory, committed.state)
-      const preserved = vault.read<PreservedCredentialReport>("restore-preserved-credentials")
-      return {
-        action: "restored",
-        ...(committed.state.sessions_closed !== undefined ? { sessions_closed: committed.state.sessions_closed } : {}),
-        ...(preserved ? { credentials_preserved: preserved.entries.length, credential_warnings: preserved.warnings } : {}),
-      }
+      return { action: "restored" }
     }
     try { rollbackStagedRestore(directory, active) } catch (rollbackError) {
       throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)};rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
@@ -1316,7 +1174,6 @@ function sweepOrphanRestoreArtifacts(directory: string, entries: Array<{ state: 
 }
 
 function verifyStagedSync(staging: string, manifest: SnapshotManifest): void {
-  validateLocalPlan(manifest)
   let total = 0
   const expected = new Set<string>()
   for (const entry of manifest.entries) {

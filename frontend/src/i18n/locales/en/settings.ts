@@ -716,18 +716,6 @@ const settings = {
       unauthenticatedConfirm: "Restore without verifying",
     },
     restorePrepared: "Restore prepared: restart the Hub to apply it",
-    restorePreparedDetail: "Restore prepared: restarting will close {{sessions}} sessions and keep {{credentials}} credentials in the keychain. Restart the Hub to apply it.",
-    lastRestore: {
-      label: "Last restore",
-      hint: "{{sessions}} sessions were closed when the backup was applied.",
-    },
-    preserved: {
-      label: "Preserved credentials",
-      hint: "{{count}} connector credentials are in the system keychain. When you resume each connector, decide whether to use or discard them.",
-    },
-    preservedWarnings: {
-      label: "Some credentials could not be preserved",
-    },
     restored: "Memory restored",
     restoreFailed: "The backup wasn't restored",
     invalid: "The file isn't a valid backup",

@@ -6,9 +6,10 @@ import type { Vault } from "./config.js"
 import { acquireFileLockSync } from "./file-lock.js"
 
 const SERVICE = "agenthub-backup-auth"
-const PRESERVED_SERVICE = "agenthub-preserved-credentials"
 const ACCOUNT = "backup-auth"
 const PREVIOUS_ACCOUNT = "backup-auth-previous"
+const TARGET = `${SERVICE}/${ACCOUNT}`
+const PREVIOUS_TARGET = `${SERVICE}/${PREVIOUS_ACCOUNT}`
 const KEY_TEXT = /^[A-Za-z0-9_-]{43}$/
 const ENVELOPE = /^v1\.([A-Za-z0-9_-]{1,64})\.([A-Za-z0-9_-]{43})$/
 const COMMAND_TIMEOUT_MS = 10_000
@@ -73,22 +74,22 @@ function powershell(script: string, env: NodeJS.ProcessEnv): ReturnType<typeof s
   })
 }
 
-function keychainRead(account: string, service = SERVICE): KeychainRead {
+function keychainRead(account: string): KeychainRead {
   if (process.platform === "darwin") {
-    const result = spawnSync("security", ["find-generic-password", "-s", service, "-a", account, "-w"], { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
+    const result = spawnSync("security", ["find-generic-password", "-s", SERVICE, "-a", account, "-w"], { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
     if (result.error) return { status: "error", error: result.error }
     if (result.status === 0) return { status: "ok", value: result.stdout.replace(/\n$/, "") }
     if (result.status === 44 || /could not be found|item could not be found/i.test(result.stderr ?? "")) return { status: "absent" }
     return { status: "error", error: new Error(`backup_keychain_read_failed:${result.status ?? result.signal ?? "unknown"}`) }
   }
   if (process.platform === "linux") {
-    const result = spawnSync("secret-tool", ["lookup", "service", service, "account", account], { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
+    const result = spawnSync("secret-tool", ["lookup", "service", SERVICE, "account", account], { encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
     if (result.error) return { status: "error", error: result.error }
     if (result.status === 0) return { status: "ok", value: result.stdout.replace(/\n$/, "") }
     if (result.status === 1 && !(result.stderr ?? "").trim()) return { status: "absent" }
     return { status: "error", error: new Error(`backup_keychain_read_failed:${result.status ?? result.signal ?? "unknown"}`) }
   }
-  const target = `${service}/${account}`
+  const target = account === ACCOUNT ? TARGET : PREVIOUS_TARGET
   const result = powershell(WINDOWS_READ, { AGENTHUB_BACKUP_TARGET: target })
   if (result.error) return { status: "error", error: result.error }
   if (result.status === 0) return { status: "ok", value: String(result.stdout).replace(/^\uFEFF/, "") }
@@ -96,29 +97,24 @@ function keychainRead(account: string, service = SERVICE): KeychainRead {
   return { status: "error", error: new Error(`backup_keychain_read_failed:${result.status ?? result.signal ?? "unknown"}`) }
 }
 
-function quoteSecurity(value: string): string {
-  if (/^[A-Za-z0-9_./:+-]+$/.test(value)) return value
-  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
-}
-
-function keychainWrite(account: string, value: string, exclusive: boolean, service = SERVICE): void {
+function keychainWrite(account: string, value: string, exclusive: boolean): void {
   if (exclusive) {
-    const existing = keychainRead(account, service)
+    const existing = keychainRead(account)
     if (existing.status === "ok") throw new Error("backup_keychain_write_failed")
     if (existing.status === "error") throw new Error("backup_auth_key_unavailable")
   }
   if (process.platform === "darwin") {
-    const command = `${exclusive ? "add-generic-password" : "add-generic-password -U"} -s ${service} -a ${account} -w ${quoteSecurity(value)}\n`
+    const command = `${exclusive ? "add-generic-password" : "add-generic-password -U"} -s ${SERVICE} -a ${account} -w ${value}\n`
     const result = spawnSync("security", ["-i"], { input: command, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
     if (result.error || result.status !== 0) throw new Error("backup_keychain_write_failed")
     return
   }
   if (process.platform === "linux") {
-    const result = spawnSync("secret-tool", ["store", "--label=Agent Hub backup key", "service", service, "account", account], { input: value, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
+    const result = spawnSync("secret-tool", ["store", "--label=Agent Hub backup key", "service", SERVICE, "account", account], { input: value, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS })
     if (result.error || result.status !== 0) throw new Error("backup_keychain_write_failed")
     return
   }
-  const target = `${service}/${account}`
+  const target = account === ACCOUNT ? TARGET : PREVIOUS_TARGET
   const result = powershell(WINDOWS_WRITE, { AGENTHUB_BACKUP_TARGET: target, AGENTHUB_BACKUP_ACCOUNT: account, AGENTHUB_BACKUP_SECRET: value })
   if (result.error || result.status !== 0) throw new Error("backup_keychain_write_failed")
 }
@@ -306,24 +302,4 @@ function rotateBackupAuthKeyLocked(): BackupAuthKey {
 
 export function rotateBackupAuthKey(): BackupAuthKey {
   return withKeychainLock(() => rotateBackupAuthKeyLocked())
-}
-
-/** Stores a non-backup secret in the OS credential store under a stable logical name. */
-export function preserveOsSecret(name: string, value: string): void {
-  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(name)) throw new Error("invalid_secret_name")
-  if (!value || value.length > 32_000) throw new Error("invalid_secret_value")
-  withKeychainLock(() => {
-    keychainWrite(name, value, false, PRESERVED_SERVICE)
-    const stored = keychainRead(name, PRESERVED_SERVICE)
-    if (stored.status !== "ok" || stored.value !== value) throw new Error("preserved_secret_write_failed")
-  })
-}
-
-export function readPreservedOsSecret(name: string): string | null {
-  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(name)) throw new Error("invalid_secret_name")
-  return withKeychainLock(() => {
-    const stored = keychainRead(name, PRESERVED_SERVICE)
-    if (stored.status === "error") throw new Error("preserved_secret_read_failed")
-    return stored.status === "ok" ? stored.value : null
-  })
 }
