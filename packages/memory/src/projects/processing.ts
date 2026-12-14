@@ -8,7 +8,7 @@ import { lenientItems, type MemoryAI } from '../ai.js'
 import { usesRemoteExtraction, type AIConfig } from '../config.js'
 import { inferIdentities } from './identity-inference.js'
 import { extractionHash, inferProject } from './project-inference.js'
-import { MEDIA_EMBEDDING_PENDING, catalogModels, hasMediaEmbedding } from '../media-embedding.js'
+import { MEDIA_EMBEDDING_PENDING, catalogModels, hasMediaEmbedding } from "../media-embedding.js"
 
 const factSchema = z.object({ category: z.enum(['summary', 'decision', 'commitment', 'finding', 'risk']),
   text: z.string().min(1).max(3000), evidence_ids: z.array(z.string().uuid()).min(1).max(30),
@@ -64,7 +64,7 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
           COALESCE((SELECT generation FROM version_index_generation WHERE version_id=s.current_version_id),0) AS generation
           FROM sources s WHERE s.id=$1`, [source.id]))[0]
         let valid = result.model === config.embedding_model && current?.current_version_id === versionId
-          && current.status === 'active' && Number(current.generation) === Number(indexGeneration)
+          && current.status === "active" && Number(current.generation) === Number(indexGeneration)
         if (valid) {
           const rows = await sql.query<{ id: string; text: string; version_id: string }>(`SELECT id,text,version_id FROM fragments
             WHERE id IN (SELECT value FROM json_each($1))`, [JSON.stringify(batch.map(f => f.id))])

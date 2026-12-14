@@ -277,7 +277,7 @@ export class SharedPublications extends SharedEvents {
     })
   }
   /** Batched form of publicationHeads/objectHeads for list views; same ordering and supersession rules. */
-  private async headsForKeys<T extends Publication | SharedObject>(projectId: string, keys: string[], kind: 'publication' | 'object') {
+  private async headsForKeys<T extends Publication | SharedObject>(projectId: string, keys: string[], kind: "publication" | "object") {
     const heads = new Map<string, { id: string; payload: T }[]>()
     if (!keys.length) return heads
     const rows = await this.store.db.query<{ id: string; payload: T; item_key: string }>(`SELECT id,payload,payload->>'key' AS item_key
@@ -327,15 +327,15 @@ export class SharedPublications extends SharedEvents {
   async publications(projectId: string) {
     const db = this.store.db
     const [rows, objectRows] = await Promise.all([
-      db.query('SELECT * FROM shared_items WHERE project_id=$1 ORDER BY item_key', [projectId]),
-      db.query('SELECT * FROM shared_objects WHERE project_id=$1', [projectId]),
+      db.query("SELECT * FROM shared_items WHERE project_id=$1 ORDER BY item_key", [projectId]),
+      db.query("SELECT * FROM shared_objects WHERE project_id=$1", [projectId]),
     ])
     const publicationKeys = [...new Set(rows.map(row => row.item_key as string))]
     const objectKeys = [...new Set(objectRows.map(row => row.item_key as string))]
     const keys = [...new Set([...publicationKeys, ...objectKeys])]
     const [publicationHeads, objectHeads, contributors] = await Promise.all([
-      this.headsForKeys<Publication>(projectId, publicationKeys, 'publication'),
-      this.headsForKeys<SharedObject>(projectId, objectKeys, 'object'),
+      this.headsForKeys<Publication>(projectId, publicationKeys, "publication"),
+      this.headsForKeys<SharedObject>(projectId, objectKeys, "object"),
       this.contributorsForKeys(projectId, keys),
     ])
     const items = []

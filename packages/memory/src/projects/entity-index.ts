@@ -12,7 +12,7 @@ const RECONCILE_BATCH = 250
 const INDEX_RETRY_MS = 5 * 60_000
 
 /** Distinct indexed models via index seeks, not a periodic scan of every embedding row. */
-export const indexedModels = (table: 'embeddings' | 'entity_embeddings') => `(WITH RECURSIVE model_list(model) AS (
+export const indexedModels = (table: "embeddings" | "entity_embeddings") => `(WITH RECURSIVE model_list(model) AS (
   SELECT min(model) FROM ${table}
   UNION ALL
   SELECT (SELECT min(e.model) FROM ${table} e WHERE e.model > model_list.model)

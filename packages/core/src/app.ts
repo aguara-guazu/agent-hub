@@ -159,7 +159,7 @@ function legacyPolicy(runtimeRoot: string): { legacyGateways?: () => Promise<{ c
 export function buildApp(options: BuildAppOptions = {}): CoreApp {
   const settings = loadSettings(options.settings)
   // F1: finish or roll back an interrupted snapshot restore before hub.db or memory.sqlite opens.
-  const recoveryMemoryDir = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), 'memory')
+  const recoveryMemoryDir = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), "memory")
   try {
     const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
     if (recovery.action === "rolled_back") console.error(`[backup] restauración revertida: ${recovery.error ?? "error desconocido"}`)

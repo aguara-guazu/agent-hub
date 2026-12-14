@@ -27,7 +27,7 @@ import { runChatTerminal } from './chat-terminal.js'
 import { runChatBridge } from './chat-bridge.js'
 import { runHeadless, recordLifecycle, integrationDirectory } from '@agenthub/gateway'
 
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from "node:fs"
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -417,7 +417,7 @@ function cmdWhy(app: DaemonApp, args: ParsedArgs): number {
 /** The desktop writes this file; a standalone daemon has no file and keeps syncing. */
 function desktopVisible(stateDir: string): boolean {
   try {
-    const value = JSON.parse(readFileSync(join(stateDir, 'desktop-visibility.json'), 'utf8')) as { visible?: unknown }
+    const value = JSON.parse(readFileSync(join(stateDir, "desktop-visibility.json"), "utf8")) as { visible?: unknown }
     return value.visible !== false
   } catch { return true }
 }

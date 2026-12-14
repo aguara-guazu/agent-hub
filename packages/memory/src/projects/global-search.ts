@@ -1,5 +1,5 @@
 import { containsHiddenFragments, visibleEntity, visibleFragment, visibleProject } from './archive.js'
-import { fullTextMatches, substringMatch } from '../full-text.js'
+import { fullTextMatches, substringMatch } from "../full-text.js"
 import { z } from 'zod'
 import { id, instant, kindSchema, MemoryError, parse } from '../contracts.js'
 import { queryVector, type MemoryDatabase } from '../database.js'
@@ -29,7 +29,7 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
   const scores = new Map<string, number>()
   const add = (rows: Record<string, any>[]) => rows.forEach((row, rank) => scores.set(row.key, (scores.get(row.key) ?? 0) + 1 / (60 + rank + 1)))
   if (!input.query) {
-    const rows = await db.query(`SELECT 'entity:'||e.id AS key FROM entities e WHERE ${entityScope('e')}
+    const rows = await db.query(`SELECT 'entity:'||e.id AS key FROM entities e WHERE ${entityScope("e")}
       ORDER BY e.updated_at DESC,key LIMIT 200`, params)
     add(rows)
   } else {
@@ -42,41 +42,41 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
     const pattern = `'%'||$4||'%'`
     const candidates = [
       `SELECT 'entity:'||e.id AS key,e.title,em.rank AS rank FROM entity_matches em
-        CROSS JOIN entities e ON e.rid=em.rid WHERE ${entityScope('e')}`,
+        CROSS JOIN entities e ON e.rid=em.rid WHERE ${entityScope("e")}`,
       `SELECT 'fragment:'||f.id AS key,e.title,fm.rank AS rank FROM fragment_matches fm
         CROSS JOIN fragments f ON f.rid=fm.rid
         CROSS JOIN sources s ON s.current_version_id=f.version_id AND s.status='active'
-        JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope('f', 'e')}`,
+        JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope("f", "e")}`,
     ]
     if (!entityMatches.operators) {
       // Trigram candidates are a superset; the original ILIKE residual keeps substring semantics exact.
       candidates.push(substringParam ? `SELECT 'entity:'||e.id AS key,e.title,NULL AS rank FROM entities_substrings
         CROSS JOIN entities e ON e.rid=entities_substrings.rowid
-        WHERE entities_substrings MATCH ${substringParam} AND ${entityScope('e')}
+        WHERE entities_substrings MATCH ${substringParam} AND ${entityScope("e")}
           AND (ilike(memory_entity_text(e.title,e.data),${pattern}) OR ilike(e.title,${pattern}))`
-        : `SELECT 'entity:'||e.id AS key,e.title,NULL AS rank FROM entities e WHERE ${entityScope('e')}
+        : `SELECT 'entity:'||e.id AS key,e.title,NULL AS rank FROM entities e WHERE ${entityScope("e")}
           AND (ilike(memory_entity_text(e.title,e.data),${pattern}) OR ilike(e.title,${pattern}))`)
       candidates.push(substringParam ? `SELECT 'fragment:'||f.id AS key,e.title,NULL AS rank FROM fragments_substrings
         CROSS JOIN fragments f ON f.rid=fragments_substrings.rowid
         CROSS JOIN sources s ON s.current_version_id=f.version_id AND s.status='active'
         JOIN entities e ON e.id=s.entity_id
-        WHERE fragments_substrings MATCH ${substringParam} AND ${fragmentScope('f', 'e')} AND ilike(f.text,${pattern})`
+        WHERE fragments_substrings MATCH ${substringParam} AND ${fragmentScope("f", "e")} AND ilike(f.text,${pattern})`
         : `SELECT 'fragment:'||f.id AS key,e.title,NULL AS rank FROM sources s
         CROSS JOIN fragments f ON f.version_id=s.current_version_id AND s.status='active'
-        JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope('f', 'e')} AND ilike(f.text,${pattern})`)
+        JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope("f", "e")} AND ilike(f.text,${pattern})`)
       candidates.push(substringParam ? `SELECT 'fragment:'||f.id AS key,e.title,NULL AS rank FROM entities_substrings
         CROSS JOIN entities e ON e.rid=entities_substrings.rowid
         CROSS JOIN sources s ON s.entity_id=e.id AND s.status='active'
         CROSS JOIN fragments f ON f.version_id=s.current_version_id
-        WHERE entities_substrings MATCH ${substringParam} AND ${fragmentScope('f', 'e')} AND ilike(e.title,${pattern})`
+        WHERE entities_substrings MATCH ${substringParam} AND ${fragmentScope("f", "e")} AND ilike(e.title,${pattern})`
         : `SELECT 'fragment:'||f.id AS key,e.title,NULL AS rank FROM entities e
         CROSS JOIN sources s ON s.entity_id=e.id AND s.status='active'
         CROSS JOIN fragments f ON f.version_id=s.current_version_id
-        WHERE ${fragmentScope('f', 'e')} AND ilike(e.title,${pattern})`)
+        WHERE ${fragmentScope("f", "e")} AND ilike(e.title,${pattern})`)
     }
     const lexical = db.query(`WITH entity_matches AS MATERIALIZED (${entityMatches.sql}),
       fragment_matches AS MATERIALIZED (${fragmentMatches.sql}),
-      candidates AS (${candidates.join(' UNION ALL ')}),
+      candidates AS (${candidates.join(" UNION ALL ")}),
       deduped AS (
         SELECT key,title,COALESCE(max(rank),0) AS rank FROM candidates GROUP BY key,title
       )
@@ -88,7 +88,7 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
       signal?.throwIfAborted()
       // Candidates are restricted to the visible/current corpus before any vector distance is evaluated.
       const semanticQuery = db.query(`WITH entity_candidates AS MATERIALIZED (
-        SELECT e.id AS entity_id FROM entities e WHERE ${entityScope('e')}
+        SELECT e.id AS entity_id FROM entities e WHERE ${entityScope("e")}
       ), entity_scored AS MATERIALIZED (
         SELECT 'entity:'||c.entity_id AS key,c.entity_id,emb.content_hash,
           vec_distance(emb.embedding,$4) AS distance
@@ -97,7 +97,7 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
       ), fragment_candidates AS MATERIALIZED (
         SELECT f.id AS fragment_id FROM fragments f
           CROSS JOIN sources s ON s.current_version_id=f.version_id AND s.status='active'
-          JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope('f', 'e')}
+          JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope("f", "e")}
       ), fragment_scored AS MATERIALIZED (
         SELECT 'fragment:'||c.fragment_id AS key,NULL AS entity_id,NULL AS content_hash,
           vec_distance(emb.embedding,$4) AS distance
@@ -123,8 +123,8 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
     add(await lexical)
   }
   const ranked = [...scores.entries()].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0]))
-  const entityIds = ranked.flatMap(([key]) => key.startsWith('entity:') ? [key.slice('entity:'.length)] : [])
-  const fragmentIds = ranked.flatMap(([key]) => key.startsWith('fragment:') ? [key.slice('fragment:'.length)] : [])
+  const entityIds = ranked.flatMap(([key]) => key.startsWith("entity:") ? [key.slice("entity:".length)] : [])
+  const fragmentIds = ranked.flatMap(([key]) => key.startsWith("fragment:") ? [key.slice("fragment:".length)] : [])
   const rows = ranked.length ? await db.query(`SELECT c.key,c.entity_id,c.fragment_id,c.version_id,c.title,c.kind,c.preview,
     c.category,c.review_state,c.stale,c.updated_at,c.speaker_name,
     (SELECT COALESCE(json_group_array(json_object('id',p.id,'title',p.title) ORDER BY p.title),'[]') FROM entities p WHERE ${visibleProject("p.id")} AND p.id IN (
@@ -137,7 +137,7 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
         e.data->>'category' AS category,e.data->>'review_state' AS review_state,
         CASE WHEN (e.data->>'stale') IN (1,'true') THEN 'true' WHEN (e.data->>'stale') IN (0,'false') THEN 'false' END AS stale,
         e.updated_at,NULL AS speaker_name
-      FROM entities e WHERE e.id IN (SELECT value FROM json_each($4)) AND ${entityScope('e')}
+      FROM entities e WHERE e.id IN (SELECT value FROM json_each($4)) AND ${entityScope("e")}
       UNION ALL
       SELECT 'fragment:'||f.id,e.id,f.id,f.version_id,e.title,e.kind,substr(f.text,1,1200),
         e.data->>'category',e.data->>'review_state',
@@ -146,7 +146,7 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
       FROM fragments f
         CROSS JOIN sources s ON s.current_version_id=f.version_id AND s.status='active'
         JOIN entities e ON e.id=s.entity_id LEFT JOIN entities p ON p.id=f.speaker_id
-      WHERE f.id IN (SELECT value FROM json_each($5)) AND ${fragmentScope('f', 'e')}
+      WHERE f.id IN (SELECT value FROM json_each($5)) AND ${fragmentScope("f", "e")}
     ) c`, [...params,entityIds,fragmentIds]) : []
   const byKey = new Map(rows.map(r => [r.key,r])), seen = new Set<string>(), items: Record<string, any>[] = []
   for (const [key] of ranked) {

@@ -134,7 +134,7 @@ export class MediaRuntime {
             for (let j = i; j < Math.min(frames.length, i + 6); j++) {
               signal.throwIfAborted(); const image = await readFile(join(directory, frames[j]!))
               decodedBytes += image.byteLength
-              check(decodedBytes <= MEDIA_MAX_VIDEO_BYTES, 'El video decodificado supera el límite local', 422)
+              check(decodedBytes <= MEDIA_MAX_VIDEO_BYTES, "El video decodificado supera el límite local", 422)
               images.push(image)
               if (settings.ocr) { await report({ stage: 'ocr', media_frame: j + 1, media_frames: frames.length }); await ocr(image, Math.round(times[j]! * 1000)) }
             }

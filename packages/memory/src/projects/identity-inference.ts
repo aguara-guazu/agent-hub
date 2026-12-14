@@ -133,7 +133,7 @@ export async function inferIdentities(store: MemoryStore, ai: MemoryAI, source: 
         for (const [target, type] of [[source.entity_id, 'derived_from'], [person.id, 'identity_subject']]) await sql.query('INSERT INTO links(id,from_id,to_id,type) VALUES($1,$2,$3,$4)', [randomUUID(), factId, target, type])
         await sql.query("INSERT INTO changes(entity_id,action,actor,after_value) VALUES($1,'identity.proposed','ai',$2)", [person.id, JSON.stringify({ proposal_id: factId, email: candidate.email, confidence: match.confidence })])
         totals.identity_suggestions++
-        if (autoMerge && match.confidence === 'high' && await autoApplyIdentity(sql, factId)) { totals.identity_auto_applied++; autoApplied = true }
+        if (autoMerge && match.confidence === "high" && await autoApplyIdentity(sql, factId)) { totals.identity_auto_applied++; autoApplied = true }
       }
     if (autoApplied) sql.afterCommit(() => store.changed())
     })

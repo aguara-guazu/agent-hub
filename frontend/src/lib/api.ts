@@ -68,7 +68,7 @@ async function downloadTo(path: string, filename: string, target?: SaveFileHandl
   }
   if (!response.ok || !response.body) {
     let message = `${response.status} ${response.statusText}`
-    try { const data = await response.json(); if (typeof data?.detail === 'string') message = data.detail } catch { /* empty error body */ }
+    try { const data = await response.json(); if (typeof data?.detail === "string") message = data.detail } catch { /* empty error body */ }
     throw new ApiError(response.status, message)
   }
   await response.body.pipeTo(await handle.createWritable())

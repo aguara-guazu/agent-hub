@@ -82,7 +82,7 @@ export class MemoryOperations {
   get interhub(): InterhubServices { return this.interhubServices ??= createInterhubServices(this.store, { events: this.chat.events, enabled: () => this.sharingEnabled() }) }
   /** Set by the service: false while a restored P2P log waits for sequence/gap reconciliation. */
   networkGate: () => boolean = () => true
-  sharingEnabled() { return this.moduleEnabled('sharing') && this.moduleEnabled('memory') && this.networkGate() }
+  sharingEnabled() { return this.moduleEnabled("sharing") && this.moduleEnabled("memory") && this.networkGate() }
   set interhub(value: InterhubServices | undefined) { this.interhubServices = value }
   /** Stops the timers of the inter-hub service without creating it when it was never used. */
   closeInterhub() { this.interhubServices?.dispose() }

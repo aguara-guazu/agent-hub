@@ -21,7 +21,7 @@ const adminInput = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal("export"), project_id: id }).strict(),
   z.object({ operation: z.literal("restore"), archive: z.unknown(), folder: workFolder.optional(), phrase: z.string().max(500).optional() }).strict(),
   z.object({ operation: z.literal('pause'), project_id: id, paused: z.boolean() }).strict(),
-  z.object({ operation: z.literal('resume_network') }).strict(),
+  z.object({ operation: z.literal("resume_network") }).strict(),
 ])
 
 /** Local console only. Plaintext recovery secrets never enter MCP, prompts or peer traffic. */
@@ -42,7 +42,7 @@ export function sharingRoutes(app: FastifyInstance, service: MemoryService, auth
       case "join": { const result = await sharing.acceptInvitation(input.invitation, input.folder, input.phrase); await network.tick(); return result }
       case 'member': return sharing.store.db.transaction(async () => ({ invitation: encodeInvitation(await sharing.changeMember(input.project_id, input.identity, input.role, input.invite, input.revoke)) }))
       case 'recover': return sharing.store.db.transaction(() => sharing.recover(input.project_id, input.phrase))
-      case "recovery_phrase": return db.transaction(() => sharing.recoveryPhrase(input.project_id), 'read')
+      case "recovery_phrase": return db.transaction(() => sharing.recoveryPhrase(input.project_id), "read")
       case "export": return exportProject(sharing, input.project_id)
       case "restore": {
         const archive = parse(z.object({ project: id }).passthrough(), input.archive)
@@ -56,7 +56,7 @@ export function sharingRoutes(app: FastifyInstance, service: MemoryService, auth
         check(operations.setSharedPaused, "La sincronización compartida no está disponible en este servicio", 503)
         return operations.setSharedPaused(input.project_id, input.paused)
       }
-      case 'resume_network': return service.resumeNetwork()
+      case "resume_network": return service.resumeNetwork()
     }
   })
 }
