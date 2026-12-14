@@ -265,6 +265,16 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       const rebuilt = await db.transaction(async sql => {
         // Keep source vectors until replacements succeed; invalidate entity hashes to queue their reindexing.
         await sql.query("UPDATE entity_embeddings SET content_hash='',created_at='1970-01-01T00:00:00.000Z' WHERE model=$1", [settings.embedding_model])
+        await sql.query("DELETE FROM entity_index_reconcile WHERE model=$1", [settings.embedding_model])
+        await sql.query(`INSERT INTO entity_index_generation(entity_id,generation)
+          SELECT id,1 FROM entities
+          WHERE data->>'memory_state' IS NOT 'archived' AND data->>'merged_into' IS NULL
+          ON CONFLICT(entity_id) DO UPDATE SET generation=entity_index_generation.generation+1`)
+        await sql.query(`INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+          SELECT e.id,$1,g.generation,now() FROM entities e
+          JOIN entity_index_generation g ON g.entity_id=e.id
+          WHERE e.data->>'memory_state' IS NOT 'archived' AND e.data->>'merged_into' IS NULL
+          ON CONFLICT(entity_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at`, [settings.embedding_model])
         const rows = await sql.query("SELECT current_version_id FROM sources WHERE status='active' AND current_version_id IS NOT NULL")
         for (const row of rows) await store.enqueue('process', { version_id: row.current_version_id, index_only: true, force: true }, `rebuild-embeddings:${row.current_version_id}`, sql)
         await store.enqueue('index_entities', {}, `entity-index:${settings.embedding_model}`, sql)

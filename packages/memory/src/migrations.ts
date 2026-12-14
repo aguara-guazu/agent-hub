@@ -1101,10 +1101,10 @@ ALTER TABLE schedule_runs RENAME COLUMN new_skip_reason TO skip_reason;
 `, assistantMigration, portfolioMigration, archiveMigration + assistantArchiveMigration + scheduleArchiveMigration, notificationMigration + availabilityMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit, String.raw`
 -- F2: event-driven hints for embedding discovery. Content hashes remain the authority, so a hint is harmless
 -- if a write already produced an up-to-date embedding. Startup reconciliation fills the hints for older rows.
--- Rollback: DROP TRIGGER entities_index_dirty_insert; DROP TRIGGER entities_index_dirty_update;
--- DROP TRIGGER fragments_index_dirty_insert; DROP TRIGGER fragments_index_dirty_update;
--- DROP TRIGGER versions_index_dirty_insert; DROP TRIGGER sources_index_dirty_current;
--- DROP TRIGGER sources_index_dirty_active; DROP TABLE version_index_dirty; DROP TABLE entity_index_dirty;
+-- Rollback: DROP TRIGGER IF EXISTS entities_index_dirty_insert; DROP TRIGGER IF EXISTS entities_index_dirty_update;
+-- DROP TRIGGER IF EXISTS fragments_index_dirty_insert; DROP TRIGGER IF EXISTS fragments_index_dirty_update;
+-- DROP TRIGGER IF EXISTS versions_index_dirty_insert; DROP TRIGGER IF EXISTS sources_index_dirty_current;
+-- DROP TRIGGER IF EXISTS sources_index_dirty_active; DROP TABLE version_index_dirty; DROP TABLE entity_index_dirty;
 -- then delete this version from schema_versions.
 CREATE TABLE entity_index_dirty (
  entity_id TEXT PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
@@ -1166,13 +1166,13 @@ CREATE TABLE entity_index_reconcile (
 INSERT INTO entity_index_reconcile(model) SELECT DISTINCT model FROM entity_embeddings;
 `, String.raw`
 -- F2d: dirty hints stay bounded through triggers instead of a cleanup scan on every schedule.
-DROP TRIGGER entities_index_dirty_insert;
+DROP TRIGGER IF EXISTS entities_index_dirty_insert;
 CREATE TRIGGER entities_index_dirty_insert AFTER INSERT ON entities
 WHEN NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL BEGIN
  INSERT INTO entity_index_dirty(entity_id) VALUES(NEW.id)
  ON CONFLICT(entity_id) DO UPDATE SET changed_at=excluded.changed_at;
 END;
-DROP TRIGGER entities_index_dirty_update;
+DROP TRIGGER IF EXISTS entities_index_dirty_update;
 CREATE TRIGGER entities_index_dirty_update AFTER UPDATE OF title,data ON entities
 WHEN OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data BEGIN
  DELETE FROM entity_index_dirty WHERE entity_id=NEW.id;
@@ -1180,14 +1180,14 @@ WHEN OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data BEGIN
    SELECT NEW.id WHERE NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL
    ON CONFLICT(entity_id) DO UPDATE SET changed_at=excluded.changed_at;
 END;
-DROP TRIGGER sources_index_dirty_current;
+DROP TRIGGER IF EXISTS sources_index_dirty_current;
 CREATE TRIGGER sources_index_dirty_current AFTER UPDATE OF current_version_id ON sources
 WHEN NEW.current_version_id IS NOT NULL AND OLD.current_version_id IS NOT NEW.current_version_id BEGIN
  DELETE FROM version_index_dirty WHERE version_id=OLD.current_version_id;
  INSERT INTO version_index_dirty(version_id) VALUES(NEW.current_version_id)
  ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
 END;
-DROP TRIGGER sources_index_dirty_active;
+DROP TRIGGER IF EXISTS sources_index_dirty_active;
 CREATE TRIGGER sources_index_dirty_active AFTER UPDATE OF status ON sources
 WHEN NEW.current_version_id IS NOT NULL AND OLD.status IS NOT NEW.status BEGIN
  DELETE FROM version_index_dirty WHERE version_id=NEW.current_version_id AND NEW.status<>'active';
@@ -1195,4 +1195,141 @@ WHEN NEW.current_version_id IS NOT NULL AND OLD.status IS NOT NEW.status BEGIN
    SELECT NEW.current_version_id WHERE NEW.status='active'
    ON CONFLICT(version_id) DO UPDATE SET changed_at=excluded.changed_at;
 END;
+`, String.raw`
+-- F2e: hints are owned per model and content generation so one model's inference cannot
+-- erase another model's work or a newer edit. Media fragments use their own embeddings.
+CREATE TABLE entity_index_generation (
+ entity_id TEXT PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE version_index_generation (
+ version_id TEXT PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL DEFAULT 0);
+INSERT INTO entity_index_generation(entity_id,generation) SELECT id,1 FROM entities;
+INSERT INTO version_index_generation(version_id,generation) SELECT id,1 FROM versions;
+DROP TRIGGER IF EXISTS entities_index_dirty_insert;
+DROP TRIGGER IF EXISTS entities_index_dirty_update;
+DROP TRIGGER IF EXISTS fragments_index_dirty_insert;
+DROP TRIGGER IF EXISTS fragments_index_dirty_update;
+DROP TRIGGER IF EXISTS versions_index_dirty_insert;
+DROP TRIGGER IF EXISTS sources_index_dirty_current;
+DROP TRIGGER IF EXISTS sources_index_dirty_active;
+ALTER TABLE entity_index_dirty RENAME TO entity_index_dirty_f2d;
+CREATE TABLE entity_index_dirty (
+ entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+ model TEXT NOT NULL,
+ generation INTEGER NOT NULL DEFAULT 1,
+ changed_at TIMESTAMP NOT NULL DEFAULT ${NOW},
+ PRIMARY KEY(entity_id,model));
+INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+ SELECT entity_id,COALESCE(model,'*'),1,changed_at FROM entity_index_dirty_f2d WHERE true
+ ON CONFLICT(entity_id,model) DO NOTHING;
+DROP TABLE entity_index_dirty_f2d;
+CREATE INDEX entity_index_dirty_model ON entity_index_dirty(model,changed_at);
+ALTER TABLE version_index_dirty RENAME TO version_index_dirty_f2d;
+CREATE TABLE version_index_dirty (
+ version_id TEXT NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+ model TEXT NOT NULL,
+ generation INTEGER NOT NULL DEFAULT 1,
+ changed_at TIMESTAMP NOT NULL DEFAULT ${NOW},
+ PRIMARY KEY(version_id,model));
+INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT version_id,COALESCE(model,'*'),1,changed_at FROM version_index_dirty_f2d WHERE true
+ ON CONFLICT(version_id,model) DO NOTHING;
+DROP TABLE version_index_dirty_f2d;
+CREATE INDEX version_index_dirty_model ON version_index_dirty(model,changed_at);
+
+DROP TRIGGER IF EXISTS entities_index_dirty_insert;
+CREATE TRIGGER entities_index_dirty_insert AFTER INSERT ON entities
+WHEN NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL BEGIN
+ INSERT INTO entity_index_generation(entity_id,generation) VALUES(NEW.id,1)
+ ON CONFLICT(entity_id) DO UPDATE SET generation=entity_index_generation.generation+1;
+ INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+ SELECT NEW.id,'*',generation,${NOW} FROM entity_index_generation WHERE entity_id=NEW.id
+ ON CONFLICT(entity_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS entities_index_dirty_update;
+CREATE TRIGGER entities_index_dirty_update AFTER UPDATE OF title,data ON entities
+WHEN OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data BEGIN
+ INSERT INTO entity_index_generation(entity_id,generation) VALUES(NEW.id,1)
+ ON CONFLICT(entity_id) DO UPDATE SET generation=entity_index_generation.generation+1;
+ DELETE FROM entity_index_dirty WHERE entity_id=NEW.id;
+ INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+ SELECT NEW.id,'*',generation,${NOW} FROM entity_index_generation WHERE entity_id=NEW.id
+   AND NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL
+ ON CONFLICT(entity_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS fragments_index_dirty_insert;
+CREATE TRIGGER fragments_index_dirty_insert AFTER INSERT ON fragments BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.version_id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS fragments_index_dirty_update;
+CREATE TRIGGER fragments_index_dirty_update AFTER UPDATE OF text,version_id ON fragments
+WHEN OLD.text IS NOT NEW.text OR OLD.version_id IS NOT NEW.version_id BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(OLD.version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ DELETE FROM version_index_dirty WHERE version_id=OLD.version_id;
+ INSERT INTO version_index_generation(version_id,generation)
+ SELECT NEW.version_id,1 WHERE NEW.version_id<>OLD.version_id
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.version_id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS versions_index_dirty_insert;
+CREATE TRIGGER versions_index_dirty_insert AFTER INSERT ON versions BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS sources_index_dirty_current;
+CREATE TRIGGER sources_index_dirty_current AFTER UPDATE OF current_version_id ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.current_version_id IS NOT NEW.current_version_id BEGIN
+ INSERT INTO version_index_generation(version_id,generation)
+ SELECT OLD.current_version_id,1 WHERE OLD.current_version_id IS NOT NULL
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ DELETE FROM version_index_dirty WHERE version_id=OLD.current_version_id;
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.current_version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.current_version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.current_version_id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS sources_index_dirty_active;
+CREATE TRIGGER sources_index_dirty_active AFTER UPDATE OF status ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.status IS NOT NEW.status BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.current_version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ DELETE FROM version_index_dirty WHERE version_id=NEW.current_version_id;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.current_version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.current_version_id
+   AND NEW.status='active'
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+
+DELETE FROM entity_index_reconcile
+WHERE model IN (
+ SELECT m.model FROM (SELECT DISTINCT model FROM entity_embeddings) m
+ WHERE EXISTS (
+  SELECT 1 FROM entities e
+  WHERE e.data->>'memory_state' IS NOT 'archived' AND e.data->>'merged_into' IS NULL
+    AND NOT EXISTS (SELECT 1 FROM entity_embeddings emb
+      WHERE emb.entity_id=e.id AND emb.model=m.model
+        AND emb.content_hash=md5(memory_entity_text(e.title,e.data)))
+ ));
+DELETE FROM version_index_reconcile
+WHERE model IN (
+ SELECT m.model FROM (SELECT DISTINCT model FROM embeddings) m
+ WHERE EXISTS (
+  SELECT 1 FROM sources s JOIN versions v ON v.id=s.current_version_id
+    JOIN fragments f ON f.version_id=v.id
+  WHERE s.status='active' AND s.current_version_id IS NOT NULL
+    AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
+    AND NOT EXISTS (SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=m.model)
+ ));
 `]

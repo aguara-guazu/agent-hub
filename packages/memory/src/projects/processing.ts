@@ -33,6 +33,7 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
   progress: (value: Record<string, unknown>) => Promise<void>, signal: AbortSignal, force = false, identityOnly = false, options: ProcessOptions = {}) {
   const source = (await store.db.query(`SELECT s.*,e.title,e.kind,e.data FROM sources s JOIN entities e ON e.id=s.entity_id WHERE s.current_version_id=$1 AND s.status='active'`, [versionId]))[0]
   if (!source) return { skipped: 'historical_version' }
+  const indexGeneration = (await store.db.query<{ generation: number }>("SELECT COALESCE((SELECT generation FROM version_index_generation WHERE version_id=$1),0) AS generation", [versionId]))[0]?.generation ?? 0
   let fragments = await store.db.query(fragmentQuery, [versionId])
   const protectedProjects = await store.db.query(`SELECT id FROM entities WHERE kind='project' AND (data->>'remote_processing') IN (0,'false')
     AND (id IN(SELECT to_id FROM links WHERE from_id=$1 AND type='project')
@@ -63,9 +64,11 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
       embeddings += batch.length
       await progress({ stage: 'embeddings', embeddings, total_fragments: fragments.length })
     }
-    await store.db.query(`DELETE FROM version_index_dirty WHERE version_id=$1 AND (model IS NULL OR model=$2)
-      AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=$1 AND NOT EXISTS(
-        SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$2))`, [versionId, config.embedding_model])
+    await store.db.query(`DELETE FROM version_index_dirty WHERE version_id=$1 AND model=$2 AND generation=$3
+      AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.version_id=$1
+        AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
+        AND NOT EXISTS(SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=$2))`,
+      [versionId, config.embedding_model, indexGeneration])
   }
   if (extractionAllowed) {
     const identities = await inferIdentities(store, ai, source, usesRemoteExtraction(config), config.extraction_model, async p => {
