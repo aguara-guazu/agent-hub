@@ -164,7 +164,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath })
     if (recovery.action === "rolled_back") console.error(`[backup] restauración revertida: ${recovery.error ?? "error desconocido"}`)
   } catch (error) {
-    console.error(`[backup] no se pudo completar la recuperación de respaldos: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`[backup] no se pudo completar la recuperación de respaldos: ${error instanceof Error ? error.message : String(error)}`)
   }
   const db = new Database(settings.databasePath)
   runMigrations(db, settings.databasePath)

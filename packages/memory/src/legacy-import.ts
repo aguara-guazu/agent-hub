@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from "node:crypto"
-import { createReadStream } from "node:fs"
-import { mkdir, readFile, rm, writeFile, copyFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { createHash, type Hash } from "node:crypto"
+import { constants, createReadStream, type ReadStream } from "node:fs"
+import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, unlink } from "node:fs/promises"
+import { dirname, join, resolve } from "node:path"
+import { renameRetry } from "@agenthub/gateway/platform"
 import type { MemoryStore } from "./store.js"
-import { hash } from "./store.js"
 import { storageConverter } from "./database.js"
 import { BACKUP_SCHEMA_VERSION, requiredTables, tables, applyRestoredState, normalizeBackupRow } from "./backup.js"
 import { check } from "./contracts.js"
@@ -15,107 +14,271 @@ type Token =
   | { type: "literal"; value: boolean | null }
   | { type: "punct"; value: "{" | "}" | "[" | "]" | ":" | "," }
 
-/** Small streaming JSON tokenizer; it keeps memory bounded regardless of the backup size. */
+type TokenState = "idle" | "string" | "number" | "literal"
+
+const ORIGINAL_PATH = /^[a-f0-9]{64}\.json$/
+const JSON_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
+const NUMBER_PART = /[0-9eE+.-]/
+const WHITESPACE = /\s/
+const MAX_STRING_TOKEN_BYTES = 16 * 1024 * 1024
+const MAX_NUMBER_TOKEN_BYTES = 64 * 1024
+const MAX_BATCH_BYTES = 4 * 1024 * 1024
+const TOP_LEVEL_KEYS = new Set(["format", "schema_version", "exported_at", "tables", "originals"])
+
+/**
+ * Incremental JSON tokenizer. An unfinished token keeps its scan state between chunks,
+ * so a long string is never rescanned from its first byte for every block.
+ */
 class JsonTokenizer {
-  private buffer = ""
-  private position = 0
+  private state: TokenState = "idle"
+  private parts: string[] = []
+  private tokenBytes = 0
+  private tokenLimit = 0
+  private escaped = false
+  private literal = ""
+  private literalIndex = 0
+
   push(chunk: string): Token[] {
-    this.buffer += chunk
-    return this.drain(false)
-  }
-  end(): Token[] {
-    const tokens = this.drain(true)
-    if (this.buffer.slice(this.position).trim()) throw new Error("json_invalid")
-    return tokens
-  }
-  private drain(final: boolean): Token[] {
     const tokens: Token[] = []
-    for (;;) {
-      while (/\s/.test(this.buffer[this.position] ?? "")) this.position++
-      if (this.position >= this.buffer.length) break
-      const start = this.position, char = this.buffer[this.position]!
-      if (char === '"') {
-        let index = start + 1, escaped = false, closed = false
-        for (; index < this.buffer.length; index++) {
-          const current = this.buffer[index]!
-          if (escaped) { escaped = false; continue }
-          if (current === "\\") { escaped = true; continue }
-          if (current === '"') { closed = true; break }
-        }
-        if (!closed) break
-        tokens.push({ type: "string", value: JSON.parse(this.buffer.slice(start, index + 1)) as string })
-        this.position = index + 1
+    let index = 0
+    while (index < chunk.length) {
+      if (this.state === "string") {
+        index = this.consumeString(chunk, index, tokens)
         continue
       }
-      if (/[0-9-]/.test(char)) {
-        let index = start + 1
-        while (index < this.buffer.length && /[0-9eE+.-]/.test(this.buffer[index]!)) index++
-        if (index >= this.buffer.length && !final) break
-        const raw = this.buffer.slice(start, index)
-        if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) throw new Error("json_invalid")
-        tokens.push({ type: "number", value: raw })
-        this.position = index
+      if (this.state === "number") {
+        if (index < chunk.length && NUMBER_PART.test(chunk[index]!)) {
+          index = this.consumeNumber(chunk, index)
+          continue
+        }
+        tokens.push(this.finishNumber())
+        continue
+      }
+      if (this.state === "literal") {
+        index = this.consumeLiteral(chunk, index, tokens)
+        continue
+      }
+      const char = chunk[index]!
+      if (WHITESPACE.test(char)) {
+        index++
+        continue
+      }
+      if (char === "\"") {
+        this.startString()
+        index++
+        continue
+      }
+      if (char === "-" || (char >= "0" && char <= "9")) {
+        this.startNumber(char)
+        index++
         continue
       }
       if (char === "t" || char === "f" || char === "n") {
-        const literal = char === "t" ? "true" : char === "f" ? "false" : "null"
-        if (this.buffer.length - start < literal.length) break
-        if (this.buffer.slice(start, start + literal.length) !== literal) throw new Error("json_invalid")
-        tokens.push({ type: "literal", value: literal === "true" ? true : literal === "false" ? false : null })
-        this.position = start + literal.length
+        this.startLiteral(char)
+        index++
         continue
       }
       if ("{}[]:,".includes(char)) {
         tokens.push({ type: "punct", value: char as "{" | "}" | "[" | "]" | ":" | "," })
-        this.position++
+        index++
         continue
       }
       throw new Error("json_invalid")
     }
-    if (this.position > 0) {
-      this.buffer = this.buffer.slice(this.position)
-      this.position = 0
-    }
     return tokens
+  }
+
+  end(): Token[] {
+    if (this.state === "number") return [this.finishNumber()]
+    if (this.state !== "idle") throw new Error("json_invalid")
+    return []
+  }
+
+  private startString(): void {
+    this.reset()
+    this.state = "string"
+    this.tokenLimit = MAX_STRING_TOKEN_BYTES
+    this.appendPart("\"")
+  }
+
+  private startNumber(char: string): void {
+    this.reset()
+    this.state = "number"
+    this.tokenLimit = MAX_NUMBER_TOKEN_BYTES
+    this.appendPart(char)
+  }
+
+  private startLiteral(char: string): void {
+    this.reset()
+    this.state = "literal"
+    this.literal = char === "t" ? "true" : char === "f" ? "false" : "null"
+    this.literalIndex = 1
+  }
+
+  private consumeString(chunk: string, start: number, tokens: Token[]): number {
+    let index = start
+    while (index < chunk.length) {
+      const char = chunk[index]!
+      if (this.escaped) {
+        this.escaped = false
+        index++
+        continue
+      }
+      if (char === "\\") {
+        this.escaped = true
+        index++
+        continue
+      }
+      if (char === "\"") {
+        index++
+        this.appendPart(chunk.slice(start, index))
+        const raw = this.parts.join("")
+        this.reset()
+        tokens.push({ type: "string", value: JSON.parse(raw) as string })
+        return index
+      }
+      index++
+    }
+    this.appendPart(chunk.slice(start, index))
+    return index
+  }
+
+  private consumeNumber(chunk: string, start: number): number {
+    let index = start
+    while (index < chunk.length && NUMBER_PART.test(chunk[index]!)) index++
+    this.appendPart(chunk.slice(start, index))
+    return index
+  }
+
+  private consumeLiteral(chunk: string, start: number, tokens: Token[]): number {
+    let index = start
+    while (index < chunk.length && this.literalIndex < this.literal.length) {
+      if (chunk[index] !== this.literal[this.literalIndex]) throw new Error("json_invalid")
+      index++
+      this.literalIndex++
+    }
+    if (this.literalIndex === this.literal.length) {
+      const value = this.literal === "true" ? true : this.literal === "false" ? false : null
+      this.reset()
+      tokens.push({ type: "literal", value })
+    }
+    return index
+  }
+
+  private finishNumber(): Token {
+    const raw = this.parts.join("")
+    if (!JSON_NUMBER.test(raw)) throw new Error("json_invalid")
+    this.reset()
+    return { type: "number", value: raw }
+  }
+
+  private appendPart(part: string): void {
+    if (!part) return
+    const bytes = Buffer.byteLength(part, "utf8")
+    if (this.tokenBytes + bytes > this.tokenLimit) throw new Error("json_token_too_large")
+    this.parts.push(part)
+    this.tokenBytes += bytes
+  }
+
+  private reset(): void {
+    this.state = "idle"
+    this.parts = []
+    this.tokenBytes = 0
+    this.tokenLimit = 0
+    this.escaped = false
+    this.literal = ""
+    this.literalIndex = 0
   }
 }
 
 class TokenReader {
   private readonly tokenizer = new JsonTokenizer()
+  private readonly stream: ReadStream
   private readonly iterator: AsyncIterator<string>
   private tokens: Token[] = []
-  private unread: Token[] = []
+  private tokenIndex = 0
+  private lookahead: Token | undefined
+  private hasLookahead = false
   private ended = false
+
   constructor(path: string) {
-    const stream = createReadStream(path, { encoding: "utf8" })
-    this.iterator = stream[Symbol.asyncIterator]() as AsyncIterator<string>
+    this.stream = createReadStream(path, { encoding: "utf8" })
+    this.iterator = this.stream[Symbol.asyncIterator]() as AsyncIterator<string>
   }
-  async peek(): Promise<Token | undefined> {
-    if (this.unread.length) return this.unread[this.unread.length - 1]
-    while (!this.tokens.length && !this.ended) {
+
+  private async read(): Promise<Token | undefined> {
+    for (;;) {
+      if (this.tokenIndex < this.tokens.length) return this.tokens[this.tokenIndex++]!
+      this.tokens = []
+      this.tokenIndex = 0
+      if (this.ended) return undefined
       const next = await this.iterator.next()
-      if (next.done) { this.tokens.push(...this.tokenizer.end()); this.ended = true }
-      else this.tokens.push(...this.tokenizer.push(String(next.value)))
+      if (next.done) {
+        this.tokens = this.tokenizer.end()
+        this.ended = true
+      } else {
+        this.tokens = this.tokenizer.push(String(next.value))
+      }
     }
-    const token = this.tokens.shift()
-    if (!token) return undefined
-    this.unread.push(token)
-    return token
   }
+
+  async peek(): Promise<Token | undefined> {
+    if (!this.hasLookahead) {
+      this.lookahead = await this.read()
+      this.hasLookahead = true
+    }
+    return this.lookahead
+  }
+
   async next(): Promise<Token | undefined> {
     const token = await this.peek()
-    if (token) this.unread.pop()
+    this.hasLookahead = false
+    this.lookahead = undefined
     return token
   }
+
+  async finish(): Promise<void> {
+    if (await this.next()) throw new Error("json_invalid")
+  }
+
+  close(): void {
+    this.stream.destroy()
+  }
+
   async expect(value: string): Promise<void> {
     const token = await this.next()
     if (token?.type !== "punct" || token.value !== value) throw new Error("json_invalid")
   }
+
   async key(): Promise<string> {
     const token = await this.next()
     if (token?.type !== "string") throw new Error("json_invalid")
     return token.value
   }
+}
+
+function isPunct(token: Token | undefined, value: string): boolean {
+  return token?.type === "punct" && token.value === value
+}
+
+async function take(reader: TokenReader, value: string): Promise<boolean> {
+  if (!isPunct(await reader.peek(), value)) return false
+  await reader.next()
+  return true
+}
+
+/** Consumes the separator after a completed array/object item; a trailing comma is left for the caller to reject. */
+async function separator(reader: TokenReader, closing: "]" | "}"): Promise<boolean> {
+  const token = await reader.next()
+  if (token?.type === "punct") {
+    if (token.value === closing) return false
+    if (token.value === ",") return true
+  }
+  throw new Error("json_invalid")
+}
+
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true })
 }
 
 async function value(reader: TokenReader, depth = 0): Promise<unknown> {
@@ -126,27 +289,193 @@ async function value(reader: TokenReader, depth = 0): Promise<unknown> {
   if (token.type === "number") return Number(token.value)
   if (token.value === "[") {
     const result: unknown[] = []
+    if (await take(reader, "]")) return result
     for (;;) {
-      const next = await reader.peek()
-      if (!next) throw new Error("json_invalid")
-      if (next.type === "punct" && next.value === "]") { await reader.next(); return result }
-      if (next.type === "punct" && next.value === ",") { await reader.next(); continue }
       result.push(await value(reader, depth + 1))
+      if (!(await separator(reader, "]"))) return result
     }
   }
   if (token.value === "{") {
     const result: Record<string, unknown> = {}
+    if (await take(reader, "}")) return result
     for (;;) {
-      const next = await reader.peek()
-      if (!next) throw new Error("json_invalid")
-      if (next.type === "punct" && next.value === "}") { await reader.next(); return result }
-      if (next.type === "punct" && next.value === ",") { await reader.next(); continue }
       const key = await reader.key()
       await reader.expect(":")
-      result[key] = await value(reader, depth + 1)
+      setOwn(result, key, await value(reader, depth + 1))
+      if (!(await separator(reader, "}"))) return result
     }
   }
   throw new Error("json_invalid")
+}
+
+function retainedBytes(value: unknown): number {
+  if (typeof value === "string") return 24 + value.length * 2
+  if (typeof value === "number") return 16
+  if (typeof value === "boolean") return 8
+  if (value === null || value === undefined) return 8
+  if (value instanceof Uint8Array) return 32 + value.byteLength
+  if (Array.isArray(value)) {
+    let total = 32
+    for (const item of value) total += retainedBytes(item)
+    return total
+  }
+  if (typeof value === "object") {
+    let total = 32
+    for (const [key, item] of Object.entries(value)) total += 32 + key.length * 2 + retainedBytes(item)
+    return total
+  }
+  return 8
+}
+
+function confined(directory: string, name: string): string {
+  check(ORIGINAL_PATH.test(name), "Ruta de original inválida")
+  const root = resolve(directory)
+  const target = resolve(root, name)
+  check(dirname(target) === root, "Ruta de original inválida")
+  return target
+}
+
+async function ensureRealDirectory(path: string): Promise<string> {
+  await mkdir(path, { recursive: true, mode: 0o700 })
+  const info = await lstat(path)
+  check(info.isDirectory() && !info.isSymbolicLink(), "El directorio de originales no es seguro")
+  return realpath(path)
+}
+
+async function writeStaged(directory: string, name: string, content: string): Promise<string> {
+  const path = confined(directory, name)
+  const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  try {
+    await handle.writeFile(content, "utf8")
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  return path
+}
+
+async function fileDigest(path: string): Promise<string> {
+  const digest = createHash("sha256")
+  for await (const chunk of createReadStream(path)) digest.update(chunk as Buffer)
+  return digest.digest("hex")
+}
+
+function appendCanonical(digest: Hash, value: unknown): void {
+  if (Array.isArray(value)) {
+    digest.update("[")
+    for (const [index, item] of value.entries()) {
+      if (index) digest.update(",")
+      appendCanonical(digest, item)
+    }
+    digest.update("]")
+    return
+  }
+  if (value !== null && typeof value === "object") {
+    digest.update("{")
+    const entries = Object.entries(value).sort(([a], [b]) => a.localeCompare(b))
+    for (const [index, [key, item]] of entries.entries()) {
+      if (index) digest.update(",")
+      digest.update(JSON.stringify(key) ?? "null")
+      digest.update(":")
+      appendCanonical(digest, item)
+    }
+    digest.update("}")
+    return
+  }
+  digest.update(JSON.stringify(value) ?? "null")
+}
+
+/** Parses the staged original from disk, keeping the raw text and a full canonical string out of memory together. */
+async function canonicalHashFile(path: string): Promise<string> {
+  const reader = new TokenReader(path)
+  try {
+    const content = await value(reader)
+    await reader.finish()
+    const digest = createHash("sha256")
+    appendCanonical(digest, content)
+    return digest.digest("hex")
+  } finally {
+    reader.close()
+  }
+}
+
+function ignoreMissing(error: unknown): void {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+}
+
+/**
+ * Publishes staged originals with a rollback journal. Existing files are moved aside,
+ * never followed or overwritten through a link, and restored if the SQL transaction fails.
+ */
+class OriginalPublication {
+  private readonly published: string[] = []
+  private readonly backups = new Map<string, string>()
+  private active = false
+
+  constructor(
+    private readonly staging: string,
+    private readonly directory: string,
+    private readonly names: readonly string[],
+  ) {}
+
+  async publish(): Promise<void> {
+    const directory = await ensureRealDirectory(this.directory)
+    const rollback = join(this.staging, "rollback")
+    await mkdir(rollback, { mode: 0o700 })
+    const targets = new Map<string, string>()
+    for (const name of this.names) {
+      const target = confined(directory, name)
+      const info = await lstat(target).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+        throw error
+      })
+      check(!info || (info.isFile() && !info.isSymbolicLink()), "El destino de un original no es un archivo regular")
+      targets.set(name, target)
+    }
+    this.active = true
+    for (const name of this.names) {
+      const target = targets.get(name)!
+      const info = await lstat(target).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+        throw error
+      })
+      if (info) {
+        check(info.isFile() && !info.isSymbolicLink(), "El destino de un original no es un archivo regular")
+        const backup = confined(rollback, name)
+        await renameRetry(target, backup)
+        this.backups.set(target, backup)
+      }
+      await renameRetry(confined(this.staging, name), target)
+      this.published.push(target)
+    }
+  }
+
+  async rollback(): Promise<void> {
+    if (!this.active) return
+    this.active = false
+    let failure: unknown
+    const attempt = async (operation: () => Promise<void>) => {
+      try { await operation() } catch (error) { failure ??= error }
+    }
+    for (const target of this.published.reverse()) await attempt(() => unlink(target).catch(ignoreMissing))
+    for (const [target, backup] of this.backups) {
+      await attempt(() => unlink(target).catch(ignoreMissing))
+      await attempt(() => renameRetry(backup, target))
+    }
+    this.published.length = 0
+    this.backups.clear()
+    if (failure) throw failure
+  }
+}
+
+interface PendingBatch {
+  table: string
+  signature: string
+  insert: string
+  keys: string[]
+  converters: Array<(value: unknown) => unknown>
+  rows: unknown[][]
+  bytes: number
 }
 
 export interface LegacyImportResult {
@@ -158,28 +487,35 @@ export interface LegacyImportResult {
   duration_ms: number
 }
 
-/** Streams the legacy agenthub-memory-v1 JSON into an empty memory without materializing the file. */
+/** Streams the legacy agenthub-memory-v1 JSON into an empty memory. */
 export async function importLegacyJson(store: MemoryStore, path: string): Promise<LegacyImportResult> {
   const started = Date.now()
-  const staging = join(tmpdir(), `hub-import-${randomUUID()}`)
-  await mkdir(staging, { mode: 0o700 })
+  let staging: string | undefined
+  let reader: TokenReader | undefined
+  let publication: OriginalPublication | undefined
+  let committed = false
   try {
+    await mkdir(store.directory, { recursive: true, mode: 0o700 })
+    const stagingDirectory = await mkdtemp(join(await realpath(store.directory), ".legacy-import-"))
+    staging = stagingDirectory
     return await store.db.withOriginals(() => store.db.transaction(async sql => {
       check(!(await sql.query("SELECT id FROM entities LIMIT 1")).length, "La importación requiere una memoria vacía para preservar los datos existentes", 409)
       await sql.query("PRAGMA defer_foreign_keys=ON")
-      const reader = new TokenReader(path)
+      reader = new TokenReader(path)
       const header: Record<string, unknown> = {}
       const counts: Record<string, number> = {}
       const present = new Set<string>()
       const versionOriginals = new Map<string, string>()
-      const batches = new Map<string, { keys: string[]; converters: Array<(value: unknown) => unknown>; rows: unknown[][] }>()
+      const staged = new Map<string, string>()
       let originals = 0
-      const flush = async (table: string) => {
-        const batch = batches.get(table)
-        if (!batch?.rows.length) return
-        const insert = `INSERT INTO ${table}(${batch.keys.map(key => `"${key}"`).join(",")}) VALUES(${batch.keys.map((_, index) => `$${index + 1}`).join(",")})`
-        await sql.many(insert, batch.rows)
-        batch.rows = []
+      let batch: PendingBatch | undefined
+      const flush = async () => {
+        const current = batch
+        if (!current?.rows.length) return
+        const rows = current.rows
+        current.rows = []
+        current.bytes = 0
+        await sql.many(current.insert, rows)
       }
       const columnsFor = async (table: string) => {
         const columns = await sql.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid'`)
@@ -187,73 +523,88 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
         return columns
       }
       await reader.expect("{")
-      for (;;) {
-        const token = await reader.peek()
-        if (!token) throw new Error("json_invalid")
-        if (token.type === "punct" && token.value === "}") { await reader.next(); break }
-        if (token.type === "punct" && token.value === ",") { await reader.next(); continue }
-        const key = await reader.key()
-        await reader.expect(":")
-        if (!["format", "schema_version", "exported_at", "tables", "originals"].includes(key)) throw new Error("json_unknown_field")
-        if (key === "tables") {
-          await reader.expect("{")
-          for (;;) {
-            const tableToken = await reader.peek()
-            if (!tableToken) throw new Error("json_invalid")
-            if (tableToken.type === "punct" && tableToken.value === "}") { await reader.next(); break }
-            if (tableToken.type === "punct" && tableToken.value === ",") { await reader.next(); continue }
-            const table = await reader.key()
-            check((tables as readonly string[]).includes(table), `Tabla desconocida en el respaldo: ${table}`)
-            present.add(table)
-            await reader.expect(":")
-            await reader.expect("[")
-            const columns = await columnsFor(table)
-            for (;;) {
-              const rowToken = await reader.peek()
-              if (!rowToken) throw new Error("json_invalid")
-              if (rowToken.type === "punct" && rowToken.value === "]") { await reader.next(); break }
-              if (rowToken.type === "punct" && rowToken.value === ",") { await reader.next(); continue }
-              const row = await value(reader) as Record<string, unknown>
-              check(row && typeof row === "object" && !Array.isArray(row), "Fila inválida en el respaldo")
-              const normalized = normalizeBackupRow(table, row, Number(header.schema_version ?? 0), String(header.exported_at ?? ""))
-              const keys = [...new Set(Object.keys(normalized))].filter(key => key !== "search_text")
-              check(keys.every(key => columns.some(column => column.name === key)), "El respaldo contiene columnas desconocidas")
-              const batch = batches.get(table)
-              const signature = keys.join("\u0000")
-              if (!batch || batch.keys.join("\u0000") !== signature) {
-                await flush(table)
-                const converters = keys.map(key => storageConverter(columns.find(column => column.name === key)!.type))
-                batches.set(table, { keys, converters, rows: [] })
+      if (!(await take(reader, "}"))) {
+        for (;;) {
+          const key = await reader.key()
+          await reader.expect(":")
+          if (!TOP_LEVEL_KEYS.has(key)) throw new Error("json_unknown_field")
+          if (key === "tables") {
+            await reader.expect("{")
+            if (!(await take(reader, "}"))) {
+              for (;;) {
+                const table = await reader.key()
+                check((tables as readonly string[]).includes(table), `Tabla desconocida en el respaldo: ${table}`)
+                present.add(table)
+                await reader.expect(":")
+                await reader.expect("[")
+                const columns = await columnsFor(table)
+                if (!(await take(reader, "]"))) {
+                  for (;;) {
+                    const row = await value(reader) as Record<string, unknown>
+                    check(row && typeof row === "object" && !Array.isArray(row), "Fila inválida en el respaldo")
+                    const normalized = normalizeBackupRow(table, row, Number(header.schema_version ?? 0), String(header.exported_at ?? ""))
+                    const keys = [...new Set(Object.keys(normalized))].filter(key => key !== "search_text")
+                    check(keys.every(key => columns.some(column => column.name === key)), "El respaldo contiene columnas desconocidas")
+                    const signature = keys.join("\u0000")
+                    if (!batch || batch.table !== table || batch.signature !== signature) {
+                      await flush()
+                      const converters = keys.map(key => storageConverter(columns.find(column => column.name === key)!.type))
+                      const insert = `INSERT INTO ${table}(${keys.map(key => `"${key}"`).join(",")}) VALUES(${keys.map((_, index) => `$${index + 1}`).join(",")})`
+                      batch = { table, signature, insert, keys, converters, rows: [], bytes: 0 }
+                    }
+                    const current = batch
+                    const values = current.keys.map((key, index) => current.converters[index]!(table === "connectors" && key === "enabled" ? false : normalized[key]))
+                    const rowBytes = retainedBytes(values)
+                    if (current.rows.length && current.bytes + rowBytes > MAX_BATCH_BYTES) {
+                      await flush()
+                    }
+                    current.rows.push(values)
+                    current.bytes += rowBytes
+                    if (table === "versions") {
+                      const originalPath = String(normalized.original_path)
+                      check(ORIGINAL_PATH.test(originalPath), "Ruta de original inválida")
+                      const contentHash = String(normalized.content_hash)
+                      const previous = versionOriginals.get(originalPath)
+                      check(previous === undefined || previous === contentHash, "El respaldo tiene un original con hashes contradictorios")
+                      versionOriginals.set(originalPath, contentHash)
+                    }
+                    counts[table] = (counts[table] ?? 0) + 1
+                    if (current.bytes >= MAX_BATCH_BYTES) await flush()
+                    if (!(await separator(reader, "]"))) break
+                  }
+                }
+                await flush()
+                if (!(await separator(reader, "}"))) break
               }
-              const current = batches.get(table)!
-              current.rows.push(current.keys.map((key, index) => current.converters[index]!(table === "connectors" && key === "enabled" ? false : normalized[key])))
-              if (table === "versions") versionOriginals.set(String(normalized.original_path), String(normalized.content_hash))
-              counts[table] = (counts[table] ?? 0) + 1
-              if (current.rows.length >= 500) await flush(table)
             }
-            await flush(table)
+            if (!(await separator(reader, "}"))) break
+            continue
           }
-          continue
-        }
-        if (key === "originals") {
-          await reader.expect("{")
-          for (;;) {
-            const originalToken = await reader.peek()
-            if (!originalToken) throw new Error("json_invalid")
-            if (originalToken.type === "punct" && originalToken.value === "}") { await reader.next(); break }
-            if (originalToken.type === "punct" && originalToken.value === ",") { await reader.next(); continue }
-            const originalPath = await reader.key()
-            await reader.expect(":")
-            const content = await value(reader)
-            check(typeof content === "string", "Original inválido en el respaldo")
-            check(/^[a-f0-9]{64}\.json$/.test(originalPath), "Ruta de original inválida")
-            await writeFile(join(staging, originalPath), content, { mode: 0o600 })
-            originals++
+          if (key === "originals") {
+            await reader.expect("{")
+            if (!(await take(reader, "}"))) {
+              for (;;) {
+                const originalPath = await reader.key()
+                check(ORIGINAL_PATH.test(originalPath), "Ruta de original inválida")
+                check(!staged.has(originalPath), "El respaldo contiene un original duplicado")
+                await reader.expect(":")
+                const content = await value(reader)
+                check(typeof content === "string", "Original inválido en el respaldo")
+                staged.set(originalPath, await writeStaged(stagingDirectory, originalPath, content))
+                originals++
+                if (!(await separator(reader, "}"))) break
+              }
+            }
+            if (!(await separator(reader, "}"))) break
+            continue
           }
-          continue
+          header[key] = await value(reader)
+          if (!(await separator(reader, "}"))) break
         }
-        header[key] = await value(reader)
       }
+      await reader.finish()
+      reader.close()
+      reader = undefined
       check(header.format === "agenthub-memory-v1", "Formato de respaldo inválido")
       const schemaVersion = Number(header.schema_version)
       check(Number.isInteger(schemaVersion) && schemaVersion >= 1 && schemaVersion <= BACKUP_SCHEMA_VERSION, "El respaldo requiere una versión de esquema compatible")
@@ -262,31 +613,34 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
       for (const table of requiredTables) check(present.has(table), `Falta la tabla ${table}`)
       const actual: Record<string, number> = {}
       for (const table of present) actual[table] = Number((await sql.query<{ n: number }>(`SELECT count(*) AS n FROM ${table}`))[0]!.n)
-      const keys = new Set([...Object.keys(actual), ...Object.keys(counts)])
-      for (const table of keys) check((actual[table] ?? 0) === (counts[table] ?? 0), `Los conteos importados no coinciden: ${table} (${actual[table] ?? 0} != ${counts[table] ?? 0})`)
+      const countKeys = new Set([...Object.keys(actual), ...Object.keys(counts)])
+      for (const table of countKeys) check((actual[table] ?? 0) === (counts[table] ?? 0), `Los conteos importados no coinciden: ${table} (${actual[table] ?? 0} != ${counts[table] ?? 0})`)
       await applyRestoredState(sql, schemaVersion, exportedAt)
       for (const [originalPath, contentHash] of versionOriginals) {
-        const content = await readFile(join(staging, originalPath), "utf8").catch(() => null)
-        check(content !== null, "El respaldo tiene un original faltante o inválido")
-        check(hash(JSON.parse(content)) === contentHash, "El respaldo tiene un original alterado")
+        const stagedPath = staged.get(originalPath)
+        check(stagedPath, "El respaldo tiene un original faltante o inválido")
+        const rawHash = await fileDigest(stagedPath)
+        // Originals written by the exporter are already canonical JSON, so hashing their bytes is
+        // equivalent to hash(canonical(JSON.parse(...))). Other valid JSON uses the compatibility path.
+        const actualHash = rawHash === contentHash ? rawHash : await canonicalHashFile(stagedPath)
+        check(actualHash === contentHash, "El respaldo tiene un original alterado")
       }
-      await mkdir(join(store.directory, "originals"), { recursive: true, mode: 0o700 })
-      for (const originalPath of versionOriginals.keys()) await copyFile(join(staging, originalPath), join(store.directory, "originals", originalPath)).catch(error => {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-      })
+      for (const originalPath of staged.keys()) check(versionOriginals.has(originalPath), "El respaldo tiene un original que no corresponde a ninguna versión")
+      check(staged.size === versionOriginals.size, "El respaldo tiene originales que no corresponden a sus versiones")
+      // The SQL statements, restored state and original hashes are confirmed at this point.
+      // Publication is journaled so any later failure, including COMMIT, restores the destination.
+      publication = new OriginalPublication(stagingDirectory, join(store.directory, "originals"), [...staged.keys()])
+      await publication.publish()
       return { imported: true as const, schema_version: schemaVersion, exported_at: exportedAt, counts, originals, duration_ms: Date.now() - started }
     }))
+      .then(result => { committed = true; return result })
   } finally {
-    await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+    reader?.close()
+    if (!committed) await publication?.rollback()
+    if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
 export function legacyImportDigest(path: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash("sha256")
-    const stream = createReadStream(path)
-    stream.on("data", chunk => hash.update(chunk))
-    stream.on("error", reject)
-    stream.on("end", () => resolve(hash.digest("hex")))
-  })
+  return fileDigest(path)
 }

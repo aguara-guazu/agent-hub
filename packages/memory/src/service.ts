@@ -187,7 +187,12 @@ export class MemoryService {
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
     const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.sharingChanged?.() })
-    const snapshots = new SnapshotStore(this.directory, this.vault, { store, hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0" })
+    const snapshots = new SnapshotStore(this.directory, this.vault, {
+      store,
+      hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
+      appVersion: "1.0.0",
+      desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR,
+    })
     this.admissionDb = db
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
@@ -393,8 +398,19 @@ export class MemoryService {
     const tracked = this.admission.active() - (excludeBackup ? this.admission.active("backup") : 0)
     return { fleet_live: await this.fleetLiveCount(), jobs_nonresumable: jobs + Math.max(runs, busy.runs) + busy.periodic + Math.max(0, tracked) }
   }
+  private async withDeadline<T>(work: Promise<T>, deadline: number): Promise<T> {
+    const remaining = Math.max(1, deadline - Date.now())
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("backup_barrier_timeout")), remaining); timer.unref?.() }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
   /** Pauses admissions and waits until the registered writers confirm quiescence; returns a resume function. */
   private async snapshotBarrier(requireFleetIdle = true): Promise<() => Promise<void>> {
+    const deadline = Date.now() + 3000
     const token = this.admission.close()
     let networkPaused = false
     const resume = async () => {
@@ -402,17 +418,16 @@ export class MemoryService {
       await this.admission.reopenConfirmed(token).catch(() => undefined)
     }
     try {
-      await this.admission.flush()
+      await this.withDeadline(this.admission.flush(), deadline)
       if (this.current?.operations.sharingEnabled()) {
-        await this.current.network.stop()
+        await this.withDeadline(this.current.network.stop(), deadline)
         networkPaused = true
       }
-      const deadline = Date.now() + 30_000
       while (Date.now() < deadline) {
-        await this.current?.schedules?.runtime.idle()
-        const blockers = await this.nonMcpBlockers(true)
+        await this.withDeadline(this.current?.schedules?.runtime.idle() ?? Promise.resolve(), deadline)
+        const blockers = await this.withDeadline(this.nonMcpBlockers(true), deadline)
         if ((!requireFleetIdle || blockers.fleet_live === 0) && blockers.jobs_nonresumable === 0) return resume
-        await new Promise(resolve => setTimeout(resolve, 250))
+        await new Promise(resolve => setTimeout(resolve, 50))
       }
     } catch (error) {
       await resume()
@@ -421,13 +436,13 @@ export class MemoryService {
     await resume()
     throw new Error("backup_barrier_timeout")
   }
-  async createSnapshot(options: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; requireFleetIdle?: boolean } = {}): Promise<SnapshotReceipt> {
+  async createSnapshot(options: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; requireFleetIdle?: boolean; reason?: string } = {}): Promise<SnapshotReceipt> {
     const current = await this.get()
     return current.snapshots.create({ ...options, barrier: options.barrier ?? (() => this.snapshotBarrier(options.requireFleetIdle ?? true)) })
   }
-  async prepareSnapshotRestore(path: string): Promise<{ restart_required: true; generation: string; staging: string }> {
+  async prepareSnapshotRestore(path: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
     const current = await this.get()
-    return current.snapshots.prepareRestore(path)
+    return current.snapshots.prepareRestore(path, options)
   }
   async listSnapshots() {
     const current = await this.get()
