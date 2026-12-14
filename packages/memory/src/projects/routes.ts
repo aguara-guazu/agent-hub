@@ -74,6 +74,11 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
     })
   }
   app.get('/api/memory/backups', { preHandler: auth }, async () => (await service.get()).snapshots.list())
+  app.get('/api/memory/restore/report', { preHandler: auth }, async () => {
+    const report = service.vault.read<Record<string, unknown>>('last-restore-report') ?? {}
+    const credentials = service.vault.read<Record<string, unknown>>('restore-preserved-credentials') ?? { entries: [], warnings: [] }
+    return { ...report, credentials }
+  })
   app.post('/api/memory/backups', { preHandler: auth }, async () => service.createSnapshot())
   app.get('/api/memory/backups/:id/download', { preHandler: auth }, async (request, reply) => {
     const backupId = parse(id, (request.params as { id: string }).id)

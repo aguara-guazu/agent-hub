@@ -18,6 +18,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
+  existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -266,6 +267,14 @@ export class DaemonState {
   // ---- token del gateway local ----
 
   gatewayToken(agentId: string): string {
+    const memoryDir = process.env['AGENTHUB_MEMORY_DIR'] || join(this.root, 'memory')
+    const rotateMarker = join(memoryDir, 'gateway-token-rotate')
+    if (existsSync(rotateMarker)) {
+      const current = readJson(this.gatewayTokensPath) ?? {}
+      for (const id of Object.keys(current)) current[id] = tokenUrlsafe(GATEWAY_TOKEN_BYTES)
+      writeJson(this.gatewayTokensPath, current, 0o600)
+      rmSync(rotateMarker, { force: true })
+    }
     const tokens = readJson(this.gatewayTokensPath) ?? {}
     const existing = tokens[agentId]
     if (typeof existing === 'string' && existing) return existing

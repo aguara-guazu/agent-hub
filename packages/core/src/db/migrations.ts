@@ -309,6 +309,12 @@ export const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS ix_skill_deleted ON skills (deleted_at) WHERE deleted_at IS NOT NULL`,
     ],
   },
+  {
+    id: "0009_api_token_revoke_reason",
+    statements: [
+      addColumnIfMissing("api_tokens", "revoke_reason", "TEXT"),
+    ],
+  },
 ]
 
 const SCHEMA_MIGRATIONS_DDL = `CREATE TABLE IF NOT EXISTS schema_migrations (
