@@ -542,10 +542,12 @@ class OriginalPublication {
         this.journal.backups = [...new Set([...this.journal.backups, name])]
         await this.persist()
         await renameRetry(target, confined(rollback, name))
+        await fsyncDirectory(rollback)
       }
       this.journal.published = [...new Set([...this.journal.published, name])]
       await this.persist()
       await renameRetry(confined(this.staging, name), target)
+      await fsyncDirectory(dirname(target))
     }
     await this.persist("published")
   }
@@ -553,28 +555,32 @@ class OriginalPublication {
   async rollback(): Promise<void> {
     if (!this.active && !existsSync(importJournalPath(this.root))) return
     this.active = false
-    const journal = await readImportJournal(this.root).catch(() => null) ?? this.journal
+    const journal = await readImportJournal(this.root) ?? this.journal
     let failure: unknown
     const attempt = async (operation: () => Promise<void>) => {
       try { await operation() } catch (error) { failure ??= error }
     }
     for (const name of [...journal.names].reverse()) {
       const target = confined(this.directory, name)
-      if (journal.published.includes(name)) await attempt(() => unlink(target).catch(ignoreMissing))
+      const backup = confined(join(this.staging, "rollback"), name)
       if (journal.backups.includes(name)) {
-        const backup = confined(join(this.staging, "rollback"), name)
         await attempt(async () => {
-          if (!existsSync(backup)) return
-          await unlink(target).catch(ignoreMissing)
+          if (!existsSync(backup)) {
+            if (!existsSync(target)) throw new Error("legacy_import_backup_missing")
+            return
+          }
           await mkdir(dirname(target), { recursive: true, mode: 0o700 })
           await renameRetry(backup, target)
+          await fsyncDirectory(dirname(target))
         })
+      } else if (journal.published.includes(name)) {
+        await attempt(() => unlink(target).catch(ignoreMissing))
       }
     }
-    await attempt(() => writeImportJournal(this.root, { ...journal, state: "rolled_back", updated_at: new Date().toISOString() }))
     if (failure) throw failure
-    await rm(importJournalPath(this.root), { force: true }).catch(() => undefined)
-    await fsyncDirectory(this.root).catch(() => undefined)
+    await writeImportJournal(this.root, { ...journal, state: "rolled_back", updated_at: new Date().toISOString() })
+    await rm(importJournalPath(this.root), { force: true })
+    await fsyncDirectory(this.root)
   }
 
   async finalize(): Promise<void> {
@@ -600,22 +606,24 @@ async function removeImportStaging(root: string, keep?: string): Promise<void> {
 }
 
 async function rollbackImportFiles(root: string, journal: LegacyImportJournal): Promise<void> {
-  const directory = await ensureRealDirectory(join(root, "originals")).catch(() => null)
-  if (directory) {
-    for (const name of [...journal.names].reverse()) {
-      const target = confined(directory, name)
-      if (journal.published.includes(name)) await unlink(target).catch(ignoreMissing)
-      if (journal.backups.includes(name)) {
-        const backup = join(root, journal.staging, "rollback", name)
-        if (!existsSync(backup)) continue
-        await unlink(target).catch(ignoreMissing)
-        await mkdir(dirname(target), { recursive: true, mode: 0o700 })
-        await renameRetry(backup, target)
+  const directory = await ensureRealDirectory(join(root, "originals"))
+  for (const name of [...journal.names].reverse()) {
+    const target = confined(directory, name)
+    const backup = join(root, journal.staging, "rollback", name)
+    if (journal.backups.includes(name)) {
+      if (!existsSync(backup)) {
+        if (!existsSync(target)) throw new Error("legacy_import_backup_missing")
+        continue
       }
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 })
+      await renameRetry(backup, target)
+      await fsyncDirectory(dirname(target))
+    } else if (journal.published.includes(name)) {
+      await unlink(target).catch(ignoreMissing)
     }
   }
-  await rm(join(root, journal.staging), { recursive: true, force: true }).catch(() => undefined)
-  await rm(importJournalPath(root), { force: true }).catch(() => undefined)
+  await rm(join(root, journal.staging), { recursive: true, force: true })
+  await rm(importJournalPath(root), { force: true })
   await fsyncDirectory(root)
 }
 
@@ -670,13 +678,16 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
   let reader: TokenReader | undefined
   let publication: OriginalPublication | undefined
   let committed = false
+  let rollbackFailed = false
   try {
     await recoverLegacyImports(store.db, store.directory)
     return await withLegacyImportLock(store.directory, async () => {
       await mkdir(store.directory, { recursive: true, mode: 0o700 })
       const stagingDirectory = await mkdtemp(join(await realpath(store.directory), ".legacy-import-"))
       staging = stagingDirectory
-      return await store.db.withOriginals(() => store.db.transaction(async sql => {
+      return await store.db.withOriginals(async () => {
+      try {
+        const result = await store.db.transaction(async sql => {
       check(!(await sql.query("SELECT id FROM entities LIMIT 1")).length, "La importación requiere una memoria vacía para preservar los datos existentes", 409)
       await sql.query("PRAGMA defer_foreign_keys=ON")
       reader = new TokenReader(path)
@@ -812,14 +823,24 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
       await sql.query("CREATE TABLE IF NOT EXISTS legacy_import_commits (id TEXT PRIMARY KEY, committed_at TEXT NOT NULL)")
       await sql.query("INSERT INTO legacy_import_commits(id,committed_at) VALUES($1,$2)", [journalId, new Date().toISOString()])
       return { imported: true as const, schema_version: schemaVersion, exported_at: exportedAt, counts, originals, duration_ms: Date.now() - started }
-    }))
+        })
+        committed = true
+        await publication?.finalize().catch(() => undefined)
+        return result
+      } catch (error) {
+        if (!committed) {
+          try { await publication?.rollback() } catch (rollbackError) {
+            rollbackFailed = true
+            throw new AggregateError([error, rollbackError], "legacy_import_rollback_failed")
+          }
+        }
+        throw error
+      }
     })
-      .then(result => { committed = true; return result })
+    })
   } finally {
     reader?.close()
-    if (committed) await publication?.finalize().catch(() => undefined)
-    else await publication?.rollback().catch(() => undefined)
-    if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+    if (staging && !rollbackFailed) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
