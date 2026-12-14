@@ -1637,10 +1637,11 @@ async function quit(): Promise<void> {
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 else {
-  process.once('SIGTERM', () => { forceQuit = true; void quit() })
-  process.once('SIGINT', () => { forceQuit = true; void quit() })
   app.on('second-instance', (_event, argv) => { if (!hiddenUpdateLaunch(argv)) showWindow() })
   app.whenReady().then(async () => {
+    // Electron resuelve las señales del sistema como salida de la app; los manejadores de Node se registran al estar listo.
+    process.once('SIGTERM', () => { forceQuit = true; void quit() })
+    process.once('SIGINT', () => { forceQuit = true; void quit() })
     applyLanguagePreference()
     onLanguageChange(refreshTray)
     coreSupervisor.on('state', broadcastCoreState)
