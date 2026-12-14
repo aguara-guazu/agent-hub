@@ -21,7 +21,7 @@ async function reconcile(store: MemoryStore, model: string) {
       WHERE e.id>$2 AND ${pending} ORDER BY e.id LIMIT ${RECONCILE_BATCH}`, [model, entityCursor])
     if (!rows.length) break
     await store.db.query(`INSERT INTO entity_index_dirty(entity_id,model)
-      SELECT value,$1 FROM json_each($2)
+      SELECT value,$1 FROM json_each($2) WHERE true
       ON CONFLICT(entity_id) DO UPDATE SET model=excluded.model,changed_at=excluded.changed_at`,
     [model, JSON.stringify(rows.map(row => row.id))])
     entityCursor = rows.at(-1)!.id
@@ -37,7 +37,7 @@ async function reconcile(store: MemoryStore, model: string) {
       ORDER BY s.current_version_id LIMIT ${RECONCILE_BATCH}`, [model, versionCursor])
     if (!rows.length) break
     await store.db.query(`INSERT INTO version_index_dirty(version_id,model)
-      SELECT value,$1 FROM json_each($2)
+      SELECT value,$1 FROM json_each($2) WHERE true
       ON CONFLICT(version_id) DO UPDATE SET model=excluded.model,changed_at=excluded.changed_at`,
     [model, JSON.stringify(rows.map(row => row.id))])
     versionCursor = rows.at(-1)!.id
