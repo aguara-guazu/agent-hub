@@ -85,6 +85,11 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   registerProjectAutomationRoutes(app, async () => (await service.get()).operations.projectAutomation, options.authorize)
   sharingRoutes(app, service, options.authorize)
   app.get('/api/memory/status', { preHandler: auth }, () => service.status())
+  app.get('/api/memory/revision', { preHandler: auth }, async request => {
+    const { since } = parse(z.object({ since: z.coerce.number().int().nonnegative().default(0) }), request.query)
+    await service.get()
+    return { revision: await service.waitForRevision(since) }
+  })
   // Public issue: kind, state, stage, model and the worker lines of this job only. Source titles and payloads stay out
   // because they name clients and projects.
   app.get('/api/memory/jobs/:id/report', { preHandler: auth }, async request => {

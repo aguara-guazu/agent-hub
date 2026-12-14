@@ -71,8 +71,20 @@ function firstError(...errors: unknown[]): unknown {
   return errors.find(error => error !== null && error !== undefined) ?? null
 }
 
+export interface PendingSummary {
+  duplicates: number
+  identities: number
+  suggestions: number
+  facts: number
+  unresolved_people: number
+  unassigned_sources: number
+  failing_connectors: number
+}
+
 /** Reúne los pendientes. React Query deduplica con las vistas que piden lo mismo, así que montarlo en el shell y en Inicio no duplica pedidos. */
-export function usePendingInbox(): PendingInbox {
+export function usePendingInbox(options: { summaryOnly?: boolean } = {}): PendingInbox {
+  const summaryOnly = options.summaryOnly === true
+  const full = !summaryOnly
   const modules = useModules().data
   const schedulesOn = modules?.schedules !== false
   const servers = useServers(modules?.mcp !== false)
@@ -82,11 +94,12 @@ export function usePendingInbox(): PendingInbox {
   const unread = useRuns({ unread: "true", limit: String(PENDING_PAGE) }, schedulesOn)
   const memoryStatus = useMemoryStatus()
   const ready = modules?.memory !== false && memoryStatus.data?.ready === true
-  const connectors = useMemory<Connector[]>("list_connectors", {}, memoryStatus.data?.ready === true)
-  const duplicates = useMemory<Page<MemoryEntity>>("list_duplicate_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, ready)
-  const identities = useMemory<Page<MemoryEntity>>("list_identity_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, ready)
-  const suggestions = useMemory<Page<ProjectSuggestion>>("list_project_suggestions", { limit: PENDING_PAGE, offset: 0 }, ready)
-  const review = useMemory<Page<MemoryEntity>>("review", { limit: REVIEW_PAGE, offset: 0 }, ready)
+  const summary = useMemory<PendingSummary>("pending_summary", {}, summaryOnly && ready)
+  const connectors = useMemory<Connector[]>("list_connectors", {}, full && memoryStatus.data?.ready === true)
+  const duplicates = useMemory<Page<MemoryEntity>>("list_duplicate_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, full && ready)
+  const identities = useMemory<Page<MemoryEntity>>("list_identity_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, full && ready)
+  const suggestions = useMemory<Page<ProjectSuggestion>>("list_project_suggestions", { limit: PENDING_PAGE, offset: 0 }, full && ready)
+  const review = useMemory<Page<MemoryEntity>>("review", { limit: REVIEW_PAGE, offset: 0 }, full && ready)
   const recording = useRecordingStatus()
   const showVoices = modules?.transcriptions !== false && memoryStatus.data?.ready === true && recording?.enabled !== false
   const voices = usePendingVoices(showVoices)
@@ -96,7 +109,7 @@ export function usePendingInbox(): PendingInbox {
   const unreadOther = (schedulesOn ? unread.data?.items ?? [] : []).filter(run => !decided.has(run.run_id)).length
   const gmail = schedulesOn && modules?.connections !== false ? schedules.data?.delivery_available?.gmail_self : undefined
   const suggested = new Set((suggestions.data?.items ?? []).map(item => item.data.source_entity_id))
-  const reviewItems = ready ? review.data?.items ?? [] : []
+  const reviewItems = ready && full ? review.data?.items ?? [] : []
   const facts = reviewItems.filter(entity => entity.kind === "fact" && !PROPOSAL_CATEGORIES.has(String(entity.data.category)))
   const unresolvedPeople = reviewItems.filter(entity => entity.kind === "person").length
   const unassignedSources = reviewItems.filter(entity => SOURCE_KINDS.has(entity.kind) && !suggested.has(entity.id)).length
@@ -114,9 +127,9 @@ export function usePendingInbox(): PendingInbox {
     },
     agents: { decisions, unreadOther },
     memory: {
-      duplicates: ready ? duplicates.data?.items ?? [] : [],
-      identities: ready ? identities.data?.items ?? [] : [],
-      suggestions: ready ? suggestions.data?.items ?? [] : [],
+      duplicates: ready && full ? duplicates.data?.items ?? [] : [],
+      identities: ready && full ? identities.data?.items ?? [] : [],
+      suggestions: ready && full ? suggestions.data?.items ?? [] : [],
       facts,
       unresolvedPeople,
       unassignedSources,
@@ -124,8 +137,12 @@ export function usePendingInbox(): PendingInbox {
       voices: showVoices ? voices.data?.items ?? [] : [],
     },
   }
-  const refetch = () => { void servers.refetch(); void overview.refetch(); void runs.refetch(); void memoryStatus.refetch() }
-  return { ...inbox, count: pendingRows(inbox), refetch }
+  const summaryCount = summaryOnly && summary.data
+    ? summary.data.duplicates + summary.data.identities + summary.data.suggestions + summary.data.facts
+      + (summary.data.unresolved_people > 0 ? 1 : 0) + (summary.data.unassigned_sources > 0 ? 1 : 0) + summary.data.failing_connectors
+    : 0
+  const refetch = () => { void servers.refetch(); void overview.refetch(); void runs.refetch(); void memoryStatus.refetch(); if (summaryOnly) void summary.refetch() }
+  return { ...inbox, count: pendingRows(inbox) + summaryCount, refetch }
 }
 
 function pendingRows({ connections: c, agents: a, memory: m }: Omit<PendingInbox, "count" | "refetch">): number {

@@ -55,7 +55,10 @@ export class SharedPublications extends SharedEvents {
         cursor = sources.at(-1)!.entity_id
         if (sources.length < limit) break
       }
-      const next = (await db.query<{ at: string | null }>('SELECT MIN(next_retry_at) AS at FROM shared_source_sync WHERE project_id=$1 AND next_retry_at IS NOT NULL', [project.id]))[0]?.at
+      const next = (await db.query<{ at: string | null }>(`SELECT MIN(c.next_retry_at) AS at FROM shared_source_sync c
+        JOIN sources s ON s.entity_id=c.entity_id
+        JOIN links l ON l.from_id=s.entity_id AND l.type='project' AND l.to_id=c.project_id
+        WHERE c.project_id=$1 AND c.next_retry_at IS NOT NULL AND s.current_version_id IS NOT NULL`, [project.id]))[0]?.at
       if (next) {
         const at = Date.parse(next)
         if (Number.isFinite(at)) retryAt = retryAt === null ? at : Math.min(retryAt, at)

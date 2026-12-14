@@ -60,3 +60,8 @@ export function workerActive(status: any): boolean {
   const heartbeat = status?.worker?.heartbeat
   return Boolean(heartbeat) && Date.now() - Date.parse(heartbeat) < 60_000
 }
+
+/** El bucle sigue vivo pero está en espera de reintento por un error reciente. */
+export function workerRetrying(status: any): boolean {
+  return workerActive(status) && Boolean(status?.worker?.last_error)
+}

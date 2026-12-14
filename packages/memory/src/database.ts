@@ -189,6 +189,12 @@ export class MemoryDatabase implements Sql {
     await lane.hold(() => lane.send({ op: 'exec', sql }))
   }
 
+  /** Release page caches on the writer and every reader after a large reconciliation. */
+  async shrinkMemory(): Promise<void> {
+    const lanes = [this.writer, ...this.readers].filter((lane): lane is Lane => Boolean(lane))
+    await Promise.all(lanes.map(lane => lane.send({ op: 'exec', sql: 'PRAGMA shrink_memory' }).catch(() => undefined)))
+  }
+
   async migrate(): Promise<void> {
     await this.transaction(async sql => {
       await sql.query('CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\')))')

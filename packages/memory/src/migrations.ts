@@ -1332,4 +1332,13 @@ WHERE model IN (
     AND COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1')
     AND NOT EXISTS (SELECT 1 FROM embeddings emb WHERE emb.fragment_id=f.id AND emb.model=m.model)
  ));
+`, String.raw`
+-- F2f: indexes for the pending counters and suggestion lookups used by Home.
+CREATE INDEX links_from_type ON links(from_id,type);
+CREATE INDEX entities_fact_review ON entities(kind,(data->>'category'),(data->>'review_state')) WHERE kind='fact';
+CREATE INDEX entities_person_review ON entities(kind,(data->>'merged_into'),(data->>'identity_status')) WHERE kind='person';
+CREATE INDEX entities_project_match_source ON entities((data->>'source_entity_id'))
+  WHERE kind='fact' AND data->>'category'='project_match';
+CREATE INDEX connectors_enabled_error ON connectors(enabled,last_error);
+ALTER TABLE recordings ADD COLUMN audio_retry_at TIMESTAMP;
 `]

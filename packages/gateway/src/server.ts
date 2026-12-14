@@ -264,7 +264,8 @@ export class GatewayServer {
     await this.server.connect(transport)
     this.connected = true
     if (this.outbox) {
-      await this.outbox.watch(() => { void this.flushMemory().catch(() => undefined) })
+      await this.outbox.watch(() => { if (!this.closed) void this.flushMemory().catch(() => undefined) })
+      this.deliveryWatcher = () => this.outbox?.closeWatch()
       void this.flushMemory().catch(() => undefined)
     }
   }
@@ -304,16 +305,17 @@ export class GatewayServer {
 
   /** Delivers due entries and arms the next deadline. A one-shot caller uses drainMemoryOnce instead. */
   async flushMemory(force = false): Promise<void> {
-    if (this.flushingMemory) return
+    if (this.flushingMemory || this.closed) return
     const outbox = this.outbox
     if (!outbox) return
     this.flushingMemory = true
     try {
       const next = await outbox.nextAvailable()
-      if (next === null) return
+      if (this.closed || next === null) return
       if (!force && next > Date.now()) { this.scheduleDelivery(next - Date.now()); return }
       this.store.refresh()
       await this.refreshPolicy?.()
+      if (this.closed) return
       await outbox.flush(() => this.store.current, this.pool)
     } finally {
       this.flushingMemory = false
@@ -324,11 +326,12 @@ export class GatewayServer {
   /** One-shot drain for the daemon; it never leaves a timer or watcher behind. */
   async drainMemoryOnce(): Promise<void> {
     const outbox = this.outbox
-    if (!outbox) return
+    if (!outbox || this.closed) return
     const next = await outbox.nextAvailable()
     if (next === null || next > Date.now()) return
     this.store.refresh()
     await this.refreshPolicy?.()
+    if (this.closed) return
     await outbox.flush(() => this.store.current, this.pool)
   }
 
@@ -342,7 +345,10 @@ export class GatewayServer {
       this.deliveryTimer.unref?.()
     }
     if (delayMs !== undefined) { arm(delayMs); return }
-    void outbox.nextAvailable().then(next => { if (next !== null) arm(next - Date.now()) }).catch(() => undefined)
+    void outbox.nextAvailable().then(next => {
+      if (this.closed || next === null) return
+      arm(next - Date.now())
+    }).catch(() => undefined)
   }
 
   private async memoryMeta(view: SnapshotView, native?: NativeSession): Promise<Record<string, unknown>> {

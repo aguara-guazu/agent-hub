@@ -40,7 +40,7 @@ export const projectReadOperations = [
   'list_memories', 'health', 'get_file', 'suggest_projects', 'draft_profile', 'context', 'list_entities',
   'get_entity', 'search', 'get_evidence', 'list_versions', 'list_records', 'list_rules', 'timeline', 'review',
   'list_identity_proposals', 'list_duplicate_proposals', 'list_tasks', 'get_task', 'task_stats', 'list_notes',
-  'list_project_suggestions',
+  'list_project_suggestions', 'pending_summary',
 ] as const satisfies readonly (keyof typeof projectDefinitions)[]
 
 export const projectDefinitions = {
@@ -92,6 +92,7 @@ export const projectDefinitions = {
   write_note: ['Short work note for other agents: what you will do or did. Tied to the current folder\'s project; a new working note replaces your session\'s previous one. With id, edits your own note.', writeNoteInput],
   finish_notes: ['Close this session\'s open notes at task/turn end (state done|blocked, optional summary). Notes of closed or idle sessions auto-close.', finishNotesInput],
   list_project_suggestions: ['Project-less meetings/documents with AI suggestion: candidate or proposed name, confidence, reason, participants, extracted facts.', z.object({ state: z.enum(['pending','accepted','rejected','superseded']).default('pending'), ...page }).strict()],
+  pending_summary: ['Lightweight pending counters for Home and the shell; no full proposal or review pages.', z.object({}).strict()],
   review_project_suggestion: ['Resolve a project suggestion: assign (to project_id), create (new project from title, assigned) or none (stays unassigned, never re-suggested).', projectSuggestionReview],
   infer_projects: ['Infer projects for unassigned meetings/documents. High confidence auto-assigns if enabled; the rest become suggestions.', z.object({ entity_id: id.optional() }).strict()],
   review: ['Unresolved identities, unassigned sources, pending facts.', z.object({ ...page }).strict()],
@@ -201,6 +202,7 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
     case 'link_entities': return store.link(input, actor)
     case 'unlink_entities': return store.unlink(input.id, actor)
     case 'merge_people': return db.transaction(sql => mergePeople(sql, input.from_id, input.into_id, actor, 'manual'))
+      .then(result => { deps.changed(); return result })
     case 'add_record': { const { collection_id, ...record } = input; return store.addRecord(collection_id, record, actor) }
     case 'update_record': { const { id: recordId, ...record } = input; return store.updateRecord(recordId, record, actor) }
     case 'list_records': return store.records(input.collection_id, input.limit, input.offset, input.filter)
@@ -245,7 +247,7 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       await sql.query("UPDATE entities SET data=jsonb_merge(data,json_object('review_state',$2,'reviewed_by',$3,'applied',$4)),updated_at=now() WHERE id=$1", [input.id, input.decision, actor, input.decision === 'accepted' ? 'merged' : null])
       await sql.query("INSERT INTO changes(entity_id,action,actor,after_value) VALUES($1,'duplicate.reviewed',$2,$3)", [input.id, actor, JSON.stringify({ decision: input.decision })])
       return { reviewed: true, person_id: personId }
-    })
+    }).then(result => { if (input.decision === 'accepted') deps.changed(); return result })
     case 'list_duplicate_proposals': {
       const where = `e.kind='fact' AND e.data->>'category'='person_duplicate' AND e.data->>'review_state'=$1
         AND ($2 IS NULL OR e.data->>'from_id'=$2 OR e.data->>'into_id'=$2)`
@@ -302,6 +304,37 @@ export async function callProjectOperation(deps: ProjectServices, operation: str
       OR (e.kind='person' AND e.data->>'merged_into' IS NULL AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL))
       OR (e.kind IN ('meeting','document','message','issue','note') AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')))
       ORDER BY e.updated_at DESC LIMIT $1 OFFSET $2`, [input.limit, input.offset]) }
+    case 'pending_summary': {
+      const [proposals, suggestions, review, connectors] = await Promise.all([
+        db.query(`SELECT
+          COALESCE(SUM(CASE WHEN e.data->>'category'='person_duplicate' AND e.data->>'review_state'='pending' THEN 1 ELSE 0 END),0) AS duplicates,
+          COALESCE(SUM(CASE WHEN e.data->>'category'='identity_match' AND e.data->>'review_state'='pending' THEN 1 ELSE 0 END),0) AS identities
+          FROM entities e WHERE e.kind='fact' AND ${visibleEntity("e.id")}`),
+        db.query(`SELECT count(*) AS total FROM entities e JOIN entities src ON src.id=e.data->>'source_entity_id'
+          WHERE ${visibleEntity("src.id")} AND ${visibleProject("e.data->>'candidate_project_id'")}
+            AND e.kind='fact' AND e.data->>'category'='project_match' AND e.data->>'review_state'='pending'`),
+        db.query(`SELECT
+          COALESCE(SUM(CASE WHEN e.kind='fact' AND COALESCE(e.data->>'category','') NOT IN ('person_duplicate','identity_match')
+            AND (e.data->>'review_state'='pending' OR e.data->>'stale' IN (1,'true')) THEN 1 ELSE 0 END),0) AS facts,
+          COALESCE(SUM(CASE WHEN e.kind='person' AND e.data->>'merged_into' IS NULL
+            AND (COALESCE(e.data->>'identity_status','unresolved')='unresolved' OR NULLIF(e.data->>'email','') IS NULL) THEN 1 ELSE 0 END),0) AS unresolved_people,
+          COALESCE(SUM(CASE WHEN e.kind IN ('meeting','document','message','issue','note')
+            AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')
+            AND NOT EXISTS(SELECT 1 FROM entities ps WHERE ps.kind='fact' AND ps.data->>'category'='project_match'
+              AND ps.data->>'review_state'='pending' AND ps.data->>'source_entity_id'=e.id) THEN 1 ELSE 0 END),0) AS unassigned_sources
+          FROM entities e WHERE ${visibleEntity("e.id")}`),
+        db.query("SELECT count(*) AS total FROM connectors WHERE enabled=1 AND last_error IS NOT NULL"),
+      ])
+      return {
+        duplicates: Number(proposals[0]?.duplicates ?? 0),
+        identities: Number(proposals[0]?.identities ?? 0),
+        suggestions: Number(suggestions[0]?.total ?? 0),
+        facts: Number(review[0]?.facts ?? 0),
+        unresolved_people: Number(review[0]?.unresolved_people ?? 0),
+        unassigned_sources: Number(review[0]?.unassigned_sources ?? 0),
+        failing_connectors: Number(connectors[0]?.total ?? 0),
+      }
+    }
     case 'export_backup': return deps.backup()
     case 'delete_entity': {
       // With no scheduler the delete must acquire the lifecycle lock before a concurrent import can start.

@@ -402,8 +402,8 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
         throw new HttpError(422, 'Se requiere enabled booleano')
       store.setSetting(COLLABORATION_ENABLED_SETTING, input.enabled ? '1' : '0')
       snapshotCache.clear()
-      if (!input.enabled) await memory.service.suspendFleet()
       publishPolicyChange(bus, store, 'user', owner.id)
+      if (!input.enabled) await memory.service.suspendFleet().finally(() => publishPolicyChange(bus, store, 'user', owner.id))
       return { enabled: collaborationEnabled(store) }
     })
     fastify.get('/api/automations', async request => {

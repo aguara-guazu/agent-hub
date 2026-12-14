@@ -11,7 +11,8 @@ export async function scheduleTranscriptions(store: MemoryStore, media?: MediaRu
   if (media) await queueMedia(store, {}, true, media)
   await sweepRecordings(store)
   await linkRecordingEvents(store)
-  const row = (await store.db.query<{ at: string | null }>(`SELECT MIN(audio_expires_at) AS at FROM recordings WHERE audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL
+  const row = (await store.db.query<{ at: string | null }>(`SELECT MIN(CASE WHEN audio_retry_at>now() THEN audio_retry_at ELSE audio_expires_at END) AS at
+    FROM recordings WHERE audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL
     AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.kind='recording' AND j.payload->>'recording_id'=recordings.id AND j.state IN ('queued','running','waiting'))`))[0]
   return row?.at ? Date.parse(row.at) : null
 }

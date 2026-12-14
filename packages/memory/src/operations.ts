@@ -73,6 +73,7 @@ export class MemoryOperations {
   moduleEnabled: ModuleEnabled = () => true
   /** Set by the service to wake the in-process job loop after scheduling writes. */
   jobsChanged: () => void = () => {}
+  onChanged: () => void = () => {}
   readonly usage: UsageQuotas
   readonly usageNotices: UsageNotices
   readonly chat: LocalChat
@@ -118,7 +119,7 @@ export class MemoryOperations {
       },
       backup: () => this.admission ? this.admission.track('backup', () => exportMemory(store)) : exportMemory(store),
       beforeProjectDelete: id => this.schedules?.beforeProjectDelete(id),
-      changed: () => { this.chat.events.emit('change') },
+      changed: () => { this.sharedPublications.markDirty(); this.chat.events.emit('change'); this.onChanged() },
     }
     this.chat = new LocalChat(store, 60_000, id => this.moduleEnabled(id))
     this.interhubTools = new InterhubTools(this.chat, () => this.interhub)

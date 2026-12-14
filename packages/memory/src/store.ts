@@ -111,7 +111,7 @@ export async function inheritFactProjects(sql: Sql, sourceEntityId: string, proj
 export class MemoryStore {
   constructor(readonly db: MemoryDatabase, readonly directory: string, private readonly onChange?: () => void) {}
 
-  private changed() { this.onChange?.() }
+  changed() { this.onChange?.() }
 
   async create(raw: unknown, actor = 'user', transaction?: Sql): Promise<Entity> {
     const input = parse(entityInput, raw)

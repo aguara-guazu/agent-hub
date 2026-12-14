@@ -72,14 +72,14 @@ export class JobRunner {
     if (gateUntil > Date.now()) return gateUntil
     const blocked = appModules.filter(module => !this.moduleEnabled(module.id)).flatMap(module => [...module.jobs] as string[])
     const row = (await this.store.db.query<{ at: string | null }>(`SELECT MIN(available_at) AS at FROM jobs
-      WHERE state IN ('queued','waiting') AND kind NOT IN (SELECT value FROM json_each($1))`, [JSON.stringify(blocked)]))[0]
+      WHERE state IN ('queued','waiting') AND available_at>now() AND kind NOT IN (SELECT value FROM json_each($1))`, [JSON.stringify(blocked)]))[0]
     return row?.at ? Date.parse(row.at) : null
   }
 
   /** A dead owner's lease is the recovery deadline even while other jobs keep running. */
   async nextLeaseAt(): Promise<number | null> {
     if (!this.moduleEnabled('memory')) return null
-    const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(lease_until) AS at FROM jobs WHERE state='running' AND lease_until IS NOT NULL"))[0]
+    const row = (await this.store.db.query<{ at: string | null }>("SELECT MIN(lease_until) AS at FROM jobs WHERE state='running' AND lease_until IS NOT NULL AND (lease_owner IS NULL OR lease_owner<>$1)", [this.workerId]))[0]
     return row?.at ? Date.parse(row.at) : null
   }
 

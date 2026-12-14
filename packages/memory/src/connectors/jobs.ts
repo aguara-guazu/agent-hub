@@ -40,7 +40,10 @@ export async function nextImportAt(store: MemoryStore, google: GoogleAuth): Prom
     const lastSync = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
       WHERE kind='sync' AND payload->>'connector_id'=$1 AND payload->>'since' IS NULL ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
     if (!lastSync || !['queued', 'running', 'waiting'].includes(lastSync.state)) {
-      consider(lastSync ? Date.parse(lastSync.updated_at) + Number(connector.interval_minutes) * 60_000 : 0)
+      const interval = Number(connector.interval_minutes) * 60_000
+      const successAt = connector.last_success_at ? Date.parse(connector.last_success_at) + interval : 0
+      const jobAt = lastSync ? Date.parse(lastSync.updated_at) + interval : 0
+      consider(Math.max(successAt, jobAt))
     }
     if (connector.provider !== 'google') continue
     const gmail = connector.config?.gmail_enabled

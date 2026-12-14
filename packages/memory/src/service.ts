@@ -119,6 +119,8 @@ export class MemoryService {
   private admissionDb: MemoryDatabase | null = null
   private jobs: MemoryJobLoop | null = null
   private sharingChanged: (() => void) | undefined
+  private revision = 0
+  private readonly revisionWaiters = new Set<() => void>()
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,
     readonly jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private orchestrationOwner = false, private collaborationEnabled: () => boolean = () => true,
     private automation: ScheduleAutomation = { enabled: () => true }, private startupTransaction?: string,
@@ -147,6 +149,22 @@ export class MemoryService {
   }
   kickJobs() { this.jobs?.kick() }
   markSharingDirty() { this.sharingChanged?.() }
+  private noteRevision() {
+    this.revision++
+    for (const wake of this.revisionWaiters) wake()
+    this.revisionWaiters.clear()
+  }
+  /** Long-poll for committed memory changes; the timeout is a ceiling, not the normal cadence. */
+  async waitForRevision(since: number, timeoutMs = 25_000): Promise<number> {
+    if (this.revision === since) {
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => done(), Math.max(0, timeoutMs))
+        const done = () => { clearTimeout(timer); this.revisionWaiters.delete(done); resolve() }
+        this.revisionWaiters.add(done)
+      })
+    }
+    return this.revision
+  }
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
@@ -186,7 +204,7 @@ export class MemoryService {
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
-    const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.sharingChanged?.() })
+    const store = new MemoryStore(db, this.directory, () => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision() })
     const snapshots = new SnapshotStore(this.directory, this.vault, {
       store,
       hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
@@ -199,6 +217,7 @@ export class MemoryService {
       { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled)
     this.sharingChanged = () => operations.sharing.markDirty()
     operations.jobsChanged = () => this.jobs?.kick()
+    operations.onChanged = () => this.noteRevision()
     operations.moduleEnabled = id => this.moduleEnabled(id)
     operations.networkGate = () => !this.vault.read("p2p-reconcile-pending")
     operations.admission = this.admission

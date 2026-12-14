@@ -27,6 +27,7 @@ export class MemoryJobLoop {
   private observedGeneration = 0
   private wake: (() => void) | undefined
   private nextScheduleAt = 0
+  private nextLeaseAt: number | null = null
   private nextWakeAt: number | null = null
   private lastScheduleAt: number | null = null
   private lastClaimAt: number | null = null
@@ -66,7 +67,7 @@ export class MemoryJobLoop {
     return this.finished
   }
 
-  private wait(ms: number, expectedGeneration = this.generation): Promise<void> {
+  private wait(ms: number, expectedGeneration = this.generation, interruptible = true): Promise<void> {
     const signal = this.controller.signal
     if (signal.aborted) return Promise.resolve()
     return new Promise(resolve => {
@@ -83,9 +84,9 @@ export class MemoryJobLoop {
       const timer = setTimeout(done, Math.max(0, ms))
       timer.unref?.()
       signal.addEventListener("abort", done, { once: true })
-      this.wake = done
+      if (interruptible) this.wake = done
       this.nextWakeAt = Date.now() + Math.max(0, ms)
-      if (expectedGeneration !== this.generation || signal.aborted) done()
+      if (signal.aborted || (interruptible && expectedGeneration !== this.generation)) done()
     })
   }
 
@@ -96,13 +97,15 @@ export class MemoryJobLoop {
         // The legacy import runs before MemoryService can open its database; HTTP reports the same migration state.
         if (needsMigration(this.directory, this.service.vault)) {
           if (migrationDue(this.directory)) await migrateLegacyMemory(this.directory, this.service.vault, signal)
-          else await this.wait(2_000, this.observedGeneration)
+          else await this.wait(2_000, this.observedGeneration, false)
           continue
         }
         const { runner } = await this.service.get()
         const now = Date.now()
-        if (this.observedGeneration !== this.generation || now >= this.nextScheduleAt) {
+        const leaseDue = this.nextLeaseAt !== null && now >= this.nextLeaseAt
+        if (this.observedGeneration !== this.generation || now >= this.nextScheduleAt || leaseDue) {
           this.observedGeneration = this.generation
+          this.nextLeaseAt = null
           const next = await runner.schedule()
           this.lastScheduleAt = Date.now()
           this.lastError = null
@@ -130,14 +133,15 @@ export class MemoryJobLoop {
         const current = Date.now()
         const untilSchedule = Math.max(0, this.nextScheduleAt - current)
         const [nextJob, nextLease] = await Promise.all([runner.nextJobAt(), runner.nextLeaseAt()])
+        this.nextLeaseAt = nextLease
         // A past job that was not claimed is blocked by a running job; its lease or completion wakes us.
         const untilJob = nextJob === null || nextJob <= current ? Number.POSITIVE_INFINITY : nextJob - current
         const untilLease = nextLease === null ? Number.POSITIVE_INFINITY : Math.max(0, nextLease - current)
-        const wait = Math.max(MIN_WAIT_MS, Math.min(untilSchedule, untilJob, untilLease, RECOVERY_MS))
+        const wait = untilLease === 0 ? 0 : Math.max(MIN_WAIT_MS, Math.min(untilSchedule, untilJob, untilLease, RECOVERY_MS))
         await this.wait(wait, this.observedGeneration)
       } catch (error) {
         this.lastError = error instanceof Error ? error.message : "No se pudo ejecutar el bucle de trabajos"
-        if (!signal.aborted) await this.wait(10_000, this.observedGeneration)
+        if (!signal.aborted) await this.wait(10_000, this.observedGeneration, false)
       }
     }
     await Promise.allSettled(this.running)

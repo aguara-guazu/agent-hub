@@ -196,8 +196,8 @@ export class SqliteEngine {
     if (role === 'lock') return
     registerFunctions(this.db)
     // Writers reconcile large sets; keep their page cache and mmap bounded so RSS does not stay at the scan peak.
-    const cache = role === 'writer' ? -16_384 : -65_536
-    const mmap = role === 'writer' ? 67_108_864 : 1_073_741_824
+    const cache = role === 'writer' ? -16_384 : -8_192
+    const mmap = 67_108_864
     this.db.exec(`PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=${cache}; PRAGMA mmap_size=${mmap}`)
     if (role === 'writer') this.db.exec('PRAGMA journal_mode=WAL')
     else this.db.exec('PRAGMA query_only=ON')

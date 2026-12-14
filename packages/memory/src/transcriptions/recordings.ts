@@ -151,8 +151,11 @@ async function sweepRecordingsLocked(store: MemoryStore): Promise<number> {
   let removed = 0
   for (const row of due) {
     // A directory that could not be removed is tried again on the next pass instead of being reported as deleted.
-    if (!await rm(row.directory, { recursive: true, force: true }).then(() => true, () => false)) continue
-    await store.db.query("UPDATE recordings SET audio_deleted_at=now(),updated_at=now() WHERE id=$1", [row.id])
+    if (!await rm(row.directory, { recursive: true, force: true }).then(() => true, () => false)) {
+      await store.db.query("UPDATE recordings SET audio_retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'),updated_at=now() WHERE id=$1", [row.id])
+      continue
+    }
+    await store.db.query("UPDATE recordings SET audio_deleted_at=now(),audio_retry_at=NULL,updated_at=now() WHERE id=$1", [row.id])
     removed++
   }
   return removed

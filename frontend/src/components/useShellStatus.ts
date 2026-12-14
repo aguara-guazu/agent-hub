@@ -48,7 +48,7 @@ export function useShellStatus() {
   const modules = useModules().data
   const overview = useOverview()
   const servers = useServers(modules?.mcp !== false)
-  const pending = usePendingInbox()
+  const pending = usePendingInbox({ summaryOnly: true })
   const core = useQuery({ queryKey: ["desktop-status"], queryFn: () => window.agentHub?.getCoreStatus() ?? Promise.resolve(null), refetchInterval: 2000 })
   const cache = useQueryClient()
   const toast = useToast()

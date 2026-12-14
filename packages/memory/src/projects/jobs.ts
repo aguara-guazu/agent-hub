@@ -51,5 +51,6 @@ export async function runProjectJob(
     const settings = await loadSettings()
     await progress(await dedupePeople(store, ai.forJob(settings, signal, progress), settings, progress, signal))
   } else throw new MemoryError(422, 'Tipo de trabajo desconocido')
+  if (["process", "dedupe_people", "tidy_memory"].includes(job.kind)) store.changed()
   return 'done'
 }

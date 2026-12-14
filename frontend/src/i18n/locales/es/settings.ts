@@ -14,6 +14,7 @@ const settings = {
       migrationPending: "La actualización de la memoria no se completó. Los datos anteriores siguen intactos.",
       retryMigration: "Reintentar actualización",
       workerIdle: "El procesamiento en segundo plano está detenido: lo nuevo espera hasta que vuelva el servicio.",
+      workerRetrying: "El procesamiento en segundo plano está reintentando tras un error.",
       retry: "Reintentar",
     },
   },
@@ -742,6 +743,7 @@ const settings = {
       label: "Memoria local",
       workerActive: "Procesamiento en segundo plano activo",
       workerIdle: "Procesamiento en segundo plano detenido",
+      workerRetrying: "Procesamiento en segundo plano reintentando tras un error",
       state: {
         ready: "Funcionando",
         migrating: "Actualizando",

@@ -1,6 +1,6 @@
 /** Durable local delivery. Only memory writes and Jira reads can be replayed; never Jira mutations. */
 import { randomUUID, createHash } from "node:crypto"
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { watch, type FSWatcher } from "node:fs"
 import type { SnapshotView } from "./policy.js"
@@ -34,6 +34,7 @@ export class MemoryOutbox {
   private watchClosed = false
   private watchTimer: ReturnType<typeof setTimeout> | undefined
   private watchCallback: (() => void) | undefined
+  private watchRetries = 0
   private lockRetryAt = 0
   private lockFailures = 0
   constructor(readonly directory: string) {}
@@ -47,27 +48,38 @@ export class MemoryOutbox {
 
   private async openWatcher(): Promise<void> {
     if (this.watchClosed) return
-    await mkdir(this.directory, { recursive: true, mode: 0o700 })
-    if (this.watchClosed) return
-    const watcher = watch(this.directory, { persistent: false }, (_event, name) => {
-      if (name === null || name.endsWith(".json")) this.watchCallback?.()
-    })
-    this.watcher = watcher
-    let reopened = false
-    const reopen = () => {
-      if (this.watchClosed || reopened) return
-      reopened = true
-      if (this.watcher === watcher) this.watcher = null
-      watcher.close()
-      clearTimeout(this.watchTimer)
-      this.watchTimer = setTimeout(() => {
-        void this.openWatcher().then(() => this.watchCallback?.()).catch(() => undefined)
-      }, 1_000)
-      this.watchTimer.unref?.()
+    try {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 })
+      if (this.watchClosed) return
+      const watcher = watch(this.directory, { persistent: false }, (_event, name) => {
+        if (name === null || name.endsWith(".json")) this.watchCallback?.()
+      })
+      this.watcher = watcher
+      this.watchRetries = 0
+      let reopened = false
+      const reopen = () => {
+        if (this.watchClosed || reopened) return
+        reopened = true
+        if (this.watcher === watcher) this.watcher = null
+        watcher.close()
+        this.scheduleWatchReopen()
+      }
+      // Windows reports EPERM when the watched folder is deleted; without a listener that is an uncaught exception.
+      watcher.on("error", reopen)
+      watcher.on("close", reopen)
+    } catch {
+      this.scheduleWatchReopen()
     }
-    // Windows reports EPERM when the watched folder is deleted; without a listener that is an uncaught exception.
-    watcher.on("error", reopen)
-    watcher.on("close", reopen)
+  }
+
+  private scheduleWatchReopen() {
+    if (this.watchClosed || this.watchTimer) return
+    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(this.watchRetries++, 5))
+    this.watchTimer = setTimeout(() => {
+      this.watchTimer = undefined
+      void this.openWatcher().then(() => { if (!this.watchClosed) this.watchCallback?.() }).catch(() => this.scheduleWatchReopen())
+    }, delay)
+    this.watchTimer.unref?.()
   }
 
   closeWatch() {
@@ -210,6 +222,11 @@ export class MemoryOutbox {
           entry.blocked_hash = undefined
           entry.available_at = Date.now() + Math.min(300_000, 5_000 * 2 ** Math.min(entry.attempts - 1, 6))
           await this.save(entry).catch(() => undefined)
+        } else {
+          // A malformed entry cannot be retried as a delivery; isolate it without deleting it.
+          const quarantine = join(this.directory, "quarantine")
+          await mkdir(quarantine, { recursive: true, mode: 0o700 }).catch(() => undefined)
+          await rename(path, join(quarantine, name)).catch(() => undefined)
         }
       } finally { await rm(lock, { recursive: true, force: true }) }
     }

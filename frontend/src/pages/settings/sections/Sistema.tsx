@@ -6,7 +6,7 @@ import { useFormat, useT } from "../../../i18n"
 import { useOverview } from "../../../lib/local"
 import { useMemoryStatus } from "../../../lib/memory"
 import type { CoreState, CoreStatus, VersionState } from "../../../electron"
-import { workerActive } from "../memory"
+import { workerActive, workerRetrying } from "../memory"
 import { SettingRow, SettingsSection, useErrorDetail } from "../SettingRow"
 
 /** Misma clave que `useShellStatus`: el pie de la barra lateral y esta sección comparten el estado del escritorio. */
@@ -91,7 +91,7 @@ export default function Sistema() {
           )}
           <SettingRow
             label={t("system.memory.label")}
-            hint={memory.data?.ready ? t(workerActive(memory.data) ? "system.memory.workerActive" : "system.memory.workerIdle") : undefined}
+            hint={memory.data?.ready ? t(workerRetrying(memory.data) ? "system.memory.workerRetrying" : workerActive(memory.data) ? "system.memory.workerActive" : "system.memory.workerIdle") : undefined}
           >
             {memory.error
               ? <Chip tone="danger">{t("system.memory.state.unavailable")}</Chip>

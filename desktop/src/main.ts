@@ -1553,18 +1553,6 @@ async function quit(): Promise<void> {
   // Un segundo pedido de cierre no fuerza nada: se cancela desde el tray o vence el plazo de core.
   if (quitting) return
   quitting = true
-  // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
-  if (reconcilePending) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
-  // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
-  if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === 'running') {
-    if (await guardedQuitStop(stopHubForQuit, updaterLog) === 'cancelled') { quitting = false; updaterLog('[quit] cierre cancelado'); refreshTray(); return }
-  }
-  windowMayClose = true
-  silentUpdates.stop()
-  updateHints.stop()
-  await recordings.stopForQuit()
-  schedules.close()
-  assistants.close()
   // Si algo se cuelga al cerrar, la app sale igual: un proceso que no termina obliga a
   // forzar el cierre y dejaba core y daemon huérfanos bloqueando el próximo arranque.
   const deadline = setTimeout(() => {
@@ -1573,6 +1561,24 @@ async function quit(): Promise<void> {
     if (relaunchAfterQuit || installOnQuit) app.relaunch({ args: updateRelaunchArgs(process.argv.slice(1)) })
     app.exit(1)
   }, QUIT_DEADLINE_MS)
+  // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
+  if (reconcilePending) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
+  // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
+  if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === 'running') {
+    if (await guardedQuitStop(stopHubForQuit, updaterLog) === 'cancelled') {
+      clearTimeout(deadline)
+      quitting = false
+      updaterLog('[quit] cierre cancelado')
+      refreshTray()
+      return
+    }
+  }
+  windowMayClose = true
+  silentUpdates.stop()
+  updateHints.stop()
+  await recordings.stopForQuit()
+  schedules.close()
+  assistants.close()
   try {
     await maintenance?.catch(() => undefined)
     // Flush the last saved switches before stopping the authority used by offline gateways.

@@ -48,9 +48,9 @@ async function reconcileVersions(store: MemoryStore, model: string) {
     [model, JSON.stringify(rows.map(row => row.id))])
     versionCursor = rows.at(-1)!.id
     if (rows.length < RECONCILE_BATCH) break
-    await store.db.execute("PRAGMA shrink_memory")
+    await store.db.shrinkMemory()
   }
-  await store.db.execute("PRAGMA shrink_memory")
+  await store.db.shrinkMemory()
 }
 
 /** Discovers writes through dirty hints, without a periodic scan of entities, sources or fragments. */

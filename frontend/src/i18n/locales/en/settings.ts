@@ -16,6 +16,7 @@ const settings = {
       migrationPending: "The memory upgrade didn't finish. Previous data is intact.",
       retryMigration: "Retry upgrade",
       workerIdle: "Background processing is stopped: new items wait until the service is back.",
+      workerRetrying: "Background processing is retrying after an error.",
       retry: "Retry",
     },
   },
@@ -744,6 +745,7 @@ const settings = {
       label: "Local memory",
       workerActive: "Background processing running",
       workerIdle: "Background processing stopped",
+      workerRetrying: "Background processing retrying after an error",
       state: {
         ready: "Running",
         migrating: "Updating",
