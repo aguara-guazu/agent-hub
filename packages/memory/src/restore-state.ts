@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { databaseLockPath } from "./database-path.js"
+import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
 
 const BLOCKING = new Set(["restore_prepared", "restoring", "final_prepared", "indeterminate"])
 const TERMINAL = new Set(["restore_complete", "closed", "rolled_back", "failed"])
@@ -31,14 +32,8 @@ export function removeRestoreMarker(file: string): boolean {
     return false
   }
   rmSync(marker, { force: true })
-  fsyncDirectory(dirname(marker))
+  fsyncDirectorySync(dirname(marker))
   return true
-}
-
-function fsyncDirectory(directory: string): void {
-  if (process.platform === "win32") return
-  const fd = openSync(directory, "r")
-  try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
 /** Writes one marker per physical lock. The caller must hold every affected exclusive lock. */
@@ -61,8 +56,8 @@ export function writeRestoreMarkers(files: readonly string[], journal: string, g
     const fd = openSync(temporary, "wx", 0o600)
     try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
     try {
-      renameSync(temporary, marker)
-      fsyncDirectory(group.directory)
+      renameWithRetrySync(temporary, marker)
+      fsyncDirectorySync(group.directory)
     } catch (error) {
       rmSync(temporary, { force: true })
       throw error
@@ -81,7 +76,7 @@ export function clearRestoreMarkers(files: readonly string[], generation: string
     rmSync(marker, { force: true })
     directories.add(dirname(marker))
   }
-  for (const directory of directories) fsyncDirectory(directory)
+  for (const directory of directories) fsyncDirectorySync(directory)
 }
 
 function readMarker(marker: string): RestoreMarker | null {

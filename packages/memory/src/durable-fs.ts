@@ -1,0 +1,41 @@
+import { closeSync, fsyncSync, openSync, renameSync } from "node:fs"
+import { open, rename } from "node:fs/promises"
+
+function retryable(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code
+  return code === "EBUSY" || code === "EPERM"
+}
+
+/** One retry policy for every rename: EBUSY/EPERM on Windows, no retry for EIO/ENOENT. */
+export function renameWithRetrySync(source: string, destination: string): void {
+  const attempts = process.platform === "win32" ? 5 : 1
+  for (let attempt = 0; ; attempt++) {
+    try { renameSync(source, destination); return } catch (error) {
+      if (attempt + 1 >= attempts || !retryable(error)) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1))
+    }
+  }
+}
+
+export async function renameWithRetryAsync(source: string, destination: string): Promise<void> {
+  const attempts = process.platform === "win32" ? 5 : 1
+  for (let attempt = 0; ; attempt++) {
+    try { await rename(source, destination); return } catch (error) {
+      if (attempt + 1 >= attempts || !retryable(error)) throw error
+      await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)))
+    }
+  }
+}
+
+/** One directory-fsync policy: no directory handles on Windows, errors propagate on POSIX. */
+export function fsyncDirectorySync(path: string): void {
+  if (process.platform === "win32") return
+  const fd = openSync(path, "r")
+  try { fsyncSync(fd) } finally { closeSync(fd) }
+}
+
+export async function fsyncDirectory(path: string): Promise<void> {
+  if (process.platform === "win32") return
+  const handle = await open(path, "r")
+  try { await handle.sync() } finally { await handle.close() }
+}

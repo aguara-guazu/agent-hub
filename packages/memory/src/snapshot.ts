@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
-import { lstat, mkdir, open, readFile, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises"
+import { lstat, mkdir, open, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises"
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { Transform } from "node:stream"
@@ -15,6 +15,7 @@ import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone } from "./snapshot-worker.js"
 import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, sameLockFileIdentity } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
+import { fsyncDirectory, fsyncDirectorySync, renameWithRetryAsync, renameWithRetrySync } from "./durable-fs.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
 const FORMAT = "agenthub-snapshot-v1"
@@ -228,36 +229,6 @@ async function secureDirectory(root: string, parts: string[]): Promise<string> {
   }
   return current
 }
-function directoryFsyncUnsupported(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException)?.code
-  return process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP")
-}
-
-async function fsyncDir(path: string): Promise<void> {
-  if (process.platform === "win32") return
-  let handle
-  try { handle = await open(path, "r") } catch (error) {
-    if (directoryFsyncUnsupported(error)) return
-    throw error
-  }
-  try {
-    try { await handle.sync() } catch (error) {
-      if (!directoryFsyncUnsupported(error)) throw error
-    }
-  } finally { await handle.close() }
-}
-
-/** Async rename with the same Windows retry discipline as the sync recovery path. */
-async function renameWithRetryAsync(source: string, destination: string): Promise<void> {
-  const attempts = process.platform === "win32" ? 5 : 1
-  for (let attempt = 0; ; attempt++) {
-    try { await rename(source, destination); return } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code
-      if (attempt + 1 >= attempts || (code !== "EBUSY" && code !== "EPERM")) throw error
-      await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)))
-    }
-  }
-}
 function authKey(vault: Vault, create = false): BackupAuthKey | null { return backupAuthKey(vault, create) }
 function signedPayload(manifest: Omit<SnapshotManifest, "auth">): string { return canonical(manifest) }
 function authenticate(manifest: Omit<SnapshotManifest, "auth">, key: Buffer): string {
@@ -335,7 +306,7 @@ async function journal(directory: string, value: SnapshotJournal): Promise<void>
   const handle = await open(temp, "wx", 0o600)
   try { await handle.writeFile(JSON.stringify(value)); await handle.sync() } finally { await handle.close() }
   await renameWithRetryAsync(temp, path)
-  await fsyncDir(dir)
+  await fsyncDirectory(dir)
 }
 function journalSync(directory: string, value: SnapshotJournal): void {
   if (!SNAPSHOT_ID.test(value.generation) || !SNAPSHOT_ID.test(value.backup_id)) throw new Error("snapshot_journal_invalid")
@@ -345,12 +316,7 @@ function journalSync(directory: string, value: SnapshotJournal): void {
   const fd = openSync(temp, "wx", 0o600)
   try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
   renameWithRetrySync(temp, path)
-  try {
-    const fd = openSync(dir, "r")
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-  } catch (error) {
-    if (!directoryFsyncUnsupported(error)) throw error
-  }
+  fsyncDirectorySync(dir)
 }
 function readJournals(directory: string): Array<{ path: string; state: SnapshotJournal }> {
   const dir = join(directory, "backups")
@@ -573,7 +539,7 @@ export class SnapshotStore {
         await this.writeArchive(temp, tempArchive, manifest)
         await this.verify(tempArchive)
         await renameWithRetryAsync(tempArchive, finalPath)
-        await fsyncDir(this.backups)
+        await fsyncDirectory(this.backups)
         await journal(this.directory, { ...journalState, state: "published", snapshot: finalPath, manifest, updated_at: now() })
         let retention: RetentionReport
         try { retention = await this.rotateLocked() }
@@ -899,7 +865,8 @@ export class SnapshotStore {
       if (uid !== null && info.uid !== uid) continue
       await mkdir(quarantine, { recursive: true, mode: 0o700 })
       const target = join(quarantine, `${Date.now()}-${name}`)
-      await renameWithRetryAsync(path, target).then(() => moved.push(target), () => undefined)
+      await renameWithRetryAsync(path, target)
+      moved.push(target)
     }
     return moved
   }
@@ -1097,13 +1064,14 @@ export class SnapshotStore {
   }
 }
 
-function quarantineMoveSync(directory: string, path: string): void {
+function quarantineMoveSync(directory: string, path: string): string {
   const quarantine = join(directory, "backups", "quarantine")
   mkdirSync(quarantine, { recursive: true, mode: 0o700 })
   const target = join(quarantine, `${Date.now()}-${randomUUID()}-${path.split(sep).at(-1)}`)
   renameWithRetrySync(path, target)
   fsyncDirectorySync(dirname(path))
   fsyncDirectorySync(quarantine)
+  return target
 }
 
 function withRecoveryLocksSync<T>(targets: SnapshotTargets, action: () => T): T {
@@ -1292,27 +1260,7 @@ function validateRestoreJournal(directory: string, state: SnapshotJournal, expec
   if (resolve(state.staging) !== join(backups, `.restore-${state.generation}`)) throw new Error("snapshot_restore_pending")
   if (state.snapshot && !local(state.snapshot)) throw new Error("snapshot_restore_pending")
   if (state.final_staging && resolve(state.final_staging) !== join(backups, `.final-${state.generation}`)) throw new Error("snapshot_restore_pending")
-}
-
-function fsyncDirectorySync(path: string): void {
-  if (process.platform === "win32") return
-  try {
-    const fd = openSync(path, "r")
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-  } catch (error) {
-    if (!directoryFsyncUnsupported(error)) throw error
-  }
-}
-
-function renameWithRetrySync(source: string, destination: string): void {
-  const attempts = process.platform === "win32" ? 5 : 1
-  for (let attempt = 0; ; attempt++) {
-    try { renameSync(source, destination); return } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code
-      if (attempt + 1 >= attempts || (code !== "EBUSY" && code !== "EPERM")) throw error
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1))
-    }
-  }
+  normalizeRestorePlan(state)
 }
 
 type MoveResult = "moved" | "missing"
@@ -1567,7 +1515,19 @@ function savedRestoreTempPath(rollback: string, key: string): string {
   return join(rollback, `.${key}.tmp`)
 }
 
+function normalizeRestorePlan(state: SnapshotJournal): void {
+  if (!state.restore_plan) return
+  for (const destination of Object.values(state.restore_plan.destinations)) {
+    if (destination.components) destination.components.shm = false
+    if (destination.sizes) delete destination.sizes.shm
+    if (destination.hashes) delete destination.hashes.shm
+    if (destination.staged_sizes) delete destination.staged_sizes.shm
+    if (destination.staged_hashes) delete destination.staged_hashes.shm
+  }
+}
+
 function restoreComponentExisted(destination: SnapshotRestoreDestination, component: RestoreComponent): boolean {
+  if (component === "shm") return false
   if (destination.components) return destination.components[component] === true
   return destination.existed
 }
@@ -1676,13 +1636,19 @@ function directoryContainsInventory(path: string, expected: SnapshotDirectoryInv
   } catch { return false }
 }
 
+function reconstructionCandidates(rollback: string, key: DirectoryTargetKey): string[] {
+  const names = new Set([key, `.${key}.tmp`, `.${key}.rebuild`, `.${key}.rebuilt`, `.${key}.old`])
+  if (existsSync(rollback)) {
+    for (const name of readdirSync(rollback)) {
+      if (name.startsWith(`.${key}.rebuilt.`) || name.startsWith(`.${key}.old.`)) names.add(name)
+    }
+  }
+  return [...names].map(name => join(rollback, name)).filter(path => existsSync(path))
+}
+
 function directoryUnionContains(rollback: string, key: DirectoryTargetKey, target: string, destination: SnapshotRestoreDestination): boolean {
   if (!destination.inventory) return true
-  const temp = savedRestoreTempPath(rollback, key)
-  const saved = savedRestoreGroupPath(rollback, key)
-  const rebuild = join(rollback, `.${key}.rebuild`)
-  const rebuilt = join(rollback, `.${key}.rebuilt`)
-  const inventories = [target, temp, saved, rebuild, rebuilt]
+  const inventories = [target, ...reconstructionCandidates(rollback, key)]
     .filter(path => existsSync(path))
     .map(path => {
       const info = lstatSync(path)
@@ -1796,9 +1762,13 @@ function quarantineUnexpectedSidecars(directory: string, state: SnapshotJournal)
     for (const component of ["wal", "shm"] as const) {
       const path = restoreComponentPath(target, component)
       if (!existsSync(path)) continue
+      if (component === "shm") {
+        quarantineSidecar(directory, key, component, path)
+        continue
+      }
       const generation = fileGeneration(path, destination, component)
       if (baseSaved && generation === "saved") continue
-      quarantineMoveSync(directory, path)
+      quarantineSidecar(directory, key, component, path)
     }
   }
 }
@@ -1863,7 +1833,7 @@ function prepareSavedGroups(directory: string, state: SnapshotJournal, rollback:
       fsyncDirectorySync(rollback)
     } else {
       const original = expected.every(({ component }) => fileGeneration(restoreComponentPath(target, component), destination, component) === "saved")
-        && DATABASE_RESTORE_COMPONENTS.filter(({ component }) => !restoreComponentExisted(destination, component))
+        && DATABASE_RESTORE_COMPONENTS.filter(({ component }) => component !== "shm" && !restoreComponentExisted(destination, component))
           .every(({ component }) => fileGeneration(restoreComponentPath(target, component), destination, component) === "missing")
       if (!original) indeterminate(directory, state, `restore_saved_missing:${key}`)
       inPlace = true
@@ -1923,6 +1893,11 @@ function prevalidateSavedSets(directory: string, state: SnapshotJournal, rollbac
 function restoreDatabaseComponent(directory: string, state: SnapshotJournal, rollback: string, key: DatabaseTargetKey, component: RestoreComponent, destination: SnapshotRestoreDestination): void {
   const target = state.targets![key]
   const path = restoreComponentPath(target, component)
+  if (component === "shm") {
+    if (existsSync(path)) quarantineSidecar(directory, key, component, path)
+    setRestorePhase(directory, state, key, component, "absent")
+    return
+  }
   const existed = restoreComponentExisted(destination, component)
   const generation = fileGeneration(path, destination, component)
   if (!existed) {
@@ -1958,13 +1933,61 @@ function restoreDatabaseComponent(directory: string, state: SnapshotJournal, rol
   setRestorePhase(directory, state, key, component, "restored")
 }
 
+interface DirectoryIdentity { path: string; dev: number; ino: number }
+
+function directoryIdentity(path: string): DirectoryIdentity | null {
+  try {
+    const physical = realpathSync(path)
+    const info = statSync(physical)
+    return { path: physical, dev: info.dev, ino: info.ino }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+}
+
+function ancestorIdentities(path: string): DirectoryIdentity[] {
+  const identities: DirectoryIdentity[] = []
+  let current = realpathSync(path)
+  for (;;) {
+    const info = statSync(current)
+    identities.push({ path: current, dev: info.dev, ino: info.ino })
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return identities
+}
+
+/** N48c: reject a rebuild whose destination is, or is inside, any source directory. */
+function assertDirectoryNotNested(source: string, destination: string): void {
+  const sourceId = directoryIdentity(source)
+  if (!sourceId) return
+  const destinationId = directoryIdentity(destination)
+  if (destinationId) {
+    const sourceAncestors = ancestorIdentities(sourceId.path)
+    const destinationAncestors = ancestorIdentities(destinationId.path)
+    if (sourceAncestors.some(item => item.dev === destinationId.dev && item.ino === destinationId.ino)
+      || destinationAncestors.some(item => item.dev === sourceId.dev && item.ino === sourceId.ino)) {
+      throw new Error("restore_rebuild_nested")
+    }
+    return
+  }
+  const parent = realpathSync(dirname(destination))
+  if (ancestorIdentities(parent).some(item => item.dev === sourceId.dev && item.ino === sourceId.ino)) {
+    throw new Error("restore_rebuild_nested")
+  }
+}
+
 function rebuildDirectoryFromSources(sources: string[], destination: string, expected: SnapshotDirectoryInventory): void {
+  const uniqueSources = [...new Set(sources)].filter(path => existsSync(path))
+  for (const source of uniqueSources) assertDirectoryNotNested(source, destination)
   rmSync(destination, { recursive: true, force: true })
   mkdirSync(destination, { recursive: true, mode: 0o700 })
   for (const file of expected.files) {
     const relative = file.path.split("/")
     let source: string | null = null
-    for (const root of sources) {
+    for (const root of uniqueSources) {
       const candidate = join(root, ...relative)
       if (!existsSync(candidate)) continue
       const info = lstatSync(candidate)
@@ -1977,15 +2000,27 @@ function rebuildDirectoryFromSources(sources: string[], destination: string, exp
     const target = join(destination, ...relative)
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     copyFileSync(source, target)
+    fsyncFileSync(target)
   }
   if (!directoryInventoryMatches(destination, expected)) throw new Error("restore_saved_invalid")
+  fsyncDirectorySync(destination)
+  fsyncDirectorySync(dirname(destination))
+}
+
+function cleanupReconstructionArtifacts(rollback: string, key: DirectoryTargetKey, removeSaved = false): void {
+  if (!existsSync(rollback)) return
+  for (const name of readdirSync(rollback)) {
+    if (name === `.${key}.tmp` || name === `.${key}.rebuild` || name === `.${key}.rebuilt` || name.startsWith(`.${key}.rebuilt.`) || name === `.${key}.old` || name.startsWith(`.${key}.old.`)) {
+      rmSync(join(rollback, name), { recursive: true, force: true })
+    }
+  }
+  if (removeSaved) rmSync(join(rollback, key), { recursive: true, force: true })
+  fsyncDirectorySync(rollback)
 }
 
 function restoreDirectoryComponent(directory: string, state: SnapshotJournal, rollback: string, key: DirectoryTargetKey, destination: SnapshotRestoreDestination): void {
   const target = state.targets![key]
   if (!target) return
-  const saved = savedRestoreGroupPath(rollback, key)
-  const temp = savedRestoreTempPath(rollback, key)
   if (!destination.existed) {
     const generation = directoryGeneration(target, destination, key)
     if (generation === "staged") {
@@ -2001,16 +2036,30 @@ function restoreDirectoryComponent(directory: string, state: SnapshotJournal, ro
     return
   }
   if (directoryGeneration(target, destination, key) === "saved") {
+    cleanupReconstructionArtifacts(rollback, key, true)
     setRestorePhase(directory, state, key, "directory", "restored")
     return
   }
   const expected = destination.inventory
   if (!expected) indeterminate(directory, state, `restore_saved_invalid:${key}`)
   if (!directoryUnionContains(rollback, key, target, destination)) indeterminate(directory, state, `restore_saved_invalid:${key}`)
-  const rebuild = join(rollback, `.${key}.rebuild`)
-  const rebuilt = join(rollback, `.${key}.rebuilt`)
+  const candidates = reconstructionCandidates(rollback, key)
+  const direct = candidates.find(path => directoryInventoryMatches(path, expected))
+  if (direct) {
+    // N48a: a completed private reconstruction is published by rename, never copied over.
+    setRestoreIntent(directory, state, key, "directory", "restore", expected.sha256)
+    setRestorePhase(directory, state, key, "directory", "restoring")
+    fsyncDirectorySync(direct)
+    if (existsSync(target)) removeDurableSync(target, true)
+    if (moveDurableSync(direct, target) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
+    if (!directoryInventoryMatches(target, expected)) indeterminate(directory, state, `restore_destination_invalid:${key}`)
+    cleanupReconstructionArtifacts(rollback, key, true)
+    setRestorePhase(directory, state, key, "directory", "restored")
+    return
+  }
+  const rebuilt = join(rollback, `.${key}.rebuilt.${randomUUID()}`)
   try {
-    rebuildDirectoryFromSources([target, saved, temp, rebuild, rebuilt], rebuilt, expected)
+    rebuildDirectoryFromSources([target, ...candidates], rebuilt, expected)
   } catch (error) {
     if (error instanceof Error && error.message === "restore_saved_missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
     throw error
@@ -2020,6 +2069,7 @@ function restoreDirectoryComponent(directory: string, state: SnapshotJournal, ro
   if (existsSync(target)) removeDurableSync(target, true)
   if (moveDurableSync(rebuilt, target) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
   if (!directoryInventoryMatches(target, expected)) indeterminate(directory, state, `restore_destination_invalid:${key}`)
+  cleanupReconstructionArtifacts(rollback, key, true)
   setRestorePhase(directory, state, key, "directory", "restored")
 }
 
@@ -2029,6 +2079,11 @@ function verifyRollbackDestinations(directory: string, state: SnapshotJournal): 
     if (!destination) continue
     const target = state.targets![key]
     for (const { component } of DATABASE_RESTORE_COMPONENTS) {
+      if (component === "shm") {
+        const path = restoreComponentPath(target, component)
+        if (existsSync(path)) quarantineSidecar(directory, key, component, path)
+        continue
+      }
       const generation = fileGeneration(restoreComponentPath(target, component), destination, component)
       if (restoreComponentExisted(destination, component)) {
         if (generation !== "saved") indeterminate(directory, state, `restore_destination_invalid:${key}:${component}`)
@@ -2053,8 +2108,23 @@ function verifyRollbackDestinations(directory: string, state: SnapshotJournal): 
   }
 }
 
-function logSidecarQuarantine(directory: string, key: string, component: string): void {
-  try { hubLog(directory).event("backup", "restore_sidecar_quarantined", { database: key, component }) } catch { /* diagnostics are best effort */ }
+function logSidecarQuarantine(directory: string, key: string, component: string, detail?: { path: string; bytes: number; sha256: string }): void {
+  try {
+    hubLog(directory).event("backup", "restore_sidecar_quarantined", {
+      database: key,
+      sidecar_component: component,
+      component_name: component,
+      ...(detail ? { quarantine_path: detail.path, bytes: detail.bytes, sha256: detail.sha256 } : {}),
+    })
+  } catch { /* diagnostics are best effort */ }
+}
+
+function quarantineSidecar(directory: string, key: string, component: string, path: string): void {
+  const target = quarantineMoveSync(directory, path)
+  let bytes = 0
+  let sha256 = ""
+  try { bytes = statSync(target).size; sha256 = hashFileSync(target) } catch { /* diagnostic detail is best effort */ }
+  logSidecarQuarantine(directory, key, component, { path: target, bytes, sha256 })
 }
 
 function validateDestinationForOpen(directory: string, state: SnapshotJournal, mode: "staged" | "saved" | "final"): void {
@@ -2084,8 +2154,7 @@ function validateDestinationForOpen(directory: string, state: SnapshotJournal, m
         expectedSidecar = size !== undefined && hash !== undefined && info.isFile() && !info.isSymbolicLink() && info.size === size && hashFileSync(path) === hash
       }
       if (expectedSidecar) continue
-      quarantineMoveSync(directory, path)
-      logSidecarQuarantine(directory, key, component)
+      quarantineSidecar(directory, key, component, path)
     }
   }
 }
@@ -2218,13 +2287,17 @@ function verifyFinalDirectories(state: SnapshotJournal): void {
   }
 }
 
-function verifyFinalDatabases(state: SnapshotJournal): void {
+function verifyFinalDatabases(directory: string, state: SnapshotJournal): void {
   if (!state.restore_plan || !state.targets) return
   for (const [key] of DATABASE_TARGETS) {
     const destination = state.restore_plan.destinations[key]
     if (!destination?.remove) continue
     const target = state.targets[key]
-    if (existsSync(target) || existsSync(`${target}-wal`) || existsSync(`${target}-shm`)) {
+    for (const component of ["wal", "shm"] as const) {
+      const path = restoreComponentPath(target, component)
+      if (existsSync(path)) quarantineSidecar(directory, key, component, path)
+    }
+    if (existsSync(target)) {
       throw new Error(`restore_destination_invalid:${key}:database`)
     }
   }
@@ -2235,30 +2308,56 @@ function ensureSavedDirectory(directory: string, state: SnapshotJournal, rollbac
   const target = state.targets![key]
   if (!target) return
   const saved = savedRestoreGroupPath(rollback, key)
-  const temp = savedRestoreTempPath(rollback, key)
-  if (!destination.inventory) indeterminate(directory, state, `restore_saved_invalid:${key}`)
-  if (existsSync(saved) && directoryInventoryMatches(saved, destination.inventory)) return
-  if (existsSync(saved) || existsSync(temp) || existsSync(join(rollback, `.${key}.rebuild`))) {
-    if (!directoryUnionContains(rollback, key, target, destination)) indeterminate(directory, state, `restore_saved_invalid:${key}`)
-    const rebuild = join(rollback, `.${key}.rebuild`)
-    const rebuilt = join(rollback, `.${key}.rebuilt`)
-    try {
-      rebuildDirectoryFromSources([target, saved, temp, rebuild, rebuilt], rebuilt, destination.inventory)
-    } catch (error) {
-      if (error instanceof Error && error.message === "restore_saved_missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
-      throw error
-    }
-    rmSync(saved, { recursive: true, force: true })
-    rmSync(temp, { recursive: true, force: true })
-    rmSync(rebuild, { recursive: true, force: true })
-    if (moveDurableSync(rebuilt, saved) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
+  const expected = destination.inventory
+  if (!expected) indeterminate(directory, state, `restore_saved_invalid:${key}`)
+  if (existsSync(saved) && directoryInventoryMatches(saved, expected)) {
+    cleanupReconstructionArtifacts(rollback, key)
     return
   }
-  if (!existsSync(target)) indeterminate(directory, state, `restore_saved_missing:${key}`)
-  if (!directoryInventoryMatches(target, destination.inventory)) {
-    indeterminate(directory, state, `restore_destination_unknown:${key}`)
+  const candidates = reconstructionCandidates(rollback, key)
+  const direct = candidates.find(path => path !== saved && directoryInventoryMatches(path, expected))
+  if (direct) {
+    const old = join(rollback, `.${key}.old.${randomUUID()}`)
+    if (existsSync(saved) && moveDurableSync(saved, old) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
+    if (moveDurableSync(direct, saved) === "missing") {
+      if (existsSync(old)) moveDurableSync(old, saved)
+      indeterminate(directory, state, `restore_saved_missing:${key}`)
+    }
+    if (!directoryInventoryMatches(saved, expected)) {
+      rmSync(saved, { recursive: true, force: true })
+      if (existsSync(old)) moveDurableSync(old, saved)
+      indeterminate(directory, state, `restore_saved_invalid:${key}`)
+    }
+    if (existsSync(old)) rmSync(old, { recursive: true, force: true })
+    cleanupReconstructionArtifacts(rollback, key)
+    return
   }
-  saveDirectory(directory, state, rollback, key, destination)
+  if (!directoryUnionContains(rollback, key, target, destination)) indeterminate(directory, state, `restore_saved_invalid:${key}`)
+  if (!existsSync(saved) && existsSync(target) && directoryInventoryMatches(target, expected)) {
+    saveDirectory(directory, state, rollback, key, destination)
+    cleanupReconstructionArtifacts(rollback, key)
+    return
+  }
+  const rebuilt = join(rollback, `.${key}.rebuilt.${randomUUID()}`)
+  try {
+    rebuildDirectoryFromSources([target, ...candidates], rebuilt, expected)
+  } catch (error) {
+    if (error instanceof Error && error.message === "restore_saved_missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
+    throw error
+  }
+  const old = join(rollback, `.${key}.old.${randomUUID()}`)
+  if (existsSync(saved) && moveDurableSync(saved, old) === "missing") indeterminate(directory, state, `restore_saved_missing:${key}`)
+  if (moveDurableSync(rebuilt, saved) === "missing") {
+    if (existsSync(old)) moveDurableSync(old, saved)
+    indeterminate(directory, state, `restore_saved_missing:${key}`)
+  }
+  if (!directoryInventoryMatches(saved, expected)) {
+    rmSync(saved, { recursive: true, force: true })
+    if (existsSync(old)) moveDurableSync(old, saved)
+    indeterminate(directory, state, `restore_saved_invalid:${key}`)
+  }
+  if (existsSync(old)) rmSync(old, { recursive: true, force: true })
+  cleanupReconstructionArtifacts(rollback, key)
 }
 
 function ensureSavedDatabaseGroup(directory: string, state: SnapshotJournal, rollback: string, key: DatabaseTargetKey, destination: SnapshotRestoreDestination): void {
@@ -2296,6 +2395,7 @@ function ensureSavedDatabaseGroup(directory: string, state: SnapshotJournal, rol
 /** Publishes private final images. Idempotent: public components already at final hashes are left alone. */
 function publishPreparedRestore(directory: string, state: SnapshotJournal): void {
   if (!state.targets || !state.restore_plan || !state.final_staging || !state.manifest) throw new Error("restore_journal_invalid")
+  normalizeRestorePlan(state)
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
   // Verify every private final image before touching a public name.
   for (const [key, name] of DATABASE_TARGETS) {
@@ -2356,7 +2456,7 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
     setRestorePhase(directory, state, key, "directory", "installed")
   }
   validateDestinationForOpen(directory, state, "final")
-  verifyFinalDatabases(state)
+  verifyFinalDatabases(directory, state)
   verifyFinalDirectories(state)
   for (const db of state.manifest.databases) {
     const target = db.name === "memory.sqlite" ? state.targets.memoryDb : db.name === "hub.db" ? state.targets.hubDb : state.targets.decisionsDb
@@ -2375,6 +2475,7 @@ function completeRestoredJournal(directory: string, state: SnapshotJournal): voi
 function rollbackStagedRestore(directory: string, state: SnapshotJournal): void {
   const rollback = join(directory, "backups", `.rollback-${state.generation}`)
   if (!state.targets || !state.restore_plan) return
+  normalizeRestorePlan(state)
   const plan = state.restore_plan
   if (!existsSync(rollback)) {
     let touched = false
@@ -2383,6 +2484,7 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
       if (!destination) continue
       const target = state.targets[key]
       for (const { component } of DATABASE_RESTORE_COMPONENTS) {
+        if (component === "shm") continue
         const generation = fileGeneration(restoreComponentPath(target, component), destination, component)
         if (generation === "staged" || generation === "unknown") touched = true
         if (restoreComponentExisted(destination, component) && generation === "missing") touched = true
@@ -2416,6 +2518,9 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
     if (!destination) continue
     restoreDirectoryComponent(directory, state, rollback, key, destination)
   }
+  // N46: after the saved bases are back, a WAL/SHM that appeared while restoring is
+  // quarantined; only a base that does not verify blocks.
+  quarantineUnexpectedSidecars(directory, state)
   verifyRollbackDestinations(directory, state)
 }
 
@@ -2651,4 +2756,4 @@ export function applySequenceFloor(dbPath: string, floor: SequenceFloor, positio
 }
 
 // Sync imports used by startup recovery (kept at the bottom to make the sync surface explicit).
-import { closeSync, copyFileSync, cpSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, copyFileSync, cpSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
