@@ -15,13 +15,33 @@ const processPort: WorkerPort = {
   close: () => { process.exit(0) },
 }
 const port: WorkerPort = (parentPort as WorkerPort | null) ?? processPort
-process.on("disconnect", () => process.exit(0))
 
 const finish = (message: object) => {
   if (parentPort) { port.postMessage(message); port.close(); return }
   if (process.send) process.send(message, () => process.exit(0))
   else process.exit(0)
 }
+
+let disposeModel: (() => Promise<void>) | undefined
+let closing = false
+let chain: Promise<unknown> = Promise.resolve()
+const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
+  const next = chain.then(task, task)
+  chain = next.catch(() => undefined)
+  return next
+}
+const requestShutdown = (notify: boolean) => {
+  if (closing) return
+  closing = true
+  void enqueue(async () => {
+    try { await disposeModel?.() } catch { /* el cierre debe terminar igual */ }
+    try {
+      if (notify) finish({ type: "stopped" })
+      else process.exit(0)
+    } catch { process.exit(0) }
+  })
+}
+process.on("disconnect", () => requestShutdown(false))
 
 const profile: InferenceProfile = workerData.profile ?? "text", definition = modelProfile(profile)
 env.allowRemoteModels = workerData.install === true
@@ -59,28 +79,33 @@ if (workerData.checkRuntime) {
       WhisperForConditionalGeneration.from_pretrained(definition.repository, { ...options, device: "cpu", dtype: "q8", session_options }),
     ])
     const transcriber = new AutomaticSpeechRecognitionPipeline({ task: "automatic-speech-recognition", tokenizer, processor, model })
+    disposeModel = async () => { await model.dispose() }
     // Load and execute both ONNX sessions before marking the module ready.
     port.postMessage({ type: "validating" })
     await transcriber(new Float32Array(16000), { max_new_tokens: 8, language: "es" })
-    port.postMessage({ type: "ready" })
-    port.on("message", async message => {
-      const { audio, language, shutdown } = message && typeof message === "object" ? message : {}
-      if (shutdown) { await model.dispose(); finish({ type: "stopped" }); return }
-      try {
-        const samples = audioSamples(audio), lang = speechLanguage(language)
-        // The caller/pipeline already windows the audio. Transformers.js's seek loop also visits the padded
-        // silence and may invent repeated speech there. One bounded decode per window avoids that second pass.
-        const config = { language: lang, return_timestamps: true as const, task: "transcribe", chunk_length_s: 30, stride_length_s: 5, max_new_tokens: 440 }
-        let result = await transcriber(samples, config)
-        const text = (Array.isArray(result) ? result[0]?.text : result.text) ?? ""
-        if (text.length > 160 && Buffer.byteLength(text) / deflateSync(text).length > 2.4) {
-          // Retry a pathological decode once. Ordinary repeated greetings are not edited or deduplicated.
-          result = await transcriber(samples, { ...config, no_repeat_ngram_size: 6 })
+    if (!closing) port.postMessage({ type: "ready" })
+    port.on("message", message => {
+      if (closing) return
+      void enqueue(async () => {
+        if (closing) return
+        const { audio, language, shutdown: stop } = message && typeof message === "object" ? message : {}
+        if (stop) { requestShutdown(true); return }
+        try {
+          const samples = audioSamples(audio), lang = speechLanguage(language)
+          // The caller/pipeline already windows the audio. Transformers.js's seek loop also visits the padded
+          // silence and may invent repeated speech there. One bounded decode per window avoids that second pass.
+          const config = { language: lang, return_timestamps: true as const, task: "transcribe", chunk_length_s: 30, stride_length_s: 5, max_new_tokens: 440 }
+          let result = await transcriber(samples, config)
+          const text = (Array.isArray(result) ? result[0]?.text : result.text) ?? ""
+          if (text.length > 160 && Buffer.byteLength(text) / deflateSync(text).length > 2.4) {
+            // Retry a pathological decode once. Ordinary repeated greetings are not edited or deduplicated.
+            result = await transcriber(samples, { ...config, no_repeat_ngram_size: 6 })
+          }
+          const normalized = Array.isArray(result) ? result[0] : result
+          if (!closing) port.postMessage({ type: "result", result: { text: normalized?.text ?? "", chunks: normalized?.chunks ?? [] } })
         }
-        const normalized = Array.isArray(result) ? result[0] : result
-        port.postMessage({ type: "result", result: { text: normalized?.text ?? "", chunks: normalized?.chunks ?? [] } })
-      }
-      catch (error) { failure(error) }
+        catch (error) { failure(error) }
+      })
     })
   } else {
     const config: any = await AutoConfig.from_pretrained(definition.repository, options)
@@ -89,6 +114,7 @@ if (workerData.checkRuntime) {
     const tokenizer = await AutoTokenizer.from_pretrained(definition.repository, options)
     const processor = profile === "text" ? null : await AutoProcessor.from_pretrained(definition.repository, options)
     const model = await AutoModel.from_pretrained(definition.repository, { ...options, config, device: "cpu", dtype: "q8", session_options })
+    disposeModel = async () => { await model.dispose() }
     const infer = async (inputs: any) => {
       if (inputs.input_ids.dims[1]! > MAX_INPUT_TOKENS) throw new Error(`El contenido supera el límite de ${MAX_INPUT_TOKENS} tokens de EmbeddingGemma 2`)
       let output: any
@@ -117,19 +143,25 @@ if (workerData.checkRuntime) {
     await embed(["Comprobación local del modelo de búsqueda."], false)
     if (profile === "vision") await embedMedia({ kind: "image", image: await sharp({ create: { width: 96, height: 96, channels: 3, background: "white" } }).png().toBuffer() })
     if (profile === "audio") await embedMedia({ kind: "audio", audio: new Float32Array(16000) })
-    port.postMessage({ type: "ready" })
-    port.on("message", async message => {
-      const { texts, query, media, shutdown } = message && typeof message === "object" ? message : {}
-      if (shutdown) { await model.dispose(); finish({ type: "stopped" }); return }
-      try {
-        if (media !== undefined) {
-          port.postMessage({ type: "result", vectors: [await embedMedia(embeddingMedia(media))] })
-        } else {
-          if (typeof query !== "boolean") throw new Error("El motor local recibió una consulta inválida")
-          port.postMessage({ type: "result", vectors: await embed(embeddingTexts(texts), query) })
+    if (!closing) port.postMessage({ type: "ready" })
+    port.on("message", message => {
+      if (closing) return
+      void enqueue(async () => {
+        if (closing) return
+        const { texts, query, media, shutdown: stop } = message && typeof message === "object" ? message : {}
+        if (stop) { requestShutdown(true); return }
+        try {
+          if (media !== undefined) {
+            const vectors = [await embedMedia(embeddingMedia(media))]
+            if (!closing) port.postMessage({ type: "result", vectors })
+          } else {
+            if (typeof query !== "boolean") throw new Error("El motor local recibió una consulta inválida")
+            const vectors = await embed(embeddingTexts(texts), query)
+            if (!closing) port.postMessage({ type: "result", vectors })
+          }
         }
-      }
-      catch (error) { failure(error) }
+        catch (error) { failure(error) }
+      })
     })
   }
-} catch (error) { failure(error) }
+} catch (error) { if (!closing) failure(error) }

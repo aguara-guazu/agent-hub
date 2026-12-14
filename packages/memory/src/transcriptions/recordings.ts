@@ -56,6 +56,8 @@ export interface RecordingRow {
 export const recordingDirectory = (memoryDirectory: string, recordingId: string): string => join(memoryDirectory, "recordings", recordingId)
 
 const activeJob = "EXISTS(SELECT 1 FROM jobs j WHERE j.kind='recording' AND j.payload->>'recording_id'=recordings.id AND j.state IN ('queued','running','waiting'))"
+export const AUDIO_DUE_AT = "COALESCE(audio_retry_at,audio_expires_at)"
+export const AUDIO_PENDING = `audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL AND NOT ${activeJob}`
 
 /**
  * Copies a finished recording under the memory directory, stores its row and queues its processing.
@@ -147,7 +149,7 @@ export async function sweepRecordings(store: MemoryStore): Promise<number> {
 async function sweepRecordingsLocked(store: MemoryStore): Promise<number> {
   await store.db.query(`UPDATE recordings SET state='failed',error=COALESCE(error,'El procesamiento de la grabación se interrumpió'),updated_at=now()
     WHERE state IN ('queued','processing') AND NOT ${activeJob} AND updated_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes')`)
-  const due = await store.db.query<RecordingRow>(`SELECT * FROM recordings WHERE audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL AND audio_expires_at<now() AND NOT ${activeJob}`)
+  const due = await store.db.query<RecordingRow>(`SELECT * FROM recordings WHERE ${AUDIO_PENDING} AND ${AUDIO_DUE_AT}<now()`)
   let removed = 0
   for (const row of due) {
     // A directory that could not be removed is tried again on the next pass instead of being reported as deleted.

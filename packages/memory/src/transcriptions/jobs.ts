@@ -5,15 +5,14 @@ import { MemoryError } from '../contracts.js'
 import type { MediaRuntime } from './media-runtime.js'
 import { processMedia, queueMedia } from './media-processing.js'
 import { linkRecordingEvents, processRecording } from './recording-processing.js'
-import { sweepRecordings } from './recordings.js'
+import { sweepRecordings, AUDIO_DUE_AT, AUDIO_PENDING } from './recordings.js'
 
 export async function scheduleTranscriptions(store: MemoryStore, media?: MediaRuntime): Promise<number | null> {
   if (media) await queueMedia(store, {}, true, media)
   await sweepRecordings(store)
   await linkRecordingEvents(store)
-  const row = (await store.db.query<{ at: string | null }>(`SELECT MIN(CASE WHEN audio_retry_at>now() THEN audio_retry_at ELSE audio_expires_at END) AS at
-    FROM recordings WHERE audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL
-    AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.kind='recording' AND j.payload->>'recording_id'=recordings.id AND j.state IN ('queued','running','waiting'))`))[0]
+  const row = (await store.db.query<{ at: string | null }>(`SELECT MIN(${AUDIO_DUE_AT}) AS at
+    FROM recordings WHERE ${AUDIO_PENDING}`))[0]
   return row?.at ? Date.parse(row.at) : null
 }
 

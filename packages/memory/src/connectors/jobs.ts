@@ -14,6 +14,16 @@ import { syncJira } from './jira.js'
 /** Gmail is polled apart from the full Google sync, which re-reads calendar windows and Meet records on every run. */
 const GMAIL_POLL_SECONDS = 120
 const GMAIL_RETRY_SECONDS = 1800
+const ACTIVE_SYNC_STATES = new Set(["queued", "running", "waiting"])
+
+/** Full-sync backoff shared by the scheduler and its next wake; historical range imports do not block it. */
+function nextSyncAt(connector: Connector, lastSync: { state: string; updated_at: string } | undefined): number | null {
+  if (lastSync && ACTIVE_SYNC_STATES.has(lastSync.state)) return null
+  const interval = Number(connector.interval_minutes) * 60_000
+  const successAt = connector.last_success_at ? Date.parse(connector.last_success_at) + interval : 0
+  const jobAt = lastSync ? Date.parse(lastSync.updated_at) + interval : 0
+  return Math.max(successAt, jobAt)
+}
 
 export async function scheduleImports(store: MemoryStore, google: GoogleAuth): Promise<number | null> {
   const due = await store.db.query<Connector>(`SELECT c.* FROM connectors c WHERE c.enabled=1
@@ -39,12 +49,8 @@ export async function nextImportAt(store: MemoryStore, google: GoogleAuth): Prom
   for (const connector of connectors) {
     const lastSync = (await store.db.query<{ state: string; updated_at: string }>(`SELECT state,updated_at FROM jobs
       WHERE kind='sync' AND payload->>'connector_id'=$1 AND payload->>'since' IS NULL ORDER BY updated_at DESC LIMIT 1`, [connector.id]))[0]
-    if (!lastSync || !["queued", "running", "waiting"].includes(lastSync.state)) {
-      const interval = Number(connector.interval_minutes) * 60_000
-      const successAt = connector.last_success_at ? Date.parse(connector.last_success_at) + interval : 0
-      const jobAt = lastSync ? Date.parse(lastSync.updated_at) + interval : 0
-      consider(Math.max(successAt, jobAt))
-    }
+    const dueAt = nextSyncAt(connector, lastSync)
+    if (dueAt !== null) consider(dueAt)
     if (connector.provider !== "google") continue
     const gmail = connector.config?.gmail_enabled
     if (gmail === false || gmail === 0 || gmail === "false" || !google.granted(connector.id, GMAIL_SCOPE)) continue

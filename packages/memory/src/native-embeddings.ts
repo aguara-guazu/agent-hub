@@ -10,8 +10,9 @@ import { MemoryError } from "./contracts.js"
 export class NativeEmbeddings {
   private worker: ChildProcess | undefined
   private generation = 0
+  private stopPromise: Promise<void> | undefined
   private idle?: NodeJS.Timeout
-  private pending: { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout } | undefined
+  private pending: { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; generation: number } | undefined
   private queue: Promise<unknown> = Promise.resolve()
   private installing = false
   private installCancelled = false
@@ -58,16 +59,30 @@ export class NativeEmbeddings {
     this.queue = next.catch(() => undefined)
     return next
   }
-  private wait(timeout: number): Promise<any> {
+  private wait(timeout: number, generation = this.generation): Promise<any> {
     return new Promise((resolve, reject) => {
-      this.pending = { resolve, reject, timer: setTimeout(() => { void this.stop(new Error("EmbeddingGemma 2 no respondió a tiempo. Reintentá desde Ajustes.")) }, timeout) }
+      this.pending = { resolve, reject, generation, timer: setTimeout(() => {
+        if (this.pending?.generation === generation) void this.stop(new Error("EmbeddingGemma 2 no respondió a tiempo. Reintentá desde Ajustes."))
+      }, timeout) }
     })
+  }
+  private failPending(error: Error) {
+    const pending = this.pending
+    if (!pending) return
+    this.pending = undefined
+    clearTimeout(pending.timer)
+    pending.reject(error)
+  }
+  private current(worker: ChildProcess, generation: number) {
+    return this.worker === worker && this.generation === generation
   }
   private async start(install = false) {
     if (this.loaded) return
+    if (this.stopPromise) await this.stopPromise
+    if (this.closed) throw new MemoryError(503, "El motor de embeddings está cerrado")
     if (this.worker) await this.stop()
     const generation = ++this.generation
-    const ready = this.wait(install ? 60 * 60_000 : 180_000)
+    const ready = this.wait(install ? 60 * 60_000 : 180_000, generation)
     try {
       const touch = () => {
         clearTimeout(this.stalled)
@@ -82,7 +97,7 @@ export class NativeEmbeddings {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       })
       this.worker = worker
-      const current = () => this.worker === worker && this.generation === generation
+      const current = () => this.current(worker, generation)
       worker.on("message", (message: any) => {
         if (!current()) return
         if (message.type === "progress") {
@@ -93,7 +108,7 @@ export class NativeEmbeddings {
         }
         if (message.type === "validating") { clearTimeout(this.stalled); this.progress = { file: "Comprobando el módulo local…" }; return }
         if (message.type === "error") { void this.stop(new Error(message.error)); return }
-        if (message.type === "ready") { this.loaded = true; clearTimeout(this.stalled) }
+        if (message.type === "ready") { this.loaded = true; this.error = undefined; clearTimeout(this.stalled) }
         if (this.pending) {
           const pending = this.pending
           this.pending = undefined
@@ -107,12 +122,7 @@ export class NativeEmbeddings {
         this.worker = undefined
         this.loaded = false
         const failure = new Error(`El motor de embeddings se cerró (${code})`)
-        if (this.pending) {
-          const pending = this.pending
-          this.pending = undefined
-          clearTimeout(pending.timer)
-          pending.reject(failure)
-        }
+        this.failPending(failure)
         if (!this.closed) this.error = failure.message
       })
     } catch (error) { await this.stop(error as Error) }
@@ -124,6 +134,15 @@ export class NativeEmbeddings {
   private async request(payload: object, signal?: AbortSignal): Promise<any> {
     this.requests++
     try { return await this.serialRequest(payload, signal) } finally { this.requests-- }
+  }
+  private send(worker: ChildProcess, message: object): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (!worker.connected || worker.exitCode !== null || worker.signalCode !== null) {
+        reject(new Error("El motor de embeddings no está disponible"))
+        return
+      }
+      try { worker.send(message, error => { if (error) reject(error); else resolve() }) } catch (error) { reject(error) }
+    })
   }
   private serialRequest(payload: object, signal?: AbortSignal): Promise<any> {
     return this.exclusive(async () => {
@@ -139,16 +158,16 @@ export class NativeEmbeddings {
         }
         signal?.throwIfAborted()
         const worker = this.worker
-        if (!worker?.connected) {
+        const generation = this.generation
+        if (!worker?.connected || !this.current(worker, generation)) {
           const error = new Error("El motor de embeddings no está disponible")
           await this.stop(error)
           throw error
         }
-        const result = this.wait(isSpeechProfile(this.profile) ? 10 * 60_000 : 180_000)
-        try {
-          worker.send(payload, error => { if (error) void this.stop(error) })
-        } catch (error) {
-          await this.stop(error as Error)
+        const result = this.wait(isSpeechProfile(this.profile) ? 10 * 60_000 : 180_000, generation)
+        void result.catch(() => undefined)
+        try { await this.send(worker, payload) } catch (error) {
+          if (this.current(worker, generation)) await this.stop(error as Error)
           throw error
         }
         return await result
@@ -176,44 +195,76 @@ export class NativeEmbeddings {
     return speechResult(await this.request({ audio: audioSamples(audio), language: speechLanguage(language) }, signal))
   }
   async unload() { await this.exclusive(() => this.stop()) }
-  private async stop(error = new Error("El motor de embeddings se cerró")) {
-    clearTimeout(this.idle)
-    clearTimeout(this.stalled)
+  private stop(error = new Error("El motor de embeddings se cerró")): Promise<void> {
+    if (this.stopPromise) return this.stopPromise
     const worker = this.worker, wasLoaded = this.loaded, hadPending = !!this.pending
     this.worker = undefined
     this.loaded = false
     this.generation++
-    if (this.pending) { clearTimeout(this.pending.timer); this.pending.reject(error); this.pending = undefined }
-    if (!worker) return
+    clearTimeout(this.idle)
+    clearTimeout(this.stalled)
+    this.failPending(error)
+    if (!worker) return Promise.resolve()
+    const run = this.stopWorker(worker, wasLoaded && !hadPending).catch(() => undefined)
+    this.stopPromise = run
+    void run.finally(() => { if (this.stopPromise === run) this.stopPromise = undefined })
+    return run
+  }
+  private waitForExit(worker: ChildProcess, timeout: number): Promise<boolean> {
+    if (worker.exitCode !== null || worker.signalCode !== null) return Promise.resolve(true)
+    return new Promise(resolve => {
+      let done = false
+      const finish = (exited: boolean) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        worker.off("exit", onExit)
+        worker.off("error", onError)
+        resolve(exited)
+      }
+      const onExit = () => finish(true)
+      const onError = () => finish(false)
+      const timer = setTimeout(() => finish(false), timeout)
+      worker.once("exit", onExit)
+      worker.once("error", onError)
+    })
+  }
+  private requestStop(worker: ChildProcess, timeout: number): Promise<boolean> {
+    if (!worker.connected) return Promise.resolve(false)
+    return new Promise(resolve => {
+      let done = false
+      const finish = (exited: boolean) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        worker.off("exit", onExit)
+        worker.off("error", onError)
+        resolve(exited)
+      }
+      const onExit = () => finish(true)
+      const onError = () => finish(false)
+      const timer = setTimeout(() => finish(false), timeout)
+      worker.once("exit", onExit)
+      worker.once("error", onError)
+      try { worker.send({ shutdown: true }, error => { if (error) finish(false) }) } catch { finish(false) }
+    })
+  }
+  private async stopWorker(worker: ChildProcess, graceful: boolean) {
     worker.removeAllListeners()
-    const graceful = wasLoaded && !hadPending && worker.connected && worker.exitCode === null && worker.signalCode === null
-    if (graceful) {
-      await new Promise<void>(resolve => {
-        let done = false
-        const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve() }
-        const timer = setTimeout(finish, 5000)
-        worker.once("error", finish)
-        worker.once("exit", finish)
-        worker.on("message", (message: any) => { if (message?.type === "stopped") finish() })
-        try { worker.send({ shutdown: true }, sendError => { if (sendError) finish() }) } catch { finish() }
-      })
-    }
-    if (worker.exitCode === null && worker.signalCode === null) {
-      await new Promise<void>(resolve => {
-        let done = false
-        const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve() }
-        const timer = setTimeout(() => {
-          try { worker.kill("SIGKILL") } catch { /* already gone */ }
-          finish()
-        }, 2000)
-        worker.once("error", finish)
-        worker.once("exit", finish)
-        try { if (!worker.kill()) finish() } catch { finish() }
-      })
-    }
+    if (worker.exitCode !== null || worker.signalCode !== null) return
+    if (graceful && await this.requestStop(worker, 5_000)) return
+    try { worker.kill() } catch { /* already gone */ }
+    if (await this.waitForExit(worker, 2_000)) return
+    try { worker.kill("SIGKILL") } catch { /* already gone */ }
+    await this.waitForExit(worker, 2_000)
     worker.removeAllListeners()
   }
-  async close() { this.closed = true; await this.stop(); await this.queue.catch(() => undefined) }
+  async close() {
+    this.closed = true
+    await this.stop()
+    await this.queue.catch(() => undefined)
+    await this.stop()
+  }
 }
 
 /** Un único motor de embeddings carga el modelo bajo demanda y lo descarga tras inactividad. */
