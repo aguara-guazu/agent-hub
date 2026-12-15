@@ -1690,7 +1690,6 @@ function cleanupStaleRestoreTemps(directory: string, lockFiles: readonly string[
     locations.set(dir, patterns)
   }
   add(join(directory, "backups"), JOURNAL_TEMP_PATTERN)
-  add(join(directory, "backups"), DIAGNOSTICS_TEMP_PATTERN)
   for (const file of lockFiles) {
     const marker = restoreMarkerPathForFile(file)
     add(dirname(marker), markerTempPattern(file))
@@ -1710,6 +1709,31 @@ function cleanupStaleRestoreTemps(directory: string, lockFiles: readonly string[
   }
 }
 
+/** N47m: diagnostics temporaries are cleaned only under the diagnostics lock. */
+function cleanupRestoreDiagnosticsTemps(directory: string): void {
+  const backups = join(directory, "backups")
+  if (!staleRestoreTemp(backups, DIAGNOSTICS_TEMP_PATTERN)) return
+  try {
+    withRestoreDiagnosticsLock(directory, () => {
+      let names: string[]
+      try { names = readdirSync(backups) } catch { return }
+      for (const name of names) {
+        const match = DIAGNOSTICS_TEMP_PATTERN.exec(name)
+        if (!match) continue
+        const pid = Number(match[1])
+        if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue
+        if (isCurrentRestoreTempNonce(match[2]!)) continue
+        if (processAlive(pid)) continue
+        try { removeDurableSync(join(backups, name)) } catch { /* a live or racing temp is left alone */ }
+      }
+    })
+  } catch (error) {
+    // N47m: diagnostics cleanup never forces the data-exclusive path. A busy
+    // diagnostics lock leaves the temp for the next startup.
+    if (!isRestoreDiagnosticsBusy(error)) throw error
+  }
+}
+
 function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFiles?: readonly string[]): boolean {
   const backups = join(directory, "backups")
   const names = existsSync(backups) ? readdirSync(backups) : []
@@ -1722,7 +1746,6 @@ function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFil
   }
   if (names.some(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
   if (staleRestoreTemp(backups, JOURNAL_TEMP_PATTERN)) return true
-  if (staleRestoreTemp(backups, DIAGNOSTICS_TEMP_PATTERN)) return true
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
   const lockFiles = recoveryFiles ?? dataLockFiles(lockTargets)
   if (lockFiles.some(file => existsSync(restoreMarkerPathForFile(file)))) return true
@@ -1788,6 +1811,9 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, optio
   restoreDiagnosticsRecoveryWaitMs = 0
   try {
     const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
+    // N47m: diagnostics temps are cleaned with the diagnostics lock only and
+    // never force the data-exclusive recovery path.
+    cleanupRestoreDiagnosticsTemps(directory)
     return withSnapshotLockSync(directory, () => {
       const lockPaths = dataLockPaths(dataLockFiles(lockTargets))
       const closedPending = lockPaths.some(path => dataAdmissionForLockPath(path) === "closed-pending")
