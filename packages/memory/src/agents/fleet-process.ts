@@ -42,7 +42,56 @@ export interface FleetPendingQuestion { id: string; questions: FleetQuestion[] }
 /** Codex reports the exhausted quota in turn.error.codexErrorInfo; rateLimitExceeded is a transient limit and stays generic. */
 export type FleetErrorCause = 'quota_exhausted'
 export type FleetQuestionAnswers = Record<string, { answers: string[] }>
-export interface FleetStatus {
+const errorCodes = new Set([
+  "fleet_admission_closed", "fleet_already_running", "fleet_answer_unconfirmed", "fleet_config_rejected",
+  "fleet_dispatch_failed", "fleet_effort_unavailable", "fleet_event_delivery_failed", "fleet_fork_unsupported",
+  "fleet_interrupt_failed", "fleet_invalid_answers", "fleet_invalid_input", "fleet_invalid_protocol",
+  "fleet_invalid_start", "fleet_invalid_turn_status", "fleet_kiro_auth_required", "fleet_kiro_auth_required_load",
+  "fleet_kiro_model_catalog_timeout", "fleet_manager_closed", "fleet_mid_turn_unsupported", "fleet_missing_turn_id",
+  "fleet_model_unavailable", "fleet_not_busy", "fleet_not_idle", "fleet_previous_process_unconfirmed",
+  "fleet_process_exited", "fleet_process_identity_unverified", "fleet_process_stopped", "fleet_process_unavailable",
+  "fleet_protocol_packet_too_large", "fleet_protocol_timeout", "fleet_question_unavailable", "fleet_resume_only_unsupported",
+  "fleet_resume_unsupported", "fleet_rpc_error", "fleet_send_failed", "fleet_session_mismatch",
+  "fleet_shutdown_timeout", "fleet_spawn_failed", "fleet_start_failed", "fleet_stdin_failed",
+  "fleet_steer_rejected", "fleet_steer_unconfirmed", "fleet_turn_failed", "fleet_unexpected_server_request",
+  "fleet_unknown_id", "fleet_unknown_stop_reason",
+])
+const phases = new Set(["initialize", "session/load", "session/new", "session/prompt", "session/set_config_option", "thread/start", "thread/resume", "thread/fork"])
+const stops = new Set(["end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"])
+
+export interface FleetDiagnostics {
+  first_error?: string
+  acp_method?: string
+  stop_reason?: string
+  persistence_failed?: boolean
+  packet_bytes?: number
+  packet_type?: string
+  hub_requested?: boolean
+  hub_signal_order?: "before_failure" | "after_failure"
+}
+
+export function fleetDiagnostics(value?: Partial<Pick<FleetStatus, keyof FleetDiagnostics | "error_code" | "phase" | "acp_error_code" | "exit_code" | "exit_signal" | "hub_signal">> | null) {
+  const result: Partial<Pick<FleetStatus, keyof FleetDiagnostics | "error_code" | "phase" | "acp_error_code" | "exit_code" | "exit_signal">> = {}
+  if (!value) return result
+  for (const key of ["first_error", "error_code"] as const) {
+    const code = value[key]
+    if (code && errorCodes.has(code)) result[key] = code
+  }
+  if (value.phase && phases.has(value.phase)) result.phase = value.phase
+  if (value.acp_method && phases.has(value.acp_method)) result.acp_method = value.acp_method
+  if (value.stop_reason && (stops.has(value.stop_reason) || value.stop_reason === "unknown")) result.stop_reason = value.stop_reason
+  if (value.packet_type && ["request", "response", "notification", "invalid", "oversized"].includes(value.packet_type)) result.packet_type = value.packet_type
+  if (typeof value.packet_bytes === "number" && Number.isSafeInteger(value.packet_bytes)) result.packet_bytes = value.packet_bytes
+  if (typeof value.acp_error_code === "number" && Number.isSafeInteger(value.acp_error_code)) result.acp_error_code = value.acp_error_code
+  if (typeof value.exit_code === "number" && Number.isSafeInteger(value.exit_code)) result.exit_code = value.exit_code
+  if (typeof value.exit_signal === "string" && /^SIG[A-Z0-9]{1,12}$/.test(value.exit_signal)) result.exit_signal = value.exit_signal
+  if (value.persistence_failed) result.persistence_failed = true
+  result.hub_requested = Boolean(value.hub_signal || value.hub_requested)
+  if (value.hub_signal_order === "before_failure" || value.hub_signal_order === "after_failure") result.hub_signal_order = value.hub_signal_order
+  return result
+}
+
+export interface FleetStatus extends FleetDiagnostics {
   id: string
   cli: FleetStart['cli']
   state: FleetState
@@ -239,6 +288,8 @@ export class FleetProcessManager {
     return { ...value, ...(value.questions ? { questions: structuredClone(value.questions) } : {}) }
   }
   private publish(s: Session, state: FleetState, error_code?: string, cause?: FleetErrorCause) {
+    if (error_code && !errorCodes.has(error_code)) error_code = "fleet_start_failed"
+    if (error_code) s.status.first_error ??= error_code
     if (this.sessions.get(s.status.id) !== s) return
     s.status.state = state
     if (error_code) s.status.error_code = error_code
@@ -248,8 +299,8 @@ export class FleetProcessManager {
     const event = this.snapshot(s.status)
     // Serialize writes so a slow busy callback cannot overwrite a later idle callback.
     s.eventQueue = s.eventQueue.then(() => this.options.onEvent?.(event)).then(() => {}, () => {
-      // Persistence failure cannot produce an unhandled rejection or claim healthy work.
-      this.fail(s, 'fleet_event_delivery_failed')
+      // A protocol callback may already have delivered a turn. Never replay its side effects.
+      s.status.persistence_failed = true
     })
   }
   /** A stop whose exit was unconfirmed published 'unknown'; a later close confirms it. */
@@ -265,6 +316,7 @@ export class FleetProcessManager {
   }
   /** timeoutMs=0 waits for the native reply; an ACP prompt only answers when its turn ends. */
   private request(s: Session, method: string, params: Packet, timeoutMs = this.options.requestTimeoutMs ?? 30_000): Promise<Packet> {
+    if (s.status.cli === "kiro" && phases.has(method)) s.status.acp_method = method
     const id = ++s.seq
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -667,14 +719,35 @@ export class FleetProcessManager {
       while ((newline = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1)
         if (!line.trim()) continue
-        if (line.length > 8_388_608) { this.fail(s, 'fleet_protocol_packet_too_large'); return }
+        const bytes = Buffer.byteLength(line)
+        if (bytes > 8_388_608) {
+          s.status.packet_bytes = bytes
+          s.status.packet_type = "oversized"
+          this.fail(s, "fleet_protocol_packet_too_large")
+          return
+        }
+        let packet: Packet
         try {
-          const packet: unknown = JSON.parse(line)
-          if (!packet || typeof packet !== 'object' || Array.isArray(packet)) throw new Error()
-          this.receive(s, packet as Packet)
-        } catch { this.fail(s, 'fleet_invalid_protocol'); return }
+          packet = JSON.parse(line)
+          if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new Error()
+        } catch {
+          s.status.packet_bytes = bytes
+          s.status.packet_type = "invalid"
+          this.fail(s, "fleet_invalid_protocol")
+          return
+        }
+        try { this.receive(s, packet) } catch {
+          s.status.packet_bytes = bytes
+          s.status.packet_type = packet.method ? (packet.id === undefined ? "notification" : "request") : "response"
+          this.fail(s, "fleet_dispatch_failed")
+          return
+        }
       }
-      if (buffer.length > 8_388_608) this.fail(s, 'fleet_protocol_packet_too_large')
+      if (buffer.length > 8_388_608) {
+        s.status.packet_bytes = Buffer.byteLength(buffer)
+        s.status.packet_type = "oversized"
+        this.fail(s, "fleet_protocol_packet_too_large")
+      }
     })
     child.once("error", () => { this.fail(s, "fleet_spawn_failed"); void this.observeExit(s, null, null).finally(closed) })
     child.once("exit", (code, signal) => { void this.observeExit(s, code, signal) })
@@ -840,10 +913,16 @@ export class FleetProcessManager {
     reply.then(result => {
       if (!this.live(s) || s.status.turn_id !== turn) return
       delete s.status.turn_id
-      if (['end_turn', 'cancelled', 'max_tokens', 'max_turn_requests'].includes(result.stopReason)) this.publish(s, 'idle')
-      else this.fail(s, 'fleet_turn_failed')
+      s.status.stop_reason = stops.has(result.stopReason) ? result.stopReason : "unknown"
+      this.publish(s, "idle", s.status.stop_reason === "unknown" ? "fleet_unknown_stop_reason" : undefined)
     }, error => {
-      if (s.status.turn_id === turn) this.fail(s, error instanceof Error && /^fleet_[a-z_]+$/.test(error.message) ? error.message : 'fleet_turn_failed')
+      if (!this.live(s) || s.status.turn_id !== turn) return
+      if (error instanceof Error && error.message === "fleet_rpc_error") {
+        delete s.status.turn_id
+        this.publish(s, "idle", "fleet_rpc_error")
+        return
+      }
+      this.fail(s, error instanceof Error && errorCodes.has(error.message) ? error.message : "fleet_turn_failed")
     })
   }
   supportsMidTurn(id: string): boolean {
@@ -907,6 +986,7 @@ export class FleetProcessManager {
     const record = (value: string) => {
       // Keep the first Hub-requested signal: the TERM/KILL escalation must not hide what caused the exit.
       if (!s.status.hub_signal) {
+        s.status.hub_signal_order = s.status.first_error ? "after_failure" : "before_failure"
         s.status.hub_signal = value
         s.status.hub_signal_at = new Date().toISOString()
       }

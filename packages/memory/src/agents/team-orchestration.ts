@@ -1,3 +1,4 @@
+import { fleetDiagnostics } from "./fleet-process.js"
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -1154,7 +1155,7 @@ export class TeamOrchestration {
   private runtime(value:Partial<TeamRuntimeMetadata>|null|undefined,generation?:string):TeamRuntimeMetadata {
     const questions=pendingQuestions.safeParse(value?.questions)
     const safe=(text:unknown)=>typeof text==='string' && text.length<=512 && !/[\x00-\x1f\x7f]/.test(text)
-    return {...(this.orca.provider==='hub'?{provider:'hub' as const}:{}),...(questions.success?{questions:questions.data as TeamPendingQuestion[]}:{}),generation:generation ?? (typeof value?.generation==='string'?value.generation:randomUUID()),
+    return {...(this.orca.provider === "hub" ? { provider: "hub" as const, ...fleetDiagnostics(value) } : {}),...(questions.success?{questions:questions.data as TeamPendingQuestion[]}:{}),generation:generation ?? (typeof value?.generation==='string'?value.generation:randomUUID()),
       state:safe(value?.state)?value!.state!:'unknown',native_id:safe(value?.native_id)?value!.native_id!:null,
       turn_id:safe(value?.turn_id)?value!.turn_id!:null,updated_at:typeof value?.updated_at==='string' && Number.isFinite(Date.parse(value.updated_at))?value.updated_at:new Date().toISOString()}
   }

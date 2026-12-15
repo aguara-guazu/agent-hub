@@ -579,7 +579,11 @@ export class HubTeamRuntime implements TeamOrca {
     if (previousFinal) runtime.final_logged_at = previousFinal
     const finalEvent = Boolean(runtime.exit_at) && !runtime.final_logged_at
     if (finalEvent) runtime.final_logged_at = new Date().toISOString()
-    await this.chat.db.query('UPDATE chat_team_members SET runtime=$1 WHERE id=$2', [JSON.stringify(runtime), event.id])
+    const save = () => this.chat.db.query("UPDATE chat_team_members SET runtime=$1 WHERE id=$2", [JSON.stringify(runtime), event.id])
+    try { await save() } catch (error) {
+      if ((error as { errcode?: number }).errcode !== 5 || this.generations.get(event.id) !== generation) throw error
+      await save()
+    }
     if (runtime.native_id && runtime.native_id !== previous?.native_id && member.session_id) {
       // Consumption is best effort: a failed link must not fail the runtime event that confirms the launch.
       try {

@@ -1,3 +1,4 @@
+import type { FleetDiagnostics } from "./fleet-process.js"
 import { execFile } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
@@ -13,7 +14,14 @@ export interface TeamLaunchReceipt { handle: string; kind: string; operation_id?
 export interface TeamQuestion { id: string; header: string; question: string; isOther?: boolean; isSecret?: boolean; options?: Array<{label:string;description:string}> | null }
 export interface TeamPendingQuestion { id: string; questions: TeamQuestion[] }
 export type TeamQuestionAnswers = Record<string,{answers:string[]}>
-export interface TeamRuntimeMetadata { questions?: TeamPendingQuestion[]; provider?: 'hub' | 'orca'; generation: string; state: string; native_id?: string | null; turn_id?: string | null; updated_at: string }
+export interface TeamRuntimeMetadata extends FleetDiagnostics {
+  error_code?: string
+  phase?: string
+  acp_error_code?: number
+  exit_code?: number | null
+  exit_signal?: string | null
+  hub_signal?: string | null
+  questions?: TeamPendingQuestion[]; provider?: 'hub' | 'orca'; generation: string; state: string; native_id?: string | null; turn_id?: string | null; updated_at: string }
 /** Run identity for members of derived plans; issued by the backend per generation, never taken from a model or a reply. */
 export interface ActionProfile { kind: 'action'; agent_instance_id: string; principal_handle: string }
 export interface TeamLaunchMember { member_id?: string; resume_worktree?: boolean; authorize?: () => Promise<void>; profile?: ActionProfile; cli: ExtractionCli; model: string; effort?: string; prompt: string }
