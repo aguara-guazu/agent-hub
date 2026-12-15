@@ -15,7 +15,6 @@ import { LEGACY_IMPORT_KEY } from "./legacy-marker.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
 import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
-import { recoverSnapshotsAtStartup } from "./snapshot.js"
 import { startManagedDatabase, stopManagedDatabase } from "./runtime.js"
 
 export const DATABASE_FILE = "memory.sqlite"
@@ -251,17 +250,9 @@ function collectActivity(directory: string): { activity: string[]; indeterminate
   return { activity, indeterminate }
 }
 
-/** A pending restore is resolved before any import decision; the restored image is then respected as it is. */
-function resolvePendingRestore(directory: string, vault: Vault): void {
-  const target = databaseFile(directory)
-  if (!restoreStateBlock(target)) return
-  try {
-    recoverSnapshotsAtStartup(directory, vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR, consumer: "memory" })
-  } catch (error) {
-    throw failure("No se pudo resolver la restauración pendiente; la importación espera", error instanceof Error ? error.message : String(error))
-  }
-  const still = restoreStateBlock(target)
-  if (still) throw failure("Hay una restauración pendiente; la importación espera", still)
+function assertNoRestore(directory: string): void {
+  const reason = restoreStateBlock(databaseFile(directory))
+  if (reason) throw needsAction("Reiniciá Agent Hub para terminar la restauración.", reason, { blocking: true, code: "restore_pending" })
 }
 
 function fsyncFile(path: string): void {
@@ -863,6 +854,47 @@ export async function recoverSurvivingCopy(directory: string): Promise<void> {
   } finally { await release().catch(() => undefined) }
 }
 
+function checkEvidence(directory: string, evidence: Map<string, string>, surviving: string[]): void {
+  const activity = collectActivity(directory)
+  const blocked = [...activity.activity, ...activity.indeterminate]
+  if (blocked.length) {
+    throw needsAction(activity.indeterminate.length
+      ? "No se pudo comprobar si otra versión de Agent Hub está importando. Cerrala si la tenés abierta y esperá unos minutos."
+      : "Hay una importación de otra versión de Agent Hub en curso o reciente sobre estos datos. Cerrá esa versión y esperá a que termine.", blocked.join("; "), { blocking: true })
+  }
+  if (evidence.size) {
+    throw surviving.length
+      ? needsAction("Quedó una copia importada y verificada de PostgreSQL, pero falta la memoria local. Podés recuperarla: se publica tal cual.", surviving.join("; "), { code: "legacy_surviving_copy" })
+      : needsAction("Hay indicios de una importación anterior y falta la memoria local. PostgreSQL no se tocó. Si tenés abierta una versión anterior de Agent Hub, cerrala; después restaurá una copia de seguridad o pedí ayuda con el código del diagnóstico.", [...evidence.keys()].slice(0, 20).join("; "))
+  }
+}
+
+/** Read-only refresh. Only the worker can initiate another import. */
+export function migrationDiagnosis(directory: string): MigrationState | null {
+  const key = progressKey(directory)
+  const previous = migrationState(directory)
+  if (active.has(key) || !previous?.action_required || !migrationDue(directory)) return previous
+  try {
+    assertNoRestore(directory)
+    const evidence = collectEvidence(directory)
+    checkEvidence(directory, evidence, [...evidence.keys()].filter(name => STAGING_NAME.test(name) && ATTEMPT_ID.test(name.slice(STAGING_PREFIX.length))))
+    progress.delete(key)
+    return null
+  } catch (error) {
+    const reason = error as { message?: string; detail?: string; blocking?: boolean; code?: string }
+    const state = { ...previous, error: reason.message ?? "No se pudo comprobar el estado de la importación" }
+    delete state.detail
+    delete state.code
+    delete state.blocking
+    if (reason.detail) state.detail = reason.detail
+    if (reason.code) state.code = reason.code
+    if (reason.blocking) state.blocking = true
+    touch(state)
+    progress.set(key, state)
+    return migrationState(directory)
+  }
+}
+
 async function runMigration(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
   const key = progressKey(directory)
   const previous = progress.get(key)
@@ -876,7 +908,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     // A second instance waits here without holding any data lock, still reported as running.
     release = await acquireFileLock(importMutex(directory), { timeoutMs: MUTEX_TIMEOUT_MS })
     signal?.throwIfAborted()
-    resolvePendingRestore(directory, vault)
+    assertNoRestore(directory)
     // Read again under the mutex: the instance that held it may have finished, or a restore may have put an image there.
     if (hasDatabase(directory)) {
       progress.set(key, state)
@@ -888,18 +920,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     const surviving = settleStaging(directory)
     const previousTomb = readTomb(directory)
     const evidence = collectEvidence(directory)
-    const activity = collectActivity(directory)
-    const blocked = [...activity.activity, ...activity.indeterminate]
-    if (blocked.length) {
-      throw needsAction(activity.indeterminate.length
-        ? "No se pudo comprobar si otra versión de Agent Hub está importando. Cerrala si la tenés abierta y esperá unos minutos."
-        : "Hay una importación de otra versión de Agent Hub en curso o reciente sobre estos datos. Cerrá esa versión y esperá a que termine.", blocked.join("; "), { blocking: true })
-    }
-    if (evidence.size) {
-      throw surviving.length
-        ? needsAction("Quedó una copia importada y verificada de PostgreSQL, pero falta la memoria local. Podés recuperarla: se publica tal cual.", surviving.join("; "), { code: "legacy_surviving_copy" })
-        : needsAction("Hay indicios de una importación anterior y falta la memoria local. PostgreSQL no se tocó. Si tenés abierta una versión anterior de Agent Hub, cerrala; después restaurá una copia de seguridad o pedí ayuda con el código del diagnóstico.", [...evidence.keys()].slice(0, 20).join("; "))
-    }
+    checkEvidence(directory, evidence, surviving)
     // The URL is read once and validated; the same value is used to connect.
     const url = legacyDatabaseUrl(vault)
     if (!url) throw new Error("No hay una base PostgreSQL configurada para migrar")
@@ -933,11 +954,11 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
       state.action_required = true
       if ((error as { blocking?: boolean }).blocking) state.blocking = true
       const code = (error as { code?: string }).code
-      if (code === "legacy_surviving_copy") state.code = code
+      if (code) state.code = code
     } else state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
     // Typed failures keep their code for the interface and for support.
     const failureCode = (error as { code?: string }).code
-    if (typeof failureCode === "string" && /^(legacy|memory)_/.test(failureCode)) state.code = failureCode
+    if (typeof failureCode === "string" && /^(legacy|memory|restore)_/.test(failureCode)) state.code = failureCode
     touch(state)
     return result()
   } finally {

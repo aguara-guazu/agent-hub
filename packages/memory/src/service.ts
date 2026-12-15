@@ -27,7 +27,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, inspectDataFile, migrateLegacyMemory, migrationBlockers, migrationDue, migrationState, needsMigration, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
+import { databaseFile, inspectDataFile, migrationBlockers, migrationDiagnosis, migrationState, needsMigration, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
@@ -252,7 +252,6 @@ export class MemoryService {
     }
   }
   private async initialize(): Promise<NonNullable<MemoryService["current"]>> {
-    this.recoverRestoredSnapshots()
     try { await recoverPublication(this.directory) } catch (error) {
       const code = (error as { code?: string }).code
       throw new MemoryError(503, error instanceof Error ? error.message : "No se pudo comprobar la base de memoria local", false, code)
@@ -476,9 +475,14 @@ export class MemoryService {
     if (!migrating) throw new MemoryError(409, "La memoria local está disponible: no hace falta restaurar desde acá.", false, "restore_not_needed")
     return new SnapshotStore(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0", desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   }
+  private async listOffline(snapshots: SnapshotStore) {
+    try { return await snapshots.list() } catch {
+      throw new MemoryError(409, "No se pudieron leer los respaldos. Revisá la carpeta y volvé a intentar.", false, "restore_list_failed")
+    }
+  }
   /** Every native copy with its verification result, newest first; the interface offers the latest verified one. */
   async offlineBackups() {
-    const items = await this.offlineSnapshots().list()
+    const items = await this.listOffline(this.offlineSnapshots())
     return items.filter(backup => backup.header_valid).sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map(backup => ({ id: backup.id, created_at: backup.created_at, bytes: backup.bytes, verified: backup.verified }))
   }
@@ -498,7 +502,7 @@ export class MemoryService {
       try { state = inspectDataFile(this.directory) } catch (error) { throw new MemoryError(409, error instanceof Error ? error.message : "Conflicto en la carpeta de datos", false, (error as { code?: string }).code ?? "legacy_import_conflict") }
       if (state === "database") throw new MemoryError(409, "La memoria local ya existe: no se restaura encima.", false, "memory_present")
       if (migrationBlockers(this.directory).length) throw new MemoryError(409, "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.", false, "migration_activity")
-      const backup = (await snapshots.list()).find(item => item.id === backupId)
+      const backup = (await this.listOffline(snapshots)).find(item => item.id === backupId && item.verified)
       if (!backup?.header_valid || !backup.verified) throw new MemoryError(409, "El respaldo no se pudo verificar.", false, "restore_backup_invalid")
       path = backup.path
     } finally { await release().catch(() => undefined) }
@@ -509,7 +513,7 @@ export class MemoryService {
       if (state === "database") throw new MemoryError(409, "La memoria local ya existe: no se restaura encima.", false, "memory_present")
       if (migrationBlockers(this.directory).length) throw new MemoryError(409, "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.", false, "migration_activity")
     }
-    try { return await snapshots.prepareRestore(path, { precondition }) } catch (error) {
+    try { return await snapshots.prepareRestore(path, { precondition, expectedId: backupId }) } catch (error) {
       if (error instanceof MemoryError) throw error
       throw new MemoryError(409, error instanceof Error ? error.message : "No se pudo preparar la restauración", false, "restore_backup_invalid")
     }
@@ -534,9 +538,7 @@ export class MemoryService {
         warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
     if (migrating) {
-      // A diagnosis is recomputed at most every few seconds, so it changes when its cause goes away.
-      if (migrationState(this.directory)?.action_required && migrationDue(this.directory)) void migrateLegacyMemory(this.directory, this.vault).catch(() => undefined)
-      const migration = migrationState(this.directory)
+      const migration = migrationDiagnosis(this.directory)
       return { ready: false, state: migration?.state === "failed" ? "migration_pending" as const : "migrating" as const, ...configuration, counts: {}, pending_jobs: 0,
         ai: defaultAI, migration, detail: migration?.state === "failed" ? migration.error : "La memoria se está migrando a su nuevo formato", warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }

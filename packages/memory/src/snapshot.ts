@@ -864,13 +864,20 @@ export class SnapshotStore {
   }
 
   async list(): Promise<Array<{ id: string; path: string; bytes: number; created_at: string; header_valid: boolean; verified: boolean }>> {
-    if (!existsSync(this.backups)) return []
+    let files: string[]
+    try { files = await readdir(this.backups) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+      throw error
+    }
     const result: Array<{ id: string; path: string; bytes: number; created_at: string; header_valid: boolean; verified: boolean }> = []
-    for (const name of await readdir(this.backups)) {
+    for (const name of files) {
       if (!name.endsWith(".ahb")) continue
       const path = join(this.backups, name)
-      let headerValid = false, verified = false, id = name.slice(0, -4), createdAt = ""
+      let headerValid = false, verified = false, id = name.slice(0, -4), createdAt = "", bytes = 0
       try {
+        const info = await lstat(path)
+        if (!info.isFile()) throw new Error("snapshot_format_invalid")
+        bytes = info.size
         const { manifest } = await readHeader(path)
         headerValid = true
         id = manifest.id
@@ -878,7 +885,7 @@ export class SnapshotStore {
         await this.verifyGood(path)
         verified = true
       } catch { /* header/body/auth/integrity not all valid */ }
-      result.push({ id, path, bytes: (await stat(path)).size, created_at: createdAt, header_valid: headerValid, verified })
+      result.push({ id, path, bytes, created_at: createdAt, header_valid: headerValid, verified })
     }
     return result.sort((a, b) => b.created_at.localeCompare(a.created_at))
   }
@@ -1066,7 +1073,7 @@ export class SnapshotStore {
    * `precondition` is optional and runs under the data exclusive this method takes, right before anything is
    * written. It throws to refuse. Callers that pass none behave exactly as before.
    */
-  async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean; precondition?: () => void } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
+  async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean; expectedId?: string; precondition?: () => void } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
     return withSnapshotLock(this.directory, async () => {
       // source I/O, authentication and archive hashes happen before any data handle is suspended.
       const source = await this.stageSnapshotSource(snapshot)
@@ -1078,6 +1085,7 @@ export class SnapshotStore {
           manifest = await this.verify(source.path, false)
           authenticated = false
         }
+        if (options.expectedId !== undefined && (!authenticated || manifest.id !== options.expectedId)) throw new Error("snapshot_identity_changed")
       } catch (error) {
         if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
         throw error
