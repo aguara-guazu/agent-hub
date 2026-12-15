@@ -1633,4 +1633,11 @@ END;
 CREATE TRIGGER interhub_position_delete AFTER DELETE ON interhub_events BEGIN
  DELETE FROM p2p_signer_positions WHERE kind='interhub_events' AND event_id=OLD.id;
 END;
+`, `
+CREATE TRIGGER invalidate_fragment_vectors AFTER UPDATE OF text,version_id ON fragments
+WHEN (OLD.text IS NOT NEW.text OR OLD.version_id IS NOT NEW.version_id)
+  AND COALESCE(NEW.metadata->>'media_embedding','false') NOT IN ('true','1',1)
+BEGIN
+ DELETE FROM embeddings WHERE fragment_id=NEW.id;
+END;
 `]

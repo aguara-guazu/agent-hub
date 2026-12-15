@@ -22,6 +22,9 @@ export const indexedModels = (table: "embeddings" | "entity_embeddings") => `(WI
 /** Fan wildcard hints out to every model that has already reconciled or embedded rows. */
 async function materializeDirty(store: MemoryStore, model: string) {
   await catalogModels(store, [model])
+  const dirty = await store.db.query(`SELECT 1 FROM entity_index_dirty WHERE model='*'
+    UNION ALL SELECT 1 FROM version_index_dirty WHERE model='*' LIMIT 1`)
+  if (!dirty.length) return
   await store.db.transaction(async sql => {
     await sql.query(`INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
       SELECT d.entity_id,m.model,d.generation,d.changed_at FROM entity_index_dirty d

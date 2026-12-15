@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from "node:crypto"
 import { z } from 'zod'
 import type { MemoryStore } from '../store.js'
 import { vector as toVector } from '../database.js'
@@ -50,8 +50,13 @@ export async function processVersion(store: MemoryStore, ai: MemoryAI, versionId
     return { stage: 'complete', ...inferred, extraction: extractionState }
   }
   if (config.embeddings_enabled && !identityOnly) {
-    const existing = new Set((await store.db.query('SELECT fragment_id FROM embeddings WHERE model=$1 AND fragment_id IN (SELECT value FROM json_each($2))', [config.embedding_model, fragments.map(f => f.id)])).map(r => r.fragment_id))
-    const pending = fragments.filter(f => !hasMediaEmbedding(f.metadata?.media_embedding) && (force || !existing.has(f.id)))
+    // Text changes delete the embedding in the same statement. Recheck the snapshot used for this batch.
+    const existing = new Map((await store.db.query(`SELECT emb.fragment_id,md5(f.text) AS content_hash
+      FROM embeddings emb JOIN fragments f ON f.id=emb.fragment_id
+      WHERE emb.model=$1 AND f.version_id=$2
+      AND COALESCE((SELECT generation FROM version_index_generation WHERE version_id=$2),0)=$3`,
+    [config.embedding_model, versionId, indexGeneration])).map(row => [row.fragment_id, row.content_hash]))
+    const pending = fragments.filter(f => !hasMediaEmbedding(f.metadata?.media_embedding) && (force || existing.get(f.id) !== createHash("md5").update(f.text).digest("hex")))
     let rejected = false
     for (let offset = 0; offset < pending.length; offset += 8) {
       signal.throwIfAborted()
