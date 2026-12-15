@@ -704,17 +704,18 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
         const state = probeVersions()
         if (state === "current") {
           hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
-          await hot.queryWriter("SELECT 1")
+          const ready = hot.queryWriter("SELECT 1")
           hot.warmReaders()
+          await ready
           return hot
         }
       } else {
         hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
-        const state = validateMigrationVersions(await hot.probeSchemaVersions())
+        const probe = hot.probeSchemaVersions()
+        hot.warmReaders()
+        const state = validateMigrationVersions(await probe)
         if (state === "current") {
-          const promotion = hot.promoteWriter()
-          hot.warmReaders()
-          await promotion
+          await hot.promoteWriter()
           return hot
         }
         await hot.close()

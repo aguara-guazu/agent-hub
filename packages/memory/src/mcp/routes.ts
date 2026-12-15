@@ -42,6 +42,7 @@ export function registerMemoryMcp(app: FastifyInstance, service: MemoryService, 
     })
     const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true })
     await server.connect(transport as Transport)
+    reply.raw.once("finish", () => setImmediate(() => service.afterFirstMcp()))
     reply.hijack()
     reply.raw.on('close', () => { void transport.close(); void server.close() })
     await transport.handleRequest(request.raw, reply.raw, request.body)

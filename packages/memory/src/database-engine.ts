@@ -311,8 +311,9 @@ export class SqliteEngine {
 function serve(): void {
   const { file, role, busyTimeoutMs } = workerData as { file: string; role: EngineRole; busyTimeoutMs: number }
   const port = parentPort!
-  let engine: SqliteEngine
-  try { engine = new SqliteEngine(file, role, busyTimeoutMs) } catch (error) {
+  // Start the reader thread alongside the schema probe. It cannot touch the file before its first read.
+  let engine: SqliteEngine | undefined
+  try { if (role !== "reader") engine = new SqliteEngine(file, role, busyTimeoutMs) } catch (error) {
     port.on('message', (request: EngineRequest) => port.postMessage(failure(request.id, error)))
     return
   }
@@ -320,12 +321,18 @@ function serve(): void {
   const attemptLock = () => {
     if (!lockWaiters.length) return
     try {
-      if (engine.tryLock()) { port.postMessage({ id: lockWaiters.shift()!, result: null } satisfies EngineResponse); return }
+      if (engine!.tryLock()) { port.postMessage({ id: lockWaiters.shift()!, result: null } satisfies EngineResponse); return }
       setTimeout(attemptLock, 50)
     } catch (error) { port.postMessage(failure(lockWaiters.shift()!, error)) }
   }
   port.on('message', (request: EngineRequest) => {
     try {
+      if (!engine && request.op === "close") {
+        port.postMessage({ id: request.id, result: null })
+        port.close()
+        return
+      }
+      engine ??= new SqliteEngine(file, role, busyTimeoutMs)
       let result: unknown = null
       if (request.op === 'query') result = engine.query(request.sql!, request.params ?? [])
       else if (request.op === 'exec') engine.exec(request.sql!)

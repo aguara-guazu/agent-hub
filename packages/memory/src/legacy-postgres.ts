@@ -699,6 +699,11 @@ function publishedAttempt(target: string): string | null {
   } catch { return null } finally { try { db?.close() } catch { /* read-only handle */ } }
 }
 
+export function singleDatabase(directory: string): boolean {
+  const file = lstatOrNull(databaseFile(directory))
+  return Boolean(file?.isFile() && file.size && file.nlink === 1n)
+}
+
 /**
  * A cut between link and unlink leaves the database with two names. Before anything opens it, the
  * alias is retired only when the file's own provenance names the attempt, the alias carries exactly

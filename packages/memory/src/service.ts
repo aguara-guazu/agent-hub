@@ -30,7 +30,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, inspectDataFile, migrationBlockers, migrationDiagnosis, migrationState, needsMigration, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
+import { databaseFile, inspectDataFile, migrationBlockers, migrationDiagnosis, migrationState, needsMigration, singleDatabase, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
@@ -203,14 +203,22 @@ export class MemoryService {
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
     this.recoverRestoredSnapshots()
-    try { await recoverPublication(this.directory) } catch (error) {
+    // The local schema child closes admission while publishing. Join that startup instead of racing its lock.
+    if (this.initializing) await this.initializing.catch(() => undefined)
+    try {
+      if (!this.current && !singleDatabase(this.directory)) await recoverPublication(this.directory)
+    } catch (error) {
       // A data file in conflict leaves the memory unavailable with its code; the Hub still listens to report it.
       const code = (error as { code?: string }).code
       if (code === "legacy_publication_unresolved" || code === "legacy_import_conflict" || code === "memory_aux_present") return null
       throw error
     }
-    // The local schema child closes admission while publishing. Join that startup instead of racing its lock.
-    if (this.initializing) await this.initializing.catch(() => undefined)
+    if (this.current) {
+      const [stop] = await this.current.db.queryWriter("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1")
+      if (!stop) return null
+      if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
+      return stop.apply_transaction_id
+    }
     const permit = acquireDataOpenPermit(file)
     try {
       // Absence proven by a strict lstat inside the shared permit, so a restore cannot complete between the
@@ -264,13 +272,16 @@ export class MemoryService {
     }
   }
   private async initialize(): Promise<NonNullable<MemoryService["current"]>> {
-    try { await recoverPublication(this.directory) } catch (error) {
-      const code = (error as { code?: string }).code
-      throw new MemoryError(503, error instanceof Error ? error.message : "No se pudo comprobar la base de memoria local", false, code)
-    }
-    if (needsMigration(this.directory, this.vault)) {
-      const migration = migrationState(this.directory)
-      throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
+    // Start the probe worker synchronously while Fastify is still registering routes.
+    if (!singleDatabase(this.directory)) {
+      try { await recoverPublication(this.directory) } catch (error) {
+        const code = (error as { code?: string }).code
+        throw new MemoryError(503, error instanceof Error ? error.message : "No se pudo comprobar la base de memoria local", false, code)
+      }
+      if (needsMigration(this.directory, this.vault)) {
+        const migration = migrationState(this.directory)
+        throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
+      }
     }
     let db: MemoryDatabase
     try {
@@ -294,7 +305,6 @@ export class MemoryService {
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
-    if (this.orchestrationOwner) void quarantineExports(this.directory).catch(() => undefined)
     const store = new MemoryStore(db, this.directory, (resource = "memory") => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision(resource) })
     const snapshots = new SnapshotStore(this.directory, this.vault, {
       store,
@@ -322,8 +332,6 @@ export class MemoryService {
       operations.hubStop = stop
       await stop.initialize()
       await operations.teams?.initialize()
-      hubLog(this.directory).event("service", "start", { pid: process.pid, node: process.version })
-      sweepIssueDrafts(this.directory)
     }
     const runner = new JobRunner(store, ai, this.vault, this.google, () => this.aiSettings(), this.fetcher, this.media, id => this.moduleEnabled(id))
     const sharingEnabled = () => this.reconciling
@@ -341,14 +349,29 @@ export class MemoryService {
     // Peer update hints are observed where the network runs; they only wake the desktop's own check of the official feed.
     const hints = new UpdateHints(db, operations.sharing, async () => { await network.refresh() }, line => { process.stderr.write(`${line}\n`) })
     // Only the orchestration owner (core) evaluates hints: it serves the long-poll, and a second evaluator in the worker would race on the same limits.
-    if (this.orchestrationOwner) { observeReceipts(store, message => hints.observe(message)); void hints.sweep().catch(() => undefined) }
+    if (this.orchestrationOwner) observeReceipts(store, message => hints.observe(message))
     // The service is published only after the project backfill settled, so the first read already sees repaired channels.
     await operations.interhub.ready
     const current: NonNullable<MemoryService["current"]> = { db, store, snapshots, ai, operations, runner, network, hints, stop }
     if (this.orchestrationOwner) current.schedules = this.createSchedules(db, store, ai, operations)
     this.current = current
+    if (this.orchestrationOwner) {
+      this.startupMaintenance = setTimeout(() => this.afterFirstMcp(), 30_000).unref()
+    }
     void this.scheduleMaintenanceQuickCheck()
     return current
+  }
+  private startupMaintenance: NodeJS.Timeout | null = null
+  afterFirstMcp() {
+    if (!this.startupMaintenance || !this.current) return
+    clearTimeout(this.startupMaintenance)
+    this.startupMaintenance = null
+    void quarantineExports(this.directory).catch(() => undefined)
+    void this.current.hints.sweep().catch(() => undefined)
+    try {
+      hubLog(this.directory).event("service", "start", { pid: process.pid, node: process.version })
+      sweepIssueDrafts(this.directory)
+    } catch { /* Diagnostics cannot abort an admitted request. */ }
   }
   /** Arms the one-shot post-migration integrity check; it runs only when the marker exists. */
   private scheduleMaintenanceQuickCheck(): void {
@@ -785,6 +808,8 @@ export class MemoryService {
     if (this.orchestrationOwner) hubLog(this.directory).event("service", "stop", { pid: process.pid })
     this.defaults.stop()
     await this.initializing?.catch(() => {})
+    if (this.startupMaintenance) clearTimeout(this.startupMaintenance)
+    this.startupMaintenance = null
     const failures: unknown[] = []
     const step = async (action: () => unknown) => { try { await action() } catch (error) { failures.push(error) } }
     const fleetErrors: unknown[] = []
