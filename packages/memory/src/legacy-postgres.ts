@@ -15,7 +15,7 @@ import { LEGACY_IMPORT_KEY } from "./legacy-marker.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
 import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
-import { startManagedDatabase, stopManagedDatabase } from "./runtime.js"
+import { startManagedDatabase } from "./runtime.js"
 
 export const DATABASE_FILE = "memory.sqlite"
 /** Fixed temporary of the 0.15.12 importer, which does not take the import mutex. */
@@ -99,6 +99,30 @@ export function needsMigration(directory: string, vault: Vault): boolean {
 const progress = new Map<string, MigrationState>()
 const active = new Map<string, Promise<MigrationState>>()
 const progressKey = (directory: string) => resolve(directory)
+type CloseResource = () => Promise<void>
+const pendingCloses = new Map<string, Set<CloseResource>>()
+
+/** Keep failed handle closes reachable until the next attempt, without retrying a recycled raw fd. */
+async function closeResource(directory: string, close: CloseResource): Promise<void> {
+  const key = progressKey(directory)
+  try {
+    await close()
+    const pending = pendingCloses.get(key)
+    pending?.delete(close)
+    if (pending?.size === 0) pendingCloses.delete(key)
+  } catch {
+    const pending = pendingCloses.get(key) ?? new Set<CloseResource>()
+    pending.add(close)
+    pendingCloses.set(key, pending)
+  }
+}
+
+async function drainCloses(directory: string): Promise<void> {
+  const pending = pendingCloses.get(progressKey(directory))
+  if (!pending) return
+  for (const close of [...pending]) await closeResource(directory, close)
+  if (pending.size) throw failure("Todavía hay recursos de la importación anterior en uso")
+}
 const touch = (state: MigrationState) => { state.updated_at = new Date().toISOString() }
 
 export function migrationState(directory: string): MigrationState | null {
@@ -364,6 +388,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
     staging: { dev: String(original.dev), ino: String(original.ino) } })
   let source: pg.Client | null = null
   let target: MemoryDatabase | null = null
+  let stopOwned: (() => Promise<void>) | undefined
   let transaction = false
   let sealStarted = false
   try {
@@ -375,7 +400,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
       assertStillOwned(signal)
     }
     beforeConnect()
-    try { await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
+    try { stopOwned = await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
     source = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5000, options: "-c search_path=agenthub_memory,public", application_name: "agenthub-memory-migration" })
     source.on("error", () => undefined)
     beforeConnect()
@@ -457,12 +482,12 @@ async function importToStaging(directory: string, url: string, attempt: string, 
     verifyImage(staging, provenance)
     return stampOf(lstatSync(staging, { bigint: true }))
   } finally {
-    if (source) {
-      if (transaction) await source.query("ROLLBACK").catch(() => undefined)
-      await source.end().catch(() => undefined)
-    }
-    await target?.close().catch(() => undefined)
-    if (!sealStarted) discardUnpublished(directory, attempt)
+    const client = source, db = target
+    if (client && transaction) await client.query("ROLLBACK").catch(() => undefined)
+    if (client) await closeResource(directory, () => client.end())
+    if (db) await closeResource(directory, () => db.close())
+    if (stopOwned) await closeResource(directory, stopOwned)
+    if (!sealStarted && !pendingCloses.has(progressKey(directory))) discardUnpublished(directory, attempt)
   }
 }
 
@@ -658,7 +683,7 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
       if (settlePublication(directory, staging, target, stamp, checkAlias) === "absent") throw error
     }
     if (moved) dropMovedEmpty(directory, moved)
-  } finally { await release().catch(() => undefined) }
+  } finally { await release() }
 }
 
 const ATTEMPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -713,8 +738,8 @@ export async function recoverPublication(directory: string): Promise<void> {
       }
       unlinkSync(alias)
       fsyncDirectorySync(directory)
-    } finally { await release().catch(() => undefined) }
-  } finally { await releaseMutex().catch(() => undefined) }
+    } finally { await release() }
+  } finally { await releaseMutex() }
 }
 
 function needsAction(message: string, detail: string, extra: { blocking?: boolean; code?: string } = {}): Error {
@@ -843,6 +868,7 @@ export function migrationBlockers(directory: string): string[] {
  */
 export async function recoverSurvivingCopy(directory: string): Promise<void> {
   const typed = (code: string, message: string) => Object.assign(new Error(message), { code })
+  await drainCloses(directory)
   const release = await acquireFileLock(importMutex(directory), { timeoutMs: MUTEX_TIMEOUT_MS })
   try {
     if (inspectDataFile(directory) === "database") throw typed("memory_present", "La memoria local ya existe.")
@@ -865,7 +891,7 @@ export async function recoverSurvivingCopy(directory: string): Promise<void> {
       throw typed((error as { code?: string }).code === "legacy_publication_unresolved" ? "legacy_publication_unresolved" : "legacy_copy_conflict", error instanceof Error ? error.message : String(error))
     }
     retryReservations.delete(progressKey(directory))
-  } finally { await release().catch(() => undefined) }
+  } finally { await release() }
 }
 
 function checkEvidence(directory: string, evidence: Map<string, string>): void {
@@ -920,6 +946,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
   const result = () => ({ ...state, tables: { ...state.tables } })
   let release: (() => Promise<void>) | null = null
   try {
+    await drainCloses(directory)
     // A second instance waits here without holding any data lock, still reported as running.
     release = await acquireFileLock(importMutex(directory), { timeoutMs: MUTEX_TIMEOUT_MS })
     signal?.throwIfAborted()
@@ -947,9 +974,8 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     assertStillOwned(signal)
     const stamp = await importToStaging(directory, url, attempt, state, signal)
     delete state.table
+    await drainCloses(directory)
     await publishStaging(directory, attempt, stamp, evidenceDigest(evidence), signal)
-    // The managed cluster is stopped only after the image is public; its data directory stays in place.
-    await stopManagedDatabase(directory).catch(() => undefined)
     retryReservations.delete(progressKey(directory))
     state.state = "completed"
     touch(state)
@@ -976,7 +1002,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     touch(state)
     return result()
   } finally {
-    await release?.().catch(() => undefined)
+    await release?.()
   }
 }
 

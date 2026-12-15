@@ -600,6 +600,11 @@ export class MemoryService {
     if (deferred) void this.defaults.tick().catch(() => {})
     return config
   }
+  async closeResidentTeams() {
+    const current = this.current ?? await this.initializing?.catch(() => null)
+    if (!current && (restoreStateBlock(databaseFile(this.directory)) || needsMigration(this.directory, this.vault))) return
+    await (current ?? await this.get()).operations.teams?.closeResidentTeams()
+  }
   async suspendFleet() { await this.initializing?.catch(() => null); await this.current?.operations.fleet?.suspend?.() }
   async wakeFleet(sessionId:string,text:string) {
     const fleet=(await this.get()).operations.fleet
