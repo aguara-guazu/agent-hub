@@ -286,7 +286,7 @@ function failure(message: string, detail?: string): Error { return Object.assign
 
 /** PostgreSQL types accepted for each declared SQLite type; anything else aborts before a row is copied. */
 const SOURCE_TYPES: Readonly<Record<string, readonly string[]>> = {
-  TEXT: ["text", "uuid"], TIMESTAMP: ["timestamptz"], JSON: ["json", "jsonb", "_uuid"],
+  TEXT: ["text", "uuid"], TIMESTAMP: ["timestamptz"], JSON: ["jsonb", "_uuid"],
   INTEGER: ["int4", "int8"], BOOLEAN: ["bool"], BLOB: ["vector"],
 }
 /**
@@ -295,7 +295,10 @@ const SOURCE_TYPES: Readonly<Record<string, readonly string[]>> = {
  */
 function columnConverter(label: string, declared: string, udt: string): (value: unknown) => unknown {
   const kind = declared.toUpperCase()
-  if (!SOURCE_TYPES[kind]?.includes(udt)) throw failure(`Tipo incompatible en la columna ${label}`, `SQLite ${declared}, PostgreSQL ${udt}`)
+  const column = label.slice(label.indexOf(".") + 1)
+  // Array and vector types belong to specific columns, not to the whole family.
+  const special = (udt === "_uuid" && column !== "project_ids") || (udt === "vector" && column !== "embedding")
+  if (special || !SOURCE_TYPES[kind]?.includes(udt)) throw failure(`Tipo incompatible en la columna ${label}`, `SQLite ${declared}, PostgreSQL ${udt}`)
   const convert = storageConverter(kind)
   const reject = (value: unknown): never => { throw failure(`Valor inesperado en la columna ${label}`, `${kind} recibió ${value === null ? "null" : typeof value}`) }
   return value => {
@@ -533,7 +536,7 @@ function publishFile(directory: string, staging: string, target: string, stamp: 
     if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
     assertTargetAbsent(target)
     assertStagingIntact(staging, stamp)
-    renameWithRetrySync(staging, target)
+    renameWithRetrySync(staging, target, () => { assertTargetAbsent(target); assertStagingIntact(staging, stamp) })
     fsyncDirectorySync(directory)
     return
   }
@@ -542,18 +545,34 @@ function publishFile(directory: string, staging: string, target: string, stamp: 
   fsyncDirectorySync(directory)
 }
 
+function unresolved(detail: string): Error {
+  return Object.assign(failure("La memoria tiene más de un nombre y no se pudo comprobar cuál retirar", detail), { code: "legacy_publication_unresolved" })
+}
+
 /**
- * Reads the physical outcome of an interrupted publish. The alias is retired only behind a directory
- * fsync that succeeded after the link, so a lost link can never be followed by a lost alias.
+ * Reads the physical outcome of an interrupted publish. The directory fsync comes first and must succeed;
+ * the alias goes only after a proof made after that fsync and right before the unlink: both names are one
+ * regular file with nlink=2, and it is the file whose identity was captured when the staging was sealed.
+ * Any doubt leaves both names in place.
  */
-function settlePublication(directory: string, staging: string, target: string): "absent" | "published" {
+function settlePublication(directory: string, staging: string, target: string, stamp: FileStamp): "absent" | "published" {
   const published = lstatOrNull(target)
   if (!published) return "absent"
   if (!published.isFile()) throw conflict("El destino de la memoria no es un archivo regular")
-  const alias = lstatOrNull(staging)
-  if (alias && !sameFile(published, alias)) throw conflict("Otro proceso publicó una memoria durante la importación")
+  const ours = (info: BigIntStats) => info.dev === stamp.dev && info.ino === stamp.ino && stamp.ino !== 0n && stamp.dev !== 0n
+  if (!lstatOrNull(staging)) {
+    if (!ours(published)) throw conflict("Otro proceso publicó una memoria durante la importación")
+    fsyncDirectorySync(directory)
+    return "published"
+  }
   fsyncDirectorySync(directory)
-  if (alias) { unlinkSync(staging); fsyncDirectorySync(directory) }
+  const proof = () => {
+    const current = lstatOrNull(target), alias = lstatOrNull(staging)
+    return Boolean(current?.isFile() && alias?.isFile() && current.nlink === 2n && alias.nlink === 2n && ours(current) && sameFile(current, alias))
+  }
+  if (!proof()) throw unresolved("el destino no es el staging verificado con dos nombres")
+  unlinkSync(staging)
+  fsyncDirectorySync(directory)
   return "published"
 }
 
@@ -561,7 +580,8 @@ function settlePublication(directory: string, staging: string, target: string): 
 function discardUnpublished(directory: string, attempt: string): void {
   try {
     const staging = lstatOrNull(stagingFile(directory, attempt)), published = lstatOrNull(databaseFile(directory))
-    if (staging && !(published && sameFile(published, staging))) removeStaging(directory, attempt)
+    // A staging with a second name, or any doubt about its identity, is never discarded.
+    if (staging && staging.nlink === 1n && !(published && sameFile(published, staging))) removeStaging(directory, attempt)
   } catch { /* the next attempt clears abandoned staging names under the mutex */ }
 }
 
@@ -583,7 +603,7 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
     revalidateEvidence(directory, allowed)
     try { publishFile(directory, staging, target, stamp) } catch (error) {
       // Inspect by name and by file identity before deciding; a published file is never undone.
-      if (settlePublication(directory, staging, target) === "absent") throw error
+      if (settlePublication(directory, staging, target, stamp) === "absent") throw error
     }
     if (aside) {
       try { rmSync(aside, { force: true }); fsyncDirectorySync(directory) } catch { /* the private name is harmless once the image is public */ }
@@ -628,18 +648,18 @@ export async function recoverPublication(directory: string): Promise<void> {
       inspectDataFile(directory)
       const published = lstatOrNull(target)
       if (!published || published.nlink < 2n) return
-      const unresolved = (detail: string) => Object.assign(failure("La memoria tiene más de un nombre y no se pudo comprobar cuál retirar", detail), { code: "legacy_publication_unresolved" })
+      // With sidecars the base may differ from its immutable reading, so recovery does not guess.
+      for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) throw unresolved(`sidecar ${suffix} junto a una base con dos nombres`)
       const attempt = published.nlink === 2n ? publishedAttempt(target) : null
       if (!attempt) throw unresolved(`nlink=${published.nlink}; sin procedencia de importación`)
       const alias = join(directory, `${STAGING_PREFIX}${attempt}`)
-      const proof = () => {
-        const current = lstatOrNull(target), other = lstatOrNull(alias)
-        return Boolean(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, other))
-      }
-      // Revalidated immediately before the unlink, after the provenance read.
-      if (!proof()) throw unresolved(`nlink=${published.nlink}; no existe el alias exacto del intento`)
       // The link must be durable before its alias goes away; a failed fsync leaves both names.
       fsyncDirectorySync(directory)
+      // Proof after the fsync and right before the unlink, bound to the inode read at the start.
+      const current = lstatOrNull(target), other = lstatOrNull(alias)
+      if (!(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, published) && sameFile(current, other))) {
+        throw unresolved(`nlink=${published.nlink}; no existe el alias exacto del intento`)
+      }
       unlinkSync(alias)
       fsyncDirectorySync(directory)
     } finally { await release().catch(() => undefined) }

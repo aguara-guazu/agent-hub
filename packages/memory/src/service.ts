@@ -193,12 +193,17 @@ export class MemoryService {
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
     this.recoverRestoredSnapshots()
-    await recoverPublication(this.directory)
-    // Absence proven by a strict lstat, with no sidecar and no pending restore: there is no SQLite stop to
-    // consult. The gate opens and the memory stays unavailable until the import publishes.
-    if (inspectDataFile(this.directory) !== "database" && !restoreStateBlock(file)) return null
+    try { await recoverPublication(this.directory) } catch (error) {
+      // A data file in conflict leaves the memory unavailable with its code; the Hub still listens to report it.
+      const code = (error as { code?: string }).code
+      if (code === "legacy_publication_unresolved" || code === "legacy_import_conflict") return null
+      throw error
+    }
     const permit = acquireDataOpenPermit(file)
     try {
+      // Absence proven by a strict lstat inside the shared permit, so a restore cannot complete between the
+      // check and the decision: there is no SQLite stop to consult and the memory waits for the import.
+      if (inspectDataFile(this.directory) !== "database" && !restoreStateBlock(file)) return null
       const gated = openDatabaseWithGate(file, { readOnly: true, timeout: 250 })
       try {
         const reader = gated.db
@@ -491,6 +496,7 @@ export class MemoryService {
     } catch (error) {
       if ((error as { code?: string }).code === "restart_required") throw error
       return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0, ai: defaultAI,
+        ...(error instanceof MemoryError && error.code ? { code: error.code } : {}),
         detail: error instanceof MemoryError ? error.message : "La memoria local no está disponible", warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
   }

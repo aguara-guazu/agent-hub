@@ -30,12 +30,14 @@ function retryable(error: unknown): boolean {
  * atomic but is not a flush barrier. Callers fsync file contents first; directory
  * fsync is unavailable on Windows, so fsyncDirectorySync is a no-op there.
  */
-export function renameWithRetrySync(source: string, destination: string): void {
+export function renameWithRetrySync(source: string, destination: string, revalidate?: () => void): void {
   const attempts = process.platform === "win32" ? 5 : 1
   for (let attempt = 0; ; attempt++) {
     try { renameSync(source, destination); return } catch (error) {
       if (attempt + 1 >= attempts || !retryable(error)) throw error
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1))
+      // The state the caller checked may have changed while the handle was busy.
+      revalidate?.()
     }
   }
 }
