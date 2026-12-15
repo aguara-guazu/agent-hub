@@ -3,7 +3,7 @@
 // The image is built in a private sibling file and describes itself through a provenance row:
 // nothing outside the image tracks whether an import is complete.
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, rmSync, statSync, unlinkSync, type BigIntStats } from "node:fs"
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, type BigIntStats } from "node:fs"
 import { open } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -11,9 +11,11 @@ import { pathToFileURL } from "node:url"
 import pg from "pg"
 import type { Vault } from "./config.js"
 import { MemoryDatabase, storageConverter } from "./database.js"
+import { LEGACY_IMPORT_KEY } from "./legacy-marker.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
 import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
+import { recoverSnapshotsAtStartup } from "./snapshot.js"
 import { startManagedDatabase, stopManagedDatabase } from "./runtime.js"
 
 export const DATABASE_FILE = "memory.sqlite"
@@ -22,7 +24,9 @@ const OLD_WORKER_TEMP = "memory.sqlite.migrating"
 const STAGING_PREFIX = "memory.sqlite.legacy-"
 const STAGING_NAME = /^memory\.sqlite\.legacy-[0-9a-f-]{36}(?:-wal|-shm|-journal)?$/
 const SIDECARS = ["-wal", "-shm", "-journal"] as const
-const PROVENANCE_KEY = "legacy_import"
+const PROVENANCE_KEY = LEGACY_IMPORT_KEY
+/** State file of 0.15.12. It is only evidence on the cold path, when no database exists. */
+const LEGACY_STATE_FILE = "migration.json"
 const PROVENANCE_VERSION = 1
 const MUTEX_TIMEOUT_MS = 600_000
 const EXCLUSIVE_TIMEOUT_MS = 60_000
@@ -45,6 +49,8 @@ export interface MigrationState {
   table?: string; copied: number; total: number
   tables: Record<string, number>
   error?: string; detail?: string; next_attempt_at?: string
+  /** Evidence of an earlier import without a database: waits for an explicit retry instead of importing on its own. */
+  action_required?: boolean
 }
 
 /** Row written by the last transaction of the import; the verified image carries its own origin. */
@@ -74,6 +80,7 @@ export function needsMigration(directory: string, vault: Vault): boolean {
 /** Progress and retry schedule live in memory: a new process starts from the image on disk. */
 const progress = new Map<string, MigrationState>()
 const active = new Map<string, Promise<MigrationState>>()
+const explicitImport = new Set<string>()
 const progressKey = (directory: string) => resolve(directory)
 const touch = (state: MigrationState) => { state.updated_at = new Date().toISOString() }
 
@@ -83,12 +90,20 @@ export function migrationState(directory: string): MigrationState | null {
 }
 /** Lets the next worker iteration retry a failed migration immediately. */
 export async function requestMigrationRetry(directory: string): Promise<void> {
-  const state = progress.get(progressKey(directory))
-  if (state?.state === "failed") { state.next_attempt_at = new Date().toISOString(); touch(state) }
+  const key = progressKey(directory)
+  const state = progress.get(key)
+  if (state?.state !== "failed") return
+  // The explicit action that D2 asks for: this attempt may import despite the evidence.
+  if (state.action_required) explicitImport.add(key)
+  state.next_attempt_at = new Date().toISOString()
+  touch(state)
 }
 export function migrationDue(directory: string): boolean {
-  const state = progress.get(progressKey(directory))
-  return state?.state !== "failed" || !state.next_attempt_at || Date.parse(state.next_attempt_at) <= Date.now()
+  const key = progressKey(directory)
+  const state = progress.get(key)
+  if (state?.state !== "failed") return true
+  if (state.action_required && !explicitImport.has(key)) return false
+  return !state.next_attempt_at || Date.parse(state.next_attempt_at) <= Date.now()
 }
 
 /** Last FATAL line of the managed cluster log: the actionable reason when PostgreSQL does not start. */
@@ -109,19 +124,53 @@ function stagingFile(directory: string, attempt: string): string { return join(d
 
 function present(path: string): boolean {
   try { lstatSync(path); return true } catch (error) {
-    // Only ENOENT is absence; EIO or EPERM must not read as "nothing there".
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    // Only ENOENT and ENOTDIR are absence; EIO or EPERM must not read as "nothing there".
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" || code === "ENOTDIR") return false
     throw error
   }
 }
 
-/** The 0.15.12 worker ignores the import mutex: its leftovers mean it may still own the temporary. */
-function assertNoOldWorkerFiles(directory: string): void {
-  for (const suffix of ["", ...SIDECARS]) {
-    if (present(join(directory, `${OLD_WORKER_TEMP}${suffix}`))) {
-      throw Object.assign(new Error("Hay restos de una importación anterior sin resolver"), { detail: `${OLD_WORKER_TEMP}${suffix}` })
-    }
+/**
+ * Signs of an earlier import, read only on the cold path (no memory.sqlite). Any of them means the
+ * data may have existed and was lost, so the import is not automatic. PostgreSQL is never removed.
+ *   - migration.json of 0.15.12 saying completed (running and failed allow a retry);
+ *   - a memory.sqlite.migrating, whose owner may still be a 0.15.12 worker;
+ *   - a SQLite image inside backups or snapshots.
+ * An unreadable or unrecognised state file counts as contradictory evidence, never as absence.
+ */
+function legacyEvidence(directory: string): string[] {
+  const found: string[] = []
+  let text: string | null = null
+  try { text = readFileSync(join(directory, LEGACY_STATE_FILE), "utf8") } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push(`${LEGACY_STATE_FILE} ilegible`)
   }
+  if (text !== null) {
+    let recorded: unknown
+    try { recorded = (JSON.parse(text) as { state?: unknown } | null)?.state } catch { /* classified below */ }
+    if (recorded === "completed" || recorded === "verified") found.push(`${LEGACY_STATE_FILE}: ${recorded}`)
+    else if (recorded !== "running" && recorded !== "failed") found.push(`${LEGACY_STATE_FILE} con contenido no reconocido`)
+  }
+  for (const suffix of ["", ...SIDECARS]) if (present(join(directory, `${OLD_WORKER_TEMP}${suffix}`))) found.push(`${OLD_WORKER_TEMP}${suffix}`)
+  const backups = join(directory, "backups")
+  let names: string[] = []
+  try { names = readdirSync(backups) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error }
+  const images = names.filter(name => !name.startsWith(".") && (present(join(backups, name, DATABASE_FILE)) || present(join(backups, name, "databases", DATABASE_FILE))))
+  if (images.length) found.push(`${images.length} copia(s) de ${DATABASE_FILE} en backups`)
+  return found
+}
+
+/** A pending restore is resolved before any import decision; the restored image is then respected as it is. */
+function resolvePendingRestore(directory: string, vault: Vault): void {
+  const target = databaseFile(directory)
+  if (!restoreStateBlock(target)) return
+  try {
+    recoverSnapshotsAtStartup(directory, vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR, consumer: "memory" })
+  } catch (error) {
+    throw failure("No se pudo resolver la restauración pendiente; la importación espera", error instanceof Error ? error.message : String(error))
+  }
+  const still = restoreStateBlock(target)
+  if (still) throw failure("Hay una restauración pendiente; la importación espera", still)
 }
 
 /** Under the import mutex no live attempt exists, so any staging name left behind is abandoned. */
@@ -304,9 +353,19 @@ function conflict(message: string, detail?: string): Error {
 
 /** The public name must be free: no entry at all, and no orphan -wal, -shm or -journal without a base. */
 function assertTargetAbsent(target: string): void {
+  // Sidecars first: with a -wal even an empty base may hold pages that only live there.
+  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) throw conflict("Hay archivos auxiliares de SQLite sin su base", suffix)
   const info = lstatOrNull(target)
   if (info) throw conflict("Ya existe un archivo en el destino de la memoria", info.isFile() ? "memory.sqlite" : "no_regular")
-  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) throw conflict("Hay archivos auxiliares de SQLite sin su base", suffix)
+}
+
+/** Under the exclusive, a regular zero-byte file with no sidecar is the same as no file (as in 0.15.12). */
+function retireEmptyTarget(directory: string, target: string): void {
+  const info = lstatOrNull(target)
+  if (!info?.isFile() || info.size !== 0n) return
+  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) return
+  unlinkSync(target)
+  fsyncDirectorySync(directory)
 }
 
 function assertStagingIntact(staging: string, stamp: FileStamp): void {
@@ -367,6 +426,7 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
   try {
     const blocked = restoreStateBlock(target)
     if (blocked) throw failure("Hay una restauración pendiente; la importación espera", blocked)
+    retireEmptyTarget(directory, target)
     assertTargetAbsent(target)
     assertStagingIntact(staging, stamp)
     try { publishFile(directory, staging, target) } catch (error) {
@@ -414,13 +474,17 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     // A second instance waits here without holding any data lock, still reported as running.
     release = await acquireFileLock(importMutex(directory), { timeoutMs: MUTEX_TIMEOUT_MS })
     signal?.throwIfAborted()
-    // Read again under the mutex: the instance that held it may have finished.
+    resolvePendingRestore(directory, vault)
+    // Read again under the mutex: the instance that held it may have finished, or a restore may have put an image there.
     if (hasDatabase(directory)) {
       state.state = "completed"
       touch(state)
       return result()
     }
-    assertNoOldWorkerFiles(directory)
+    const evidence = legacyEvidence(directory)
+    if (evidence.length && !explicitImport.delete(key)) {
+      throw Object.assign(failure("Hay indicios de una importación anterior y falta la memoria local. Si tenés abierta una versión anterior de Agent Hub, cerrala. Después restaurá una copia de seguridad o pedí importar de nuevo desde el PostgreSQL anterior.", evidence.join("; ")), { actionRequired: true })
+    }
     removeAbandonedStaging(directory)
     const attempt = randomUUID()
     const stamp = await importToStaging(directory, vault, attempt, state, signal)
@@ -436,11 +500,13 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     return result()
   } catch (error) {
     delete state.table
+    delete state.action_required
     state.state = "failed"
     state.error = error instanceof Error ? error.message : String(error)
     const detail = (error as { detail?: string }).detail
     if (detail) state.detail = detail
-    state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
+    if ((error as { actionRequired?: boolean }).actionRequired) state.action_required = true
+    else state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
     touch(state)
     return result()
   } finally {

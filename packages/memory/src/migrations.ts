@@ -2,6 +2,7 @@ import { availabilityMigration } from './connectors/calendar-window.js'
 import { scheduleArchiveMigration } from './schedules/project-archive.js'
 import { archiveMigration } from './projects/archive.js'
 import { assistantArchiveMigration, assistantMigration, portfolioMigration, notificationMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit } from './assistants/schema.js'
+import { legacyImportMarkerMigration } from "./legacy-marker.js"
 import { MEDIA_EMBEDDING_PENDING } from "./media-embedding.js"
 // SQLite schema. Equivalent to PostgreSQL schema version 4 (see legacy-postgres.ts for the import).
 // Conventions: ids are TEXT uuids; timestamps are ISO-8601 UTC TEXT ('YYYY-MM-DDTHH:MM:SS.sssZ') so they
@@ -1610,4 +1611,4 @@ DROP INDEX IF EXISTS entities_fact_stale_true;
 -- Keep only kind, order expression and id.
 DROP INDEX IF EXISTS entities_kind_order;
 CREATE INDEX entities_kind_order ON entities(kind,COALESCE(data->>'occurred_at',created_at) DESC,id);
-`]
+`, legacyImportMarkerMigration]
