@@ -1058,6 +1058,8 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
       const countKeys = new Set([...Object.keys(actual), ...Object.keys(counts)])
       for (const table of countKeys) check((actual[table] ?? 0) === (counts[table] ?? 0), `Los conteos importados no coinciden: ${table} (${actual[table] ?? 0} != ${counts[table] ?? 0})`)
       await applyRestoredState(sql, schemaVersion, exportedAt)
+      // El control de entrada usa las filas del archivo. El informe refleja los recibos reconstruidos.
+      counts.chat_read_receipts = Number((await sql.query("SELECT count(*) AS n FROM chat_read_receipts"))[0]!.n)
       for (const [originalPath, contentHash] of versionOriginals) {
         const stagedPath = staged.get(originalPath)
         check(stagedPath, "El respaldo tiene un original faltante o inválido")
