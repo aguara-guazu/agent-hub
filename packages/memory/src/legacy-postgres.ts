@@ -8,7 +8,7 @@ import { open } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { pathToFileURL } from "node:url"
-import pg from "pg"
+import type { Client } from "pg"
 import type { Vault } from "./config.js"
 import { MemoryDatabase, storageConverter } from "./database.js"
 import { LEGACY_IMPORT_KEY } from "./legacy-marker.js"
@@ -386,7 +386,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
   try { original = fstatSync(fd, { bigint: true }) } finally { closeSync(fd) }
   writeMark(join(directory, OLD_WORKER_TEMP), { version: 1, kind: TOMB_KIND, attempt,
     staging: { dev: String(original.dev), ino: String(original.ino) } })
-  let source: pg.Client | null = null
+  let source: Client | null = null
   let target: MemoryDatabase | null = null
   let stopOwned: (() => Promise<void>) | undefined
   let transaction = false
@@ -401,6 +401,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
     }
     beforeConnect()
     try { stopOwned = await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
+    const { default: pg } = await import("pg")
     source = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5000, options: "-c search_path=agenthub_memory,public", application_name: "agenthub-memory-migration" })
     source.on("error", () => undefined)
     beforeConnect()
