@@ -1641,14 +1641,14 @@ function withRecoveryLocksSync<T>(files: readonly string[], action: () => T): T 
   } catch (error) {
     const destination = (error as { lockPath?: unknown })?.lockPath
     const where = typeof destination === "string" ? `;destination=${destination}` : ""
-    throw new Error(`restore_pending:${error instanceof Error ? error.message : String(error)}${where}${detail}`)
+    throw wrapRestoreError(error, `restore_pending:${error instanceof Error ? error.message : String(error)}${where}${detail}`)
   }
   let result: T | undefined
   let failure: unknown = null
   try { result = action() } catch (error) { failure = error }
   try { release() } catch (error) { failure ??= error }
   if (isRestoreDiagnosticsBusy(failure)) throw failure
-  if (failure) throw new Error(`${failure instanceof Error ? failure.message : String(failure)}${detail}`)
+  if (failure) throw wrapRestoreError(failure, `${failure instanceof Error ? failure.message : String(failure)}${detail}`)
   return result as T
 }
 
@@ -1905,7 +1905,10 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     writeRestoreMarkers([state.targets.memoryDb, state.targets.hubDb, state.targets.decisionsDb], entry.path, state.generation)
   }
   const blocked = journals.find(entry => entry.state.state === "indeterminate")
-  if (blocked) throw new Error(`snapshot_restore_indeterminate:${blocked.state.error ?? "unknown"}`)
+  if (blocked) {
+    const reason = blocked.state.error ?? "unknown"
+    throw restoreFailure(reason.split(":", 1)[0] || "snapshot_restore_indeterminate", `snapshot_restore_indeterminate:${reason}`)
+  }
   const expectedTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
   const restores = journals.filter(entry => entry.state.state === "restore_prepared" || entry.state.state === "restoring" || entry.state.state === "final_prepared")
   const pendingRestores = restores
@@ -1924,11 +1927,12 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
     } else if (state.state === "restore_complete" || state.state === "closed") {
       try {
-        rebindPublishedMigration(directory)
+        // Terminal journals never re-trust the public path: if the image was
+        // substituted after publication, the pending identity still rejects it.
         finalizeTerminalJournal(directory, state)
         changed = true
       } catch (error) {
-        throw new Error(`snapshot_restore_cleanup_pending:${error instanceof Error ? error.message : String(error)}`)
+        throw wrapRestoreError(error, `snapshot_restore_cleanup_pending:${error instanceof Error ? error.message : String(error)}`)
       }
     } else if (state.state === "failed" || state.state === "rolled_back") {
       if (existsSync(staging)) { quarantineMoveSync(directory, staging); changed = true }
@@ -1956,8 +1960,8 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   if (pending.state === "restoring") {
     if (!pending.restore_plan) throw new Error("snapshot_restore_pending")
     try { rollbackStagedRestore(directory, pending) } catch (rollbackError) {
-      if (rollbackError instanceof RestoreIndeterminate) throw new Error(`snapshot_restore_indeterminate:${rollbackError.message}`)
-      throw new Error(`snapshot_recovery_failed:interrupted;rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
+      if (rollbackError instanceof RestoreIndeterminate) throw wrapRestoreError(rollbackError, `snapshot_restore_indeterminate:${rollbackError.message}`)
+      throw wrapRestoreError(rollbackError, `snapshot_recovery_failed:interrupted;rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
     }
     journalSync(directory, { ...pending, state: "rolled_back", error: "restore_interrupted", updated_at: now() })
     if (pending.targets) clearRestoreMarkers([pending.targets.memoryDb, pending.targets.hubDb, pending.targets.decisionsDb], pending.generation)
@@ -2005,16 +2009,16 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     // once final_prepared is durable, an I/O failure is retried forward on
     // the next boot; rolling back here could discard a partially published final set.
     if (finalPrepared && !(error instanceof RestoreIndeterminate)) {
-      throw new Error(`snapshot_recovery_pending:${error instanceof Error ? error.message : String(error)}`)
+      throw wrapRestoreError(error, `snapshot_recovery_pending:${error instanceof Error ? error.message : String(error)}`)
     }
-    if (error instanceof RestoreIndeterminate) throw new Error(`snapshot_restore_indeterminate:${error.message}`)
+    if (error instanceof RestoreIndeterminate) throw wrapRestoreError(error, `snapshot_restore_indeterminate:${error.message}`)
     try { rollbackStagedRestore(directory, active) } catch (rollbackError) {
-      if (rollbackError instanceof RestoreIndeterminate) throw new Error(`snapshot_restore_indeterminate:${rollbackError.message}`)
-      throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)};rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
+      if (rollbackError instanceof RestoreIndeterminate) throw wrapRestoreError(rollbackError, `snapshot_restore_indeterminate:${rollbackError.message}`)
+      throw wrapRestoreError(rollbackError, `snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)};rollback:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
     }
     journalSync(directory, { ...active, state: "rolled_back", error: error instanceof Error ? error.message : String(error), updated_at: now() })
     if (active.targets) clearRestoreMarkers([active.targets.memoryDb, active.targets.hubDb, active.targets.decisionsDb], active.generation)
-    throw new Error(`snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)}`)
+    throw wrapRestoreError(error, `snapshot_recovery_failed:${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
@@ -2102,10 +2106,22 @@ function setRestoreIntent(directory: string, state: SnapshotJournal, key: string
 
 class RestoreIndeterminate extends Error {}
 
+function restoreFailure(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code })
+}
+
+function wrapRestoreError(error: unknown, message: string): Error {
+  const wrapped = new Error(message)
+  const code = (error as { code?: unknown })?.code
+  if (typeof code === "string") (wrapped as Error & { code?: string }).code = code
+  return wrapped
+}
+
 function indeterminate(directory: string, state: SnapshotJournal, reason: string): never {
   const next: SnapshotJournal = { ...state, state: "indeterminate", error: reason, updated_at: now() }
   journalSync(directory, next)
-  throw new RestoreIndeterminate(reason)
+  const code = reason.split(":", 1)[0] || "restore_indeterminate"
+  throw Object.assign(new RestoreIndeterminate(reason), { code, reason })
 }
 
 /** Consolidates committed WAL pages before any database file is moved. */
@@ -3512,9 +3528,14 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
 
 /** durable close after the final images are public and verified. */
 function completeRestoredJournal(directory: string, state: SnapshotJournal): void {
-  // Rebind the legacy publication to the restored identity before the journal
-  // becomes terminal; recovery repeats this step if the process stops here.
-  rebindPublishedMigration(directory)
+  if (state.state !== "final_prepared") throw new Error("restore_journal_invalid")
+  // Rebind only from the recoverable final_prepared state. The restore journal's
+  // final hash is the authority; the public path is re-checked before trusting it.
+  if (state.restore_plan?.destinations.memoryDb?.staged) {
+    const expected = state.restore_final_hashes?.memoryDb
+    if (!expected) throw new Error("restore_final_hashes_missing")
+    rebindPublishedMigration(directory, expected)
+  }
   const complete: SnapshotJournal = { ...state, state: "restore_complete", updated_at: now() }
   journalSync(directory, complete)
   finalizeTerminalJournal(directory, complete)

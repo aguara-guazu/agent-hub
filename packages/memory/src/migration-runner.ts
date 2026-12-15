@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url"
 
 export interface ChildMigrationResult {
   ok: true
-  dev: number
-  ino: number
+  dev: string
+  ino: string
   versions: number[]
   applied?: number
 }
@@ -81,7 +81,8 @@ export function runMigrationChild(file: string, timeoutMs = 600_000, options: { 
         reject(new MemoryMigrationError(`exit=${code} signal=${signal ?? ""} ${detail}`.trim(), result?.code))
         return
       }
-      if (!Array.isArray(result.versions) || typeof result.dev !== "number" || typeof result.ino !== "number") {
+      if (!Array.isArray(result.versions) || typeof result.dev !== "string" || typeof result.ino !== "string"
+        || !/^\d+$/.test(result.dev) || !/^\d+$/.test(result.ino) || result.dev === "0" || result.ino === "0") {
         reject(new MemoryMigrationError("resultado inválido del hijo"))
         return
       }

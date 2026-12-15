@@ -10,6 +10,7 @@ import { restoreStateBlock } from "./restore-state.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { migrateMemorySchema } from "./migration-memory.js"
 import { MIGRATION_QUICK_CHECK_SETTING, migrationCount, readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
+import { statFileIdentity } from "./migration-identity.js"
 
 export interface Sql {
   query<T = Record<string, any>>(sql: string, params?: unknown[]): Promise<T[]>
@@ -546,9 +547,9 @@ export class MemoryDatabase implements Sql {
       await resume?.().catch(() => undefined)
     }
     try {
-      const info = statSync(this.file)
-      if (info.dev !== result.dev || info.ino !== result.ino) {
-        throw new MemoryMigrationError(`identity ${info.dev}:${info.ino} != ${result.dev}:${result.ino}`)
+      const identity = statFileIdentity(this.file)
+      if (!identity || identity.dev !== result.dev || identity.ino !== result.ino) {
+        throw new MemoryMigrationError(`identity ${identity?.dev ?? "?"}:${identity?.ino ?? "?"} != ${result.dev}:${result.ino}`)
       }
       if (result.versions.length !== migrationCount || result.versions.some((version, index) => version !== index + 1)) {
         throw new MemoryMigrationError(`child_versions=${result.versions.join(",")}`)

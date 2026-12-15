@@ -28,7 +28,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration, verifyPublishedMigrationIfPending } from "./legacy-postgres.js"
+import { consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration, verifyPublishedMigrationIfPending, type MigrationState } from "./legacy-postgres.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -459,6 +459,17 @@ export class MemoryService {
     const restoreWarnings = visibleRestoreWarnings(this.directory)
     const configuration = { database_configured: true, google_client_configured: this.vault.has("google-client"),
       deepseek_configured: this.vault.has("deepseek"), google_redirect_url: this.google.redirectUrl }
+    try {
+      await verifyPublishedMigrationIfPending(this.directory)
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      let migration: MigrationState | null = null
+      try { migration = migrationState(this.directory) } catch { /* reported by code below */ }
+      return { ready: false, state: 'unavailable' as const, ...configuration, counts: {}, pending_jobs: 0,
+        ai: defaultAI, ...(code ? { code } : {}), migration,
+        detail: code ?? (error instanceof Error ? error.message : "La memoria local no está disponible"),
+        warnings: restoreWarnings, restore_warnings: restoreWarnings }
+    }
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === 'failed' ? 'migration_pending' as const : 'migrating' as const, ...configuration, counts: {}, pending_jobs: 0,

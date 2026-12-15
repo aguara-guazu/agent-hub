@@ -1,19 +1,25 @@
 // Short-lived migration process. Runs on process.execPath with
 // ELECTRON_RUN_AS_NODE=1; the service process never keeps this working set.
-import { statSync } from "node:fs"
 import { SqliteEngine } from "./database-engine.js"
 import { acquireFileLocks } from "./file-lock.js"
 import { applyMigrations } from "./migration-apply.js"
 import { MIGRATION_QUICK_CHECK_SETTING, readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
+import { statFileIdentity, type DurableFileIdentity } from "./migration-identity.js"
 
 interface ChildResult {
   ok: boolean
   code?: string
-  dev?: number
-  ino?: number
+  dev?: string
+  ino?: string
   versions?: number[]
   applied?: number
   error?: string
+}
+
+function resultIdentity(file: string): DurableFileIdentity {
+  const identity = statFileIdentity(file)
+  if (!identity) throw new Error("database_identity_unavailable")
+  return identity
 }
 
 let finished = false
@@ -78,7 +84,7 @@ async function main(): Promise<void> {
     const initialVersions = readMigrationVersions(file)
     const initial = validateMigrationVersions(initialVersions)
     if (initial === "current") {
-      const info = statSync(file)
+      const info = resultIdentity(file)
       write({ ok: true, dev: info.dev, ino: info.ino, versions: initialVersions, applied: 0 })
       process.exitCode = 0
       return
@@ -95,7 +101,7 @@ async function main(): Promise<void> {
     const versions = readMigrationVersions(file)
     const state = validateMigrationVersions(versions)
     if (state === "current") {
-      const info = statSync(file)
+      const info = resultIdentity(file)
       write({ ok: true, dev: info.dev, ino: info.ino, versions, applied: 0 })
       process.exitCode = 0
       return
@@ -125,7 +131,7 @@ async function main(): Promise<void> {
     if (timer) clearTimeout(timer)
     engine.close()
     engine = null
-    const info = statSync(file)
+    const info = resultIdentity(file)
     write({
       ok: true,
       dev: info.dev,
