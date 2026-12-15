@@ -502,7 +502,15 @@ export class MemoryService {
       if (!backup?.header_valid || !backup.verified) throw new MemoryError(409, "El respaldo no se pudo verificar.", false, "restore_backup_invalid")
       path = backup.path
     } finally { await release().catch(() => undefined) }
-    try { return await snapshots.prepareRestore(path) } catch (error) {
+    // The same checks run again under the exclusive SnapshotStore takes, right before it writes anything.
+    const precondition = () => {
+      let state: string
+      try { state = inspectDataFile(this.directory) } catch (error) { throw new MemoryError(409, error instanceof Error ? error.message : "Conflicto en la carpeta de datos", false, (error as { code?: string }).code ?? "memory_aux_present") }
+      if (state === "database") throw new MemoryError(409, "La memoria local ya existe: no se restaura encima.", false, "memory_present")
+      if (migrationBlockers(this.directory).length) throw new MemoryError(409, "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.", false, "migration_activity")
+    }
+    try { return await snapshots.prepareRestore(path, { precondition }) } catch (error) {
+      if (error instanceof MemoryError) throw error
       throw new MemoryError(409, error instanceof Error ? error.message : "No se pudo preparar la restauración", false, "restore_backup_invalid")
     }
   }

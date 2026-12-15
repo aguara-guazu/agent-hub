@@ -1062,7 +1062,11 @@ export class SnapshotStore {
   }
 
   /** Verifies, extracts and authenticates a snapshot into staging; activation happens on next startup. */
-  async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
+  /**
+   * `precondition` is optional and runs under the data exclusive this method takes, right before anything is
+   * written. It throws to refuse. Callers that pass none behave exactly as before.
+   */
+  async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean; precondition?: () => void } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
     return withSnapshotLock(this.directory, async () => {
       // source I/O, authentication and archive hashes happen before any data handle is suspended.
       const source = await this.stageSnapshotSource(snapshot)
@@ -1082,6 +1086,7 @@ export class SnapshotStore {
       let published = false
       try {
         return await withExclusiveDataLocks(this.targets, async () => {
+          options.precondition?.()
           if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
           const directoryTargets = [this.targets.originals, this.targets.recordings, this.targets.desktopRecordings]
             .filter((path): path is string => typeof path === "string")
