@@ -25,7 +25,7 @@ export function useMemoryMutation<T = any>(operation: string, onSuccess?: (data:
 }
 export function useMemoryStatus() {
   return useQuery({ queryKey: ['memory-status'], queryFn: () => api.get<any>('/memory/status'),
-    refetchInterval: query => query.state.data?.state === "migrating" ? 2_000 : false })
+    refetchInterval: query => query.state.data?.state === "migrating" ? 2_000 : query.state.data?.migration?.blocking ? 5_000 : false })
 }
 
 /** One long-poll per visible shell: the core pushes a revision after committing writes; hidden windows stay quiet. */

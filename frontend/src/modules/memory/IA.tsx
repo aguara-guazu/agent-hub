@@ -7,7 +7,6 @@ import { useT } from "../../i18n"
 import { api } from "../../lib/api"
 import { useMemoryStatus } from "../../lib/memory"
 import { DeepseekKeyRow, KiroKeyRow } from "./Credentials"
-import { useMemoryBanner } from "../../pages/settings/MemoryBanner"
 import { SettingRow, SettingsSection, useErrorDetail } from "../../pages/settings/SettingRow"
 import { useMemoryAction } from "../../pages/settings/memory"
 
@@ -100,12 +99,10 @@ export default function IA() {
   const dedupe = useMemoryAction("dedupe_people", t("ai.maintenance.failed"), queued("dedupe"))
   const tidy = useMemoryAction("tidy_memory", t("ai.maintenance.failed"), queued("tidy"))
 
-  const banner = useMemoryBanner()
   const savingNote = saveAI.isPending ? <span className="xs t3" role="status">{t("ai.saving")}</span> : undefined
 
   return <>
     <SettingsSection title={t("sections.ia")} action={savingNote}>
-      {banner}
       {status.isPending || (ready && !ai) ? <SkeletonRows count={5} avatar={false} /> : ai && <>
         <List>
           <ExtractionRows ai={ai} apply={apply} commit={commit} deepseekConfigured={status.data?.deepseek_configured === true} needsModel={status.data?.defaults?.provider_state === "needs_model"} />

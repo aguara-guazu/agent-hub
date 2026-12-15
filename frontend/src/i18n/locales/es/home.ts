@@ -27,6 +27,8 @@ const home = {
     serviceStopped: "El servicio de Agent Hub está detenido: los clientes no reciben herramientas.",
     restartService: "Reiniciar servicio",
     memoryUnavailable: "La memoria no responde. Agent Hub vuelve a intentar abrirla.",
+    memoryNeedsAttention: "Falta la memoria local o hay otra importación en curso. Abrí Memoria para resolverlo.",
+    openMemory: "Abrir Memoria",
     memoryMigrating: "La memoria se está actualizando. Los pendientes de memoria aparecen al terminar.",
     viewProcessing: "Ver procesamiento",
   },

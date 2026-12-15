@@ -4,7 +4,6 @@ import { Button, ConfirmDialog, Input, List, SkeletonRows, useToast } from "../.
 import { useT } from "../../i18n"
 import { api, pickSaveFile, type SaveFileHandle } from "../../lib/api"
 import { useMemoryStatus } from "../../lib/memory"
-import { useMemoryBanner } from "../../pages/settings/MemoryBanner"
 import { SettingRow, SettingsSection, useErrorDetail } from "../../pages/settings/SettingRow"
 import { useMemoryAction } from "../../pages/settings/memory"
 
@@ -21,7 +20,6 @@ export default function Respaldos() {
   const cache = useQueryClient()
   const status = useMemoryStatus()
   const ready = status.data?.ready === true
-  const banner = useMemoryBanner()
   const [restorePath, setRestorePath] = useState("")
   const [legacyPath, setLegacyPath] = useState("")
   const [pending, setPending] = useState<string | null>(null)
@@ -65,7 +63,6 @@ export default function Respaldos() {
   })
   return (
     <SettingsSection title={t("sections.respaldos")}>
-      {banner}
       {status.isPending ? <SkeletonRows count={3} avatar={false} /> : (
         <List>
           <SettingRow label={t("backups.memory.label")} hint={t("backups.memory.hint")}>

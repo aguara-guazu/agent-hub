@@ -57,6 +57,8 @@ export interface MigrationState {
   error?: string; detail?: string; next_attempt_at?: string
   /** Evidence of an earlier import without a database: waits for an explicit retry instead of importing on its own. */
   action_required?: boolean
+  /** The diagnosis comes from activity or from a reading that failed: there is nothing to authorize, only to wait. */
+  blocking?: boolean
 }
 
 /** Row written by the last transaction of the import; the verified image carries its own origin. */
@@ -899,6 +901,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
   } catch (error) {
     delete state.table
     delete state.action_required
+    delete state.blocking
     state.state = "failed"
     state.error = error instanceof Error ? error.message : String(error)
     const detail = (error as { detail?: string }).detail
@@ -907,6 +910,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
       state.action_required = true
       const binding = (error as { binding?: Binding }).binding
       if (binding) diagnosed.set(key, binding); else diagnosed.delete(key)
+      if (binding?.blocking) state.blocking = true
     } else state.next_attempt_at = new Date(Date.now() + ((error as { retryInMs?: number }).retryInMs ?? RETRY_DELAY_MS)).toISOString()
     touch(state)
     return result()

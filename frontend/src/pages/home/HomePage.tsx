@@ -60,7 +60,11 @@ function PageBanner() {
     return <Banner tone="danger" action={window.agentHub && <Button small disabled={restart.isPending} onClick={() => restart.mutate()}>{t("banner.restartService")}</Button>}>{t("banner.serviceStopped")}</Banner>
   }
   const state = memory.data?.state
-  if (state === "migrating" || state === "migration_pending") {
+  if (state === "migration_pending") {
+    // Without progress to show: the memory is waiting for a decision or for another importer.
+    return <Banner tone="warn" action={<Link className="btn btn-sm" to="/memory">{t("banner.openMemory")}</Link>}>{t("banner.memoryNeedsAttention")}</Banner>
+  }
+  if (state === "migrating") {
     return <Banner tone="neutral" action={<Link className="btn btn-sm" to="/activity?tab=procesamiento">{t("banner.viewProcessing")}</Link>}>{t("banner.memoryMigrating")}</Banner>
   }
   if (memory.isError || (memory.data && !memory.data.ready)) {

@@ -98,7 +98,7 @@ export function useMemoryAction<T = any>(operation: string, onSuccess?: (data: T
   })
 }
 
-export interface MemoryStatus { ready: boolean; state?: string; detail?: string; migration?: { total?: number; copied?: number; error?: string; action_required?: boolean; next_attempt_at?: string } }
+export interface MemoryStatus { ready: boolean; state?: string; detail?: string; migration?: { total?: number; copied?: number; error?: string; action_required?: boolean; blocking?: boolean; next_attempt_at?: string } }
 
 export function useMemoryReady() {
   return useQuery({
