@@ -26,7 +26,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, migrationState, needsMigration } from './legacy-postgres.js'
+import { databaseFile, migrationState, needsMigration, verifyPublishedMigration } from './legacy-postgres.js'
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -182,6 +182,7 @@ export class MemoryService {
   }
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
+    verifyPublishedMigration(this.directory)
     const file = databaseFile(this.directory)
     const permit = acquireDataOpenPermit(file)
     try {
@@ -240,6 +241,7 @@ export class MemoryService {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
     }
+    verifyPublishedMigration(this.directory)
     const db = new MemoryDatabase(databaseFile(this.directory))
     try { await db.migrate() } catch {
       await db.close().catch(() => undefined)
