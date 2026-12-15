@@ -53,7 +53,9 @@ export class JobRunner {
     const orphaned = await this.store.db.query(`UPDATE jobs SET state=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
       error=CASE WHEN attempts>=max_attempts THEN 'El proceso de trabajos se cerró inesperadamente en cada intento de este trabajo' ELSE error END,
       lease_until=NULL,lease_owner=NULL,available_at=now(),updated_at=now()
-      WHERE state='running' AND lease_until<now() AND lease_owner IS NOT $1 RETURNING id,kind,state,attempts,max_attempts`, [this.workerId])
+      WHERE state='running' AND lease_until<now() AND lease_owner IS NOT $1
+      AND NOT EXISTS(SELECT 1 FROM settings g WHERE g.key='${ADMISSION_SETTING}' AND CAST(g.value->>'until' AS INTEGER)>(CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4) AS INTEGER)))
+      RETURNING id,kind,state,attempts,max_attempts`, [this.workerId])
     for (const job of orphaned) console.error(`[job ${job.id}] ${job.kind} intento ${job.attempts}/${job.max_attempts}: el worker anterior se cerró con el trabajo en curso; queda ${job.state === 'failed' ? 'fallido' : 'en cola'}`)
     if (orphaned.length) this.store.changed()
     const earliest = (a: number | null, b: number | null) => a === null ? b : b === null ? a : Math.min(a, b)
