@@ -1640,4 +1640,24 @@ WHEN (OLD.text IS NOT NEW.text OR OLD.version_id IS NOT NEW.version_id)
 BEGIN
  DELETE FROM embeddings WHERE fragment_id=NEW.id;
 END;
+`, `
+CREATE TABLE search_entity_hashes (
+ entity_id TEXT PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+ content_hash TEXT NOT NULL
+) WITHOUT ROWID;
+INSERT INTO search_entity_hashes SELECT id,md5(memory_entity_text(title,data)) FROM entities
+ WHERE data->>'merged_into' IS NULL AND data->>'memory_state' IS NOT 'archived';
+CREATE TRIGGER search_hash_insert AFTER INSERT ON entities
+WHEN NEW.data->>'merged_into' IS NULL AND NEW.data->>'memory_state' IS NOT 'archived' BEGIN
+ INSERT INTO search_entity_hashes VALUES(NEW.id,md5(memory_entity_text(NEW.title,NEW.data)));
+END;
+CREATE TRIGGER search_hash_update AFTER UPDATE OF title,data ON entities
+WHEN OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data BEGIN
+ DELETE FROM search_entity_hashes WHERE entity_id=OLD.id;
+ INSERT INTO search_entity_hashes SELECT NEW.id,md5(memory_entity_text(NEW.title,NEW.data))
+ WHERE NEW.data->>'merged_into' IS NULL AND NEW.data->>'memory_state' IS NOT 'archived';
+END;
+CREATE INDEX fragments_version_id ON fragments(version_id,id);
+CREATE INDEX sources_active_current ON sources(current_version_id,entity_id) WHERE status='active';
+CREATE INDEX entities_recent ON entities(updated_at DESC,id);
 `]

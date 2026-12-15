@@ -65,7 +65,7 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
   for (const results of [lexical, semantic]) results.forEach((r, rank) => scores.set(r.id, (scores.get(r.id) ?? 0) + 1 / (60 + rank + 1)))
   const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
   const page = ranked.slice(input.offset, input.offset + input.limit)
-  const rows = page.length ? await db.query(`${select} ${joins} WHERE f.id IN (SELECT value FROM json_each($1)) AND ${visibleFragment("f.id")} AND ${visibleEntity("e.id")}`, [page.map(([fragmentId]) => fragmentId)]) : []
+  const rows = page.length ? await db.query(`${select} ${joins} WHERE f.id IN (SELECT value FROM json_each($8)) AND ${filters.where}`, [...filters.params, page.map(([fragmentId]) => fragmentId)]) : []
   const byId = new Map(rows.map(row => [row.id, row]))
   return { items: page.flatMap(([fragmentId, score]) => { const row = byId.get(fragmentId); return row ? [{ ...citation(row), score }] : [] }), total: ranked.length,
     limit: input.limit, offset: input.offset, semantic_status: semanticStatus, exhaustive: false,
@@ -84,10 +84,12 @@ function filterSql(input: SearchInput) {
   return {
     params: [input.project_id ?? null, input.person_id ?? null, input.kind ?? null, input.provider ?? null, input.from ?? null, input.to ?? null, 'active'],
     where: `${visibleEntity("e.id")} AND ${visibleFragment("f.id")} AND s.current_version_id=f.version_id AND s.status=$7
-      AND ($1 IS NULL OR EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=f.id AND fp.project_id=$1))
-      AND ($2 IS NULL OR f.speaker_id=$2) AND ($3 IS NULL OR e.kind=$3) AND ($4 IS NULL OR s.provider=$4)
-      AND ($5 IS NULL OR ${occurredAt}>=ts($5))
-      AND ($6 IS NULL OR ${occurredAt}<=ts($6))
+      ${input.project_id ? "AND f.id IN (SELECT fragment_id FROM fragment_projects WHERE project_id=$1)" : ""}
+      ${input.person_id ? "AND f.speaker_id=$2" : ""}
+      ${input.kind ? "AND e.kind=$3" : ""}
+      ${input.provider ? "AND s.provider=$4" : ""}
+      ${input.from ? `AND ${occurredAt}>=ts($5)` : ""}
+      ${input.to ? `AND ${occurredAt}<=ts($6)` : ""}
       ${input.unassigned ? `AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=f.id) AND NOT EXISTS(SELECT 1 FROM links pl WHERE pl.from_id=e.id AND pl.type='project')` : ''}`,
   }
 }

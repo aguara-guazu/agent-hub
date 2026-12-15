@@ -30,7 +30,7 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
   const add = (rows: Record<string, any>[]) => rows.forEach((row, rank) => scores.set(row.key, (scores.get(row.key) ?? 0) + 1 / (60 + rank + 1)))
   if (!input.query) {
     const rows = await db.query(`SELECT 'entity:'||e.id AS key FROM entities e WHERE ${entityScope("e")}
-      ORDER BY e.updated_at DESC,key LIMIT 200`, params)
+      ORDER BY e.updated_at DESC,e.id LIMIT 200`, params)
     add(rows)
   } else {
     // Lexical, semantic and coverage queries are independent and run on separate reader connections.
@@ -107,9 +107,9 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
       SELECT v.key FROM scored v WHERE v.distance < 0.85
         AND (v.entity_id IS NULL OR v.content_hash=(SELECT md5(memory_entity_text(e.title,e.data)) FROM entities e WHERE e.id=v.entity_id))
       ORDER BY v.distance,v.key LIMIT 200`, [...params,queryVector(vectors[0]!),model,vectors[0]!.length])
-      const coverageQuery = db.query(`SELECT (SELECT count(*) FROM entities WHERE data->>'merged_into' IS NULL AND data->>'memory_state' IS NOT 'archived') AS entities,
-        (SELECT count(*) FROM entity_embeddings emb JOIN entities e ON e.id=emb.entity_id WHERE emb.model=$1
-          AND emb.content_hash=md5(memory_entity_text(e.title,e.data)) AND e.data->>'merged_into' IS NULL AND e.data->>'memory_state' IS NOT 'archived') AS indexed_entities,
+      const coverageQuery = db.query(`SELECT (SELECT count(*) FROM search_entity_hashes) AS entities,
+        (SELECT count(*) FROM entity_embeddings emb JOIN search_entity_hashes h
+          ON h.entity_id=emb.entity_id AND h.content_hash=emb.content_hash WHERE emb.model=$1) AS indexed_entities,
         (SELECT count(*) FROM fragments f JOIN sources s ON s.current_version_id=f.version_id AND s.status='active') AS fragments,
         (SELECT count(*) FROM embeddings emb JOIN fragments f ON f.id=emb.fragment_id JOIN sources s ON s.current_version_id=f.version_id AND s.status='active' WHERE emb.model=$1) AS indexed_fragments`, [model])
       const [semantic, coverageRows] = await Promise.all([semanticQuery, coverageQuery])
