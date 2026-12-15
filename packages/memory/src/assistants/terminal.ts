@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 import { childEnv, killTree } from '@agenthub/gateway/platform'
 import { Ajv } from 'ajv'
-import { Ajv2020 } from 'ajv/dist/2020.js'
+import { jsonValidator2020 } from "../json-validator.js"
 import { cliLabels, findExtractionCli, validCliModel, type ExtractionCli } from '../cli-extraction.js'
 import { check, MemoryError } from '../contracts.js'
 import { isKiroV3Session, kiroConfigOption } from '../kiro-v3.js'
@@ -160,7 +160,7 @@ async function run(input: AssistantTerminalInput, team?: TeamBridge): Promise<As
   const { args, prompt } = await invocation(input, env, team)
   const acp = provider === 'kiro' && team
   signal.throwIfAborted()
-  const Validator = schema.$schema === 'http://json-schema.org/draft-07/schema#' ? Ajv : Ajv2020
+  const Validator = schema.$schema === 'http://json-schema.org/draft-07/schema#' ? Ajv : jsonValidator2020()
   const validate = new Validator({ strict: false, validateFormats: false }).compile(schema)
   const deadline = AbortSignal.timeout(600_000)
   const lifetime = AbortSignal.any([signal, deadline])

@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createWorker, OEM } from 'tesseract.js'
+import type { createWorker } from "tesseract.js"
 import { z } from 'zod'
 import { check, MemoryError, parse } from '../contracts.js'
 import { NativeEmbeddings } from '../native-embeddings.js'
@@ -58,6 +58,8 @@ export class MediaRuntime {
       signal.throwIfAborted()
       if (!worker) {
         check(this.ocr.installed(), 'Falta descargar OCR local', 409)
+        const { createWorker, OEM } = (await import("tesseract.js")).default
+        signal.throwIfAborted()
         const starting = createWorker(['eng','spa'], OEM.LSTM_ONLY, { langPath: this.ocr.directory, cacheMethod: 'none', gzip: true, errorHandler: () => {} })
         try { worker = await interruptibleOCR(starting, signal) }
         catch (error) { void starting.then(late => late.terminate()).catch(() => {}); throw error }

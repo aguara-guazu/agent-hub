@@ -146,6 +146,7 @@ const sharedEnv: NodeJS.ProcessEnv = {
 /** Entorno de core. Es un objeto vivo: el runtime versionado agrega sus variables antes de arrancar y el supervisor lo lee en cada arranque. */
 const coreEnv: NodeJS.ProcessEnv = {
     ...sharedEnv,
+    NODE_COMPILE_CACHE: join(stateDir, "compile-cache", app.getVersion()),
     AGENTHUB_HUB_HOST: CORE_HOST,
     AGENTHUB_HUB_PORT: String(CORE_PORT),
     AGENTHUB_LOCAL_MODE: "1",

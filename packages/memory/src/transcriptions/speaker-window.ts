@@ -1,5 +1,4 @@
 // OCR runs on the device. Return only a speaker label, never other window text.
-import { createWorker, OEM, PSM } from "tesseract.js"
 import { MediaAssets } from "./media-assets.js"
 
 export function speakerLabel(text: string, tile: boolean): string | null {
@@ -26,6 +25,8 @@ export async function openSpeakerOCR(directory: string, signal: AbortSignal) {
       }
     }
     for (const file of assets.files) await assets.verified(file.name)
+    signal.throwIfAborted()
+    const { createWorker, OEM, PSM } = (await import("tesseract.js")).default
     signal.throwIfAborted()
     const worker = await createWorker(["eng", "spa"], OEM.LSTM_ONLY, { langPath: assets.directory, cacheMethod: "none", errorHandler: () => {} })
     return {

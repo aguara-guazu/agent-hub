@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { childEnv, killTree } from '@agenthub/gateway/platform'
 import { inspectNativeProcess } from '@agenthub/gateway'
-import { Ajv2020 } from 'ajv/dist/2020.js'
+import { jsonValidator2020 } from "./json-validator.js"
 import { check, MemoryError } from './contracts.js'
 import { effortLevels, kiroEfforts } from './reasoning.js'
 import { KiroFleetCatalog, kiroFleetDiscoveryError } from "./agents/kiro-fleet-catalog.js"
@@ -407,7 +407,7 @@ export class CliExtractionRuntime {
         const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(text!.trim())
         let value: unknown
         try { value = JSON.parse(fenced?.[1] ?? text!) } catch { throw new MemoryError(502, `${cliLabels[provider]} no devolvió JSON válido.`) }
-        const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema)
+        const validate = new (jsonValidator2020())({ strict: false, validateFormats: false }).compile(schema)
         check(validate(value), `La respuesta de ${cliLabels[provider]} no cumple el esquema de extracción.`, 502)
         return { value, usage: { model: actualModel, input_tokens: inputTokens, output_tokens: outputTokens } }
       } finally {

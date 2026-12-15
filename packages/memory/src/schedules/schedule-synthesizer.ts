@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Ajv2020 } from 'ajv/dist/2020.js'
+import { jsonValidator2020 } from "../json-validator.js"
 import type { AIConfig } from '../config.js'
 import { usesRemoteExtraction } from '../config.js'
 import type { MemoryAI } from '../ai.js'
@@ -23,7 +23,7 @@ export class EngineSynthesizer implements Synthesizer {
       const result = await this.o.cli.synthesize(config.extraction, config.extraction_model, input.system, input.content, input.schema, { signal: input.signal, effort: config.extraction_reasoning_effort, onSpawn: input.onSpawn })
       return { value: result.value, usage: result.usage }
     }
-    const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(input.schema)
+    const validate = new (jsonValidator2020())({ strict: false, validateFormats: false }).compile(input.schema)
     const result = await this.o.ai.forJob(config, input.signal).extract(input.system, input.content, z.unknown().refine(value => validate(value), 'La síntesis no cumple el esquema'))
     return { value: result.value, usage: { model: result.usage.model ?? config.extraction_model, input_tokens: result.usage.input_tokens ?? 0, output_tokens: result.usage.output_tokens ?? 0 } }
   }
