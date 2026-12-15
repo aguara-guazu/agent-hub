@@ -34,7 +34,7 @@ function childCommand(file: string): { command: string; args: string[] } {
  * Migrations run in a short-lived process so the V8/JS working set of the
  * migration never stays in the long-lived service. The child owns the data lock.
  */
-export function runMigrationChild(file: string, timeoutMs = 600_000): Promise<ChildMigrationResult> {
+export function runMigrationChild(file: string, timeoutMs = 600_000, options: { quickCheck?: boolean } = {}): Promise<ChildMigrationResult> {
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>
     const { command, args } = childCommand(file)
@@ -45,6 +45,7 @@ export function runMigrationChild(file: string, timeoutMs = 600_000): Promise<Ch
           ELECTRON_RUN_AS_NODE: "1",
           AGENTHUB_MIGRATION_PARENT_PID: String(process.pid),
           AGENTHUB_MIGRATION_TIMEOUT_MS: String(timeoutMs),
+          AGENTHUB_MIGRATION_QUICK_CHECK: options.quickCheck ? "1" : "0",
         },
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         windowsHide: true,

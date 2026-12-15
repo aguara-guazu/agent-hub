@@ -13,6 +13,7 @@ import { NativeEmbeddingPool } from './native-embeddings.js'
 import { NATIVE_EMBEDDING_MODEL } from './embedding-model.js'
 import { z } from 'zod'
 import { MemoryDatabase, openMemoryDatabase } from "./database.js"
+import { runQuickCheckChild } from "./quick-check-runner.js"
 import { MIGRATION_QUICK_CHECK_SETTING } from "./migration-state.js"
 import { Vault, defaultAI, localUrl, type AIConfig } from './config.js'
 import { MemoryStore } from './store.js'
@@ -360,9 +361,16 @@ export class MemoryService {
       let result = ""
       let failure: string | null = null
       try {
-        const rows = await db.queryReader<Record<string, unknown>>("PRAGMA quick_check")
-        result = rows.map(row => String(row.quick_check ?? Object.values(row)[0] ?? "")).join("; ")
-        if (rows.length !== 1 || result !== "ok") failure = result || "quick_check_failed"
+        if (db.file === ":memory:") {
+          const rows = await db.queryReader<Record<string, unknown>>("PRAGMA quick_check")
+          result = rows.map(row => String(row.quick_check ?? Object.values(row)[0] ?? "")).join("; ")
+          if (rows.length !== 1 || result !== "ok") failure = result || "quick_check_failed"
+        } else {
+          const rows = await runQuickCheckChild(db.file)
+          result = rows.join("; ")
+          if (rows.length !== 1 || result !== "ok") failure = result || "quick_check_failed"
+          await db.shrinkMemory().catch(() => undefined)
+        }
       } catch (error) {
         failure = error instanceof Error ? error.message : String(error)
         result = failure

@@ -5,8 +5,8 @@ import { statSync } from "node:fs"
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 
-export type EngineRole = 'writer' | 'reader' | 'lock' | 'probe'
-export interface EngineRequest { id: number; op: 'query' | 'exec' | 'many' | 'cursor-open' | 'cursor-next' | 'cursor-close' | 'lock' | 'unlock' | 'promote' | 'close'; sql?: string; params?: unknown[]; rows?: unknown[][]; cursor?: number; size?: number }
+export type EngineRole = "writer" | "reader" | "lock" | "probe" | "maintenance"
+export interface EngineRequest { id: number; op: "query" | "exec" | "many" | "cursor-open" | "cursor-next" | "cursor-close" | "lock" | "unlock" | "promote" | "close"; sql?: string; params?: unknown[]; rows?: unknown[][]; cursor?: number; size?: number }
 export type EngineResponse = { id: number; result: unknown } | { id: number; error: { message: string; code?: string | undefined; errcode?: number | undefined } }
 
 type Conversion = 'json' | 'bool' | 'omit' | null
@@ -199,13 +199,15 @@ export class SqliteEngine {
       if (info.dev !== identity.dev || info.ino !== identity.ino) throw new Error("database_identity_changed")
       file = identity.path
     }
-    this.db = new DatabaseSync(file, { timeout: role === 'lock' ? 200 : busyTimeoutMs, enableForeignKeyConstraints: true })
-    if (role === 'lock') return
+    this.db = new DatabaseSync(file, { timeout: role === "lock" ? 200 : busyTimeoutMs, enableForeignKeyConstraints: true })
+    if (role === "lock") return
     registerFunctions(this.db)
-    if (role === 'writer') this.promoteToWriter()
-    else if (role === 'reader') {
-      this.db.exec(`PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8192; PRAGMA mmap_size=67108864`)
-      this.db.exec('PRAGMA query_only=ON')
+    if (role === "writer") this.promoteToWriter()
+    else if (role === "reader" || role === "maintenance") {
+      const cache = role === "maintenance" ? -2048 : -8192
+      const mmap = role === "maintenance" ? 0 : 67108864
+      this.db.exec(`PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=${cache}; PRAGMA mmap_size=${mmap}`)
+      this.db.exec("PRAGMA query_only=ON")
     }
   }
 
@@ -213,7 +215,7 @@ export class SqliteEngine {
   promoteToWriter(): void {
     // Writers reconcile large sets; keep their page cache and mmap bounded so RSS does not stay at the scan peak.
     this.db.exec(`PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=67108864`)
-    this.db.exec('PRAGMA journal_mode=WAL')
+    this.db.exec("PRAGMA journal_mode=WAL")
   }
 
   private prepare(sql: string): Prepared {
@@ -332,9 +334,9 @@ function serve(): void {
       else if (request.op === 'cursor-next') result = engine.nextRows(request.cursor!, request.size ?? 128)
       else if (request.op === 'cursor-close') engine.closeCursor(request.cursor!)
       else if (request.op === 'lock') { lockWaiters.push(request.id); if (lockWaiters.length === 1) attemptLock(); return }
-      else if (request.op === 'unlock') engine.unlock()
-      else if (request.op === 'promote') engine.promoteToWriter()
-      else if (request.op === 'close') { engine.close(); port.postMessage({ id: request.id, result: null }); port.close(); return }
+      else if (request.op === "unlock") engine.unlock()
+      else if (request.op === "promote") engine.promoteToWriter()
+      else if (request.op === "close") { engine.close(); port.postMessage({ id: request.id, result: null }); port.close(); return }
       port.postMessage({ id: request.id, result } satisfies EngineResponse)
     } catch (error) { port.postMessage(failure(request.id, error)) }
   })

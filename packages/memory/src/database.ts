@@ -369,13 +369,27 @@ export class MemoryDatabase implements Sql {
     if (this.suspended) throw new DatabaseError("La base de memoria está suspendida", "database_suspended")
     if (this.closed) throw new DatabaseError('La base de memoria se cerró')
     const busy = this.options.busyTimeoutMs ?? 30_000
+    // A private in-memory database is one connection shared by every lane.
+    if (this.file === ":memory:") {
+      return this.writer ??= new Lane(this.file, "writer", busy, this.identity)
+    }
     if (role === "probe") return this.writer ??= new Lane(this.identity?.path ?? this.file, "probe", busy, this.identity)
     if (role === "writer") return this.writer ??= new Lane(this.identity?.path ?? this.file, "writer", busy, this.identity)
     if (role === 'lock') return this.lock ??= new Lane(join(this.directory, 'memory.lock'), 'lock', busy)
     // Readers open after the writer so the WAL file and schema already exist.
     this.lane('writer')
-    if (this.readers.length < (this.options.readers ?? 2)) this.readers.push(new Lane(this.identity?.path ?? this.file, "reader", busy, this.identity))
-    return this.readers.reduce((best, lane) => lane.waiting < best.waiting ? lane : best)
+    const target = this.options.readers ?? 2
+    if (this.readers.length === 0) {
+      const lane = new Lane(this.identity?.path ?? this.file, "reader", busy, this.identity)
+      this.readers.push(lane)
+      return lane
+    }
+    let best = this.readers.reduce((best, lane) => lane.waiting < best.waiting ? lane : best)
+    if (best.waiting > 0 && this.readers.length < target) {
+      best = new Lane(this.identity?.path ?? this.file, "reader", busy, this.identity)
+      this.readers.push(best)
+    }
+    return best
   }
 
   private current(): ActiveTransaction | undefined {
@@ -490,14 +504,14 @@ export class MemoryDatabase implements Sql {
     await Promise.all(lanes.map(lane => lane.send({ op: "exec", sql: "PRAGMA shrink_memory" }).catch(() => undefined)))
   }
 
-  async migrate(): Promise<boolean> {
-    if (this.file === ":memory:") return this.migrateMemory()
+  async migrate(options: { markQuickCheck?: boolean } = {}): Promise<boolean> {
+    if (this.file === ":memory:") return this.migrateMemory(options.markQuickCheck === true)
     if (validateMigrationVersions(readMigrationVersions(this.file)) === "current") return false
-    return this.migrateThroughChild()
+    return this.migrateThroughChild(options.markQuickCheck === true)
   }
 
   /** In-memory databases belong to one process, so tests apply the same migration list locally. */
-  private async migrateMemory(): Promise<boolean> {
+  private async migrateMemory(markQuickCheck: boolean): Promise<boolean> {
     let applied = 0
     await this.transaction(async sql => {
       await sql.query("CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
@@ -507,12 +521,16 @@ export class MemoryDatabase implements Sql {
         exec: async statement => { await this.lane("writer").send({ op: "exec", sql: statement }) },
         query: (statement, params) => sql.query(statement, params),
       }, versions)
+      if (markQuickCheck && applied > 0) {
+        await sql.query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+          [MIGRATION_QUICK_CHECK_SETTING, JSON.stringify({ migrated_at: new Date().toISOString() })])
+      }
     })
     return applied > 0
   }
 
   /** File migrations run in the short-lived child, then the same instance reopens. */
-  private async migrateThroughChild(): Promise<boolean> {
+  private async migrateThroughChild(markQuickCheck: boolean): Promise<boolean> {
     await this.close()
     this.closePromise = null
     this.laneClose = null
@@ -520,7 +538,7 @@ export class MemoryDatabase implements Sql {
     let resume: (() => Promise<void>) | null = null
     try {
       resume = await suspendDataHandles([this.file])
-      result = await runMigrationChild(this.file)
+      result = await runMigrationChild(this.file, 600_000, { quickCheck: markQuickCheck })
     } catch (error) {
       await this.close().catch(() => undefined)
       throw error
@@ -639,7 +657,7 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
     const memory = new MemoryDatabase(file)
     try {
       beforeOpen?.()
-      await memory.migrate()
+      await memory.migrate({ markQuickCheck: true })
       return memory
     } catch (error) {
       await memory.close().catch(() => undefined)
@@ -655,16 +673,31 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
   if (existing) {
     let hot: MemoryDatabase | null = null
     try {
-      hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
-      const state = validateMigrationVersions(await hot.probeSchemaVersions())
-      if (state === "current") {
-        const promotion = hot.promoteWriter()
-        hot.warmReaders()
-        await promotion
-        return hot
+      const walPending = (() => {
+        try { return statSync(`${file}-wal`).size > 0 } catch { return false }
+      })()
+      if (walPending) {
+        // A writable probe closing over a pending WAL checkpoints it. Validate
+        // with a read-only handle and leave the WAL/SHM files in place.
+        const state = validateMigrationVersions(readMigrationVersions(file))
+        if (state === "current") {
+          hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
+          await hot.queryWriter("SELECT 1")
+          hot.warmReaders()
+          return hot
+        }
+      } else {
+        hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
+        const state = validateMigrationVersions(await hot.probeSchemaVersions())
+        if (state === "current") {
+          const promotion = hot.promoteWriter()
+          hot.warmReaders()
+          await promotion
+          return hot
+        }
+        await hot.close()
+        hot = null
       }
-      await hot.close()
-      hot = null
     } catch (error) {
       await hot?.close().catch(() => undefined)
       throw error
@@ -683,16 +716,7 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
       return new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
     }
     db = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
-    if (await db.migrate()) {
-      try {
-        await db.queryWriter(
-          "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-          [MIGRATION_QUICK_CHECK_SETTING, JSON.stringify({ migrated_at: new Date().toISOString() })],
-        )
-      } catch {
-        // The integrity check is best effort; the migrated database is already admissible.
-      }
-    }
+    await db.migrate({ markQuickCheck: true })
     return db
   } catch (error) {
     await db?.close().catch(() => undefined)

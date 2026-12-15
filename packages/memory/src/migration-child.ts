@@ -4,7 +4,7 @@ import { statSync } from "node:fs"
 import { SqliteEngine } from "./database-engine.js"
 import { acquireFileLocks } from "./file-lock.js"
 import { applyMigrations } from "./migration-apply.js"
-import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
+import { MIGRATION_QUICK_CHECK_SETTING, readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 
 interface ChildResult {
   ok: boolean
@@ -109,6 +109,11 @@ async function main(): Promise<void> {
         exec: sql => { checkpoint(); engine!.exec(sql) },
         query: <T,>(sql: string, params?: unknown[]) => { checkpoint(); return engine!.query(sql, params) as T[] },
       }, new Set(versions))
+      if (applied > 0 && process.env.AGENTHUB_MIGRATION_QUICK_CHECK === "1") {
+        checkpoint()
+        engine.query("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+          [MIGRATION_QUICK_CHECK_SETTING, JSON.stringify({ migrated_at: new Date().toISOString() })])
+      }
       // Last liveness check before the irreversible publish.
       checkpoint()
       engine.exec("COMMIT")
