@@ -199,7 +199,7 @@ export class SqliteEngine {
       if (info.dev !== identity.dev || info.ino !== identity.ino) throw new Error("database_identity_changed")
       file = identity.path
     }
-    this.db = new DatabaseSync(file, { timeout: role === "lock" ? 200 : busyTimeoutMs, enableForeignKeyConstraints: true })
+    this.db = new DatabaseSync(file, { readOnly: role === "maintenance", timeout: role === "lock" ? 200 : busyTimeoutMs, enableForeignKeyConstraints: true })
     if (role === "lock") return
     registerFunctions(this.db)
     if (role === "writer") this.promoteToWriter()

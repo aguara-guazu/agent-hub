@@ -1,3 +1,4 @@
+import { lstatFileIdentity } from "./migration-identity.js"
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
@@ -17,9 +18,11 @@ export function runQuickCheckChild(file: string, timeoutMs = 600_000): Promise<s
     const { command, args } = childCommand(file)
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(command, args, {
+      const identity = lstatFileIdentity(file)
+      if (!identity) throw new Error("quick_check_identity_unavailable")
+      child = spawn(command, [...args, identity.dev, identity.ino, String(process.pid)], {
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
         windowsHide: true,
       })
     } catch (error) {
@@ -44,7 +47,7 @@ export function runQuickCheckChild(file: string, timeoutMs = 600_000): Promise<s
     child.stdout!.on("data", chunk => { stdout += chunk })
     child.stderr!.on("data", chunk => { stderr += chunk })
     child.on("error", error => finish(() => reject(error)))
-    child.on("exit", code => finish(() => {
+    child.on("close", code => finish(() => {
       const line = stdout.trim().split("\n").at(-1) ?? ""
       let result: { ok?: boolean; result?: string[]; error?: string } | null = null
       try { result = JSON.parse(line) } catch { /* reported below */ }

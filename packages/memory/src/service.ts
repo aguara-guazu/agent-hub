@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { ModuleEnabled } from '@agenthub/shared/modules'
 import { hubLog } from "./report.js"
 import { sweepIssueDrafts } from "./diagnostic-report.js"
@@ -361,9 +362,32 @@ export class MemoryService {
         this.armMaintenanceQuickCheck(QUICK_CHECK_IDLE_RETRY_MS)
         return
       }
-      // Claim the marker first, so only one service process runs the check.
-      const claimed = await db.query<{ value: unknown }>("DELETE FROM settings WHERE key=$1 RETURNING value", [MIGRATION_QUICK_CHECK_SETTING])
-      if (!claimed.length) return
+      const prior = pending[0]!.value as { state?: string; owner?: number; started?: number; claim?: string }
+      if (prior.state === "failed") return
+      if (prior.state === "claimed" && prior.owner && prior.claim) {
+        let dead = prior.owner === process.pid && prior.started !== performance.timeOrigin
+        try { process.kill(prior.owner, 0) } catch (error) { dead = (error as NodeJS.ErrnoException).code === "ESRCH" }
+        if (dead) await db.queryWriter(`UPDATE settings SET value=json_set(value,'$.until',0)
+          WHERE key=$1 AND json_extract(value,'$.claim')=$2`, [MIGRATION_QUICK_CHECK_SETTING, prior.claim])
+      }
+      const claim = randomUUID()
+      const claimed = await db.queryWriter<{ attempts: number }>(`UPDATE settings SET value=json_set(value,
+        '$.state','claimed','$.owner',$2,'$.started',$3,'$.claim',$4,'$.until',$5,
+        '$.attempts',coalesce(json_extract(value,'$.attempts'),0)+1)
+        WHERE key=$1 AND coalesce(json_extract(value,'$.state'),'pending')!='failed'
+        AND coalesce(json_extract(value,'$.until'),0)<$6 AND coalesce(json_extract(value,'$.attempts'),0)<3
+        RETURNING json_extract(value,'$.attempts') AS attempts`,
+      [MIGRATION_QUICK_CHECK_SETTING, process.pid, performance.timeOrigin, claim, Date.now() + 660_000, Date.now()])
+      if (!claimed.length) {
+        await db.queryWriter(`UPDATE settings SET value=json_set(value,'$.state','failed','$.error','memory_quick_check_failed')
+          WHERE key=$1 AND json_extract(value,'$.state')='claimed' AND json_extract(value,'$.attempts')>=3
+          AND json_extract(value,'$.until')<$2`, [MIGRATION_QUICK_CHECK_SETTING, Date.now()])
+        const waiting = await db.queryWriter<{ until: number }>(`SELECT json_extract(value,'$.until') AS until FROM settings
+          WHERE key=$1 AND json_extract(value,'$.state')='claimed'`, [MIGRATION_QUICK_CHECK_SETTING])
+        if (waiting[0]) this.armMaintenanceQuickCheck(Math.max(QUICK_CHECK_IDLE_RETRY_MS, waiting[0].until - Date.now() + 1))
+        return
+      }
+      let interrupted = false
       const started = Date.now()
       let result = ""
       let failure: string | null = null
@@ -379,8 +403,18 @@ export class MemoryService {
           await db.shrinkMemory().catch(() => undefined)
         }
       } catch (error) {
+        interrupted = true
         failure = error instanceof Error ? error.message : String(error)
         result = failure
+      }
+      if (failure === null) {
+        await db.queryWriter("DELETE FROM settings WHERE key=$1 AND json_extract(value,'$.claim')=$2", [MIGRATION_QUICK_CHECK_SETTING, claim])
+      } else {
+        const retry = interrupted && claimed[0]!.attempts < 3
+        await db.queryWriter(`UPDATE settings SET value=json_set(value,'$.state',$3,'$.until',0,
+          '$.error','memory_quick_check_failed','$.detail',$4) WHERE key=$1 AND json_extract(value,'$.claim')=$2`,
+        [MIGRATION_QUICK_CHECK_SETTING, claim, retry ? "pending" : "failed", failure.slice(0, 500)])
+        if (retry) this.armMaintenanceQuickCheck(QUICK_CHECK_DELAY_MS)
       }
       hubLog(this.directory).event("database", "quick_check", {
         state: failure ? "failed" : "ok",
@@ -544,7 +578,9 @@ export class MemoryService {
     }
     try {
       const { db } = await this.get()
-      const counts = await db.query('SELECT kind,count(*) AS count FROM entities GROUP BY kind')
+      const [integrity] = await db.query<{ detail: string }>(`SELECT json_extract(value,'$.detail') AS detail FROM settings
+        WHERE key=$1 AND json_extract(value,'$.state')='failed'`, [MIGRATION_QUICK_CHECK_SETTING])
+      const counts = await db.query("SELECT kind,count(*) AS count FROM entities GROUP BY kind")
       const loop = this.jobs?.status()
       const worker = { ...((await db.query("SELECT value FROM settings WHERE key='worker'"))[0]?.value ?? {}),
         state: loop?.state ?? "stopped", running_jobs: loop?.running_jobs ?? 0, next_wake_at: loop?.next_wake_at ?? null,
@@ -553,7 +589,7 @@ export class MemoryService {
       const [sources] = await db.query('SELECT count(*) AS count,max(synced_at) AS last_import FROM sources')
       const [pending] = await db.query("SELECT count(*) AS count FROM jobs WHERE state IN ('queued','running','waiting')")
       const defaults = await this.defaults.status()
-      return { ready: true, state: "ready" as const, ...configuration, counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
+      return { ready: true, state: "ready" as const, ...configuration, ...(integrity ? { code: "memory_quick_check_failed", detail: integrity.detail } : {}), counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
         worker, ai: selectedAI(await this.aiSettings(), defaults), defaults, warnings: restoreWarnings, restore_warnings: restoreWarnings }
     } catch (error) {
       if ((error as { code?: string }).code === "restart_required") throw error
