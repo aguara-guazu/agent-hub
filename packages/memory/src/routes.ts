@@ -7,7 +7,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { MemoryService } from './service.js'
 import { memoryTools } from './operations.js'
-import { check, id, parse } from './contracts.js'
+import { check, id, MemoryError, parse } from './contracts.js'
 import { buildReport, tailLog } from './report.js'
 import { createRequire } from 'node:module'
 import { homedir, release } from 'node:os'
@@ -125,7 +125,10 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     finally { reply.raw.off('close', abort) }
   })
   app.post('/api/memory/migration/retry', { preHandler: auth }, async () => {
-    await requestMigrationRetry(options.directory)
+    const outcome = await requestMigrationRetry(options.directory)
+    // A retry that enables nothing is never a 200: the caller gets the reason as a code.
+    if (outcome === "blocking") throw new MemoryError(409, "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.", false, "migration_retry_blocked")
+    if (outcome === "changed") throw new MemoryError(409, "Cambió lo que hay en la carpeta de datos desde el aviso. Revisá el aviso y volvé a intentar.", false, "migration_retry_changed")
     return service.status()
   })
   let defaultsTimer: ReturnType<typeof setInterval> | undefined

@@ -30,7 +30,6 @@ const SIDECARS = ["-wal", "-shm", "-journal"] as const
 const TOMB_MARK = "reserva.json"
 const TOMB_KIND = "agenthub-legacy-import-reservation"
 const START_PARENT = process.ppid
-const EMPTY_PREFIX = "memory.sqlite.empty-"
 const PROVENANCE_KEY = LEGACY_IMPORT_KEY
 /** State file of 0.15.12. It is only evidence on the cold path, when no database exists. */
 const LEGACY_STATE_FILE = "migration.json"
@@ -117,25 +116,27 @@ const diagnosed = new Map<string, Binding>()
 /**
  * Lets the next worker iteration retry a failed migration. For an evidence diagnosis it grants the one-use
  * authorization only if the evidence is exactly what the diagnosis saw; otherwise it refuses and the
- * diagnosis stands. Returns whether the attempt was enabled.
+ * diagnosis stands.
  */
-export async function requestMigrationRetry(directory: string): Promise<boolean> {
+export type RetryOutcome = "granted" | "not_applicable" | "blocking" | "changed"
+export async function requestMigrationRetry(directory: string): Promise<RetryOutcome> {
   const key = progressKey(directory)
   const state = progress.get(key)
-  if (state?.state !== "failed") return false
+  if (state?.state !== "failed") return "not_applicable"
   if (state.action_required) {
     const seen = diagnosed.get(key)
-    if (!seen || seen.blocking || !seen.origin) return false
+    if (!seen || seen.blocking || !seen.origin) return "blocking"
     try {
       const current = collectEvidence(directory)
       const activity = collectActivity(directory)
-      if (activity.activity.length || activity.indeterminate.length || evidenceDigest(current) !== seen.digest) return false
-    } catch { return false }
+      if (activity.activity.length || activity.indeterminate.length) return "blocking"
+      if (evidenceDigest(current) !== seen.digest) return "changed"
+    } catch { return "blocking" }
     authorizations.set(key, seen)
   }
   state.next_attempt_at = new Date().toISOString()
   touch(state)
-  return true
+  return "granted"
 }
 export function migrationDue(directory: string): boolean {
   const key = progressKey(directory)
@@ -528,25 +529,31 @@ function assertTargetAbsent(target: string): void {
 }
 
 /**
- * Under the exclusive, a regular zero-byte file with no sidecar is the same as no file. It is moved to a
- * private name rather than deleted, and only a verified publication discards it.
+ * Under the exclusive, a regular zero-byte file with no sidecar is the same as no file. It is recorded in the
+ * reservation's mark and moved inside the reservation, where it stays until a verified publication. There
+ * is no reversal: after a cut it is still inside the reservation.
  */
-function setAsideEmptyTarget(directory: string, target: string, attempt: string): string | null {
+function moveEmptyIntoTomb(directory: string, target: string, attempt: string): { path: string; dev: bigint; ino: bigint } | null {
   const info = lstatOrNull(target)
   if (!info?.isFile() || info.size !== 0n) return null
   for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) return null
-  const aside = join(directory, `${EMPTY_PREFIX}${attempt}`)
-  if (lstatOrNull(aside)) throw conflict("Ya existe el apartado del archivo vacío")
-  renameWithRetrySync(target, aside)
-  // The moved file must still be what was inspected, and nothing may have opened the public name meanwhile.
-  const moved = lstatOrNull(aside)
-  const sidecar = SIDECARS.find(suffix => lstatOrNull(`${target}${suffix}`))
-  if (!moved?.isFile() || moved.nlink !== 1n || moved.size !== 0n || sidecar) {
-    if (!lstatOrNull(target)) renameWithRetrySync(aside, target)
-    throw conflict("El archivo vacío cambió mientras se apartaba", sidecar ?? "apartado")
-  }
+  const tombPath = join(directory, OLD_WORKER_TEMP), name = `empty-${attempt}`
+  const tomb = readTomb(directory)
+  if (tomb.kind !== "own" || tomb.attempt !== attempt) throw conflict("No está la reserva de este intento para guardar el archivo vacío")
+  writeMark(tombPath, { version: 1, kind: TOMB_KIND, attempt, empty: { name, dev: String(info.dev), ino: String(info.ino) } }, true)
+  renameWithRetrySync(target, join(tombPath, name))
+  fsyncDirectorySync(tombPath)
   fsyncDirectorySync(directory)
-  return aside
+  return { path: join(tombPath, name), dev: info.dev, ino: info.ino }
+}
+
+/** Only after a verified publication, and only the very file that was moved in. */
+function dropMovedEmpty(directory: string, moved: { path: string; dev: bigint; ino: bigint }): void {
+  const info = lstatOrNull(moved.path)
+  if (info?.isFile() && info.size === 0n && info.nlink === 1n && info.dev === moved.dev && info.ino === moved.ino) {
+    rmSync(moved.path, { force: true })
+    fsyncDirectorySync(join(directory, OLD_WORKER_TEMP))
+  }
 }
 
 /** Right before the link the evidence must be exactly what the attempt started with: anything new, changed or gone aborts. */
@@ -630,11 +637,11 @@ function discardUnpublished(directory: string, attempt: string): void {
 async function publishStaging(directory: string, attempt: string, stamp: FileStamp, startDigest: string, binding: Binding, signal?: AbortSignal): Promise<void> {
   const target = databaseFile(directory), staging = stagingFile(directory, attempt)
   const release = await acquireFileLocks([target], { timeoutMs: EXCLUSIVE_TIMEOUT_MS })
-  let aside: string | null = null
+  let moved: ReturnType<typeof moveEmptyIntoTomb> = null
   try {
     const blocked = restoreStateBlock(target)
     if (blocked) throw failure("Hay una restauración pendiente; la importación espera", blocked)
-    aside = setAsideEmptyTarget(directory, target, attempt)
+    moved = moveEmptyIntoTomb(directory, target, attempt)
     assertTargetAbsent(target)
     assertStagingIntact(staging, stamp)
     // Immediately before the link: a 0.15.12 importer must have its .migrating to reach its own rename.
@@ -645,14 +652,7 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
       // Inspect by name and by file identity before deciding; a published file is never undone.
       if (settlePublication(directory, staging, target, stamp) === "absent") throw error
     }
-    if (aside) {
-      try { rmSync(aside, { force: true }); fsyncDirectorySync(directory) } catch { /* the private name is harmless once the image is public */ }
-      aside = null
-    }
-  } catch (error) {
-    // Nothing became public: the empty file goes back to its name.
-    if (aside) { try { if (!lstatOrNull(target)) renameWithRetrySync(aside, target) } catch { /* it stays under its private name */ } }
-    throw error
+    if (moved) dropMovedEmpty(directory, moved)
   } finally { await release().catch(() => undefined) }
 }
 
@@ -722,10 +722,21 @@ function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attemp
   if (!info) return { kind: "absent" }
   if (!info.isDirectory()) return { kind: "foreign" }
   try {
-    if (readdirSync(path).join("|") !== TOMB_MARK || !lstatOrNull(join(path, TOMB_MARK))?.isFile()) return { kind: "foreign" }
+    // The mark, and at most an empty database file moved in by an attempt of ours.
+    const entries = readdirSync(path)
+    if (!entries.includes(TOMB_MARK) || !lstatOrNull(join(path, TOMB_MARK))?.isFile() || entries.some(name => name !== TOMB_MARK && !/^empty-[0-9a-f-]{36}$/.test(name))) return { kind: "foreign" }
     const mark = JSON.parse(readFileSync(join(path, TOMB_MARK), "utf8")) as { version?: unknown; kind?: unknown; attempt?: unknown }
     return mark.version === 1 && mark.kind === TOMB_KIND && typeof mark.attempt === "string" && ATTEMPT_ID.test(mark.attempt) ? { kind: "own", attempt: mark.attempt } : { kind: "foreign" }
   } catch { return { kind: "foreign" } }
+}
+
+/** The mark is written whole to a temporary name and renamed over the old one, with fsync of file and directory. */
+function writeMark(tombDirectory: string, value: Record<string, unknown>, replace: boolean): void {
+  const mark = join(tombDirectory, TOMB_MARK), temp = `${mark}.tmp`
+  const fd = openSync(replace ? temp : mark, "wx", 0o600)
+  try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
+  if (replace) renameWithRetrySync(temp, mark)
+  fsyncDirectorySync(tombDirectory)
 }
 
 function reserveTomb(directory: string, attempt: string): "created" | "reused" {
@@ -739,8 +750,7 @@ function reserveTomb(directory: string, attempt: string): "created" | "reused" {
   try {
     const mark = join(path, TOMB_MARK)
     if (!created) rmSync(mark, { force: true })
-    const fd = openSync(mark, "wx", 0o600)
-    try { writeSync(fd, JSON.stringify({ version: 1, kind: TOMB_KIND, attempt })); fsyncSync(fd) } finally { closeSync(fd) }
+    writeMark(path, { version: 1, kind: TOMB_KIND, attempt }, false)
     fsyncDirectorySync(path)
     fsyncDirectorySync(directory)
   } catch (error) {
@@ -754,7 +764,9 @@ function reserveTomb(directory: string, attempt: string): "created" | "reused" {
 function releaseTomb(directory: string, attempt: string): void {
   try {
     const tomb = readTomb(directory)
-    if (tomb.kind === "own" && tomb.attempt === attempt && !lstatOrNull(databaseFile(directory))) {
+    // A reservation holding an empty database moved in by this attempt is kept: the file lives only there.
+    const holdsEmpty = readdirSync(join(directory, OLD_WORKER_TEMP)).some(name => name.startsWith("empty-"))
+    if (tomb.kind === "own" && tomb.attempt === attempt && !holdsEmpty && !lstatOrNull(databaseFile(directory))) {
       rmSync(join(directory, OLD_WORKER_TEMP), { recursive: true, force: true })
       fsyncDirectorySync(directory)
     }
@@ -768,6 +780,8 @@ function recoverInterruptedReservation(directory: string): void {
   const staging = lstatOrNull(stagingFile(directory, tomb.attempt))
   if (!staging?.isFile() || staging.nlink !== 1n) return
   removeStaging(directory, tomb.attempt)
+  // A reservation holding an empty database stays: it is the only place that file lives.
+  if (readdirSync(join(directory, OLD_WORKER_TEMP)).some(name => name.startsWith("empty-"))) return
   rmSync(join(directory, OLD_WORKER_TEMP), { recursive: true, force: true })
   fsyncDirectorySync(directory)
 }
