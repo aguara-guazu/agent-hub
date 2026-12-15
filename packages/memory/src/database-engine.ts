@@ -292,7 +292,12 @@ export class SqliteEngine {
     }
   }
   unlock(): void { if (this.locked) { this.db.exec('ROLLBACK'); this.locked = false } }
-  close(): void { for (const cursor of [...this.cursors.keys()]) this.closeCursor(cursor); this.db.close() }
+  close(): void {
+    for (const cursor of [...this.cursors.keys()]) this.closeCursor(cursor)
+    // N38g: a retry after a reported close failure must be able to finish. If the
+    // native handle is already closed, do not call close a second time.
+    if (this.db.isOpen) this.db.close()
+  }
 }
 
 function serve(): void {

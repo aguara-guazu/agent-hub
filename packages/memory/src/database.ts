@@ -63,6 +63,10 @@ class Lane {
   private seq = 0
   private tail: Promise<unknown> = Promise.resolve()
   private failure: Error | null = null
+  private closing = false
+  private closed = false
+  private exited = false
+  private closePromise: Promise<void> | null = null
   waiting = 0
 
   constructor(file: string, role: EngineRole, busyTimeoutMs: number, identity?: DatabaseFileIdentity | null) {
@@ -81,26 +85,56 @@ class Lane {
       this.pending.clear()
     }
     this.worker.on('error', fail)
-    this.worker.on('exit', () => fail(new DatabaseError('La base de memoria se cerró')))
+    this.worker.on('exit', () => { this.exited = true; fail(new DatabaseError('La base de memoria se cerró')) })
   }
-  send<T = unknown>(request: Omit<EngineRequest, 'id'>): Promise<T> {
-    if (this.failure) return Promise.reject(this.failure)
+  private request<T = unknown>(request: Omit<EngineRequest, 'id'>): Promise<T> {
     const id = ++this.seq
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      this.worker.postMessage({ ...request, id })
+      try { this.worker.postMessage({ ...request, id }) } catch (error) {
+        this.pending.delete(id)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
+  }
+  send<T = unknown>(request: Omit<EngineRequest, 'id'>): Promise<T> {
+    if (this.failure) return Promise.reject(this.failure)
+    if (this.closing || this.closed) return Promise.reject(new DatabaseError('La base de memoria se cerró'))
+    return this.request(request)
   }
   /** Runs `fn` with exclusive use of this connection; queued callers wait in order. */
   hold<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.failure) return Promise.reject(this.failure)
+    if (this.closing || this.closed) return Promise.reject(new DatabaseError('La base de memoria se cerró'))
     this.waiting++
     const run = this.tail.then(fn, fn).finally(() => { this.waiting-- })
     this.tail = run.then(() => undefined, () => undefined)
     return run
   }
-  async close(): Promise<void> {
-    if (!this.failure) await this.send({ op: 'close' }).catch(() => undefined)
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise
+    this.closing = true
+    const promise = this.performClose()
+    this.closePromise = promise
+    promise.catch(() => { if (this.closePromise === promise) this.closePromise = null })
+    return promise
+  }
+  private async performClose(): Promise<void> {
+    await this.tail
+    // Direct sends (cursors, locks) are not part of the hold queue. Let admitted
+    // work settle before asking the worker to close the SQLite handle.
+    while (this.pending.size > 0) await new Promise<void>(resolve => setImmediate(resolve))
+    if (this.exited) { this.closed = true; return }
+    try {
+      // N38g: the worker reports SQLite close failures; they are never swallowed.
+      await this.request({ op: 'close' })
+    } catch (error) {
+      // A terminated thread is as final as a successful SQLite close.
+      if (this.exited) { this.closed = true; return }
+      throw error
+    }
     await this.worker.terminate()
+    this.closed = true
   }
 }
 
@@ -130,6 +164,8 @@ export class MemoryDatabase implements Sql {
   private providerError: Error | null = null
   private identity: DatabaseFileIdentity | null = null
   private readonly lockPath: string | null
+  private laneClose: Promise<void> | null = null
+  private closePromise: Promise<void> | null = null
 
   constructor(readonly file: string, private readonly options: { readers?: number; busyTimeoutMs?: number } = {}) {
     this.directory = dirname(file)
@@ -200,33 +236,58 @@ export class MemoryDatabase implements Sql {
     }
   }
 
+  private laneList(): Lane[] {
+    return [...this.readers, this.writer, this.lock].filter((lane): lane is Lane => Boolean(lane))
+  }
+
   private async closeLanes(): Promise<void> {
-    const lanes = [...this.readers, this.writer, this.lock].filter((lane): lane is Lane => Boolean(lane))
-    this.readers = []; this.writer = null; this.lock = null
-    await Promise.all(lanes.map(lane => lane.close()))
+    const lanes = this.laneList()
+    const results = await Promise.allSettled(lanes.map(lane => lane.close()))
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (failed) throw failed.reason
+    // N38f: references are dropped only after every lane confirmed its close.
+    this.readers = []
+    this.writer = null
+    this.lock = null
+  }
+
+  private closeLanesShared(): Promise<void> {
+    if (this.laneClose) return this.laneClose
+    const promise = this.closeLanes()
+    this.laneClose = promise
+    promise.catch(() => { if (this.laneClose === promise) this.laneClose = null })
+    return promise
   }
 
   private async suspend(): Promise<boolean> {
-    if (this.closed || this.suspended) return false
+    // N38f: a provider suspension never observes an empty lane set while a close is in flight.
+    if (this.closePromise) { await this.closePromise; return false }
+    if (this.closed) return false
+    if (this.suspended && !this.sharedLock) return false
+    // A previous suspension may have failed before releasing the lease. Retry the
+    // same lanes; only a verified close may release it.
     this.suspended = true
     try {
-      await this.closeLanes()
+      await this.closeLanesShared()
       const release = this.sharedLock
       this.sharedLock = null
       release?.()
       return true
     } catch (error) {
-      // The shared lease is only dropped after closeLanes succeeds. If the release
-      // itself failed, openShared() on resume establishes a fresh lease.
-      this.suspended = false
+      // Keep admission closed and lanes referenced so resume/close can retry the same lanes.
+      this.suspended = true
       throw error
     }
   }
 
   private async resume(): Promise<void> {
     if (this.closed || this.restartRequired) return
+    if (this.closePromise) { await this.closePromise; if (this.closed) return }
     if (!this.suspended && this.sharedLock) return
     if (this.suspended && this.sharedLock) {
+      // A failed suspension may have left lanes half-closed. Finish that same close
+      // before reopening admission; if it still fails, stay suspended.
+      await this.closeLanesShared()
       this.suspended = false
       return
     }
@@ -378,15 +439,23 @@ export class MemoryDatabase implements Sql {
     })
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
-    await this.closeLanes()
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise
+    // N38f: close admission synchronously, before the first await.
+    this.closed = true
+    const promise = this.performClose()
+    this.closePromise = promise
+    promise.catch(() => { if (this.closePromise === promise) this.closePromise = null })
+    return promise
+  }
+
+  private async performClose(): Promise<void> {
+    await this.closeLanesShared()
     const release = this.sharedLock
     this.sharedLock = null
     release?.()
     this.unregisterProvider?.()
     this.unregisterProvider = null
-    this.closed = true
   }
 }
 
