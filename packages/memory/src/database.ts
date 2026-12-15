@@ -380,13 +380,13 @@ export class MemoryDatabase implements Sql {
 
   async close(): Promise<void> {
     if (this.closed) return
-    this.closed = true
-    this.unregisterProvider?.()
-    this.unregisterProvider = null
     await this.closeLanes()
     const release = this.sharedLock
     this.sharedLock = null
     release?.()
+    this.unregisterProvider?.()
+    this.unregisterProvider = null
+    this.closed = true
   }
 }
 

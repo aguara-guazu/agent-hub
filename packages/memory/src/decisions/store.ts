@@ -272,11 +272,16 @@ export class DecisionStore {
       if ((this._db as unknown as { isOpen?: boolean }).isOpen === true) this._db.close()
       return
     }
-    this.unregisterProvider?.()
     if (this.gated) {
-      this.gated.dispose()
+      try {
+        this.gated.dispose()
+      } catch (error) {
+        this.suspended = true
+        throw error
+      }
       this.gated = null
     }
+    this.unregisterProvider?.()
     this.suspended = true
   }
 

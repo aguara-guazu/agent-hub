@@ -157,11 +157,16 @@ export class Database {
       if ((this._handle as unknown as { isOpen?: boolean }).isOpen === true) this._handle.close()
       return
     }
-    this.unregisterProvider?.()
     if (this.gated) {
-      this.gated.dispose()
+      try {
+        this.gated.dispose()
+      } catch (error) {
+        this.suspended = true
+        throw error
+      }
       this.gated = null
     }
+    this.unregisterProvider?.()
     this.suspended = true
   }
 }

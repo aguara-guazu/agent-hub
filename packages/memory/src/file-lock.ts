@@ -844,10 +844,13 @@ export function openDatabaseWithGate(file: string, options: { readOnly?: boolean
       let closeError: unknown = null
       try { handle.close() } catch (error) { closeError = error }
       if (isOpen()) throw closeError ?? new Error("database_close_unconfirmed")
-      try { dropLease() } catch (error) {
-        closeError ??= error
+      if (closeError) {
+        // N38c: the handle is closed but the close reported a failure. Keep the
+        // shared lease so reopen stays protected; only a later successful close
+        // or the final dispose may release it.
+        throw closeError
       }
-      if (closeError) throw closeError
+      dropLease()
     }
     const reopen = () => {
       if (disposed) throw new Error("snapshot_lock_already_released")
@@ -887,10 +890,16 @@ export function openDatabaseWithGate(file: string, options: { readOnly?: boolean
     }
     const dispose = () => {
       if (disposed) return
+      let closeError: unknown = null
+      try { if (isOpen()) handle.close() } catch (error) { closeError = error }
+      if (isOpen()) {
+        // N38e: the handle survived the close attempt. Keep the provider's shared
+        // lease and its registration so the final close can be retried safely.
+        throw closeError ?? new Error("database_close_unconfirmed")
+      }
       disposed = true
-      try { if (isOpen()) handle.close() } catch { /* final close is idempotent */ }
-      leaseActive = false
-      try { dropLease() } catch { /* final release is idempotent */ }
+      try { dropLease() } catch (error) { closeError ??= error }
+      if (closeError) throw closeError
     }
     return {
       get db() { return handle },

@@ -191,7 +191,6 @@ async function main() {
       if (remaining <= 0) throw new Error("snapshot_cut_timeout")
       verifyDatabaseFileIdentity(identity)
       const db = new DatabaseSync(identity.path, { timeout: Math.max(1, Math.ceil(remaining)) })
-      verifyDatabaseFileIdentity(identity)
       const resource: Resource = {
         release: async () => {
           try { db.exec("ROLLBACK") } catch { /* already closed */ }
@@ -199,8 +198,9 @@ async function main() {
         },
         released: false,
       }
-      writerResources.push(resource)
       resources.push(resource)
+      verifyDatabaseFileIdentity(identity)
+      writerResources.push(resource)
       db.exec("BEGIN IMMEDIATE")
     }
     for (const source of present) {
@@ -209,10 +209,10 @@ async function main() {
       if (remaining <= 0) throw new Error("snapshot_cut_timeout")
       verifyDatabaseFileIdentity(identity)
       const db = new DatabaseSync(identity.path, { readOnly: true, timeout: Math.max(1, Math.ceil(remaining)) })
-      verifyDatabaseFileIdentity(identity)
       const reader = { db, name: source.name, journal_mode: "" }
-      readers.push(reader)
       resources.push({ release: () => { try { reader.db.close() } catch { /* already closed */ } }, released: false })
+      verifyDatabaseFileIdentity(identity)
+      readers.push(reader)
       db.exec("BEGIN")
       db.prepare("SELECT count(*) AS n FROM sqlite_schema").get()
       reader.journal_mode = String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode)
