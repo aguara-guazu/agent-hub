@@ -166,6 +166,11 @@ export class MemoryDatabase implements Sql {
   private readonly lockPath: string | null
   private laneClose: Promise<void> | null = null
   private closePromise: Promise<void> | null = null
+  /** N38j: an in-flight reopen/resume admission, awaited by close and suspend. */
+  private reopenPromise: Promise<void> | null = null
+  private suspendPromise: Promise<boolean> | null = null
+  /** N38j: invalidates an admission attempt that started before a suspend. */
+  private admissionGeneration = 0
   /** Recycled lanes stay in the close set until their worker termination is confirmed. */
   private pendingLanes = new Set<Lane>()
 
@@ -215,7 +220,14 @@ export class MemoryDatabase implements Sql {
   }
 
   private async openShared(): Promise<void> {
+    const generation = this.admissionGeneration
     const release = await acquireSharedLock(this.lockPath!)
+    if (this.closed || this.restartRequired || generation !== this.admissionGeneration) {
+      // N38j: close or suspend won the wait. Never publish this lease; release it
+      // immediately so the caller can finish closing without a manual cleanup.
+      try { await release() } catch { /* best-effort: the lock is already released or closing */ }
+      return
+    }
     try {
       const blocked = restoreStateBlock(this.file)
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
@@ -267,11 +279,30 @@ export class MemoryDatabase implements Sql {
     return promise
   }
 
-  private async suspend(): Promise<boolean> {
+  private suspend(): Promise<boolean> {
+    if (this.suspendPromise) return this.suspendPromise
+    const promise = this.performSuspend()
+    this.suspendPromise = promise
+    const clear = () => { if (this.suspendPromise === promise) this.suspendPromise = null }
+    promise.then(clear, clear)
+    return promise
+  }
+
+  private async performSuspend(): Promise<boolean> {
     // N38f: a provider suspension never observes an empty lane set while a close is in flight.
     if (this.closePromise) { await this.closePromise; return false }
     if (this.closed) return false
-    if (this.suspended && !this.sharedLock) return false
+    // N38j: invalidate any in-flight reopen and wait for it before deciding.
+    this.admissionGeneration += 1
+    const reopen = this.reopenPromise
+    let waitedReopen = false
+    if (reopen) {
+      waitedReopen = true
+      try { await reopen } catch { /* resume records the failure */ }
+      if (this.closePromise) { await this.closePromise; return false }
+      if (this.closed) return false
+    }
+    if (this.suspended && !this.sharedLock && !waitedReopen) return false
     // A previous suspension may have failed before releasing the lease. Retry the
     // same lanes; only a verified close may release it.
     this.suspended = true
@@ -288,9 +319,24 @@ export class MemoryDatabase implements Sql {
     }
   }
 
-  private async resume(): Promise<void> {
+  private resume(): Promise<void> {
+    if (this.reopenPromise) return this.reopenPromise
+    const promise = this.performResume()
+    this.reopenPromise = promise
+    const clear = () => { if (this.reopenPromise === promise) this.reopenPromise = null }
+    promise.then(clear, clear)
+    return promise
+  }
+
+  private async performResume(): Promise<void> {
     if (this.closed || this.restartRequired) return
     if (this.closePromise) { await this.closePromise; if (this.closed) return }
+    // N38j: a suspend that started first owns admission until it finishes.
+    const suspend = this.suspendPromise
+    if (suspend) {
+      try { await suspend } catch { /* a failed suspension keeps admission closed */ }
+      if (this.closed || this.restartRequired) return
+    }
     if (!this.suspended && this.sharedLock) return
     if (this.suspended && this.sharedLock) {
       // A failed suspension may have left lanes half-closed. Finish that same close
@@ -463,6 +509,12 @@ export class MemoryDatabase implements Sql {
   }
 
   private async performClose(): Promise<void> {
+    // N38j: no close resolves while an admission acquire is pending. The reopen
+    // observes closed after its wait and releases the lease itself.
+    const reopen = this.reopenPromise
+    if (reopen) {
+      try { await reopen } catch { /* resume records the failure */ }
+    }
     await this.closeLanesShared()
     const release = this.sharedLock
     this.sharedLock = null
