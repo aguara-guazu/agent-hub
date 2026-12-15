@@ -76,6 +76,9 @@ import {
   delegatedPushPolicy,
   Vault,
   recoverSnapshotsAtStartup,
+  markRestoreWarningsDelivered,
+  hubLog,
+  type SnapshotRestoreWarning,
 } from '@agenthub/memory'
 import { createJiraTaskReader } from './memory-jira.js'
 import { notionReader } from './modules/assistants/notion.js'
@@ -160,8 +163,29 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   const settings = loadSettings(options.settings)
   // F1: finish or roll back an interrupted snapshot restore before hub.db or memory.sqlite opens.
   const recoveryMemoryDir = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), "memory")
+  const recoveryWarnings: SnapshotRestoreWarning[] = []
   try {
-    const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+    const recovery = recoverSnapshotsAtStartup(recoveryMemoryDir, new Vault(recoveryMemoryDir), { hubDatabase: settings.databasePath, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR, consumer: "core" })
+    if (recovery.warnings?.length) {
+      for (const warning of recovery.warnings) {
+        recoveryWarnings.push(warning)
+        try {
+          hubLog(recoveryMemoryDir).event("backup", "restore_warning", {
+            id: warning.id ?? null,
+            code: warning.code,
+            generation: warning.generation ?? null,
+            database: warning.database ?? null,
+            component: warning.component ?? null,
+            source: warning.source ?? null,
+            quarantine_path: warning.quarantine_path ?? null,
+            bytes: warning.bytes ?? null,
+            sha256: warning.sha256 ?? null,
+            status: warning.status,
+          })
+        } catch { /* diagnostics are best effort */ }
+      }
+      markRestoreWarningsDelivered(recoveryMemoryDir, recovery.warnings.map(warning => warning.id!).filter(Boolean), "core")
+    }
     if (recovery.action === "rolled_back") console.error(`[backup] restauración revertida: ${recovery.error ?? "error desconocido"}`)
   } catch (error) {
     throw new Error(`[backup] no se pudo completar la recuperación de respaldos: ${error instanceof Error ? error.message : String(error)}`)
@@ -1002,7 +1026,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
       }
       // Other memory initialization errors keep the historical health behavior.
     }
-    return { status: 'ok', service: 'agenthub-control-plane' }
+    return { status: 'ok', service: 'agenthub-control-plane', warnings: recoveryWarnings, restore_warnings: recoveryWarnings }
   })
 
   return { fastify, store, db, settings, bus, probeRetry }

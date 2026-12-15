@@ -38,7 +38,7 @@ import './schedules/schedule-templates.js'
 import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
-import { SnapshotStore, recoverSnapshotsAtStartup, type SnapshotReceipt } from "./snapshot.js"
+import { SnapshotStore, recoverSnapshotsAtStartup, markRestoreWarningsDelivered, type SnapshotReceipt, type SnapshotRestoreWarning } from "./snapshot.js"
 import { acquireDataOpenPermit, openDatabaseWithGate } from "./file-lock.js"
 import { recoverLegacyImports } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
@@ -119,6 +119,7 @@ export class MemoryService {
   private initializing: Promise<NonNullable<MemoryService['current']>> | null = null
   private admissionDb: MemoryDatabase | null = null
   private jobs: MemoryJobLoop | null = null
+  private restoreWarnings: SnapshotRestoreWarning[] = []
   private sharingChanged: (() => void) | undefined
   private revision = 0
   private readonly revisionWaiters = new Set<() => void>()
@@ -212,7 +213,27 @@ export class MemoryService {
   }
   private async initialize(): Promise<NonNullable<MemoryService['current']>> {
     if (this.orchestrationOwner) {
-      const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+      const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR, consumer: "memory" })
+      if (recovery.warnings?.length) {
+        for (const warning of recovery.warnings) {
+          if (!this.restoreWarnings.some(item => item.id === warning.id)) this.restoreWarnings.push(warning)
+          try {
+            hubLog(this.directory).event("backup", "restore_warning", {
+              id: warning.id ?? null,
+              code: warning.code,
+              generation: warning.generation ?? null,
+              database: warning.database ?? null,
+              component: warning.component ?? null,
+              source: warning.source ?? null,
+              quarantine_path: warning.quarantine_path ?? null,
+              bytes: warning.bytes ?? null,
+              sha256: warning.sha256 ?? null,
+              status: warning.status,
+            })
+          } catch { /* diagnostics are best effort */ }
+        }
+        markRestoreWarningsDelivered(this.directory, recovery.warnings.map(warning => warning.id!).filter(Boolean), "memory")
+      }
       if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
       else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
     }
@@ -358,7 +379,7 @@ export class MemoryService {
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === 'failed' ? 'migration_pending' as const : 'migrating' as const, ...configuration, counts: {}, pending_jobs: 0,
-        ai: defaultAI, migration, detail: migration?.state === 'failed' ? migration.error : 'La memoria se está migrando a su nuevo formato' }
+        ai: defaultAI, migration, detail: migration?.state === 'failed' ? migration.error : 'La memoria se está migrando a su nuevo formato', warnings: this.restoreWarnings, restore_warnings: this.restoreWarnings }
     }
     try {
       const { db } = await this.get()
@@ -372,11 +393,11 @@ export class MemoryService {
       const [pending] = await db.query("SELECT count(*) AS count FROM jobs WHERE state IN ('queued','running','waiting')")
       const defaults = await this.defaults.status()
       return { ready: true, state: 'ready' as const, ...configuration, counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
-        worker, ai: selectedAI(await this.aiSettings(), defaults), defaults }
+        worker, ai: selectedAI(await this.aiSettings(), defaults), defaults, warnings: this.restoreWarnings, restore_warnings: this.restoreWarnings }
     } catch (error) {
       if ((error as { code?: string }).code === 'restart_required') throw error
       return { ready: false, state: 'unavailable' as const, ...configuration, counts: {}, pending_jobs: 0, ai: defaultAI,
-        detail: error instanceof MemoryError ? error.message : 'La memoria local no está disponible' }
+        detail: error instanceof MemoryError ? error.message : 'La memoria local no está disponible', warnings: this.restoreWarnings, restore_warnings: this.restoreWarnings }
     }
   }
   async aiSettings(): Promise<AIConfig> {

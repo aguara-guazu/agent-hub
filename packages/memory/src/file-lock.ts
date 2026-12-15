@@ -629,6 +629,8 @@ export async function acquireFileLocks(paths: readonly string[], options: LockOp
 export interface LockProbeOptions {
   /** When false, the probe only inspects existing state and never creates lock files. */
   create?: boolean
+  /** When false, the owner sidecar is ignored; only the lock database itself is probed. */
+  owner?: boolean
 }
 
 function inspectExistingLock(path: string): LockProbe {
@@ -659,7 +661,7 @@ export function probeLockState(path: string, _options: LockProbeOptions = {}): L
   const lockPath = lockDatabasePath(path)
   const state = states.get(lockPath)
   if (state && state.mode !== "free") return "held"
-  if (_options.create === false) {
+  if (_options.create === false && _options.owner !== false) {
     const owner = readOwner(resolve(path))
     if (owner) {
       const alive = ownerAlive(owner)
