@@ -21,7 +21,15 @@ function retryable(error: unknown): boolean {
   return code === "EBUSY" || code === "EPERM"
 }
 
-/** One retry policy for every rename: EBUSY/EPERM on Windows, no retry for EIO/ENOENT. */
+/**
+ * One retry policy for every rename: EBUSY/EPERM on Windows, no retry for EIO/ENOENT.
+ *
+ * Windows durability note: libuv implements uv_fs_rename with
+ * MoveFileExW(old, new, MOVEFILE_REPLACE_EXISTING) and no MOVEFILE_WRITE_THROUGH
+ * (https://github.com/libuv/libuv/blob/v1.x/src/win/fs.c, fs__rename). The rename is
+ * atomic but is not a flush barrier. Callers fsync file contents first; directory
+ * fsync is unavailable on Windows, so fsyncDirectorySync is a no-op there.
+ */
 export function renameWithRetrySync(source: string, destination: string): void {
   const attempts = process.platform === "win32" ? 5 : 1
   for (let attempt = 0; ; attempt++) {

@@ -1,8 +1,8 @@
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import { constants, createReadStream, existsSync, type ReadStream } from "node:fs"
-import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, unlink } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, unlink } from "node:fs/promises"
 import { basename, dirname, join, resolve } from "node:path"
-import { renameRetry } from "@agenthub/gateway/platform"
+import { fsyncDirectory, renameWithRetryAsync } from "./durable-fs.js"
 import type { MemoryStore } from "./store.js"
 import { storageConverter, type MemoryDatabase } from "./database.js"
 import { acquireFileLock } from "./file-lock.js"
@@ -425,6 +425,10 @@ interface LegacyImportJournal {
   names: string[]
   published: string[]
   backups: string[]
+  /** SHA-256 of each file published from staging. */
+  published_hashes?: Record<string, string>
+  /** SHA-256 of each previous destination moved into rollback. */
+  backup_hashes?: Record<string, string>
   state: "publishing" | "published" | "committed" | "rolled_back"
   updated_at: string
 }
@@ -433,27 +437,15 @@ function importJournalPath(root: string): string {
   return join(root, IMPORT_JOURNAL)
 }
 
-async function fsyncDirectory(path: string): Promise<void> {
-  let handle
-  try { handle = await open(path, "r") } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code
-    if (process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP")) return
-    throw error
-  }
-  try {
-    try { await handle.sync() } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code
-      if (!(process.platform === "win32" && (code === "EINVAL" || code === "ENOTSUP"))) throw error
-    }
-  } finally { await handle.close() }
-}
-
 async function writeImportJournal(root: string, journal: LegacyImportJournal): Promise<void> {
   const path = importJournalPath(root)
+  let existing: LegacyImportJournal | null = null
+  try { existing = await readImportJournal(root) } catch { throw new Error("legacy_import_cleanup_pending") }
+  if (existing && existing.id !== journal.id) throw new Error("legacy_import_cleanup_pending")
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
   const handle = await open(temp, "wx", 0o600)
   try { await handle.writeFile(JSON.stringify(journal)); await handle.sync() } finally { await handle.close() }
-  await rename(temp, path)
+  await renameWithRetryAsync(temp, path)
   await fsyncDirectory(root)
 }
 
@@ -470,6 +462,12 @@ async function readImportJournal(root: string): Promise<LegacyImportJournal | nu
   for (const name of [...value.names, ...value.published, ...value.backups]) {
     if (typeof name !== "string" || !ORIGINAL_PATH.test(name)) throw new Error("legacy_import_journal_invalid")
   }
+  const validHashes = (input: unknown): input is Record<string, string> => {
+    if (input === undefined) return true
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return false
+    return Object.entries(input).every(([name, hash]) => ORIGINAL_PATH.test(name) && typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))
+  }
+  if (!validHashes(value.published_hashes) || !validHashes(value.backup_hashes)) throw new Error("legacy_import_journal_invalid")
   if (value.state !== "publishing" && value.state !== "published" && value.state !== "committed" && value.state !== "rolled_back") throw new Error("legacy_import_journal_invalid")
   if (typeof value.updated_at !== "string") throw new Error("legacy_import_journal_invalid")
   return {
@@ -479,6 +477,8 @@ async function readImportJournal(root: string): Promise<LegacyImportJournal | nu
     names: [...new Set(value.names)],
     published: [...new Set(value.published)],
     backups: [...new Set(value.backups)],
+    ...(value.published_hashes ? { published_hashes: { ...value.published_hashes } } : {}),
+    ...(value.backup_hashes ? { backup_hashes: { ...value.backup_hashes } } : {}),
     state: value.state,
     updated_at: value.updated_at,
   }
@@ -524,6 +524,17 @@ class OriginalPublication {
     await writeImportJournal(this.root, this.journal)
   }
 
+  get record(): LegacyImportJournal {
+    return {
+      ...this.journal,
+      names: [...this.journal.names],
+      published: [...this.journal.published],
+      backups: [...this.journal.backups],
+      published_hashes: { ...this.journal.published_hashes },
+      backup_hashes: { ...this.journal.backup_hashes },
+    }
+  }
+
   async publish(): Promise<void> {
     const directory = await ensureRealDirectory(this.directory)
     const rollback = join(this.staging, "rollback")
@@ -538,6 +549,8 @@ class OriginalPublication {
       check(!info || (info.isFile() && !info.isSymbolicLink()), "El destino de un original no es un archivo regular")
       targets.set(name, target)
     }
+    this.journal.published_hashes = {}
+    this.journal.backup_hashes = {}
     this.active = true
     await this.persist("publishing")
     for (const name of this.journal.names) {
@@ -549,13 +562,15 @@ class OriginalPublication {
       if (info) {
         check(info.isFile() && !info.isSymbolicLink(), "El destino de un original no es un archivo regular")
         this.journal.backups = [...new Set([...this.journal.backups, name])]
+        this.journal.backup_hashes[name] = await fileDigest(target)
         await this.persist()
-        await renameRetry(target, confined(rollback, name))
+        await renameWithRetryAsync(target, confined(rollback, name))
         await fsyncDirectory(rollback)
       }
       this.journal.published = [...new Set([...this.journal.published, name])]
+      this.journal.published_hashes[name] = await fileDigest(confined(this.staging, name))
       await this.persist()
-      await renameRetry(confined(this.staging, name), target)
+      await renameWithRetryAsync(confined(this.staging, name), target)
       await fsyncDirectory(dirname(target))
     }
     await this.persist("published")
@@ -565,39 +580,21 @@ class OriginalPublication {
     if (!this.active && !existsSync(importJournalPath(this.root))) return
     this.active = false
     const journal = await readImportJournal(this.root) ?? this.journal
-    let failure: unknown
-    const attempt = async (operation: () => Promise<void>) => {
-      try { await operation() } catch (error) { failure ??= error }
-    }
-    for (const name of [...journal.names].reverse()) {
-      const target = confined(this.directory, name)
-      const backup = confined(join(this.staging, "rollback"), name)
-      if (journal.backups.includes(name)) {
-        await attempt(async () => {
-          if (!existsSync(backup)) {
-            if (!existsSync(target)) throw new Error("legacy_import_backup_missing")
-            return
-          }
-          await mkdir(dirname(target), { recursive: true, mode: 0o700 })
-          await renameRetry(backup, target)
-          await fsyncDirectory(dirname(target))
-        })
-      } else if (journal.published.includes(name)) {
-        await attempt(() => unlink(target).catch(ignoreMissing))
-      }
-    }
-    if (failure) throw failure
-    await writeImportJournal(this.root, { ...journal, state: "rolled_back", updated_at: new Date().toISOString() })
-    await rm(importJournalPath(this.root), { force: true })
-    await fsyncDirectory(this.root)
+    await rollbackImportFiles(this.root, journal)
   }
 
   async finalize(): Promise<void> {
     this.active = false
     await rm(join(this.staging, "rollback"), { recursive: true, force: true })
-    await rm(importJournalPath(this.root), { force: true })
-    await fsyncDirectory(this.root)
+    await fsyncDirectory(this.staging)
   }
+}
+
+async function commitMarkerIds(db: MemoryDatabase): Promise<string[]> {
+  const table = await db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'")
+  if (!table.length) return []
+  const rows = await db.query<{ id: string }>("SELECT id FROM legacy_import_commits ORDER BY id")
+  return rows.map(row => row.id)
 }
 
 async function hasCommitMarker(db: MemoryDatabase, id: string): Promise<boolean> {
@@ -609,99 +606,202 @@ async function hasCommitMarker(db: MemoryDatabase, id: string): Promise<boolean>
 
 /** Roll-forward of a durable commit: files first, then the SQL marker. Never rolls back. */
 async function finalizeCommittedImport(root: string, journal: LegacyImportJournal): Promise<void> {
+  // The committed state is durable before any file is removed. If the marker is
+  // later lost, recovery can still distinguish this from an uncommitted publish.
+  await writeImportJournal(root, { ...journal, state: "committed", updated_at: new Date().toISOString() })
   await rm(join(root, journal.staging, "rollback"), { recursive: true, force: true })
   await rm(join(root, journal.staging), { recursive: true, force: true })
   await rm(importJournalPath(root), { force: true })
   await fsyncDirectory(root)
 }
 
-async function cleanupCommittedImport(root: string): Promise<void> {
-  const entries = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return []
-    throw error
-  })
-  for (const entry of entries) {
-    if (entry.isDirectory() && IMPORT_STAGING.test(entry.name)) {
-      await rm(join(root, entry.name), { recursive: true, force: true })
-    }
-  }
+async function removeImportJournal(root: string): Promise<void> {
   await rm(importJournalPath(root), { force: true })
   await fsyncDirectory(root)
 }
 
-async function hasAnyCommitMarker(db: MemoryDatabase): Promise<boolean> {
-  const table = await db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'")
-  if (!table.length) return false
-  return (await db.query("SELECT 1 FROM legacy_import_commits LIMIT 1")).length > 0
+function legacyStateUncertain(cause: string): Error {
+  return Object.assign(new Error("legacy_import_state_uncertain"), { code: "legacy_import_state_uncertain", detail: cause })
 }
 
-export async function legacyImportCleanupPending(db: MemoryDatabase): Promise<boolean> {
-  return hasAnyCommitMarker(db)
-}
-
-const cleanupTimers = new Map<string, NodeJS.Timeout>()
-const CLEANUP_BACKOFF = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000]
-
-function cancelScheduledCleanup(directory: string): void {
-  const timer = cleanupTimers.get(directory)
-  if (!timer) return
-  clearTimeout(timer)
-  cleanupTimers.delete(directory)
-}
-
-function scheduleCommittedCleanup(db: MemoryDatabase, directory: string, journal: LegacyImportJournal | null): void {
-  const existing = cleanupTimers.get(directory)
-  if (existing) clearTimeout(existing)
-  let attempt = 0
-  const run = () => {
-    cleanupTimers.delete(directory)
-    void (async () => {
-      try {
-        if (journal) await finalizeCommittedImport(directory, journal)
-        else await cleanupCommittedImport(directory)
-        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits") })
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException)?.code ?? "error"
-        console.error(`[legacy-import] limpieza de commit pendiente (${code})`)
-        const delay = CLEANUP_BACKOFF[Math.min(attempt++, CLEANUP_BACKOFF.length - 1)]!
-        const timer = setTimeout(run, delay)
-        timer.unref()
-        cleanupTimers.set(directory, timer)
-      }
-    })()
+async function fileDigestIfRegular(path: string): Promise<string | null> {
+  try {
+    const info = await lstat(path)
+    if (!info.isFile() || info.isSymbolicLink()) return null
+    return await fileDigest(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
   }
-  const timer = setTimeout(run, CLEANUP_BACKOFF[0]!)
-  timer.unref()
-  cleanupTimers.set(directory, timer)
 }
 
-async function removeImportStaging(root: string, keep?: string): Promise<void> {
-  for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
-    if (!entry.isDirectory() || !IMPORT_STAGING.test(entry.name) || entry.name === keep) continue
-    await rm(join(root, entry.name), { recursive: true, force: true }).catch(() => undefined)
+/** N22b: all rollback evidence is checked before the first mutation. */
+async function assertRollbackEvidence(root: string, journal: LegacyImportJournal): Promise<void> {
+  const directory = join(root, "originals")
+  const staging = join(root, journal.staging)
+  for (const name of journal.names) {
+    const target = confined(directory, name)
+    const backup = confined(join(staging, "rollback"), name)
+    if (journal.backups.includes(name)) {
+      const backupDigest = await fileDigestIfRegular(backup)
+      const targetDigest = await fileDigestIfRegular(target)
+      const expected = journal.backup_hashes?.[name]
+      if (backupDigest) {
+        if (expected && backupDigest !== expected) throw legacyStateUncertain("backup_hash_mismatch")
+      } else if (!(targetDigest && expected && targetDigest === expected)) {
+        throw legacyStateUncertain("backup_missing")
+      }
+    } else if (journal.published.includes(name)) {
+      const targetDigest = await fileDigestIfRegular(target)
+      if (!targetDigest) continue
+      const expected = journal.published_hashes?.[name]
+      if (!expected || targetDigest !== expected) throw legacyStateUncertain("rollback_unproven")
+    }
   }
 }
 
 async function rollbackImportFiles(root: string, journal: LegacyImportJournal): Promise<void> {
-  const directory = await ensureRealDirectory(join(root, "originals"))
+  await assertRollbackEvidence(root, journal)
+  const directory = join(root, "originals")
   for (const name of [...journal.names].reverse()) {
     const target = confined(directory, name)
-    const backup = join(root, journal.staging, "rollback", name)
+    const backup = confined(join(root, journal.staging, "rollback"), name)
     if (journal.backups.includes(name)) {
-      if (!existsSync(backup)) {
-        if (!existsSync(target)) throw new Error("legacy_import_backup_missing")
-        continue
-      }
+      if (!existsSync(backup)) continue
       await mkdir(dirname(target), { recursive: true, mode: 0o700 })
-      await renameRetry(backup, target)
+      await renameWithRetryAsync(backup, target)
       await fsyncDirectory(dirname(target))
     } else if (journal.published.includes(name)) {
       await unlink(target).catch(ignoreMissing)
     }
   }
   await rm(join(root, journal.staging), { recursive: true, force: true })
-  await rm(importJournalPath(root), { force: true })
-  await fsyncDirectory(root)
+  await removeImportJournal(root)
+}
+
+async function hasAnyCommitMarker(db: MemoryDatabase): Promise<boolean> {
+  return (await commitMarkerIds(db)).length > 0
+}
+
+export async function legacyImportCleanupPending(db: MemoryDatabase): Promise<boolean> {
+  return hasAnyCommitMarker(db)
+}
+
+const CLEANUP_BACKOFF = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000]
+const MAX_CLEANUP_ATTEMPTS = 10
+
+interface LegacyCleanupTask {
+  generation: number
+  attempts: number
+  timer: NodeJS.Timeout | null
+  inFlight: Promise<void> | null
+  cancelled: boolean
+}
+
+const cleanupTasks = new Map<string, LegacyCleanupTask>()
+let cleanupGeneration = 0
+
+function cancelScheduledCleanup(directory: string): void {
+  const task = cleanupTasks.get(directory)
+  if (!task) return
+  task.cancelled = true
+  if (task.timer) clearTimeout(task.timer)
+  cleanupTasks.delete(directory)
+}
+
+/** N23: close() cancels timers and waits for the attempt already in flight. */
+export async function closeLegacyImportCleanup(directory: string): Promise<void> {
+  const task = cleanupTasks.get(directory)
+  if (!task) return
+  task.cancelled = true
+  if (task.timer) clearTimeout(task.timer)
+  cleanupTasks.delete(directory)
+  if (task.inFlight) await task.inFlight.catch(() => undefined)
+}
+
+function scheduleCommittedCleanup(db: MemoryDatabase, directory: string, journal: LegacyImportJournal): void {
+  cancelScheduledCleanup(directory)
+  const task: LegacyCleanupTask = { generation: ++cleanupGeneration, attempts: 0, timer: null, inFlight: null, cancelled: false }
+  cleanupTasks.set(directory, task)
+  const run = async (): Promise<void> => {
+    if (cleanupTasks.get(directory) !== task || task.cancelled) return
+    task.attempts += 1
+    if (task.attempts > MAX_CLEANUP_ATTEMPTS) {
+      console.error(`[legacy-import] limpieza de commit pendiente: se agotaron ${MAX_CLEANUP_ATTEMPTS} intentos`)
+      cleanupTasks.delete(directory)
+      return
+    }
+    try {
+      task.inFlight = withLegacyImportLock(directory, () => db.withOriginals(async () => {
+        if (cleanupTasks.get(directory) !== task || task.cancelled) return
+        // N23: a closed database ends the task without rescheduling.
+        await db.query("SELECT 1")
+        const current = await readImportJournal(directory).catch(() => null)
+        const markers = await commitMarkerIds(db)
+        if (current) {
+          if (current.id !== journal.id || current.state === "rolled_back") return
+          if (current.state === "committed" && markers.length === 0) {
+            if (existsSync(join(directory, current.staging))) return
+            await removeImportJournal(directory)
+            return
+          }
+          if (markers.length !== 1 || markers[0] !== journal.id) return
+          await finalizeCommittedImport(directory, current)
+          await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
+          return
+        }
+        // The journal was already removed by our own finalize; only the marker remains.
+        if (markers.length !== 1 || markers[0] !== journal.id) return
+        if (existsSync(join(directory, journal.staging))) return
+        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
+      }))
+      await task.inFlight
+      if (cleanupTasks.get(directory) === task) cleanupTasks.delete(directory)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code ?? "error"
+      console.error(`[legacy-import] limpieza de commit pendiente (${code})`)
+      if (cleanupTasks.get(directory) !== task || task.cancelled) return
+      if (task.attempts >= MAX_CLEANUP_ATTEMPTS) {
+        cleanupTasks.delete(directory)
+        return
+      }
+      const delay = CLEANUP_BACKOFF[Math.min(task.attempts - 1, CLEANUP_BACKOFF.length - 1)]!
+      task.timer = setTimeout(() => { task.timer = null; void run() }, delay)
+      task.timer.unref()
+    }
+  }
+  task.timer = setTimeout(() => { task.timer = null; void run() }, CLEANUP_BACKOFF[0]!)
+  task.timer.unref()
+}
+
+interface LegacyImportClassification {
+  journal: LegacyImportJournal | null
+  journalError: unknown
+  markerIds: string[]
+  staging: string[]
+}
+
+async function classifyLegacyImport(db: MemoryDatabase, directory: string): Promise<LegacyImportClassification> {
+  let journal: LegacyImportJournal | null = null
+  let journalError: unknown = null
+  try { journal = await readImportJournal(directory) } catch (error) { journalError = error }
+  const markerIds = await commitMarkerIds(db)
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return []
+    throw error
+  })
+  const staging = entries.filter(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name)).map(entry => entry.name)
+  return { journal, journalError, markerIds, staging }
+}
+
+async function legacyImportWorkPending(db: MemoryDatabase, directory: string): Promise<boolean> {
+  if (existsSync(importJournalPath(directory))) return true
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return []
+    throw error
+  })
+  if (entries.some(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))) return true
+  return hasAnyCommitMarker(db)
 }
 
 export interface LegacyImportRecovery {
@@ -711,53 +811,42 @@ export interface LegacyImportRecovery {
 
 /** Resolves an interrupted legacy import before the memory opens: the COMMIT marker decides SQL and files together. */
 export async function recoverLegacyImports(db: MemoryDatabase, directory: string): Promise<LegacyImportRecovery> {
+  // N63a: a normal startup must not open the originals lock worker when there is nothing to recover.
+  if (!(await legacyImportWorkPending(db, directory))) return { action: "none" }
   return withLegacyImportLock(directory, () => db.withOriginals(async () => {
-    let journal: LegacyImportJournal | null
-    try {
-      journal = await readImportJournal(directory)
-    } catch (error) {
-      if (await hasAnyCommitMarker(db)) {
-        scheduleCommittedCleanup(db, directory, null)
-        return { action: "committed", cleanup_pending: true }
+    const state = await classifyLegacyImport(db, directory)
+    if (state.journalError) throw legacyStateUncertain("journal_invalid")
+    if (state.markerIds.length > 1) throw legacyStateUncertain("markers_multiple")
+    if (state.journal) {
+      const journal = state.journal
+      if (state.staging.some(name => name !== journal.staging)) throw legacyStateUncertain("staging_mismatch")
+      const stagingPresent = state.staging.includes(journal.staging)
+      if (state.markerIds.length === 1) {
+        if (state.markerIds[0] !== journal.id) throw legacyStateUncertain("id_mismatch")
+        if (journal.state === "rolled_back") throw legacyStateUncertain("journal_rolled_back")
+        try {
+          await finalizeCommittedImport(directory, journal)
+          await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
+          cancelScheduledCleanup(directory)
+          return { action: "committed" }
+        } catch {
+          scheduleCommittedCleanup(db, directory, journal)
+          return { action: "committed", cleanup_pending: true }
+        }
       }
-      throw error
+      if (journal.state === "committed") {
+        throw legacyStateUncertain("marker_missing")
+      }
+      if (journal.state === "rolled_back") throw legacyStateUncertain("journal_rolled_back")
+      if (!stagingPresent) throw legacyStateUncertain("staging_missing")
+      await assertRollbackEvidence(directory, journal)
+      await rollbackImportFiles(directory, journal)
+      cancelScheduledCleanup(directory)
+      return { action: "rolled_back" }
     }
-    if (!journal) {
-      const entries = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return []
-        throw error
-      })
-      const staging = entries.filter(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))
-      if (!(await hasAnyCommitMarker(db))) {
-        if (staging.length) throw new Error("legacy_import_state_uncertain")
-        return { action: "none" }
-      }
-      try {
-        await cleanupCommittedImport(directory)
-        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits") })
-        cancelScheduledCleanup(directory)
-        return { action: "committed" }
-      } catch {
-        scheduleCommittedCleanup(db, directory, null)
-        return { action: "committed", cleanup_pending: true }
-      }
-    }
-    await removeImportStaging(directory, journal.staging)
-    if (await hasAnyCommitMarker(db)) {
-      if (!(await hasCommitMarker(db, journal.id))) throw new Error("legacy_import_state_uncertain")
-      try {
-        await finalizeCommittedImport(directory, journal)
-        await db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journal.id]) })
-        cancelScheduledCleanup(directory)
-        return { action: "committed" }
-      } catch {
-        scheduleCommittedCleanup(db, directory, journal)
-        return { action: "committed", cleanup_pending: true }
-      }
-    }
-    if (journal.state === "committed" || journal.state === "rolled_back") throw new Error("legacy_import_state_uncertain")
-    await rollbackImportFiles(directory, journal)
-    return { action: "rolled_back" }
+    if (state.staging.length) throw legacyStateUncertain("staging_without_journal")
+    if (state.markerIds.length) throw legacyStateUncertain("marker_without_journal")
+    return { action: "none" }
   }))
 }
 
@@ -778,6 +867,7 @@ export interface LegacyImportResult {
   counts: Record<string, number>
   originals: number
   duration_ms: number
+  cleanup_pending?: boolean
 }
 
 /** Streams the legacy agenthub-memory-v1 JSON into an empty memory. */
@@ -787,6 +877,7 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
   let staging: string | undefined
   let reader: TokenReader | undefined
   let publication: OriginalPublication | undefined
+  let result: LegacyImportResult | undefined
   let committed = false
   let rollbackFailed = false
   try {
@@ -794,11 +885,16 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
     if (recovery.cleanup_pending || await legacyImportCleanupPending(store.db)) throw new Error("legacy_import_cleanup_pending")
     return await withLegacyImportLock(store.directory, async () => {
       await mkdir(store.directory, { recursive: true, mode: 0o700 })
+      return await store.db.withOriginals(async () => {
+      // N21: preconditions are checked inside the critical section, before staging.
+      const pending = await classifyLegacyImport(store.db, store.directory)
+      if (pending.journalError || pending.journal || pending.staging.length || pending.markerIds.length) {
+        throw new Error("legacy_import_cleanup_pending")
+      }
       const stagingDirectory = await mkdtemp(join(await realpath(store.directory), ".legacy-import-"))
       staging = stagingDirectory
-      return await store.db.withOriginals(async () => {
       try {
-        const result = await store.db.transaction(async sql => {
+        result = await store.db.transaction(async sql => {
       check(!(await sql.query("SELECT id FROM entities LIMIT 1")).length, "La importación requiere una memoria vacía para preservar los datos existentes", 409)
       await sql.query("PRAGMA defer_foreign_keys=ON")
       reader = new TokenReader(path)
@@ -933,12 +1029,27 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
       await publication.publish()
       await sql.query("CREATE TABLE IF NOT EXISTS legacy_import_commits (id TEXT PRIMARY KEY, committed_at TEXT NOT NULL)")
       await sql.query("INSERT INTO legacy_import_commits(id,committed_at) VALUES($1,$2)", [journalId, new Date().toISOString()])
-      return { imported: true as const, schema_version: schemaVersion, exported_at: exportedAt, counts, originals, duration_ms: Date.now() - started }
+      result = { imported: true, schema_version: schemaVersion, exported_at: exportedAt, counts, originals, duration_ms: Date.now() - started }
+      return result
         })
         committed = true
-        await publication?.finalize()
-        return result
+        const record = publication!.record
+        try {
+          await finalizeCommittedImport(store.directory, record)
+          await store.db.transaction(async sql => { await sql.query("DELETE FROM legacy_import_commits WHERE id=$1", [journalId]) })
+          cancelScheduledCleanup(store.directory)
+          return result
+        } catch {
+          scheduleCommittedCleanup(store.db, store.directory, record)
+          return { ...result, cleanup_pending: true }
+        }
       } catch (error) {
+        const marker = await hasCommitMarker(store.db, journalId).catch(() => false)
+        if (committed || marker) {
+          const record = publication?.record
+          if (record) scheduleCommittedCleanup(store.db, store.directory, record)
+          if (result) return { ...result, cleanup_pending: true }
+        }
         if (!committed) {
           try { await publication?.rollback() } catch (rollbackError) {
             rollbackFailed = true
@@ -951,7 +1062,7 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
     })
   } finally {
     reader?.close()
-    if (staging && !rollbackFailed) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
+    if (staging && !rollbackFailed && !committed) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 

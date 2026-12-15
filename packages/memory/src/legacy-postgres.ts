@@ -2,14 +2,14 @@
 // The PostgreSQL cluster, its data directory and the `database` credential are never modified;
 // the SQLite file only appears at its final path after every table count and foreign key verifies.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { closeSync, createReadStream, existsSync, fsyncSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import pg from 'pg'
-import { renameRetrySync } from '@agenthub/gateway/platform'
 import { MemoryDatabase, storageConverter } from './database.js'
-import { acquireDataOpenPermit, acquireFileLocks } from './file-lock.js'
+import { acquireDataOpenPermit, acquireFileLocks, acquireSharedLocks } from './file-lock.js'
 import { restoreStateBlock } from './restore-state.js'
+import { fsyncDirectorySync, renameWithRetrySync } from './durable-fs.js'
 import type { Vault } from './config.js'
 import { startManagedDatabase, stopManagedDatabase } from './runtime.js'
 
@@ -38,23 +38,22 @@ export function databaseFile(directory: string): string { return join(directory,
 export function legacyDatabaseUrl(vault: Vault): string | null {
   return process.env.AGENTHUB_MEMORY_DATABASE_URL || vault.read<{ url: string }>('database')?.url || null
 }
-interface DestinationEvidence {
+
+interface FileEvidence {
   exists: boolean
   size: number
   sha256?: string
 }
 
-function destinationEvidence(directory: string): DestinationEvidence {
-  const file = databaseFile(directory)
+interface DestinationEvidence extends FileEvidence {
+  sidecars: Record<string, FileEvidence>
+}
+
+async function fileEvidence(path: string): Promise<FileEvidence> {
   try {
-    const info = statSync(file)
+    const info = await stat(path)
     const hash = createHash('sha256')
-    hash.update(readFileSync(file))
-    for (const suffix of ['-wal', '-shm']) {
-      try { hash.update(readFileSync(`${file}${suffix}`)) } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
-    }
+    for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer)
     return { exists: true, size: info.size, sha256: hash.digest('hex') }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false, size: 0 }
@@ -62,8 +61,28 @@ function destinationEvidence(directory: string): DestinationEvidence {
   }
 }
 
-function sameDestination(left: DestinationEvidence, right: DestinationEvidence): boolean {
+async function destinationEvidence(directory: string): Promise<DestinationEvidence> {
+  const file = databaseFile(directory)
+  const base = await fileEvidence(file)
+  const sidecars: Record<string, FileEvidence> = {}
+  for (const suffix of ['-wal', '-shm']) sidecars[suffix] = await fileEvidence(`${file}${suffix}`)
+  return { ...base, sidecars }
+}
+
+function sameFileEvidence(left: FileEvidence, right: FileEvidence): boolean {
   return left.exists === right.exists && (!left.exists || (left.size === right.size && left.sha256 === right.sha256))
+}
+
+function sameDestination(left: DestinationEvidence, right: DestinationEvidence): boolean {
+  return sameFileEvidence(left, right) && ['-wal', '-shm'].every(suffix => sameFileEvidence(left.sidecars[suffix]!, right.sidecars[suffix]!))
+}
+
+function sidecarsPresent(evidence: DestinationEvidence): boolean {
+  return ['-wal', '-shm'].some(suffix => evidence.sidecars[suffix]?.exists)
+}
+
+function migrationKey(directory: string): string {
+  try { return realpathSync(directory) } catch { return directory }
 }
 
 /** The SQLite file only reaches its final path after a verified import; an empty file (opened too early) does not count. */
@@ -73,6 +92,7 @@ function hasDatabase(directory: string): boolean {
     throw error
   }
 }
+
 export function needsMigration(directory: string, vault: Vault): boolean {
   const release = acquireDataOpenPermit(databaseFile(directory))
   try {
@@ -81,19 +101,31 @@ export function needsMigration(directory: string, vault: Vault): boolean {
     release()
   }
 }
+
 export function migrationState(directory: string): MigrationState | null {
   try { return JSON.parse(readFileSync(join(directory, STATE_FILE), 'utf8')) as MigrationState } catch { return null }
 }
+
 function saveState(directory: string, state: MigrationState): void {
-  const path = join(directory, STATE_FILE), temp = `${path}.tmp`
-  writeFileSync(temp, JSON.stringify({ ...state, updated_at: new Date().toISOString() }), { mode: 0o600 })
-  try { renameRetrySync(temp, path) } catch (error) { rmSync(temp, { force: true }); throw error }
+  const path = join(directory, STATE_FILE)
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  const fd = openSync(temp, 'wx', 0o600)
+  try { writeFileSync(fd, JSON.stringify({ ...state, updated_at: new Date().toISOString() })); fsyncSync(fd) } finally { closeSync(fd) }
+  try {
+    renameWithRetrySync(temp, path)
+    fsyncDirectorySync(directory)
+  } catch (error) {
+    rmSync(temp, { force: true })
+    throw error
+  }
 }
+
 /** Lets the next worker iteration retry a failed migration immediately. */
 export function requestMigrationRetry(directory: string): void {
   const state = migrationState(directory)
   if (state?.state === 'failed') saveState(directory, { ...state, next_attempt_at: new Date().toISOString() })
 }
+
 export function migrationDue(directory: string): boolean {
   const state = migrationState(directory)
   return state?.state !== 'failed' || !state.next_attempt_at || Date.parse(state.next_attempt_at) <= Date.now()
@@ -112,19 +144,67 @@ async function postgresFailure(directory: string): Promise<string | undefined> {
   } finally { await file.close() }
 }
 
-export async function migrateLegacyMemory(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
+const activeMigrations = new Map<string, Promise<MigrationState>>()
+
+/** N58: one migration per process and physical destination; concurrent callers share the result. */
+export function migrateLegacyMemory(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
+  const key = migrationKey(directory)
+  const existing = activeMigrations.get(key)
+  if (existing) return existing
+  const promise = runLegacyMigration(directory, vault, signal).finally(() => {
+    if (activeMigrations.get(key) === promise) activeMigrations.delete(key)
+  })
+  activeMigrations.set(key, promise)
+  return promise
+}
+
+function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true
+  try { process.kill(pid, 0); return true } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+/** N31a/N58: stale temporaries are removed only under the destination exclusive and with a dead owner. */
+function cleanupAbandonedMigrationTemps(directory: string, current: string): void {
+  const pattern = /^memory\.sqlite\.migrating-(\d+)-[0-9a-f-]+?(?:-(?:wal|shm))?$/
+  let entries: string[]
+  try { entries = readdirSync(directory) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  for (const name of entries) {
+    const match = pattern.exec(name)
+    if (!match) continue
+    const path = join(directory, name)
+    if (path === current) continue
+    if (processAlive(Number(match[1]))) continue
+    rmSync(path, { force: true })
+  }
+}
+
+async function runLegacyMigration(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
   const previous = migrationState(directory)
   const state: MigrationState = { state: 'running', started_at: new Date().toISOString(), updated_at: '', attempts: (previous?.attempts ?? 0) + 1, copied: 0, total: 0, tables: {} }
-  saveState(directory, state)
-  const url = legacyDatabaseUrl(vault)
-  const initialDestination = destinationEvidence(directory)
-  // Each operation owns its temporary. Never remove another migrator's fixed-name file.
   const temp = join(directory, `${MIGRATING_FILE}-${process.pid}-${randomUUID()}`)
+  let tempCreated = false
   let target: MemoryDatabase | null = null
   let source: pg.Client | null = null
-  let preserveTemp = false
   try {
+    saveState(directory, state)
+    const url = legacyDatabaseUrl(vault)
+    // N39a: the initial fingerprint is taken under the destination shared lock.
+    const releaseShared = await acquireSharedLocks([databaseFile(directory)])
+    let initialDestination: DestinationEvidence
+    try { initialDestination = await destinationEvidence(directory) } finally { await releaseShared() }
+    if (initialDestination.exists || sidecarsPresent(initialDestination)) {
+      throw Object.assign(new Error('legacy_import_conflict: la memoria SQLite de destino ya existe'), {
+        code: 'legacy_import_conflict', detail: `destino existente; temp=${temp}`,
+      })
+    }
+    // Each operation owns its temporary. Never remove another migrator's file.
     closeSync(openSync(temp, 'wx', 0o600))
+    tempCreated = true
     if (!url) throw new Error('No hay una base PostgreSQL configurada para migrar')
     try { await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
     source = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5000, options: '-c search_path=agenthub_memory,public', application_name: 'agenthub-memory-migration' })
@@ -200,28 +280,20 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
     await target.close(); target = null
     await source.end().catch(() => undefined); source = null
     for (const suffix of ['-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true })
-    // Revalidate immediately before publication while holding the destination lock.
+    // N39b: revalidate the exact initial evidence under the destination exclusive.
     const release = await acquireFileLocks([databaseFile(directory)])
     try {
       const blocked = restoreStateBlock(databaseFile(directory))
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
-      const current = destinationEvidence(directory)
-      const sidecarExists = ['-wal', '-shm'].some(suffix => {
-        try { statSync(`${databaseFile(directory)}${suffix}`); return true } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
-          throw error
-        }
-      })
-      if (current.exists || sidecarExists) {
+      cleanupAbandonedMigrationTemps(directory, temp)
+      const current = await destinationEvidence(directory)
+      if (!sameDestination(initialDestination, current) || current.exists || sidecarsPresent(current)) {
         const relation = !initialDestination.exists ? 'apareció' : sameDestination(initialDestination, current) ? 'ya existía' : 'cambió'
         throw Object.assign(new Error('legacy_import_conflict: la memoria SQLite de destino apareció o cambió durante la migración; se conservan ambas copias'), {
           code: 'legacy_import_conflict', detail: `${relation}; temp=${temp}`,
         })
       }
-      // The destination and all sidecars are absent after the checks above; never
-      // remove a database that appeared during the migration.
-      for (const suffix of ['', '-wal', '-shm']) rmSync(`${databaseFile(directory)}${suffix}`, { force: true })
-      renameRetrySync(temp, databaseFile(directory))
+      renameWithRetrySync(temp, databaseFile(directory))
     } finally {
       await release()
     }
@@ -231,18 +303,16 @@ export async function migrateLegacyMemory(directory: string, vault: Vault, signa
     saveState(directory, completed)
     return completed
   } catch (error) {
-    if ((error as { code?: string }).code === 'legacy_import_conflict') preserveTemp = true
     const failed: MigrationState = { ...state, state: 'failed', error: error instanceof Error ? error.message : String(error),
       next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString() }
     const detail = (error as { detail?: string }).detail
-    if (detail) failed.detail = detail
+    const details = [detail, tempCreated ? `temp=${temp}` : null].filter((value): value is string => Boolean(value))
+    if (details.length) failed.detail = details.join('; ')
     saveState(directory, failed)
     return failed
   } finally {
     await target?.close().catch(() => undefined)
     if (source) await source.query('ROLLBACK').catch(() => undefined).finally(() => source!.end().catch(() => undefined))
-    if (!preserveTemp) {
-      try { if (!hasDatabase(directory)) for (const suffix of ['', '-wal', '-shm']) rmSync(`${temp}${suffix}`, { force: true }) } catch { /* preserve the original error */ }
-    }
+    // N58: a temporary created by this operation is never removed on failure.
   }
 }

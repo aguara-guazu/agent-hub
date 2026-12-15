@@ -40,7 +40,7 @@ import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, visibleRestoreWarnings, markRestoreWarningsLogged, acknowledgeRestoreWarnings as ackRestoreWarnings, type SnapshotReceipt } from "./snapshot.js"
 import { acquireDataOpenPermit, openDatabaseWithGate } from "./file-lock.js"
-import { recoverLegacyImports } from "./legacy-import.js"
+import { recoverLegacyImports, closeLegacyImportCleanup } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
 
@@ -561,6 +561,7 @@ export class MemoryService {
     await step(() => this.openCode.close())
     await step(() => this.defaults.idle())
     await step(() => this.jobs?.stop())
+    await step(() => closeLegacyImportCleanup(this.directory))
     const current = this.current
     this.current = null
     if (current) {
