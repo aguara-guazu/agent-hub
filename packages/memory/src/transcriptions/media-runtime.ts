@@ -58,7 +58,7 @@ export class MediaRuntime {
       signal.throwIfAborted()
       if (!worker) {
         check(this.ocr.installed(), 'Falta descargar OCR local', 409)
-        const { createWorker, OEM } = (await import("tesseract.js")).default
+        const { createWorker, OEM } = await import("tesseract.js")
         signal.throwIfAborted()
         const starting = createWorker(['eng','spa'], OEM.LSTM_ONLY, { langPath: this.ocr.directory, cacheMethod: 'none', gzip: true, errorHandler: () => {} })
         try { worker = await interruptibleOCR(starting, signal) }

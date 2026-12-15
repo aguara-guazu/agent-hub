@@ -26,7 +26,7 @@ export async function openSpeakerOCR(directory: string, signal: AbortSignal) {
     }
     for (const file of assets.files) await assets.verified(file.name)
     signal.throwIfAborted()
-    const { createWorker, OEM, PSM } = (await import("tesseract.js")).default
+    const { createWorker, OEM, PSM } = await import("tesseract.js")
     signal.throwIfAborted()
     const worker = await createWorker(["eng", "spa"], OEM.LSTM_ONLY, { langPath: assets.directory, cacheMethod: "none", errorHandler: () => {} })
     return {
