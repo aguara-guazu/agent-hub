@@ -27,7 +27,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, inspectDataFile, migrationState, needsMigration, recoverPublication } from "./legacy-postgres.js"
+import { databaseFile, inspectDataFile, migrateLegacyMemory, migrationDue, migrationState, needsMigration, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
@@ -471,6 +471,13 @@ export class MemoryService {
     if (!needsMigration(this.directory, this.vault)) throw new MemoryError(409, "La memoria local está disponible: no hace falta restaurar desde acá.", false, "restore_not_needed")
     return new SnapshotStore(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0", desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   }
+  /** Publishes the surviving sealed copy now. Every refusal is a 409 with its type, never a 500. */
+  async recoverSurvivingCopy(): Promise<void> {
+    try { await recoverSurvivingCopy(this.directory) } catch (error) {
+      const code = (error as { code?: string }).code ?? "legacy_copy_conflict"
+      throw new MemoryError(409, error instanceof Error ? error.message : "No se pudo recuperar la copia importada", false, code)
+    }
+  }
   async offlineBackups() {
     return (await this.offlineSnapshots().list()).filter(backup => backup.header_valid).sort((a, b) => b.created_at.localeCompare(a.created_at))
   }
@@ -493,6 +500,8 @@ export class MemoryService {
         warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
     if (migrating) {
+      // A diagnosis is recomputed at most every few seconds, so it changes when its cause goes away.
+      if (migrationState(this.directory)?.action_required && migrationDue(this.directory)) void migrateLegacyMemory(this.directory, this.vault).catch(() => undefined)
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === "failed" ? "migration_pending" as const : "migrating" as const, ...configuration, counts: {}, pending_jobs: 0,
         ai: defaultAI, migration, detail: migration?.state === "failed" ? migration.error : "La memoria se está migrando a su nuevo formato", warnings: restoreWarnings, restore_warnings: restoreWarnings }

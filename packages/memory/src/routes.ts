@@ -7,12 +7,11 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import { MemoryService } from './service.js'
 import { memoryTools } from './operations.js'
-import { check, id, MemoryError, parse } from './contracts.js'
+import { check, id, parse } from './contracts.js'
 import { buildReport, tailLog } from './report.js'
 import { createRequire } from 'node:module'
 import { homedir, release } from 'node:os'
 import { join } from "node:path"
-import { requestMigrationRetry } from './legacy-postgres.js'
 import { registerScheduleRoutes } from './schedules/schedule-routes.js'
 import { registerDecisionRoutes } from './decision-routes.js'
 import { registerProjectAutomationRoutes } from './schedules/project-automation-routes.js'
@@ -129,11 +128,8 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     const input = parse(z.object({ id }).strict(), request.body)
     return service.prepareOfflineRestore(input.id)
   }))
-  app.post('/api/memory/migration/retry', { preHandler: auth }, async () => {
-    const outcome = await requestMigrationRetry(options.directory)
-    // A retry that enables nothing is never a 200: the caller gets the reason as a code.
-    if (outcome === "blocking") throw new MemoryError(409, "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.", false, "migration_retry_blocked")
-    if (outcome === "changed") throw new MemoryError(409, "Cambió lo que hay en la carpeta de datos desde el aviso. Revisá el aviso y volvé a intentar.", false, "migration_retry_changed")
+  app.post("/api/memory/migration/recover-copy", { preHandler: auth }, async () => {
+    await service.recoverSurvivingCopy()
     return service.status()
   })
   let defaultsTimer: ReturnType<typeof setInterval> | undefined
