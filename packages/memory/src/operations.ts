@@ -129,8 +129,8 @@ export class MemoryOperations {
     this.usageNotices = new UsageNotices(this.chat)
     this.fleet = typeof teamRuntime?.orca === 'function' ? teamRuntime.orca(this.chat) : teamRuntime?.orca
     this.teams = teamRuntime && this.fleet ? new TeamOrchestration(this.chat, teamRuntime.catalog, this.fleet, this.usage, () => this.collaborationEnabled(), async (sql, projectId, delegate) => {
-      check(operationModules('resident_team').every(this.moduleEnabled) && this.collaborationEnabled(),
-        'Los equipos del asistente están pausados.', 409)
+      check(operationModules("resident_team").every(this.moduleEnabled) && this.collaborationEnabled(),
+        "Los equipos del asistente están pausados.", 409)
       await requireResidentProject(sql, projectId, delegate)
     }) : undefined
     this.projectAutomation = new ProjectAutomationService({ db: store.db, chat: this.chat, teams: () => this.teams, schedules: () => this.schedules })

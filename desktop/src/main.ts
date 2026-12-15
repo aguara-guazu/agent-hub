@@ -1348,8 +1348,8 @@ function createWindow(token: string, hidden: boolean): void {
   win.on("minimize", publishVisibility)
   win.on("restore", publishVisibility)
   win.on("maximize", publishVisibility)
-  win.on('unmaximize', publishVisibility)
-  win.on('closed', () => publishDesktopVisibility(false))
+  win.on("unmaximize", publishVisibility)
+  win.on("closed", () => publishDesktopVisibility(false))
   publishDesktopVisibility(false)
   win.on('close', (event) => {
     if (windowMayClose) return
@@ -1667,8 +1667,8 @@ else {
   app.on('second-instance', (_event, argv) => { if (!hiddenUpdateLaunch(argv)) showWindow() })
   app.whenReady().then(async () => {
     // Electron resuelve las señales del sistema como salida de la app; los manejadores de Node se registran al estar listo.
-    process.once('SIGTERM', () => { forceQuit = true; void quit() })
-    process.once('SIGINT', () => { forceQuit = true; void quit() })
+    process.once("SIGTERM", () => { forceQuit = true; void quit() })
+    process.once("SIGINT", () => { forceQuit = true; void quit() })
     applyLanguagePreference()
     onLanguageChange(refreshTray)
     coreSupervisor.on('state', broadcastCoreState)
