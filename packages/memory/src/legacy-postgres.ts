@@ -1626,7 +1626,7 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
       ...(typeof code === "string" ? { error_code: code } : {}),
       next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString(),
     }
-    if (publishAttempted && publicationIntent && !publicationIntent.staging_path) {
+    if (publishAttempted && publicationIntent) {
       let destinationExists = true
       try { lstatSync(databaseFile(directory), { bigint: true }) } catch (cause) {
         if ((cause as NodeJS.ErrnoException).code === "ENOENT") destinationExists = false
