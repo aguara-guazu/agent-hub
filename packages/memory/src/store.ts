@@ -206,7 +206,7 @@ export class MemoryStore {
       ? 'e.id IN (SELECT project_id FROM archived_projects)' : visibleEntity('e.id')
     let where = `${visible} AND e.data->>'memory_state' IS NOT 'archived'`
     if (input.kind) where += ` AND e.kind=${bind(input.kind)}`
-    if (input.project_id) where += ` AND EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.to_id=${bind(input.project_id)} AND l.type='project')`
+    if (input.project_id) where += ` AND e.id IN (SELECT l.from_id FROM links l WHERE l.to_id=${bind(input.project_id)} AND l.type='project')`
     if (input.query) {
       const query = bind(input.query)
       where += ` AND (ilike(e.title,'%' || ${query} || '%') OR (e.kind='project' AND EXISTS(

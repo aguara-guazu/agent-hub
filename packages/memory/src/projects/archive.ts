@@ -48,15 +48,21 @@ export function visibleEntity(column: string) {
   return includeSelected(predicate, p =>
     `${column}=${p} OR EXISTS(SELECT 1 FROM links va WHERE va.from_id=${column} AND va.type='project' AND va.to_id=${p})`)
 }
+function hiddenFragment(column: string) {
+  return `(EXISTS(SELECT 1 FROM fragment_projects av WHERE av.fragment_id=${column}
+      AND av.project_id IN (SELECT project_id FROM archived_projects))
+    AND NOT EXISTS(SELECT 1 FROM fragment_projects act WHERE act.fragment_id=${column}
+      AND act.project_id NOT IN (SELECT project_id FROM archived_projects)))`
+}
 export function visibleFragment(column: string) {
-  return includeSelected(`${column} NOT IN (SELECT id FROM archived_only_fragments)`, p =>
+  return includeSelected(`NOT ${hiddenFragment(column)}`, p =>
     `EXISTS(SELECT 1 FROM fragment_projects va WHERE va.fragment_id=${column} AND va.project_id=${p})`)
 }
 /** Whole-source metadata can contain the original transcript of a source with differently assigned fragments. */
 export function containsHiddenFragments(version: string) {
   const project = archiveRead.getStore()
   const outsideScope = project ? ` AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=hf.id AND fp.project_id='${project}')` : ""
-  return `EXISTS(SELECT 1 FROM archived_only_fragments h JOIN fragments hf ON hf.id=h.id WHERE hf.version_id=${version}${outsideScope})`
+  return `EXISTS(SELECT 1 FROM fragments hf WHERE hf.version_id=${version} AND ${hiddenFragment('hf.id')}${outsideScope})`
 }
 export async function projectReadEntities<T extends { id: string; data: Record<string, any> }>(sql: Sql, rows: T[]): Promise<T[]> {
   if (!rows.length) return rows
