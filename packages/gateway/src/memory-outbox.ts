@@ -90,9 +90,9 @@ export class MemoryOutbox {
       this.watchRetries = 0
       let reopened = false
       const reopen = () => {
-        if (this.watchClosed || reopened) return
+        if (this.watchClosed || reopened || generation !== this.generation || this.watcher !== watcher) return
         reopened = true
-        if (this.watcher === watcher) this.watcher = null
+        this.watcher = null
         watcher.close()
         this.scheduleWatchReopen()
       }
@@ -121,6 +121,7 @@ export class MemoryOutbox {
     this.watchClosed = true
     this.watchCallback = undefined
     clearTimeout(this.watchTimer)
+    this.watchTimer = undefined
     const watcher = this.watcher
     this.watcher = null
     watcher?.close()
