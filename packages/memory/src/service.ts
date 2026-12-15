@@ -1,6 +1,6 @@
 import { pendingUpgrade } from "./upgrade.js"
 import { resumeSequences } from "./sharing/sequences.js"
-import { quarantineExports } from "./projects/export-lease.js"
+import { cleanOrphanExports } from "./projects/export-lease.js"
 import { randomUUID } from "node:crypto"
 import type { ModuleEnabled } from '@agenthub/shared/modules'
 import { hubLog } from "./report.js"
@@ -373,7 +373,7 @@ export class MemoryService {
     if (!this.startupMaintenance || !this.current) return
     clearTimeout(this.startupMaintenance)
     this.startupMaintenance = null
-    void quarantineExports(this.directory).catch(() => undefined)
+    void cleanOrphanExports(this.directory).catch(() => undefined)
     void this.current.hints.sweep().catch(() => undefined)
     try {
       hubLog(this.directory).event("service", "start", { pid: process.pid, node: process.version })

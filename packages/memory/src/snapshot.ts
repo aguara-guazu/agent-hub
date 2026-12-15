@@ -1,3 +1,4 @@
+import { backupError, requireBackupSpace } from "./projects/backup-space.js"
 import { sequenceFloor, type SequenceFloor } from "./sharing/sequences.js"
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
@@ -110,6 +111,7 @@ export interface SnapshotRecoveryResult {
 }
 
 export interface SnapshotJournal {
+  capture_owner?: { pid: number; dev: string; ino: string; birth: string }
   generation: string
   backup_id: string
   state: "preparing" | "published" | "restore_prepared" | "restoring" | "final_prepared" | "restore_complete" | "closed" | "rolled_back" | "failed" | "indeterminate"
@@ -602,6 +604,24 @@ function sanitizeDatabase(path: string): void {
   } finally { db.close() }
 }
 
+// Called under the snapshot lock, after capture has stopped or the owner is known dead.
+function ownedCapture(path: string, state: SnapshotJournal, finished = false): boolean {
+  const owner = state.capture_owner
+  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || basename(path) !== ".tmp-" + state.generation) return false
+  if (finished) {
+    if (owner.pid !== process.pid) return false
+  } else {
+    try { process.kill(owner.pid, 0); return false } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false
+    }
+  }
+  try {
+    const info = lstatSync(path, { bigint: true })
+    return info.isDirectory() && !!info.dev && !!info.ino && !!info.birthtimeNs &&
+      owner.dev === String(info.dev) && owner.ino === String(info.ino) && owner.birth === String(info.birthtimeNs)
+  } catch { return false }
+}
+
 export class SnapshotStore {
   readonly targets: SnapshotTargets
   constructor(readonly directory: string, readonly vault: Vault, readonly options: SnapshotOptions = {}) {
@@ -610,16 +630,23 @@ export class SnapshotStore {
   private get backups(): string { return join(this.directory, "backups") }
 
   async create(opts: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; reason?: string } = {}): Promise<SnapshotReceipt> {
-    return withSnapshotLock(this.directory, () => withSharedDataLocks(this.targets, async () => {
+    return withSnapshotLock<SnapshotReceipt>(this.directory, () => withSharedDataLocks(this.targets, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
       await mkdir(this.backups, { recursive: true, mode: 0o700 })
+      const { originals, recordings, desktopRecordings } = this.targets
+      await requireBackupSpace(this.backups, dataLockFiles(this.targets),
+        [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])])
       const id = randomUUID(), generation = randomUUID(), createdAt = now()
       const finalPath = join(this.backups, `${id}.ahb`)
       const journalState: SnapshotJournal = { generation, backup_id: id, state: "preparing", snapshot: finalPath, ...(opts.reason ? { reason: opts.reason } : {}), updated_at: createdAt }
       await journal(this.directory, journalState)
       const temp = join(this.backups, `.tmp-${generation}`)
-      await mkdir(temp, { recursive: true, mode: 0o700 })
+      await mkdir(temp, { mode: 0o700 })
       try {
+        const info = await lstat(temp, { bigint: true })
+        if (!info.isDirectory()) throw new Error("snapshot_temp_changed")
+        journalState.capture_owner = { pid: process.pid, dev: String(info.dev), ino: String(info.ino), birth: String(info.birthtimeNs) }
+        await journal(this.directory, journalState)
         const manifest = await this.capture(temp, id, generation, createdAt, opts.barrier ?? this.options.barrier)
         const tempArchive = join(temp, `${id}.ahb.tmp`)
         await this.writeArchive(temp, tempArchive, manifest)
@@ -642,9 +669,9 @@ export class SnapshotStore {
         await journal(this.directory, { ...journalState, state: "failed", error: error instanceof Error ? error.message : String(error), updated_at: now() }).catch(() => undefined)
         throw error
       } finally {
-        await rm(temp, { recursive: true, force: true }).catch(() => undefined)
+        if (ownedCapture(temp, journalState, true)) await rm(temp, { recursive: true }).catch(() => undefined)
       }
-    }))
+    })).catch(error => { throw backupError(error) })
   }
 
   private async pauseDesktopRecordings(generation: string): Promise<{ release: () => Promise<void>; finalized: string[] }> {
@@ -1978,6 +2005,10 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     const state = entry.state
     const temp = join(directory, "backups", `.tmp-${state.generation}`)
     const staging = join(directory, "backups", `.restore-${state.generation}`)
+    if (["preparing", "failed", "published"].includes(state.state) && ownedCapture(temp, state)) {
+      removeDurableSync(temp, true)
+      changed = true
+    }
     if (state.state === "preparing") {
       const plannedSnapshot = plannedCaptureSnapshot(directory, state)
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }

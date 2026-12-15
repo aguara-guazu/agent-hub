@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { join } from "node:path"
-import { lstat, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises"
+import { basename, dirname, join } from "node:path"
+import { lstat, readFile, readdir, unlink, writeFile } from "node:fs/promises"
 import { acquireFileLock } from "../file-lock.js"
 import { fsyncDirectory } from "../durable-fs.js"
 
@@ -10,39 +10,51 @@ export async function withExportLease<T>(directory: string, action: () => Promis
 }
 
 export async function markExport(path: string, dev: bigint, ino: bigint) {
-  const owner = { pid: process.pid, generation: randomUUID(), dev: String(dev), ino: String(ino) }
+  const info = await lstat(path, { bigint: true })
+  if (!info.isFile() || info.nlink !== 1n || info.dev !== dev || info.ino !== ino || !ino) throw new Error("export_identity_changed")
+  const owner = { version: 1, name: basename(path), pid: process.pid, generation: randomUUID(),
+    birth: String(info.birthtimeNs), dev: String(dev), ino: String(ino) }
   await writeFile(path + ".owner", JSON.stringify(owner), { mode: 0o600, flag: "wx", flush: true })
+  await fsyncDirectory(dirname(path))
+  return owner.generation
 }
 
-/** The lease excludes active exports. Unknown owners and pre-lease temporaries stay in place. */
-export async function quarantineExports(directory: string) {
+// The caller holds the export lease. An in-process failure supplies its own generation after closing the fd.
+export async function discardExport(file: string, finished?: string) {
+  const marker = file + ".owner"
+  const info = await lstat(marker, { bigint: true })
+  if (!info.isFile() || info.nlink !== 1n || info.size > 1024n) return
+  const owner = JSON.parse(await readFile(marker, "utf8"))
+  if (owner.version !== 1 || owner.name !== basename(file) || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 ||
+    typeof owner.generation !== "string" || !/^[0-9a-f-]{36}$/.test(owner.generation)) return
+  if (finished !== undefined) {
+    if (owner.generation !== finished || owner.pid !== process.pid) return
+  } else {
+    try { process.kill(owner.pid, 0); return } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return
+    }
+  }
+  const unchanged = async () => {
+    const current = await lstat(marker, { bigint: true })
+    return current.isFile() && current.nlink === 1n && current.dev === info.dev && current.ino === info.ino
+      && current.ctimeNs === info.ctimeNs
+  }
+  if (!await unchanged()) return
+  const data = await lstat(file, { bigint: true })
+  if (!data.isFile() || data.nlink !== 1n || !data.ino || !data.dev || !data.birthtimeNs ||
+    String(data.birthtimeNs) !== owner.birth || String(data.dev) !== owner.dev || String(data.ino) !== owner.ino) return
+  await unlink(file)
+  if (await unchanged()) await unlink(marker)
+  await fsyncDirectory(dirname(file))
+}
+
+export async function cleanOrphanExports(directory: string) {
   const root = join(directory, "backups")
   await withExportLease(directory, async () => {
     if (!(await lstat(root)).isDirectory()) return
     for (const name of await readdir(root)) {
       if (!/^[0-9a-f-]{36}\.json\.tmp\.owner$/.test(name)) continue
-      const marker = join(root, name), file = marker.slice(0, -6)
-      try {
-        const info = await lstat(marker)
-        if (!info.isFile() || info.nlink !== 1 || info.size > 1024) continue
-        const owner = JSON.parse(await readFile(marker, "utf8"))
-        if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !/^[0-9a-f-]{36}$/.test(owner.generation)) continue
-        try { process.kill(owner.pid, 0); continue } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue
-        }
-        const path = join(root, ".quarantine-export-" + owner.generation)
-        const owned = async () => {
-          const f = await lstat(file, { bigint: true })
-          return f.isFile() && f.nlink === 1n && f.dev && f.ino && String(f.dev) === owner.dev && String(f.ino) === owner.ino
-        }
-        if (!await owned()) continue
-        await mkdir(path, { mode: 0o700 })
-        if (!await owned()) continue
-        await rename(file, join(path, name.slice(0, -6)))
-        await rename(marker, join(path, name))
-        await fsyncDirectory(path)
-        await fsyncDirectory(root)
-      } catch { /* Keep any entry whose origin cannot be proved. */ }
+      try { await discardExport(join(root, name.slice(0, -6))) } catch { /* Keep unproven files. */ }
     }
   })
 }

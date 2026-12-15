@@ -1,6 +1,7 @@
 import { portableChange } from "./projects/change-history.js"
-import { markExport, withExportLease } from "./projects/export-lease.js"
-import { mkdir, open, readFile, rm, writeFile, unlink } from 'node:fs/promises'
+import { backupError, requireBackupSpace } from "./projects/backup-space.js"
+import { discardExport, markExport, withExportLease } from "./projects/export-lease.js"
+import { mkdir, open, readFile, writeFile, unlink } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -29,16 +30,20 @@ const backupSchema = z.object({ format: z.literal('agenthub-memory-v1'), schema_
   tables: z.record(z.string(), z.array(z.record(z.string(), z.json()))), originals: z.record(z.string(), z.string()) }).strict()
 
 export async function exportMemory(store: MemoryStore) {
-  return withExportLease(store.directory, () => store.db.withOriginals(() => exportOriginals(store)))
+  try {
+    return await withExportLease(store.directory, () => store.db.withOriginals(() => exportOriginals(store)))
+  } catch (error) { throw backupError(error) }
 }
 async function exportOriginals(store: MemoryStore) {
   const backupId = randomUUID(), dir = join(store.directory, 'backups')
   await mkdir(dir, { recursive: true, mode: 0o700 })
+  await requireBackupSpace(dir, [store.db.file], [join(store.directory, "originals")], true)
+  let generation: string | undefined
   const path = join(dir, `${backupId}.json`), temp = `${path}.tmp`, exportedAt = new Date().toISOString()
   const file = await open(temp, 'wx', 0o600)
   try {
     const identity = await file.stat({ bigint: true })
-    await markExport(temp, identity.dev, identity.ino)
+    generation = await markExport(temp, identity.dev, identity.ino)
     // A real memory can contain gigabytes of vectors. Keep one cursor batch in memory,
     // while the same read snapshot and originals lock cover the whole export.
     await store.db.transaction(async sql => {
@@ -73,7 +78,11 @@ async function exportOriginals(store: MemoryStore) {
     await file.sync(); await file.close(); await renameRetry(temp, path)
     await unlink(temp + ".owner").catch(() => undefined)
     return { id: backupId, exported_at: exportedAt, download_url: `/api/memory/backups/${backupId}`, includes_credentials: false }
-  } catch (error) { await file.close().catch(() => undefined); await rm(temp, { force: true }); await rm(temp + ".owner", { force: true }); throw error }
+  } catch (error) {
+    const closed = await file.close().then(() => true, () => false)
+    if (closed && generation) await discardExport(temp, generation).catch(() => undefined)
+    throw error
+  }
 }
 export function streamBackup(store: MemoryStore, backupId: string) { return createReadStream(join(store.directory, 'backups', `${parse(id, backupId)}.json`)) }
 export async function readBackup(store: MemoryStore, backupId: string) {
