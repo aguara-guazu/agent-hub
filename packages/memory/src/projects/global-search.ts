@@ -122,7 +122,8 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
         (SELECT count(*) FROM entity_embeddings emb JOIN search_entity_hashes h
           ON h.entity_id=emb.entity_id AND h.content_hash=emb.content_hash WHERE emb.model=$1) AS indexed_entities,
         (SELECT count(*) FROM fragments f JOIN sources s ON s.current_version_id=f.version_id AND s.status='active') AS fragments,
-        (SELECT count(*) FROM embeddings emb JOIN fragments f ON f.id=emb.fragment_id JOIN sources s ON s.current_version_id=f.version_id AND s.status='active' WHERE emb.model=$1) AS indexed_fragments`, [model])
+        (SELECT count(*) FROM sources s CROSS JOIN fragments f ON f.version_id=s.current_version_id
+          CROSS JOIN embeddings emb ON emb.fragment_id=f.id WHERE s.status='active' AND emb.model=$1) AS indexed_fragments`, [model])
       const [semantic, coverageRows] = await Promise.all([semanticQuery, coverageQuery])
       add(semantic)
       coverage = coverageRows[0]

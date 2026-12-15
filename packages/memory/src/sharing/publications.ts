@@ -1,3 +1,4 @@
+import type { TransactionSql } from "../database.js"
 import { createHash, randomUUID } from 'node:crypto'
 import { check, parse, MemoryError } from '../contracts.js'
 import { type AgentContext } from '../agents.js'
@@ -276,23 +277,41 @@ export class SharedPublications extends SharedEvents {
       await sql.query("UPDATE shared_events SET applied=1 WHERE project_id=$1 AND payload->>'kind'='object' AND payload->>'key'=$2", [projectId, key])
     })
   }
-  /** Batched form of publicationHeads/objectHeads for list views; same ordering and supersession rules. */
-  private async headsForKeys<T extends Publication | SharedObject>(projectId: string, keys: string[], kind: "publication" | "object") {
-    const heads = new Map<string, { id: string; payload: T }[]>()
+  /** Keep attachments and text out of list pages. Only competing heads need a content digest. */
+  private async headsForKeys(sql: TransactionSql, projectId: string, keys: string[], kind: "publication" | "object") {
+    type Summary = { event_id: string; title: string; facts: Publication["facts"]; fragments: number }
+    const heads = new Map<string, { versions: Summary[]; conflict: boolean }>()
     if (!keys.length) return heads
-    const rows = await this.store.db.query<{ id: string; payload: T; item_key: string }>(`SELECT id,payload,payload->>'key' AS item_key
-      FROM shared_events WHERE project_id=$1 AND payload->>'kind'=$2
-        AND payload->>'key' IN (SELECT value FROM json_each($3)) ORDER BY id`, [projectId, kind, JSON.stringify(keys)])
-    const grouped = new Map<string, { id: string; payload: T }[]>()
+    const projection = kind === "publication"
+      ? `payload->>'title' AS title,payload->'facts' AS "facts:json",json_array_length(payload,'$.fragments') AS fragments`
+      : `payload->>'$.value.title' AS title,'[]' AS "facts:json",0 AS fragments`
+    const rows = await sql.query<Summary & { item_key: string; previous: string[] }>(
+      `SELECT id AS event_id,payload->>'key' AS item_key,payload->'previous' AS "previous:json",${projection}
+       FROM shared_events WHERE project_id=$1 AND payload->>'kind'=$2
+         AND payload->>'key' IN (SELECT value FROM json_each($3)) ORDER BY id`, [projectId, kind, JSON.stringify(keys)])
+    const superseded = new Map<string, Set<string>>()
     for (const row of rows) {
-      const list = grouped.get(row.item_key) ?? []
-      list.push({ id: row.id, payload: row.payload })
-      grouped.set(row.item_key, list)
+      const ids = superseded.get(row.item_key) ?? new Set<string>()
+      for (const id of row.previous) ids.add(id)
+      superseded.set(row.item_key, ids)
     }
-    for (const key of keys) {
-      const candidates = grouped.get(key) ?? []
-      const superseded = new Set(candidates.flatMap(r => r.payload.previous))
-      heads.set(key, candidates.filter(r => !superseded.has(r.id)))
+    for (const { item_key, event_id, title, facts, fragments } of rows) {
+      if (superseded.get(item_key)?.has(event_id)) continue
+      const item = heads.get(item_key) ?? { versions: [], conflict: false }
+      item.versions.push({ event_id, title, facts, fragments })
+      heads.set(item_key, item)
+    }
+    const competing = [...heads.values()].flatMap(item => item.versions.length > 1 ? item.versions.map(v => v.event_id) : [])
+    if (competing.length) {
+      const hashes = new Map<string, string>()
+      const batches = sql.batches<{ payload: Publication | SharedObject }>(
+        "SELECT payload FROM shared_events WHERE project_id=$1 AND id IN (SELECT value FROM json_each($2))",
+        [projectId, JSON.stringify(competing)], 1)
+      for await (const batch of batches) for (const { payload } of batch) {
+        const hash = digest(payload.kind === "publication" ? versionContent(payload) : payload.value)
+        if (hashes.has(payload.key) && hashes.get(payload.key) !== hash) heads.get(payload.key)!.conflict = true
+        hashes.set(payload.key, hash)
+      }
     }
     return heads
   }
@@ -325,33 +344,22 @@ export class SharedPublications extends SharedEvents {
     return contributors
   }
   async publications(projectId: string) {
-    const db = this.store.db
-    const [rows, objectRows] = await Promise.all([
-      db.query("SELECT * FROM shared_items WHERE project_id=$1 ORDER BY item_key", [projectId]),
-      db.query("SELECT * FROM shared_objects WHERE project_id=$1", [projectId]),
-    ])
-    const publicationKeys = [...new Set(rows.map(row => row.item_key as string))]
-    const objectKeys = [...new Set(objectRows.map(row => row.item_key as string))]
-    const keys = [...new Set([...publicationKeys, ...objectKeys])]
-    const [publicationHeads, objectHeads, contributors] = await Promise.all([
-      this.headsForKeys<Publication>(projectId, publicationKeys, "publication"),
-      this.headsForKeys<SharedObject>(projectId, objectKeys, "object"),
-      this.contributorsForKeys(projectId, keys),
-    ])
-    const items = []
-    for (const row of rows) {
-      const heads = publicationHeads.get(row.item_key) ?? []
-      items.push({ key: row.item_key, entity_id: row.entity_id, contributors: contributors.get(row.item_key) ?? [],
-        conflict: new Set(heads.map(h => digest(versionContent(h.payload)))).size > 1,
-        versions: heads.map(h => ({ event_id: h.id, title: h.payload.title, facts: h.payload.facts, fragments: h.payload.fragments.length })) })
-    }
-    for (const row of objectRows) {
-      const heads = objectHeads.get(row.item_key) ?? []
-      items.push({ key: row.item_key, entity_id: row.local_id, contributors: contributors.get(row.item_key) ?? [],
-        conflict: new Set(heads.map(h => digest(h.payload.value))).size > 1,
-        versions: heads.map(h => ({ event_id: h.id, title: h.payload.value.title, facts: [], fragments: 0 })) })
-    }
-    return items
+    return this.store.db.transaction(async sql => {
+      const rows = await sql.query("SELECT item_key,entity_id FROM shared_items WHERE project_id=$1 ORDER BY item_key", [projectId])
+      const objects = await sql.query("SELECT item_key,local_id FROM shared_objects WHERE project_id=$1", [projectId])
+      const publicationKeys = rows.map(row => row.item_key as string)
+      const objectKeys = objects.map(row => row.item_key as string)
+      const keys = [...new Set([...publicationKeys, ...objectKeys])]
+      const publications = await this.headsForKeys(sql, projectId, publicationKeys, "publication")
+      const objectHeads = await this.headsForKeys(sql, projectId, objectKeys, "object")
+      const contributors = await this.contributorsForKeys(projectId, keys)
+      const item = (key: string, entity_id: string | null, heads: typeof publications) => {
+        const entry = heads.get(key)
+        return { key, entity_id, contributors: contributors.get(key) ?? [], conflict: entry?.conflict ?? false, versions: entry?.versions ?? [] }
+      }
+      return [...rows.map(row => item(row.item_key, row.entity_id, publications)),
+        ...objects.map(row => item(row.item_key, row.local_id, objectHeads))]
+    }, "read")
   }
   async contributors(projectId: string, key: string) {
     const project = await this.get(projectId)

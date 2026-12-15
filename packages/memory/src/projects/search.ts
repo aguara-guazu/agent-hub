@@ -95,7 +95,7 @@ function filterSql(input: SearchInput) {
   return {
     params: [input.project_id ?? null, input.person_id ?? null, input.kind ?? null, input.provider ?? null, input.from ?? null, input.to ?? null, 'active'],
     where: `${visibleEntity("e.id")} AND ${visibleFragment("f.id")} AND s.current_version_id=f.version_id AND s.status=$7
-      ${input.project_id ? "AND f.id IN (SELECT fragment_id FROM fragment_projects WHERE project_id=$1)" : ""}
+      ${input.project_id ? "AND EXISTS (SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=f.id AND fp.project_id=$1)" : ""}
       ${input.person_id ? "AND f.speaker_id=$2" : ""}
       ${input.kind ? "AND e.kind=$3" : ""}
       ${input.provider ? "AND s.provider=$4" : ""}
