@@ -393,6 +393,12 @@ export class MemoryDatabase implements Sql {
     return best
   }
 
+  afterCommit(fn: () => void): void {
+    const active = this.current()
+    if (active) active.sql.afterCommit(fn)
+    else fn()
+  }
+
   private current(): ActiveTransaction | undefined {
     const active = activeTransaction.getStore()
     return active && active.db === this && !active.closed ? active : undefined

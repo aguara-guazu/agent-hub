@@ -129,11 +129,13 @@ export class MemoryStore {
       await audit(sql, row.id, "created", actor, null, input.assigned_project_override ? { ...row, assigned_project_override: input.assigned_project_override } : row)
       return row
     }
-    const row = transaction ? await run(transaction) : await this.db.transaction(run)
-    if (transaction) {
-      if (transaction.afterCommit) transaction.afterCommit(() => this.changed())
-    } else this.changed()
-    return row
+    const write = async (sql: Sql) => {
+      const row = await run(sql)
+      if (sql.afterCommit) sql.afterCommit(() => this.changed())
+      else this.db.afterCommit(() => this.changed())
+      return row
+    }
+    return transaction ? write(transaction) : this.db.transaction(write)
   }
 
   async update(entityId: string, raw: unknown, actor = 'user'): Promise<Entity> {
@@ -312,10 +314,13 @@ export class MemoryStore {
       await audit(sql, input.from_id, 'linked', actor, null, input)
       return row
     }
-    const row = transaction ? await run(transaction) : await this.db.transaction(run)
-    if (transaction?.afterCommit) transaction.afterCommit(() => this.changed())
-    else this.changed()
-    return row
+    const write = async (sql: Sql) => {
+      const row = await run(sql)
+      if (sql.afterCommit) sql.afterCommit(() => this.changed())
+      else this.db.afterCommit(() => this.changed())
+      return row
+    }
+    return transaction ? write(transaction) : this.db.transaction(write)
   }
 
   async unlink(linkId: string, actor = 'user') {
