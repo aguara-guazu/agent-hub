@@ -1,8 +1,9 @@
+import { vectorCandidates } from "./vector-search.js"
 import { containsHiddenFragments, visibleEntity, visibleFragment, visibleProject } from './archive.js'
 import { fullTextMatches, substringMatch } from "../full-text.js"
 import { z } from 'zod'
 import { id, instant, kindSchema, MemoryError, parse } from '../contracts.js'
-import { queryVector, type MemoryDatabase } from '../database.js'
+import { queryVector, type MemoryDatabase, type Sql } from '../database.js'
 import type { MemoryAI } from '../ai.js'
 import { requireEntity } from '../store.js'
 
@@ -87,26 +88,36 @@ export async function globalSearch(db: MemoryDatabase, ai: MemoryAI, raw: unknow
       const { model, vectors } = await ai.embedQuery(input.query, AbortSignal.any([AbortSignal.timeout(8000), ...(signal ? [signal] : [])]))
       signal?.throwIfAborted()
       // Candidates are restricted to the visible/current corpus before any vector distance is evaluated.
-      const semanticQuery = db.query(`WITH entity_candidates AS MATERIALIZED (
-        SELECT e.id AS entity_id FROM entities e WHERE ${entityScope("e")}
-      ), entity_scored AS MATERIALIZED (
-        SELECT 'entity:'||c.entity_id AS key,c.entity_id,emb.content_hash,
-          vec_distance(emb.embedding,$4) AS distance
-        FROM entity_candidates c CROSS JOIN entity_embeddings emb
-          ON emb.entity_id=c.entity_id AND emb.model=$5 AND emb.dimension=$6
-      ), fragment_candidates AS MATERIALIZED (
-        SELECT f.id AS fragment_id FROM fragments f
-          CROSS JOIN sources s ON s.current_version_id=f.version_id AND s.status='active'
-          JOIN entities e ON e.id=s.entity_id WHERE ${fragmentScope("f", "e")}
-      ), fragment_scored AS MATERIALIZED (
-        SELECT 'fragment:'||c.fragment_id AS key,NULL AS entity_id,NULL AS content_hash,
-          vec_distance(emb.embedding,$4) AS distance
-        FROM fragment_candidates c CROSS JOIN embeddings emb
-          ON emb.fragment_id=c.fragment_id AND emb.model=$5 AND emb.dimension=$6
-      ), scored AS (SELECT * FROM entity_scored UNION ALL SELECT * FROM fragment_scored)
-      SELECT v.key FROM scored v WHERE v.distance < 0.85
-        AND (v.entity_id IS NULL OR v.content_hash=(SELECT md5(memory_entity_text(e.title,e.data)) FROM entities e WHERE e.id=v.entity_id))
-      ORDER BY v.distance,v.key LIMIT 200`, [...params,queryVector(vectors[0]!),model,vectors[0]!.length])
+      const vector = vectors[0]!
+      const semanticParams = [...params, queryVector(vector), model, vector.length]
+      const entities = `FROM entities e CROSS JOIN entity_embeddings emb
+        ON emb.entity_id=e.id AND emb.model=$5 AND emb.dimension=$6
+        LEFT JOIN search_entity_hashes h ON h.entity_id=e.id
+        WHERE ${entityScope("e")} AND emb.content_hash=COALESCE(h.content_hash,md5(memory_entity_text(e.title,e.data)))`
+      const fragments = `FROM sources s JOIN entities e ON e.id=s.entity_id
+        CROSS JOIN fragments f ON f.version_id=s.current_version_id
+        CROSS JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$5 AND emb.dimension=$6
+        WHERE s.status='active' AND ${fragmentScope("f", "e")}`
+      const rank = (sql: Sql, entityIds?: number[], fragmentIds?: number[]) => sql.query(`
+        WITH scored AS MATERIALIZED (
+          SELECT 'entity:'||e.id AS key,vec_distance(emb.embedding,$4) AS distance ${entityIds
+            ? `FROM entities e CROSS JOIN entity_embeddings emb ON emb.entity_id=e.id AND emb.model=$5
+              AND emb.dimension=$6 WHERE e.rid IN (SELECT value FROM json_each($7))` : entities}
+          UNION ALL
+          SELECT 'fragment:'||f.id AS key,vec_distance(emb.embedding,$4) AS distance ${fragmentIds
+            ? `FROM fragments f CROSS JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$5
+              AND emb.dimension=$6 WHERE f.rid IN (SELECT value FROM json_each($8))` : fragments}
+        ) SELECT key FROM scored WHERE distance < 0.85 ORDER BY distance,key LIMIT 200`,
+        [...semanticParams, entityIds ?? null, fragmentIds ?? null])
+      const semanticQuery = db.inTransaction() ? rank(db) : db.transaction(async sql => {
+        const entityIds = await vectorCandidates(db, sql, "entity_embeddings", vector, model, `SELECT e.rid+0 AS rid ${entities}`, semanticParams)
+        const fragmentIds = await vectorCandidates(db, sql, "embeddings", vector, model, `SELECT f.rid+0 AS rid ${fragments}`, semanticParams)
+        signal?.throwIfAborted()
+        return rank(sql, entityIds, fragmentIds)
+      }, "read").catch(error => {
+        if (signal?.aborted) throw error
+        return rank(db)
+      })
       const coverageQuery = db.query(`SELECT (SELECT count(*) FROM search_entity_hashes) AS entities,
         (SELECT count(*) FROM entity_embeddings emb JOIN search_entity_hashes h
           ON h.entity_id=emb.entity_id AND h.content_hash=emb.content_hash WHERE emb.model=$1) AS indexed_entities,

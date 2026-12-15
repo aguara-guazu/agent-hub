@@ -403,6 +403,8 @@ export class MemoryDatabase implements Sql {
     else fn()
   }
 
+  inTransaction(): boolean { return Boolean(this.current()) }
+
   private current(): ActiveTransaction | undefined {
     const active = activeTransaction.getStore()
     return active && active.db === this && !active.closed ? active : undefined

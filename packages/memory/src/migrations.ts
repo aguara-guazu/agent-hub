@@ -1660,4 +1660,12 @@ END;
 CREATE INDEX fragments_version_id ON fragments(version_id,id);
 CREATE INDEX sources_active_current ON sources(current_version_id,entity_id) WHERE status='active';
 CREATE INDEX entities_recent ON entities(updated_at DESC,id);
+`, `
+CREATE TABLE vector_versions(corpus TEXT PRIMARY KEY,token TEXT NOT NULL) WITHOUT ROWID;
+${["embeddings", "entity_embeddings"].map(table => ["INSERT", "DELETE", "UPDATE"].map(op => `
+CREATE TRIGGER ${table}_version_${op} AFTER ${op} ON ${table} BEGIN
+ INSERT INTO vector_versions VALUES('${table}',hex(randomblob(16)))
+ ON CONFLICT(corpus) DO UPDATE SET token=excluded.token;
+END;`).join("")).join("")}
+INSERT INTO vector_versions VALUES('embeddings','initial'),('entity_embeddings','initial');
 `]

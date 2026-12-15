@@ -1,6 +1,7 @@
+import { vectorCandidates } from "./vector-search.js"
 import { visibleEntity, visibleFragment, visibleProject } from './archive.js'
 import { fullTextMatches, substringMatch } from '../full-text.js'
-import { queryVector, type MemoryDatabase } from '../database.js'
+import { queryVector, type MemoryDatabase, type Sql } from '../database.js'
 import { check, parse, searchInput, type SearchInput, MemoryError } from '../contracts.js'
 import { requireEntity } from '../store.js'
 import type { MemoryAI } from '../ai.js'
@@ -17,9 +18,19 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
     try {
       const { model, vectors } = await ai.embedQuery(input.query)
       const vector = vectors[0]!
-      semantic = await db.query(`SELECT f.id,vec_distance(emb.embedding,$8) AS distance ${currentJoins}
-        JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$9 AND emb.dimension=$10
-        WHERE ${filters.where} ORDER BY distance,f.id LIMIT 200`, [...filters.params, queryVector(vector), model, vector.length])
+      const params = [...filters.params, queryVector(vector), model, vector.length]
+      const scope = `${currentJoins}
+        CROSS JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$9 AND emb.dimension=$10
+        WHERE ${filters.where}`
+      // ids came from the complete scope on this very read snapshot.
+      const rank = (sql: Sql, ids?: number[]) => sql.query(`SELECT f.id,vec_distance(emb.embedding,$8) AS distance
+        ${ids ? `FROM fragments f CROSS JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$9
+          AND emb.dimension=$10 WHERE f.rid IN (SELECT value FROM json_each($11))` : scope}
+        ORDER BY distance,f.id LIMIT 200`, ids ? [...params, ids] : params)
+      semantic = db.inTransaction() ? await rank(db) : await db.transaction(async sql => {
+        const ids = await vectorCandidates(db, sql, "embeddings", vector, model, `SELECT f.rid+0 AS rid ${scope}`, params)
+        return rank(sql, ids)
+      }, "read").catch(() => rank(db))
       semanticStatus = 'ready'
     } catch (error) {
       if (input.mode === 'semantic') throw error instanceof MemoryError ? error : new MemoryError(503, 'La búsqueda semántica no está disponible; podés usar búsqueda textual')
