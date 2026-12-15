@@ -13,13 +13,13 @@
 
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { mkdir, open, readFile, readdir, rename, rm, stat, symlink } from "node:fs/promises"
+import { lstat, mkdir, readlink, open, readFile, readdir, rename, rm, stat, symlink } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
 export type RunFn = (command: string, args: readonly string[]) => Promise<{ stdout: string }>
 
 const defaultRun: RunFn = (command, args) => new Promise((resolve, reject) => {
-  execFile(command, [...args], { maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : resolve({ stdout: String(stdout) }))
+  execFile(command, [...args], { maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve({ stdout: String(stdout) }))
 })
 
 /** Versión del contenido del lanzador; cambia cuando cambia el guion. Se reescribe de forma atómica si difiere. */
@@ -310,6 +310,8 @@ export async function ensureGatewayRuntime(options: EnsureOptions): Promise<Ensu
       // Una copia que no pasa la verificación estricta nunca se publica como versión del runtime.
       if (!(await runtimeCopyValid(stagedApp, executable, options.version, run, verifySignature))) throw new Error("La copia del runtime no es un bundle válido de esta versión")
       // Todo el árbol queda durable antes de publicarlo: un corte después del rename no deja una versión a medias.
+      const info = await lstat(staging, { bigint: true })
+      await writeAtomic(join(staging, ".runtime-owner"), JSON.stringify({ version: options.version, dev: String(info.dev), ino: String(info.ino) }), 0o600)
       await fsyncTree(staging)
       await rename(staging, versionDir)
       await fsyncPath(paths.versions)
@@ -347,14 +349,15 @@ async function inUse(run: RunFn, dir: string): Promise<boolean> {
     return stdout.trim().length > 0
   } catch (error) {
     // lsof sale con 1 y sin salida cuando no encuentra procesos.
-    const failure = error as { code?: number; stdout?: string; message?: string }
-    return !(failure.code === 1 && !String(failure.stdout ?? "").trim())
+    const failure = error as { code?: number; stdout?: string; stderr?: string }
+    return !(failure.code === 1 && failure.stdout === "" && failure.stderr === "")
   }
 }
 
 export interface CollectOptions {
   stateDir: string
   /** Versiones adicionales a conservar (p. ej. la que el vigía necesita para el rollback). */
+  startup?: boolean
   keep?: readonly string[]
   /** Nombre del ejecutable dentro de `Contents/MacOS`. */
   executable: string
@@ -395,11 +398,12 @@ export async function collectRuntimes(options: CollectOptions): Promise<string[]
     const age = Date.now() - (await stat(join(paths.root, name)).then(info => info.mtimeMs, () => Date.now()))
     if (age < CORRUPT_EVIDENCE_MAX_AGE_MS) throw new RuntimeStateError("Hay evidencia reciente de un estado del runtime corrupto; el GC queda bloqueado")
   }
-  for (const name of evidence) await rm(join(paths.root, name), { force: true })
+  if (!options.startup) for (const name of evidence) await rm(join(paths.root, name), { force: true })
   const keep = new Set([state.current, state.previous, ...(options.keep ?? [])].filter((value): value is string => Boolean(value)))
   const removed: string[] = []
+  if (!state.current || basename(await readlink(paths.current)) !== state.current) return removed
   // Temporales de escritura atómica (lanzador, estado, symlink) de procesos que ya no existen.
-  for (const dir of [paths.root, paths.bin]) {
+  if (!options.startup) for (const dir of [paths.root, paths.bin]) {
     for (const name of await readdir(dir).catch(() => [] as string[])) {
       if (name.includes(".tmp-") && abandonedTemp(name)) await rm(join(dir, name), { recursive: true, force: true }).catch(() => undefined)
     }
@@ -413,6 +417,15 @@ export async function collectRuntimes(options: CollectOptions): Promise<string[]
   for (const entry of entries) {
     if (keep.has(entry)) continue
     const path = join(paths.versions, entry)
+    const owned = async () => {
+      const info = await lstat(path, { bigint: true })
+      if (!info.isDirectory() || !info.dev || !info.ino) return false
+      const marker = join(path, ".runtime-owner")
+      if (!(await lstat(marker)).isFile()) return false
+      const record = JSON.parse(await readFile(marker, "utf8"))
+      return String(info.dev) === record.dev && String(info.ino) === record.ino && record.version === entry.split(/\.(?:tmp|invalid)-/)[0]
+    }
+    if (!await owned().catch(() => false)) continue
     if (entry.includes(".tmp-")) {
       if (!abandonedTemp(entry) || await inUse(run, path)) continue
     } else if (entry.includes(".invalid-")) {
@@ -421,6 +434,8 @@ export async function collectRuntimes(options: CollectOptions): Promise<string[]
       if (age < INVALID_COPY_MAX_AGE_MS || await inUse(run, path)) continue
     } else if (!SAFE_VERSION.test(entry) || await inUse(run, path)) continue
     try {
+      const latest = await readRuntimeState(options.stateDir)
+      if (latest.current !== state.current || latest.previous !== state.previous || basename(await readlink(paths.current)) !== state.current || !await owned()) continue
       await rm(path, { recursive: true, force: true })
       removed.push(entry)
     } catch {

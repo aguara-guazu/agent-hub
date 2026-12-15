@@ -1,3 +1,4 @@
+import { retainCompletedJobs } from "./projects/retention.js"
 import { runProjectJob } from './projects/jobs.js'
 import { runConnectorJob, scheduleImports } from './connectors/jobs.js'
 import { runTranscriptionJob, scheduleTranscriptions } from './transcriptions/jobs.js'
@@ -31,6 +32,7 @@ const SINGLE_KINDS = ['index_entities', 'media', 'recording']
 /** Embedding-only jobs beyond one per local engine would only wait in the engines and hold slots extraction can use. */
 const MAX_EMBEDDING_ONLY_JOBS = NATIVE_EMBEDDING_ENGINES
 export class JobRunner {
+  private retentionAt = Date.now() + 120_000
   private readonly runningJobs = new Map<AbortController, string>()
   refreshModules() {
     for (const [controller, kind] of this.runningJobs) {
@@ -59,6 +61,8 @@ export class JobRunner {
       next = earliest(next, await scheduleEntityIndex(this.store, await this.settings()))
       if (this.moduleEnabled("transcriptions")) next = earliest(next, await scheduleTranscriptions(this.store, this.media))
       await sweepNotes(this.store.db)
+      if (Date.now() >= this.retentionAt) this.retentionAt = await retainCompletedJobs(this.store.db)
+      next = earliest(next, this.retentionAt)
     }
     return next
   }

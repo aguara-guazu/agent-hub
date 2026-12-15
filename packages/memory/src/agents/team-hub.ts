@@ -3,9 +3,9 @@ import { hubLog } from "../report.js"
 import { unavailableActivity, type FleetActivity } from './fleet-activity.js'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID, createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, realpath, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, realpath, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { basename, delimiter, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { check, MemoryError } from '../contracts.js'
 import { validCliModel, type ExtractionCli } from '../cli-extraction.js'
@@ -291,7 +291,43 @@ export class HubTeamRuntime implements TeamOrca {
     const child = await this.workspace(path)
     check(child.path === path && child.repo_id === current.repo_id && child.head === base && child.id !== current.id,
       'Git no confirmó el worktree hijo esperado. Conservá los recursos e inspeccioná el resultado.', 502)
+    const info = await lstat(path, { bigint: true })
+    const owner = { id: child.id, source: current.path, repo: child.repo_id, dev: String(info.dev), ino: String(info.ino) }
+    await writeFile(join(root, unique + ".owner"), JSON.stringify(owner), { mode: 0o600, flag: "wx", flush: true })
     return child
+  }
+
+  async retire(workspace: TeamWorkspace, closed: () => Promise<boolean>): Promise<string> {
+    const path = workspace.path, unique = basename(path)
+    if (process.platform === "win32" || !/^[a-f0-9-]{36}$/.test(unique)) return "unsupported"
+    const root = await realpath(join(this.directory, "fleet-worktrees"))
+    if (path !== join(root, unique)) return "foreign"
+    const marker = path + ".owner"
+    if (!(await lstat(marker)).isFile()) return "unowned"
+    const owner = JSON.parse(await readFile(marker, "utf8"))
+    const sameTree = async () => {
+      const info = await lstat(path, { bigint: true })
+      return info.isDirectory() && info.dev && info.ino && String(info.dev) === owner.dev && String(info.ino) === owner.ino
+        && await realpath(path) === path && (await this.workspace(path)).repo_id === workspace.repo_id
+        && await this.run("git", ["-C", path, "symbolic-ref", "HEAD"]) === "refs/heads/hub/" + unique
+    }
+    if (workspace.id !== owner.id || workspace.repo_id !== owner.repo || !await sameTree()
+      || (await this.workspace(owner.source)).repo_id !== owner.repo) return "identity"
+    if (!await closed()) return "open"
+    try {
+      await exec(process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof", ["-a", "-d", "cwd", "-Fp", "+D", path], { timeout: 15000 })
+      return "busy"
+    } catch (error) {
+      const failure = error as { code?: number; stdout?: string; stderr?: string }
+      if (failure.code !== 1 || failure.stdout !== "" || failure.stderr !== "") return "unknown"
+    }
+    const status = await exec("git", ["-C", path, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
+      { env: this.env, timeout: 15000 })
+    if (status.stdout || status.stderr) return "dirty"
+    if (!await sameTree() || !await closed()) return "changed"
+    await this.run("git", ["-C", owner.source, "worktree", "remove", path])
+    await rm(marker).catch(() => undefined)
+    return "removed"
   }
   /** Evidence of what the installed binary offers, gathered read-only; any probe that fails leaves its field unknown. */
   private async installedEvidence(cli: ExtractionCli): Promise<InstalledEvidence> {

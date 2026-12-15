@@ -1614,4 +1614,8 @@ CREATE INDEX entities_kind_order ON entities(kind,COALESCE(data->>'occurred_at',
 `, legacyImportMarkerMigration, `
 CREATE INDEX IF NOT EXISTS entities_order ON entities(COALESCE(data->>'occurred_at',created_at) DESC,id)
 WHERE data->>'memory_state' IS NOT 'archived';
+`, `
+CREATE TABLE job_history(kind TEXT PRIMARY KEY,completed INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL);
+CREATE INDEX jobs_completed_age ON jobs(updated_at) WHERE state='completed';
+CREATE INDEX jobs_connector_history ON jobs(kind,payload->>'connector_id',updated_at) WHERE kind IN ('sync','gmail');
 `]

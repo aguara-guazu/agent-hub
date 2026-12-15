@@ -338,6 +338,20 @@ export class TeamOrchestration {
     check(who,'La sesión coordinadora no existe.',409)
     return this.view(planId,who)
   }
+  private async retireWorkspace(planId: string, memberId: string, handle: string) {
+    if (!this.orca.retire) return
+    const [member] = await this.db.query("SELECT * FROM chat_team_members WHERE team_id=$1 AND id=$2 AND launch_handle=$3", [planId, memberId, handle])
+    if (!member?.workspace_path || member.workspace_head === "virtual") return
+    const closed = async () => Boolean((await this.db.query(`SELECT 1 FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id
+      WHERE p.id=$1 AND m.id=$2 AND m.launch_handle=$3 AND m.workspace_path=$4 AND p.state IN ('completed','cancelled') AND p.closed_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM chat_sessions s WHERE (s.id=m.session_id OR s.channel_id=m.channel_id OR s.native_cwd=m.workspace_path)
+        AND s.closed_at IS NULL AND s.removed_at IS NULL)`, [planId, memberId, handle, member.workspace_path]))[0])
+    const reason = await this.orca.retire({ id: member.workspace_id, path: member.workspace_path, repo_id: member.workspace_repo_id,
+      head: member.workspace_head }, closed).catch(() => "unverified")
+    await this.event(this.db, planId, memberId, reason === "removed" ? "workspace_removed" : "workspace_preserved",
+      null, member.channel_id, null, { reason })
+  }
+
   async stopTransferredPlans(planIds:string[]) {
     const uncertain:string[]=[]
     if(this.orca.provider==='hub')for(const planId of planIds) {
@@ -347,6 +361,7 @@ export class TeamOrchestration {
           const receipt=await this.orca.stop?.(member.launch_handle)
           check(receipt && typeof receipt==='object' && ['stopped','failed'].includes(String((receipt as {state?:string}).state)),'Detención no confirmada.',409)
           await this.updateRuntime(member.id,{state:'stopped'})
+          if ((receipt as { id?: string }).id === member.launch_handle) await this.retireWorkspace(planId, member.id, member.launch_handle).catch(() => undefined)
         }
         catch {uncertain.push(member.id);await this.updateRuntime(member.id,{state:'unknown'})}
       })
@@ -671,6 +686,7 @@ export class TeamOrchestration {
       const ok=recorded || Boolean(value && typeof value==='object' && TERMINAL_RUNTIME.includes(String(value.state)) && value.id===item.launch_handle)
       if(ok) {
         confirmed.push(item.id)
+        await this.retireWorkspace(plan.id, item.id, item.launch_handle).catch(() => undefined)
         if(item.error===STOP_UNCONFIRMED) {
           await this.db.query('UPDATE chat_team_members SET error=NULL,updated_at=now() WHERE id=$1',[item.id])
           await this.event(this.db,plan.id,item.id,'stop_confirmed',who.id,plan.master_channel_id,plan.root_thread_id,{generation})

@@ -36,8 +36,6 @@ export async function scheduleImports(store: MemoryStore, google: GoogleAuth): P
       OR j.updated_at>strftime('%Y-%m-%dT%H:%M:%fZ','now',CASE WHEN j.state='completed' THEN $1 ELSE $2 END)))`,
     [`-${GMAIL_POLL_SECONDS} seconds`, `-${GMAIL_RETRY_SECONDS} seconds`])
   for (const connector of mailboxes) if (google.granted(connector.id, GMAIL_SCOPE)) await store.enqueue('gmail', { connector_id: connector.id }, `gmail:${connector.id}`)
-  await store.db.query(`DELETE FROM jobs INDEXED BY jobs_gmail_cleanup WHERE kind='gmail' AND state='completed' AND COALESCE(progress->>'imported',0)=0
-    AND updated_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')`)
   return nextImportAt(store, google)
 }
 

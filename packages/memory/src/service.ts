@@ -1,3 +1,4 @@
+import { quarantineExports } from "./projects/export-lease.js"
 import { randomUUID } from "node:crypto"
 import type { ModuleEnabled } from '@agenthub/shared/modules'
 import { hubLog } from "./report.js"
@@ -277,6 +278,7 @@ export class MemoryService {
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
+    if (this.orchestrationOwner) void quarantineExports(this.directory).catch(() => undefined)
     const store = new MemoryStore(db, this.directory, (resource = "memory") => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision(resource) })
     const snapshots = new SnapshotStore(this.directory, this.vault, {
       store,

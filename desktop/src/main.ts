@@ -1027,6 +1027,13 @@ async function startUpdateBookkeeping(): Promise<void> {
     catch (error) { updaterLog(`[updater] no se pudo reemplazar el vigía: ${error instanceof Error ? error.message : String(error)}`); return }
   }
   if (!transaction) {
+    if (bundle && recovered.kind === "missing" && (outcome === "none" || outcome === "cleaned")) {
+      whenStablyHealthy({ healthy }, () => {
+        if (readTransaction(updateStore.dir).kind !== "missing") return
+        void collectRuntimes({ stateDir, executable: basename(process.execPath), appName: basename(bundle), startup: true, keep: [app.getVersion()] })
+          .catch(() => updaterLog("[updater] recolección de runtimes omitida"))
+      })
+    }
     whenStablyHealthy({ healthy }, ratchet)
     // Una versión que todavía no anunció (p. ej. tras el salto desde 0.14.2) lo hace tras un arranque estable de 180 s.
     whenStablyHealthy({ healthy, stableMs: HEALTH_DEADLINE_MS }, () => { void announceVersion() })
