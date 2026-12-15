@@ -53,6 +53,7 @@ const memory = {
     recoverFailed: "The imported copy couldn't be recovered.",
     lookingForBackups: "Looking for backups…",
     backupsFailed: "Backups couldn't be checked: {{reason}}",
+    linkUnsupported: "This drive does not support hard links. The imported copy is safe. Ask for help recovering it on a compatible drive.",
     noBackup: "There is no verified backup. PostgreSQL wasn't touched. Ask for help with this code: {{code}}.",
     restoreTitle: "Restore the copy from {{date}}",
     restoreMessage: "Local memory is replaced by that verified copy. Agent Hub must be restarted afterwards.",

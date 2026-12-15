@@ -50,6 +50,7 @@ const memory = {
     recoverFailed: "No se pudo recuperar la copia importada.",
     lookingForBackups: "Buscando copias de respaldo…",
     backupsFailed: "No se pudieron consultar las copias de respaldo: {{reason}}",
+    linkUnsupported: "Este disco no admite enlaces físicos. Conservamos la copia importada. Pedí ayuda para recuperarla en un disco compatible.",
     noBackup: "No hay una copia de respaldo verificada. PostgreSQL no se tocó. Pedí ayuda con este código: {{code}}.",
     restoreTitle: "Restaurar la copia del {{date}}",
     restoreMessage: "Se reemplaza la memoria local por esa copia verificada. Después hay que reiniciar Agent Hub.",

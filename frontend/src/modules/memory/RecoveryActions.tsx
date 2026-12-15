@@ -19,6 +19,7 @@ export function RecoveryActions() {
   const [confirm, setConfirm] = useState(false)
   const busy = restore.isPending || recover.isPending
   if (prepared) return <span className="xs" role="status">{t("gate.restartNotice")}</span>
+  if (code === "legacy_link_unsupported") return <span className="xs" role="status">{t("gate.linkUnsupported")}</span>
   if (surviving) return <Button small variant="primary" disabled={busy} onClick={() => recover.mutate()}>{t("gate.recoverCopy")}</Button>
   if (backups.isPending) return <span className="xs t3" role="status">{t("gate.lookingForBackups")}</span>
   if (backups.error) return <span className="xs t3" role="status">{t("gate.backupsFailed", { reason: backups.error instanceof Error ? backups.error.message : "" })}</span>

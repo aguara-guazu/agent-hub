@@ -3,7 +3,7 @@
 // The image is built in a private sibling file and describes itself through a provenance row:
 // nothing outside the image tracks whether an import is complete.
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, rmdirSync, unlinkSync, writeSync, type BigIntStats } from "node:fs"
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs"
 import { open } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -34,7 +34,7 @@ const LEGACY_STATE_FILE = "migration.json"
 const PROVENANCE_VERSION = 1
 const MUTEX_TIMEOUT_MS = 600_000
 const EXCLUSIVE_TIMEOUT_MS = 60_000
-/** link(2) failures that mean "this filesystem cannot hard link": publication falls back to rename. */
+/** link(2) failures that mean "this filesystem cannot hard link": keep the sealed file for recovery. */
 const LINK_UNSUPPORTED = new Set(["EXDEV", "EPERM", "ENOTSUP", "EOPNOTSUPP"])
 const RETRY_DELAY_MS = 5 * 60_000
 /** Insertion order satisfies foreign keys; checks are also deferred and verified at the end. */
@@ -263,12 +263,6 @@ function resolvePendingRestore(directory: string, vault: Vault): void {
   if (still) throw failure("Hay una restauración pendiente; la importación espera", still)
 }
 
-/** Under the import mutex no live attempt exists, so any staging name left behind is abandoned. */
-function removeStaging(directory: string, attempt: string): void {
-  const file = stagingFile(directory, attempt)
-  for (const suffix of ["", ...SIDECARS]) rmSync(`${file}${suffix}`, { force: true })
-}
-
 function fsyncFile(path: string): void {
   const fd = openSync(path, "r+")
   try { fsyncSync(fd) } finally { closeSync(fd) }
@@ -374,11 +368,15 @@ function verifyImage(file: string, expected: Provenance): void {
 async function importToStaging(directory: string, url: string, attempt: string, state: MigrationState, signal?: AbortSignal): Promise<FileStamp> {
   const staging = stagingFile(directory, attempt)
   // O_EXCL: the name belongs to this attempt, and an existing file is never adopted.
-  closeSync(openSync(staging, "wx", 0o600))
+  const fd = openSync(staging, "wx", 0o600)
+  let original: BigIntStats
+  try { original = fstatSync(fd, { bigint: true }) } finally { closeSync(fd) }
+  writeMark(join(directory, OLD_WORKER_TEMP), { version: 1, kind: TOMB_KIND, attempt,
+    staging: { dev: String(original.dev), ino: String(original.ino) } })
   let source: pg.Client | null = null
   let target: MemoryDatabase | null = null
   let transaction = false
-  let verified = false
+  let sealStarted = false
   try {
     try { await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
     source = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5000, options: "-c search_path=agenthub_memory,public", application_name: "agenthub-memory-migration" })
@@ -451,6 +449,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
     const provenance: Provenance = { version: PROVENANCE_VERSION, source: "postgres", attempt, fingerprint: sourceFingerprint(url),
       schema_version: schemaVersion, tables: { ...state.tables }, imported_at: new Date().toISOString() }
     // Last write of the image, after every check that needs the source counts.
+    sealStarted = true
     await target.query("INSERT INTO settings(key,value) VALUES($1,$2)", [PROVENANCE_KEY, JSON.stringify(provenance)])
     // Close order: client first (the snapshot is no longer needed), then every SQLite handle.
     // A failed close of the client blocks publication; the finally block still retries it.
@@ -458,7 +457,6 @@ async function importToStaging(directory: string, url: string, attempt: string, 
     await target.close(); target = null
     sealImage(staging)
     verifyImage(staging, provenance)
-    verified = true
     return stampOf(lstatSync(staging, { bigint: true }))
   } finally {
     if (source) {
@@ -466,7 +464,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
       await source.end().catch(() => undefined)
     }
     await target?.close().catch(() => undefined)
-    if (!verified) removeStaging(directory, attempt)
+    if (!sealStarted) discardUnpublished(directory, attempt)
   }
 }
 
@@ -512,7 +510,7 @@ function moveEmptyIntoTomb(directory: string, target: string, attempt: string): 
   const tombPath = join(directory, OLD_WORKER_TEMP), name = `empty-${attempt}`
   const tomb = readTomb(directory)
   if (tomb.kind !== "own" || tomb.attempt !== attempt) throw conflict("No está la reserva de este intento para guardar el archivo vacío")
-  writeMark(tombPath, { version: 1, kind: TOMB_KIND, attempt, empty: { name, dev: String(info.dev), ino: String(info.ino) } }, true)
+  writeMark(tombPath, { version: 1, kind: TOMB_KIND, attempt, staging: tomb.staging, empty: { name, dev: String(info.dev), ino: String(info.ino) } })
   renameWithRetrySync(target, join(tombPath, name))
   fsyncDirectorySync(tombPath)
   fsyncDirectorySync(directory)
@@ -543,11 +541,6 @@ function assertStagingIntact(staging: string, stamp: FileStamp): void {
   for (const suffix of SIDECARS) if (lstatOrNull(`${staging}${suffix}`)) throw conflict("El staging verificado tiene archivos auxiliares", suffix)
 }
 
-/**
- * Publishes `staging` as `target`: link, directory fsync, alias unlink, directory fsync. The
- * name only ever refers to a complete file. Filesystems without hard links get one rename after
- * the caller re-checked absence and the staging; a rename that crosses devices aborts and never copies.
- */
 function assertPublishable(directory: string, staging: string, target: string, stamp: FileStamp, attempt: string): void {
   // The exact reservation (the mark's attempt), the staging's identity, an absent target and no auxiliary file anywhere.
   const tomb = readTomb(directory)
@@ -564,13 +557,10 @@ function aliasIsSafe(staging: string, target: string, stamp: FileStamp): boolean
   return ![target, staging].some(name => SIDECARS.some(suffix => lstatOrNull(`${name}${suffix}`)))
 }
 
-function publishFile(directory: string, staging: string, target: string, stamp: FileStamp, attempt: string): void {
+function publishFile(directory: string, staging: string, target: string, stamp: FileStamp): void {
   try { linkSync(staging, target) } catch (error) {
     if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
-    assertPublishable(directory, staging, target, stamp, attempt)
-    renameWithRetrySync(staging, target, () => assertPublishable(directory, staging, target, stamp, attempt))
-    fsyncDirectorySync(directory)
-    return
+    throw needsAction("El disco no admite enlaces físicos. Se conservó la copia importada. Pedí ayuda para recuperarla en un disco compatible.", "link", { code: "legacy_link_unsupported" })
   }
   fsyncDirectorySync(directory)
   // After the fsync and before the alias goes: same inode, nlink 2 and no auxiliary file.
@@ -608,11 +598,24 @@ function settlePublication(directory: string, staging: string, target: string, s
 }
 
 /** After a failed publication a sealed copy is kept for recovery; only a provably incomplete one goes. */
-function discardUnpublished(directory: string, attempt: string): void {
+function discardUnpublished(directory: string, attempt: string): boolean {
+  const path = stagingFile(directory, attempt)
   try {
-    const path = stagingFile(directory, attempt), staging = lstatOrNull(path)
-    if (staging?.isFile() && staging.nlink === 1n && inspectStaging(path) === "unsealed") removeStaging(directory, attempt)
-  } catch { /* the next attempt settles it */ }
+    const before = lstatOrNull(path)
+    if (!before?.isFile() || before.nlink !== 1n || SIDECARS.some(suffix => lstatOrNull(path + suffix))) return false
+    const owned = () => {
+      const tomb = readTomb(directory)
+      return tomb.kind === "own" && tomb.attempt === attempt &&
+        tomb.staging?.dev === String(before.dev) && tomb.staging.ino === String(before.ino)
+    }
+    if (!owned() || inspectStaging(path) !== "unsealed" || !owned()) return false
+    if (SIDECARS.some(suffix => lstatOrNull(path + suffix))) return false
+    const after = lstatOrNull(path)
+    if (!after?.isFile() || after.nlink !== 1n || !sameFile(before, after) || before.ctimeNs !== after.ctimeNs) return false
+    unlinkSync(path)
+    fsyncDirectorySync(directory)
+    return true
+  } catch { return false }
 }
 
 /**
@@ -631,7 +634,8 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
     // Immediately before the link: a 0.15.12 importer must have its .migrating to reach its own rename.
     revalidateEvidence(directory, startDigest, attempt)
     assertStillOwned(signal)
-    try { publishFile(directory, staging, target, stamp, attempt) } catch (error) {
+    try { publishFile(directory, staging, target, stamp) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "legacy_link_unsupported") throw error
       // Inspect by name and by file identity before deciding; a published file is never undone.
       if (settlePublication(directory, staging, target, stamp) === "absent") throw error
     }
@@ -700,7 +704,7 @@ function needsAction(message: string, detail: string, extra: { blocking?: boolea
  * while the reservation exists. It stays after publishing as a tombstone: with a lost database it is
  * evidence for both importers. Only the mark of the attempt in course counts as ours.
  */
-function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attempt: string } | { kind: "foreign" } {
+function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attempt: string; staging?: { dev: string; ino: string } } | { kind: "foreign" } {
   const path = join(directory, OLD_WORKER_TEMP)
   const info = lstatOrNull(path)
   if (!info) return { kind: "absent" }
@@ -709,17 +713,17 @@ function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attemp
     // The mark, and at most an empty database file moved in by an attempt of ours.
     const entries = readdirSync(path)
     if (!entries.includes(TOMB_MARK) || !lstatOrNull(join(path, TOMB_MARK))?.isFile() || entries.some(name => name !== TOMB_MARK && name !== `${TOMB_MARK}.tmp` && !/^empty-[0-9a-f-]{36}$/.test(name))) return { kind: "foreign" }
-    const mark = JSON.parse(readFileSync(join(path, TOMB_MARK), "utf8")) as { version?: unknown; kind?: unknown; attempt?: unknown }
-    return mark.version === 1 && mark.kind === TOMB_KIND && typeof mark.attempt === "string" && ATTEMPT_ID.test(mark.attempt) ? { kind: "own", attempt: mark.attempt } : { kind: "foreign" }
+    const mark = JSON.parse(readFileSync(join(path, TOMB_MARK), "utf8")) as { version?: unknown; kind?: unknown; attempt?: unknown; staging?: { dev: string; ino: string } }
+    return mark.version === 1 && mark.kind === TOMB_KIND && typeof mark.attempt === "string" && ATTEMPT_ID.test(mark.attempt) ? { kind: "own", attempt: mark.attempt, ...(mark.staging ? { staging: mark.staging } : {}) } : { kind: "foreign" }
   } catch { return { kind: "foreign" } }
 }
 
 /** The mark is written whole to a temporary name and renamed over the old one, with fsync of file and directory. */
-function writeMark(tombDirectory: string, value: Record<string, unknown>, replace: boolean): void {
+function writeMark(tombDirectory: string, value: Record<string, unknown>): void {
   const mark = join(tombDirectory, TOMB_MARK), temp = `${mark}.tmp`
-  const fd = openSync(replace ? temp : mark, "wx", 0o600)
-  try { writeSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
-  if (replace) renameWithRetrySync(temp, mark)
+  const fd = openSync(temp, "wx", 0o600)
+  try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd) } finally { closeSync(fd) }
+  renameWithRetrySync(temp, mark)
   fsyncDirectorySync(tombDirectory)
 }
 
@@ -731,15 +735,8 @@ function reserveTomb(directory: string, attempt: string): "created" | "reused" {
     if (readTomb(directory).kind !== "own") throw needsAction("Hay algo que no es de esta versión en el lugar de la reserva de la importación. No se borra ni se adopta: revisalo y cerrá cualquier versión anterior de Agent Hub.", OLD_WORKER_TEMP)
     created = false
   }
-  try {
-    // The mark is written to a temporary inside the reservation and renamed over the final name when it exists.
-    writeMark(path, { version: 1, kind: TOMB_KIND, attempt }, !created)
-    fsyncDirectorySync(directory)
-  } catch (error) {
-    // A reservation that never got its mark is removed without recursion; anything else stays and fails closed.
-    if (created) { try { rmSync(join(path, `${TOMB_MARK}.tmp`), { force: true }); rmSync(join(path, TOMB_MARK), { force: true }); rmdirSync(path) } catch { /* left in place */ } }
-    throw error
-  }
+  fsyncDirectorySync(directory)
+  writeMark(path, { version: 1, kind: TOMB_KIND, attempt })
   mineTombs.add(attempt)
   return created ? "created" : "reused"
 }
@@ -768,11 +765,7 @@ function settleStaging(directory: string): string[] {
   for (const name of readdirSync(directory)) {
     const match = /^memory\.sqlite\.legacy-([0-9a-f-]{36})$/.exec(name)
     if (!match) continue
-    const info = lstatOrNull(join(directory, name))
-    // Only a staging whose attempt is the one our reservation names is ours to judge; any other name is evidence.
-    const tomb = readTomb(directory)
-    if (!info?.isFile() || info.nlink !== 1n || tomb.kind !== "own" || tomb.attempt !== match[1] || inspectStaging(join(directory, name)) !== "unsealed") { kept.push(name); continue }
-    removeStaging(directory, match[1]!)
+    if (!discardUnpublished(directory, match[1]!)) { kept.push(name); continue }
     // The interrupted attempt's own reservation stays on disk; this process may retry over it.
     mineTombs.add(match[1]!)
   }
@@ -830,6 +823,7 @@ export async function recoverSurvivingCopy(directory: string): Promise<void> {
     // The copy's own reservation and staging are ours; anything else is evidence and is part of the digest.
     const startDigest = evidenceDigest(collectEvidence(directory, attempt))
     try { await publishStaging(directory, attempt, stampOf(info), startDigest) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "legacy_link_unsupported") throw error
       throw typed((error as { code?: string }).code === "legacy_publication_unresolved" ? "legacy_publication_unresolved" : "legacy_copy_conflict", error instanceof Error ? error.message : String(error))
     }
     mineTombs.clear()
@@ -880,10 +874,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     reserveTomb(directory, attempt)
     const stamp = await importToStaging(directory, url, attempt, state, signal)
     delete state.table
-    try { await publishStaging(directory, attempt, stamp, evidenceDigest(evidence), signal) } catch (error) {
-      discardUnpublished(directory, attempt)
-      throw error
-    }
+    await publishStaging(directory, attempt, stamp, evidenceDigest(evidence), signal)
     // The managed cluster is stopped only after the image is public; its data directory stays in place.
     await stopManagedDatabase(directory).catch(() => undefined)
     mineTombs.clear()
