@@ -120,7 +120,7 @@ export class HubTeamRuntime implements TeamOrca {
         if (options.launcher) return options.launcher(command, args, configured)
         const { binaryPath: _diagnosticPath, ...spawnOptions } = configured
         // Keep libuv's normal launcher resolution; the resolved path is only diagnostic (PATHEXT/.cmd on Windows).
-        return spawn(command, args, { ...spawnOptions, stdio: 'pipe' })
+        return spawn(command, args, { ...spawnOptions, stdio: "pipe" })
       },
       onEvent: event => this.enqueue(event.id, async () => {
         if (event.state === 'starting') {
@@ -417,9 +417,9 @@ export class HubTeamRuntime implements TeamOrca {
     const exited = owned ? this.generations.get(handle) === runtime.generation && this.manager.exitConfirmed(handle)
       : Boolean((await this.chat.db.query(`SELECT id FROM process_incidents WHERE subject_kind='fleet_member' AND subject_id=$1 AND generation=$2
         AND action IN ('terminated','already_exited') LIMIT 1`, [handle, runtime.generation]))[0])
-    const authRecovery = runtime.cli === 'kiro' && (runtime.error_code === 'fleet_kiro_auth_required' || runtime.error_code === 'fleet_kiro_auth_required_load'
-      || ['auth_required_mid_turn', 'auth_required_load', 'load_failed', 'resume_unsupported', 'recovery_instruction_failed'].includes(runtime.recovery_state ?? '')
-      || ['pending', 'in_progress', 'rejected', 'uncertain'].includes(runtime.recovery_instruction_state ?? ''))
+    const authRecovery = runtime.cli === "kiro" && (runtime.error_code === "fleet_kiro_auth_required" || runtime.error_code === "fleet_kiro_auth_required_load"
+      || ["auth_required_mid_turn", "auth_required_load", "load_failed", "resume_unsupported", "recovery_instruction_failed"].includes(runtime.recovery_state ?? "")
+      || ["pending", "in_progress", "rejected", "uncertain"].includes(runtime.recovery_instruction_state ?? ""))
     let current: TeamWorkspace, project: Awaited<ReturnType<typeof projectForPath>>, installed: InstalledEvidence | undefined
     try {
       current = await this.workspace(runtime.cwd)
@@ -428,12 +428,12 @@ export class HubTeamRuntime implements TeamOrca {
     } catch { return { kind: 'unavailable' as const } }
     if (authRecovery) {
       // The launch checks loadSession. It never sends a new prompt: pending deliveries stay in the Hub.
-      const stored = (await this.chat.db.query('SELECT native_id FROM chat_sessions WHERE id=$1', [member.session_id]))[0]
-      if (stored?.native_id !== runtime.native_id) return { kind: 'unavailable' as const }
-      if (!exited) return { kind: 'exit_unconfirmed' as const }
-      const plan: ResumePlan = { rung: 'exclusive_resume', reason: 'kiro_auth_recovery', downgrades: [],
-        evidence: ['kiro_auth_required', 'loadSession_checked_at_launch'], native_id: runtime.native_id, headless: true }
-      return { kind: 'ready' as const, runtime, current, plan, sessionId: String(member.session_id) }
+      const stored = (await this.chat.db.query("SELECT native_id FROM chat_sessions WHERE id=$1", [member.session_id]))[0]
+      if (stored?.native_id !== runtime.native_id) return { kind: "unavailable" as const }
+      if (!exited) return { kind: "exit_unconfirmed" as const }
+      const plan: ResumePlan = { rung: "exclusive_resume", reason: "kiro_auth_recovery", downgrades: [],
+        evidence: ["kiro_auth_required", "loadSession_checked_at_launch"], native_id: runtime.native_id, headless: true }
+      return { kind: "ready" as const, runtime, current, plan, sessionId: String(member.session_id) }
     }
     const plan = (exclusive?: 'hub_process_exit') => planResume(
       { native_id: runtime.native_id!, cli: runtime.cli, surface: 'fleet', cwd: runtime.cwd, live: false, id_authentic: true, project_id: project?.id ?? null, account: request.pool_key },
@@ -461,7 +461,7 @@ export class HubTeamRuntime implements TeamOrca {
     // Invariante: del chequeo exterior a `launching.add` no hay ningún await, así que un lanzamiento admitido siempre es visible en liveCount().
     this.options.admission?.require()
     check(safeId(handle) && handle.length <= 200, 'Identificador de miembro inválido.', 400)
-    check(request.prompt.length <= 24_000 && !request.prompt.includes('\0'), 'Instrucción de reanudación inválida.', 400)
+    check(request.prompt.length <= 24_000 && !request.prompt.includes("\u0000"), "Instrucción de reanudación inválida.", 400)
     check(!this.launching.has(handle), 'El miembro ya tiene un lanzamiento en curso.', 409)
     this.launching.add(handle)
     let attempted = false, plan: ResumePlan | undefined
@@ -476,7 +476,7 @@ export class HubTeamRuntime implements TeamOrca {
       this.requireEnabled()
       if (evaluated.kind !== 'ready') throw Object.assign(new MemoryError(409, 'El Hub no puede reanudar la misma conversación con evidencia suficiente; no se lanzó nada.'), { continuity: plan })
       // Only the auth-recovery path resumes without a prompt: pending deliveries stay queued and are not repeated.
-      check(request.prompt.length > 0 || plan?.reason === 'kiro_auth_recovery', 'La instrucción de reanudación no puede estar vacía.', 400)
+      check(request.prompt.length > 0 || plan?.reason === "kiro_auth_recovery", "La instrucción de reanudación no puede estar vacía.", 400)
       const { runtime, current } = evaluated
       // A member of a derived plan resumes with the same connector isolation it launched with; a runtime that cannot apply it must not resume it.
       const derived = Boolean((await this.chat.db.query(`SELECT 1 FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id
@@ -487,26 +487,26 @@ export class HubTeamRuntime implements TeamOrca {
       attempted = true
       const result = await this.manager.start({ id: handle, cli: runtime.cli, cwd: current.path, model: runtime.model, prompt: request.prompt, env: this.env,
         ...(runtime.effort ? { effort: runtime.effort } : {}), resume_id: plan!.native_id!,
-        ...(plan?.reason === 'kiro_auth_recovery' ? { resume_only: true } : {}),
+        ...(plan?.reason === "kiro_auth_recovery" ? { resume_only: true } : {}),
         ...(derived ? { isolate_connectors: true } : {}) }, { admitted: true })
       await this.verifyLaunchEnabled(handle)
-      if (!['busy', 'idle', 'waiting_input'].includes(result.state)) {
-        const message = result.error_code === 'fleet_resume_unsupported'
-          ? 'Kiro no anunció loadSession; no se abrió una conversación nueva. Usá clear para iniciar una recuperación explícita.'
-          : result.error_code === 'fleet_kiro_auth_required_load'
-            ? 'Kiro volvió a pedir autenticación al cargar la sesión. Verificá la autenticación de Kiro y reintentá start; no se abrió una conversación nueva.'
-            : 'El agente del Hub no confirmó la reanudación.'
+      if (!["busy", "idle", "waiting_input"].includes(result.state)) {
+        const message = result.error_code === "fleet_resume_unsupported"
+          ? "Kiro no anunció loadSession; no se abrió una conversación nueva. Usá clear para iniciar una recuperación explícita."
+          : result.error_code === "fleet_kiro_auth_required_load"
+            ? "Kiro volvió a pedir autenticación al cargar la sesión. Verificá la autenticación de Kiro y reintentá start; no se abrió una conversación nueva."
+            : "El agente del Hub no confirmó la reanudación."
         throw Object.assign(new MemoryError(503, message), { error_code: result.error_code, recovery_state: result.recovery_state })
       }
       const status = await this.status(handle)
       check(status, 'El Hub no confirmó los metadatos del agente reanudado.', 503)
-      return { handle, kind: 'hub_process', prompt_outcome: plan?.reason === 'kiro_auth_recovery' ? 'resumed_without_prompt' : 'input-accepted', runtime: status, continuity: plan! }
+      return { handle, kind: "hub_process", prompt_outcome: plan?.reason === "kiro_auth_recovery" ? "resumed_without_prompt" : "input-accepted", runtime: status, continuity: plan! }
     } catch (error) {
       if (!attempted) throw error
       const failure = error instanceof MemoryError ? error : new MemoryError(503, 'El Hub no confirmó la reanudación del agente. Inspecciona su estado antes de reintentar.')
-      const resumeOutcome = (error as { recovery_state?: string }).recovery_state === 'resume_unsupported' ? 'resume_unsupported' as const
-        : (error as { recovery_state?: string }).recovery_state === 'recovery_instruction_failed' ? 'recovery_instruction_failed' as const
-        : 'launch_uncertain' as const
+      const resumeOutcome = (error as { recovery_state?: string }).recovery_state === "resume_unsupported" ? "resume_unsupported" as const
+        : (error as { recovery_state?: string }).recovery_state === "recovery_instruction_failed" ? "recovery_instruction_failed" as const
+        : "launch_uncertain" as const
       throw Object.assign(failure, { launch_handle: handle, continuity: plan, resume_outcome: resumeOutcome })
     } finally { this.launching.delete(handle); this.nextGenerations.delete(handle) }
   }
@@ -518,10 +518,10 @@ export class HubTeamRuntime implements TeamOrca {
   }
   /** Links the Hub session to the native id observed by the fleet protocol; contradictions are never overwritten. */
   private async linkNativeSession(sessionId: string, nativeId: string) {
-    const session = (await this.chat.db.query('SELECT native_id FROM chat_sessions WHERE id=$1', [sessionId]))[0]
-    check(session, 'La sesión del miembro ya no existe.', 409)
+    const session = (await this.chat.db.query("SELECT native_id FROM chat_sessions WHERE id=$1", [sessionId]))[0]
+    check(session, "La sesión del miembro ya no existe.", 409)
     if (session.native_id) {
-      check(session.native_id === nativeId, 'El id nativo ACP de la sesión contradice el runtime del miembro.', 409)
+      check(session.native_id === nativeId, "El id nativo ACP de la sesión contradice el runtime del miembro.", 409)
       return
     }
     await this.chat.db.query(`UPDATE chat_sessions SET native_id=$2,id_captured_by='fleet_protocol',id_captured_at=now(),resumable=1 WHERE id=$1`, [sessionId, nativeId])
@@ -538,7 +538,7 @@ export class HubTeamRuntime implements TeamOrca {
     // A resume starts with the same native identity; do not let later snapshots erase it.
     const nativeId = runtime.native_id ?? (previous?.generation === generation ? previous.native_id : undefined)
     if (nativeId) runtime.native_id = nativeId
-    if (member.session_id && runtime.native_id && runtime.cli === 'kiro') await this.linkNativeSession(String(member.session_id), runtime.native_id)
+    if (member.session_id && runtime.native_id && runtime.cli === "kiro") await this.linkNativeSession(String(member.session_id), runtime.native_id)
     const previousFinal = previous?.generation === generation ? previous.final_logged_at : undefined
     if (previousFinal) runtime.final_logged_at = previousFinal
     const finalEvent = Boolean(runtime.exit_at) && !runtime.final_logged_at
@@ -597,7 +597,7 @@ export class HubTeamRuntime implements TeamOrca {
       const member = (await this.chat.db.query('SELECT id,session_id,runtime FROM chat_team_members WHERE id=$1', [memberId]))[0]
       check(member?.session_id === sessionId, 'La sesión no corresponde al miembro del equipo.', 409)
       const runtime = this.runtime(member.runtime)
-      if (runtime?.cli === 'kiro' && runtime.native_id) await this.linkNativeSession(sessionId, runtime.native_id)
+      if (runtime?.cli === "kiro" && runtime.native_id) await this.linkNativeSession(sessionId, runtime.native_id)
       if (runtime && this.manager.status(memberId) && this.generations.get(memberId) === runtime.generation) {
         await this.lifecycle(sessionId, runtime)
         if (runtime.questions) await (this.chat as ManagedChat).managedQuestions(memberId, runtime.questions, runtime.generation)
@@ -710,7 +710,7 @@ export class HubTeamRuntime implements TeamOrca {
     this.requireNotStopping()
     check(text.length > 0 && text.length <= 24_000 && !text.includes('\0'), 'Instrucción inválida.', 400)
     const current = this.manager.status(handle)
-    if (current?.state === 'busy' && this.manager.supportsMidTurn(handle)) return this.manager.enqueue(handle, text)
+    if (current?.state === "busy" && this.manager.supportsMidTurn(handle)) return this.manager.enqueue(handle, text)
     return this.manager.send(handle, text)
   }
   async answer(handle: string, questionId: string, answers: FleetQuestionAnswers): Promise<FleetStatus> {

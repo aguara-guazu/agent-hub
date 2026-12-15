@@ -1217,7 +1217,7 @@ export class TeamOrchestration {
         // Kiro auth recovery is a pending state, not a failed launch: keep identity, work and deliveries until a valid retry or clear.
         if(effectiveAction==="start" && kiroRecoveryPending(item.runtime)) {
           check(this.orca.resumeMember,"El backend no permite reanudar la sesión de Kiro.",409)
-          let receipt:Awaited<ReturnType<NonNullable<TeamOrca['resumeMember']>>>
+          let receipt:Awaited<ReturnType<NonNullable<TeamOrca["resumeMember"]>>>
           try {
             receipt=await this.orca.resumeMember(item.id,{prompt:"",pool_key:""})
           } catch(error) {

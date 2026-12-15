@@ -184,7 +184,7 @@ async function main() {
       verifyDatabaseFileIdentity(source.identity)
       present.push({ name, path: source.identity.path, identity: source.identity })
     }
-    // N54: every writer barrier is durable before any read transaction fixes the cut.
+    // every writer barrier is durable before any read transaction fixes the cut.
     for (const source of present) {
       const identity = source.identity!
       const remaining = deadline.remaining()

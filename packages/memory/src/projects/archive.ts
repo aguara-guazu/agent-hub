@@ -62,7 +62,7 @@ export function visibleFragment(column: string) {
 export function containsHiddenFragments(version: string) {
   const project = archiveRead.getStore()
   const outsideScope = project ? ` AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=hf.id AND fp.project_id='${project}')` : ""
-  return `EXISTS(SELECT 1 FROM fragments hf WHERE hf.version_id=${version} AND ${hiddenFragment('hf.id')}${outsideScope})`
+  return `EXISTS(SELECT 1 FROM fragments hf WHERE hf.version_id=${version} AND ${hiddenFragment("hf.id")}${outsideScope})`
 }
 export async function projectReadEntities<T extends { id: string; data: Record<string, any> }>(sql: Sql, rows: T[]): Promise<T[]> {
   if (!rows.length) return rows

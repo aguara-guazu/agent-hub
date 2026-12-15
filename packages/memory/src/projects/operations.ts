@@ -131,7 +131,7 @@ export const projectDefinitions = {
 export interface ProjectServices extends ContextServices {
   store: MemoryStore
   ai: MemoryAI
-  moduleEnabled(id: 'connections'): boolean
+  moduleEnabled(id: "connections"): boolean
   requireVault(): Vault
   fetcher: typeof fetch
   jiraMcp: import('./tasks.js').JiraTaskReader | undefined

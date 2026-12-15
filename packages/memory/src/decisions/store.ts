@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { admissionError, dataAdmissionForLockPath, dataLockPath, openDatabaseWithGate, registerDataHandleProvider, restartRequiredError, type GatedDatabase } from '../file-lock.js'
+import { admissionError, dataAdmissionForLockPath, dataLockPath, openDatabaseWithGate, registerDataHandleProvider, restartRequiredError, type GatedDatabase } from "../file-lock.js"
 import { codeHmac, deriveCode, formatCode, sameHmac } from './codes.js'
 import { MAX_FOLLOW_UP_CHARS } from './verifier.js'
 import {
@@ -183,7 +183,7 @@ export class DecisionStore {
   private readonly unregisterProvider: (() => void) | null
 
   constructor(private readonly path: string, private readonly options: DecisionStoreOptions) {
-    this.memory = path === ':memory:'
+    this.memory = path === ":memory:"
     this.lockPath = this.memory ? null : dataLockPath(path)
     if (this.memory) {
       this._db = new DatabaseSync(path)
@@ -208,24 +208,24 @@ export class DecisionStore {
     if (this.restartRequired) throw this.providerError ?? restartRequiredError()
     if (this.lockPath) {
       const admission = dataAdmissionForLockPath(this.lockPath)
-      if (admission === 'closed-pending') throw restartRequiredError()
-      if (admission !== 'open') throw admissionError(admission)
+      if (admission === "closed-pending") throw restartRequiredError()
+      if (admission !== "open") throw admissionError(admission)
     }
-    if (this.suspended) throw new Error('database_suspended')
+    if (this.suspended) throw new Error("database_suspended")
     return this._db
   }
 
   private configure(): void {
     this.key = Buffer.from(this.options.key)
     if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
-    if (!this.options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
+    if (!this.options.exclusions) throw new DecisionError("exclusions_required", "El registro de exclusiones es obligatorio")
     this.now = this.options.now ?? (() => new Date())
     this.exclusions = this.options.exclusions
     this.publicState = this.options.publicState
     this.validateEffect = this.options.validateEffect
-    this._db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;')
+    this._db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;")
     this._db.exec(SCHEMA)
-    this._db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
+    this._db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)").run("schema_version", String(SCHEMA_VERSION))
   }
 
   private openGated(): void {

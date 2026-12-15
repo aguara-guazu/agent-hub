@@ -12,7 +12,7 @@ import { MediaRuntime } from './transcriptions/media-runtime.js'
 import { NativeEmbeddingPool } from './native-embeddings.js'
 import { NATIVE_EMBEDDING_MODEL } from './embedding-model.js'
 import { z } from 'zod'
-import { MemoryDatabase, openMemoryDatabase } from './database.js'
+import { MemoryDatabase, openMemoryDatabase } from "./database.js"
 import { Vault, defaultAI, localUrl, type AIConfig } from './config.js'
 import { MemoryStore } from './store.js'
 import { MemoryOperations } from './operations.js'
@@ -26,7 +26,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration } from './legacy-postgres.js'
+import { consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration } from "./legacy-postgres.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -139,7 +139,7 @@ export class MemoryService {
     const { store } = await this.get()
     return refreshProjectTasks(store, this.vault, projectId, 'assistant', { fetcher: this.fetcher, jiraMcp: this.jiraMcp, sinceMinutes })
   }
-  async get(): Promise<NonNullable<MemoryService['current']>> {
+  async get(): Promise<NonNullable<MemoryService["current"]>> {
     if (this.current) return this.current
     this.initializing ??= this.initialize().finally(() => { this.initializing = null })
     return this.initializing
@@ -187,7 +187,7 @@ export class MemoryService {
     const permit = acquireDataOpenPermit(file)
     try {
       const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return undefined
+        if (error.code === "ENOENT") return undefined
         throw error
       })
       if (!metadata?.size && !needsMigration(this.directory, this.vault)) return null
@@ -211,7 +211,7 @@ export class MemoryService {
       permit()
     }
   }
-  private async initialize(): Promise<NonNullable<MemoryService['current']>> {
+  private async initialize(): Promise<NonNullable<MemoryService["current"]>> {
     if (this.orchestrationOwner) {
       const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR, consumer: "memory" })
       const toLog: string[] = []
@@ -241,10 +241,10 @@ export class MemoryService {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
     }
-    verifyPublishedMigration(this.directory)
     let db: MemoryDatabase
-    try { db = await openMemoryDatabase(databaseFile(this.directory)) } catch (error) {
-      if ((error as { code?: string }).code === 'memory_migration_failed') throw error
+    try { db = await openMemoryDatabase(databaseFile(this.directory), () => verifyPublishedMigration(this.directory)) } catch (error) {
+      const code = (error as { code?: string }).code
+      if (code === "memory_migration_failed" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict") throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
     if (hasLegacyMigrationEvidence(this.directory, this.vault)) {
@@ -254,6 +254,7 @@ export class MemoryService {
       await db.close().catch(() => undefined)
       throw new MemoryError(503, `No se pudo recuperar la importación heredada: ${error instanceof Error ? error.message : String(error)}`)
     }
+    consumePublishedMigration(this.directory)
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
     const store = new MemoryStore(db, this.directory, (resource = "memory") => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision(resource) })
@@ -384,7 +385,7 @@ export class MemoryService {
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === 'failed' ? 'migration_pending' as const : 'migrating' as const, ...configuration, counts: {}, pending_jobs: 0,
-        ai: defaultAI, migration, detail: migration?.state === 'failed' ? migration.error : 'La memoria se está migrando a su nuevo formato', warnings: restoreWarnings, restore_warnings: restoreWarnings }
+        ai: defaultAI, migration, detail: migration?.state === "failed" ? migration.error : "La memoria se está migrando a su nuevo formato", warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
     try {
       const { db } = await this.get()
@@ -400,12 +401,12 @@ export class MemoryService {
       return { ready: true, state: 'ready' as const, ...configuration, counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
         worker, ai: selectedAI(await this.aiSettings(), defaults), defaults, warnings: restoreWarnings, restore_warnings: restoreWarnings }
     } catch (error) {
-      if ((error as { code?: string }).code === 'restart_required') throw error
+      if ((error as { code?: string }).code === "restart_required") throw error
       return { ready: false, state: 'unavailable' as const, ...configuration, counts: {}, pending_jobs: 0, ai: defaultAI,
-        detail: error instanceof MemoryError ? error.message : 'La memoria local no está disponible', warnings: restoreWarnings, restore_warnings: restoreWarnings }
+        detail: error instanceof MemoryError ? error.message : "La memoria local no está disponible", warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
   }
-  /** Explicit, idempotent acknowledgement for restore warnings (N47e/N47j). */
+  /** Explicit, idempotent acknowledgement for restore warnings (). */
   acknowledgeRestoreWarnings(ids: readonly string[]): { acknowledged: string[]; already_acknowledged: string[] } {
     return ackRestoreWarnings(this.directory, ids)
   }

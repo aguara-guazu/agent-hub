@@ -317,7 +317,7 @@ export class LocalChatRuntime {
   /** A destination that became hidden after the claim must not consume an attempt or block local deliveries. */
   private async releaseHidden(sid:string,deliveries:{message_id:string;kind:string}[]) {
     for(const d of deliveries) {
-      const table=d.kind==='status_notice'?'chat_status_notices':'chat_deliveries',column=d.kind==='status_notice'?'id':'message_id'
+      const table=d.kind==="status_notice"?"chat_status_notices":"chat_deliveries",column=d.kind==="status_notice"?"id":"message_id"
       await this.chat.db.query(`UPDATE ${table} SET attempts=MAX(attempts-1,0),next_attempt_at=now(),error=NULL
         WHERE recipient_id=$1 AND ${column}=$2 AND notified_at IS NULL AND read_at IS NULL AND cancelled_at IS NULL`,[sid,d.message_id])
     }

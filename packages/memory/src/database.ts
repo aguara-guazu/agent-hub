@@ -1,14 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { closeSync, existsSync, openSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, statSync } from "node:fs"
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { migrations } from './migrations.js'
 import type { EngineRequest, EngineResponse, EngineRole } from './database-engine.js'
-import { admissionError, acquireFileLock, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError } from './file-lock.js'
-import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from './database-path.js'
-import { restoreStateBlock } from './restore-state.js'
-import { MemoryMigrationError, runMigrationChild } from './migration-runner.js'
+import { admissionError, acquireFileLock, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError } from "./file-lock.js"
+import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from "./database-path.js"
+import { restoreStateBlock } from "./restore-state.js"
+import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 
 export interface Sql {
   query<T = Record<string, any>>(sql: string, params?: unknown[]): Promise<T[]>
@@ -29,8 +29,8 @@ export class DatabaseError extends Error {
 
 /** Startup detected pending migrations and must delegate them to the child. */
 export class MemoryMigrationsPending extends Error {
-  readonly code = 'memory_migrations_pending'
-  constructor() { super('memory_migrations_pending'); this.name = 'MemoryMigrationsPending' }
+  readonly code = "memory_migrations_pending"
+  constructor() { super("memory_migrations_pending"); this.name = "MemoryMigrationsPending" }
 }
 
 /** Float32 unit vector as stored in `embeddings`/`entity_embeddings`; `vec_distance` is then 1 - dot product. */
@@ -92,9 +92,9 @@ class Lane {
       this.pending.clear()
     }
     this.worker.on('error', fail)
-    this.worker.on('exit', () => { this.exited = true; fail(new DatabaseError('La base de memoria se cerró')) })
+    this.worker.on("exit", () => { this.exited = true; fail(new DatabaseError("La base de memoria se cerró")) })
   }
-  private request<T = unknown>(request: Omit<EngineRequest, 'id'>): Promise<T> {
+  private request<T = unknown>(request: Omit<EngineRequest, "id">): Promise<T> {
     const id = ++this.seq
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
@@ -104,15 +104,15 @@ class Lane {
       }
     })
   }
-  send<T = unknown>(request: Omit<EngineRequest, 'id'>): Promise<T> {
+  send<T = unknown>(request: Omit<EngineRequest, "id">): Promise<T> {
     if (this.failure) return Promise.reject(this.failure)
-    if (this.closing || this.closed) return Promise.reject(new DatabaseError('La base de memoria se cerró'))
+    if (this.closing || this.closed) return Promise.reject(new DatabaseError("La base de memoria se cerró"))
     return this.request(request)
   }
   /** Runs `fn` with exclusive use of this connection; queued callers wait in order. */
   hold<T>(fn: () => Promise<T>): Promise<T> {
     if (this.failure) return Promise.reject(this.failure)
-    if (this.closing || this.closed) return Promise.reject(new DatabaseError('La base de memoria se cerró'))
+    if (this.closing || this.closed) return Promise.reject(new DatabaseError("La base de memoria se cerró"))
     this.waiting++
     const run = this.tail.then(fn, fn).finally(() => { this.waiting-- })
     this.tail = run.then(() => undefined, () => undefined)
@@ -133,8 +133,8 @@ class Lane {
     while (this.pending.size > 0) await new Promise<void>(resolve => setImmediate(resolve))
     if (this.exited) { this.closed = true; return }
     try {
-      // N38g: the worker reports SQLite close failures; they are never swallowed.
-      await this.request({ op: 'close' })
+      // the worker reports SQLite close failures; they are never swallowed.
+      await this.request({ op: "close" })
     } catch (error) {
       // A terminated thread is as final as a successful SQLite close.
       if (this.exited) { this.closed = true; return }
@@ -173,18 +173,18 @@ export class MemoryDatabase implements Sql {
   private readonly lockPath: string | null
   private laneClose: Promise<void> | null = null
   private closePromise: Promise<void> | null = null
-  /** N38j: an in-flight reopen/resume admission, awaited by close and suspend. */
+  /** an in-flight reopen/resume admission, awaited by close and suspend. */
   private reopenPromise: Promise<void> | null = null
   private suspendPromise: Promise<boolean> | null = null
-  /** N38j: invalidates an admission attempt that started before a suspend. */
+  /** invalidates an admission attempt that started before a suspend. */
   private admissionGeneration = 0
   /** Recycled lanes stay in the close set until their worker termination is confirmed. */
   private pendingLanes = new Set<Lane>()
 
-  constructor(readonly file: string, private readonly options: { readers?: number; busyTimeoutMs?: number } = {}) {
+  constructor(readonly file: string, private readonly options: { readers?: number; busyTimeoutMs?: number; beforeOpen?: () => void } = {}) {
     this.directory = dirname(file)
-    this.lockPath = file === ':memory:' ? null : memoryDataLockPath(file)
-    if (file !== ':memory:') {
+    this.lockPath = file === ":memory:" ? null : memoryDataLockPath(file)
+    if (file !== ":memory:") {
       this.openSharedSync()
       this.unregisterProvider = registerDataHandleProvider({
         lockPath: this.lockPath!,
@@ -195,8 +195,8 @@ export class MemoryDatabase implements Sql {
         restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
       })
     } else {
-      for (const path of [file, join(this.directory, 'memory.lock')]) {
-        try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      for (const path of [file, join(this.directory, "memory.lock")]) {
+        try { closeSync(openSync(path, "wx", 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
       }
     }
   }
@@ -206,15 +206,16 @@ export class MemoryDatabase implements Sql {
     try {
       const blocked = restoreStateBlock(this.file)
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      this.options.beforeOpen?.()
       // SQLite creates files with the process umask and gives -wal/-shm the database's mode: start private.
-      for (const path of [this.file, join(this.directory, 'memory.lock')]) {
-        try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      for (const path of [this.file, join(this.directory, "memory.lock")]) {
+        try { closeSync(openSync(path, "wx", 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
       }
       if (this.identity) {
         verifyDatabaseFileIdentity(this.identity)
       } else {
         const identity = databaseFileIdentity(this.file)
-        if (memoryDataLockPath(identity.path) !== this.lockPath) throw new Error('database_identity_changed')
+        if (memoryDataLockPath(identity.path) !== this.lockPath) throw new Error("database_identity_changed")
         this.identity = identity
       }
       this.sharedLock = release
@@ -230,7 +231,7 @@ export class MemoryDatabase implements Sql {
     const generation = this.admissionGeneration
     const release = await acquireSharedLock(this.lockPath!)
     if (this.closed || this.restartRequired || generation !== this.admissionGeneration) {
-      // N38j: close or suspend won the wait. Never publish this lease; release it
+      // close or suspend won the wait. Never publish this lease; release it
       // immediately so the caller can finish closing without a manual cleanup.
       try { await release() } catch { /* best-effort: the lock is already released or closing */ }
       return
@@ -238,14 +239,15 @@ export class MemoryDatabase implements Sql {
     try {
       const blocked = restoreStateBlock(this.file)
       if (blocked) throw new Error(`restore_open_blocked:${blocked}`)
+      this.options.beforeOpen?.()
       if (this.identity) {
         verifyDatabaseFileIdentity(this.identity)
       } else {
-        for (const path of [this.file, join(this.directory, 'memory.lock')]) {
-          try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+        for (const path of [this.file, join(this.directory, "memory.lock")]) {
+          try { closeSync(openSync(path, "wx", 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
         }
         const identity = databaseFileIdentity(this.file)
-        if (memoryDataLockPath(identity.path) !== this.lockPath) throw new Error('database_identity_changed')
+        if (memoryDataLockPath(identity.path) !== this.lockPath) throw new Error("database_identity_changed")
         this.identity = identity
       }
       this.sharedLock = release
@@ -264,9 +266,9 @@ export class MemoryDatabase implements Sql {
   private async closeLanes(): Promise<void> {
     const lanes = this.laneList()
     const results = await Promise.allSettled(lanes.map(lane => lane.close()))
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected")
     if (failed) throw failed.reason
-    // N38f/N38i: references are dropped only after every lane confirmed its close.
+    // references are dropped only after every lane confirmed its close.
     this.readers = []
     this.writer = null
     this.lock = null
@@ -277,7 +279,7 @@ export class MemoryDatabase implements Sql {
     if (this.laneClose) return this.laneClose
     const promise = this.closeLanes()
     this.laneClose = promise
-    // N38h: the promise belongs to this lane generation only. Clear it on both
+    // the promise belongs to this lane generation only. Clear it on both
     // success and failure so a reopened generation gets its own close.
     promise.then(
       () => { if (this.laneClose === promise) this.laneClose = null },
@@ -296,10 +298,10 @@ export class MemoryDatabase implements Sql {
   }
 
   private async performSuspend(): Promise<boolean> {
-    // N38f: a provider suspension never observes an empty lane set while a close is in flight.
+    // a provider suspension never observes an empty lane set while a close is in flight.
     if (this.closePromise) { await this.closePromise; return false }
     if (this.closed) return false
-    // N38j: invalidate any in-flight reopen and wait for it before deciding.
+    // invalidate any in-flight reopen and wait for it before deciding.
     this.admissionGeneration += 1
     const reopen = this.reopenPromise
     let waitedReopen = false
@@ -338,7 +340,7 @@ export class MemoryDatabase implements Sql {
   private async performResume(): Promise<void> {
     if (this.closed || this.restartRequired) return
     if (this.closePromise) { await this.closePromise; if (this.closed) return }
-    // N38j: a suspend that started first owns admission until it finishes.
+    // a suspend that started first owns admission until it finishes.
     const suspend = this.suspendPromise
     if (suspend) {
       try { await suspend } catch { /* a failed suspension keeps admission closed */ }
@@ -366,17 +368,17 @@ export class MemoryDatabase implements Sql {
     if (this.restartRequired) throw this.providerError ?? restartRequiredError()
     if (this.lockPath) {
       const admission = dataAdmissionForLockPath(this.lockPath)
-      if (admission === 'closed-pending') throw restartRequiredError()
-      if (admission !== 'open') throw admissionError(admission)
+      if (admission === "closed-pending") throw restartRequiredError()
+      if (admission !== "open") throw admissionError(admission)
     }
-    if (this.suspended) throw new DatabaseError('La base de memoria está suspendida', 'database_suspended')
+    if (this.suspended) throw new DatabaseError("La base de memoria está suspendida", "database_suspended")
     if (this.closed) throw new DatabaseError('La base de memoria se cerró')
     const busy = this.options.busyTimeoutMs ?? 30_000
-    if (role === 'writer') return this.writer ??= new Lane(this.identity?.path ?? this.file, 'writer', busy, this.identity)
+    if (role === "writer") return this.writer ??= new Lane(this.identity?.path ?? this.file, "writer", busy, this.identity)
     if (role === 'lock') return this.lock ??= new Lane(join(this.directory, 'memory.lock'), 'lock', busy)
     // Readers open after the writer so the WAL file and schema already exist.
     this.lane('writer')
-    if (this.readers.length < (this.options.readers ?? 2)) this.readers.push(new Lane(this.identity?.path ?? this.file, 'reader', busy, this.identity))
+    if (this.readers.length < (this.options.readers ?? 2)) this.readers.push(new Lane(this.identity?.path ?? this.file, "reader", busy, this.identity))
     return this.readers.reduce((best, lane) => lane.waiting < best.waiting ? lane : best)
   }
 
@@ -392,12 +394,12 @@ export class MemoryDatabase implements Sql {
     return lane.hold(() => lane.send<T[]>({ op: 'query', sql, params }))
   }
 
-  /** N63f: startup reconciliation reads through the admitted writer, before any reader opens. */
+  /** startup reconciliation reads through the admitted writer, before any reader opens. */
   async queryWriter<T = Record<string, any>>(sql: string, params: unknown[] = []): Promise<T[]> {
     const active = this.current()
     if (active) return active.sql.query<T>(sql, params)
-    const lane = this.lane('writer')
-    return lane.hold(() => lane.send<T[]>({ op: 'query', sql, params }))
+    const lane = this.lane("writer")
+    return lane.hold(() => lane.send<T[]>({ op: "query", sql, params }))
   }
 
   async transaction<T>(fn: (sql: TransactionSql) => Promise<T>, mode: 'write' | 'read' = 'write'): Promise<T> {
@@ -463,7 +465,7 @@ export class MemoryDatabase implements Sql {
         pending = migrations.some((_, index) => !applied.has(index + 1))
         if (pending) return
         if (applied.size !== migrations.length || migrations.some((_, index) => !applied.has(index + 1))) {
-          throw new MemoryMigrationError(`schema_versions=${[...applied].sort((a, b) => a - b).join(',')}`)
+          throw new MemoryMigrationError(`schema_versions=${[...applied].sort((a, b) => a - b).join(",")}`)
         }
         return
       }
@@ -480,10 +482,10 @@ export class MemoryDatabase implements Sql {
 
   /** The parent revalidates the child's schema sequence under its own lock. */
   async verifySchemaVersions(): Promise<void> {
-    const rows = await this.queryWriter<{ version: number }>('SELECT version FROM schema_versions ORDER BY version')
+    const rows = await this.queryWriter<{ version: number }>("SELECT version FROM schema_versions ORDER BY version")
     const versions = rows.map(row => Number(row.version))
     if (versions.length !== migrations.length || versions.some((version, index) => version !== index + 1)) {
-      throw new MemoryMigrationError(`parent_versions=${versions.join(',')}`)
+      throw new MemoryMigrationError(`parent_versions=${versions.join(",")}`)
     }
   }
 
@@ -492,7 +494,7 @@ export class MemoryDatabase implements Sql {
     const writer = this.writer
     this.writer = null
     if (!writer) return
-    // N38i: a recycled lane stays in the pending close set until its worker
+    // a recycled lane stays in the pending close set until its worker
     // termination is confirmed. If close fails, close()/suspend() retry it.
     this.pendingLanes.add(writer)
     await writer.close()
@@ -534,7 +536,7 @@ export class MemoryDatabase implements Sql {
 
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise
-    // N38f: close admission synchronously, before the first await.
+    // close admission synchronously, before the first await.
     this.closed = true
     const promise = this.performClose()
     this.closePromise = promise
@@ -543,7 +545,7 @@ export class MemoryDatabase implements Sql {
   }
 
   private async performClose(): Promise<void> {
-    // N38j: no close resolves while an admission acquire is pending. The reopen
+    // no close resolves while an admission acquire is pending. The reopen
     // observes closed after its wait and releases the lease itself.
     const reopen = this.reopenPromise
     if (reopen) {
@@ -559,14 +561,14 @@ export class MemoryDatabase implements Sql {
 }
 
 function migrationLock(file: string): string {
-  return join(dirname(file), 'backups', '.migration.lock')
+  return join(dirname(file), "backups", ".migration.lock")
 }
 
 /**
  * Startup migrations run in a short-lived child. The startup mutex keeps
  * every parent from opening the database while another one migrates.
  */
-export async function openMemoryDatabase(file: string): Promise<MemoryDatabase> {
+export async function openMemoryDatabase(file: string, beforeOpen?: () => void): Promise<MemoryDatabase> {
   let release: (() => Promise<void>) | null = null
   try {
     release = await acquireFileLock(migrationLock(file), { timeoutMs: 600_000 })
@@ -576,7 +578,7 @@ export async function openMemoryDatabase(file: string): Promise<MemoryDatabase> 
   let db: MemoryDatabase | null = null
   let childStarted = false
   try {
-    db = new MemoryDatabase(file)
+    db = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
     try {
       await db.migrate({ child: true })
     } catch (error) {
@@ -585,13 +587,13 @@ export async function openMemoryDatabase(file: string): Promise<MemoryDatabase> 
       await db.close()
       db = null
       const result = await runMigrationChild(file)
-      db = new MemoryDatabase(file)
+      db = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
       const info = statSync(file)
       if (info.dev !== result.dev || info.ino !== result.ino) {
         throw new MemoryMigrationError(`identity ${info.dev}:${info.ino} != ${result.dev}:${result.ino}`)
       }
       if (result.versions.length !== migrations.length || result.versions.some((version, index) => version !== index + 1)) {
-        throw new MemoryMigrationError(`child_versions=${result.versions.join(',')}`)
+        throw new MemoryMigrationError(`child_versions=${result.versions.join(",")}`)
       }
       await db.verifySchemaVersions()
     }
@@ -599,6 +601,8 @@ export async function openMemoryDatabase(file: string): Promise<MemoryDatabase> 
   } catch (error) {
     await db?.close().catch(() => undefined)
     if (error instanceof MemoryMigrationError) throw error
+    const code = (error as { code?: string }).code
+    if (code === "legacy_migration_published_missing" || code === "legacy_import_conflict") throw error
     if (childStarted) throw new MemoryMigrationError(`parent: ${error instanceof Error ? error.message : String(error)}`)
     throw error
   } finally {

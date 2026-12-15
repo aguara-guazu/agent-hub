@@ -75,13 +75,13 @@ export interface FleetStatus {
   hub_signal_at?: string
   binary_path?: string
   binary_version?: string
-  recovery_state?: 'auth_required_mid_turn' | 'auth_required_load' | 'load_failed' | 'resumed_same_session' | 'resume_unsupported' | 'recovery_instruction_failed'
+  recovery_state?: "auth_required_mid_turn" | "auth_required_load" | "load_failed" | "resumed_same_session" | "resume_unsupported" | "recovery_instruction_failed"
   /** Historical recovery diagnostics retained so persisted rows remain recoverable; they are not delivery reservations. */
   recovery_instruction_sent?: boolean
-  recovery_instruction_state?: 'pending' | 'in_progress' | 'confirmed' | 'rejected' | 'uncertain'
+  recovery_instruction_state?: "pending" | "in_progress" | "confirmed" | "rejected" | "uncertain"
   recovery_instruction_turn_id?: string
   /** Outcome of owned-process cleanup. Absent while it has not run; never 'complete' when identity was uncertain. */
-  cleanup_state?: 'complete' | 'uncertain'
+  cleanup_state?: "complete" | "uncertain"
   cleanup_error?: string
   /** Durable final event already written for this generation. */
   final_logged_at?: string
@@ -292,8 +292,8 @@ export class FleetProcessManager {
         s.status.exit_code = code
         s.status.exit_signal = signal
       }
-      const wasFailed = s.status.state === 'failed'
-      if (!s.stopping && !wasFailed) this.fail(s, 'fleet_process_exited')
+      const wasFailed = s.status.state === "failed"
+      if (!s.stopping && !wasFailed) this.fail(s, "fleet_process_exited")
       // The final generation snapshot carries exit and signal even when failure preceded the exit.
       if (first) this.publish(s, s.status.state, s.status.error_code, s.status.error_cause)
       await s.eventQueue
@@ -620,7 +620,7 @@ export class FleetProcessManager {
     }
     // Only Claude Code and Codex document a fork; Kiro cannot continue a copy.
     if (input.fork && (!input.resume_id || input.cli === 'kiro')) throw new Error('fleet_fork_unsupported')
-    if (input.resume_only && (!input.resume_id || input.cli !== 'kiro')) throw new Error('fleet_resume_only_unsupported')
+    if (input.resume_only && (!input.resume_id || input.cli !== "kiro")) throw new Error("fleet_resume_only_unsupported")
     // --session-id is not documented together with --fork-session, so a fork never chooses its ID.
     const expectedNative = input.cli === 'claude_code' ? (input.fork ? undefined : input.resume_id ?? randomUUID()) : input.resume_id
     // Kiro starts new members on its v3 engine, which serves every model of the fleet catalog; a member that started
@@ -635,15 +635,15 @@ export class FleetProcessManager {
     const env = { ...(input.env ?? process.env) }
     for (const key of Object.keys(env)) if (/^(AGENTHUB_|ORCA_|ELECTRON_RUN_AS_NODE$|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$|CODEX_THREAD_ID$)/i.test(key)) delete env[key]
     if (input.isolate_connectors && input.cli === 'claude_code') env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
-    const launcher = this.options.launcher ?? ((command, argv, { binaryPath: _diagnosticPath, ...options }) => spawn(command, argv, { ...options, stdio: 'pipe' }))
-    const command = input.cli === 'claude_code' ? 'claude' : input.cli === 'kiro' ? 'kiro-cli' : 'codex'
+    const launcher = this.options.launcher ?? ((command, argv, { binaryPath: _diagnosticPath, ...options }) => spawn(command, argv, { ...options, stdio: "pipe" }))
+    const command = input.cli === "claude_code" ? "claude" : input.cli === "kiro" ? "kiro-cli" : "codex"
     // Resolve once with the effective launcher environment. The path is diagnostic only: executing it would change Windows PATHEXT semantics.
     const binaryPath = input.binary_path ?? this.options.binaryPath ?? resolveExecutable(command, env)
-    const child = launcher(command, args, { cwd: input.cwd, env, detached: process.platform !== 'win32', windowsHide: true, ...(binaryPath ? { binaryPath } : {}) })
-    const status: FleetStatus = { id: input.id, cli: input.cli, cwd: input.cwd, model: input.model, state: 'starting',
+    const child = launcher(command, args, { cwd: input.cwd, env, detached: process.platform !== "win32", windowsHide: true, ...(binaryPath ? { binaryPath } : {}) })
+    const status: FleetStatus = { id: input.id, cli: input.cli, cwd: input.cwd, model: input.model, state: "starting",
       started_at: new Date().toISOString(), ...(binaryPath ? { binary_path: binaryPath } : {}),
       ...(input.resume_id ? { native_id: input.resume_id } : {}),
-      ...(input.effort ? { effort: input.effort } : {}), ...(typeof child.pid === 'number' ? { pid: child.pid } : {}) }
+      ...(input.effort ? { effort: input.effort } : {}), ...(typeof child.pid === "number" ? { pid: child.pid } : {}) }
     let closed!: () => void
     const s: Session = { status, activity: new FleetActivityBuffer(input.prompt), acpSegment: 0, child, closed: new Promise(resolve => { closed = resolve }), exited: false, stopping: false, seq: 0,
       pending: new Map(), questions: new Map(), expectedNative, forkOf: input.fork ? input.resume_id : undefined, ready: undefined, submitting: false, completedTurns: new Set(), eventQueue: Promise.resolve(), cleanup: undefined, kiroTrustAll: kiroV3, binaryPath }
@@ -676,13 +676,13 @@ export class FleetProcessManager {
       }
       if (buffer.length > 8_388_608) this.fail(s, 'fleet_protocol_packet_too_large')
     })
-    child.once('error', () => { this.fail(s, 'fleet_spawn_failed'); void this.observeExit(s, null, null).finally(closed) })
-    child.once('exit', (code, signal) => { void this.observeExit(s, code, signal) })
+    child.once("error", () => { this.fail(s, "fleet_spawn_failed"); void this.observeExit(s, null, null).finally(closed) })
+    child.once("exit", (code, signal) => { void this.observeExit(s, code, signal) })
     child.once('close', () => {
       void this.observeExit(s, null, null).finally(() => {
-        buffer = ''; closed()
+        buffer = ""; closed()
         this.settleLateExit(s)
-        this.rejectPending(s, 'fleet_process_exited')
+        this.rejectPending(s, "fleet_process_exited")
       })
     })
     try {

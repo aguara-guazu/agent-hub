@@ -573,7 +573,7 @@ export async function acquireFileLocks(paths: readonly string[], options: LockOp
   const lockTargets = new Map<string, string>()
   for (const file of paths) for (const lock of dataLockPaths([file])) if (!lockTargets.has(lock)) lockTargets.set(lock, file)
   const affected = providersFor(lockPaths)
-  // N36a: close admission synchronously, before the first await.
+  // close admission synchronously, before the first await.
   setAdmission(lockPaths, "closing")
   const releases: Array<() => Promise<void>> = []
   const started: DataHandleProvider[] = []
@@ -691,7 +691,7 @@ export function sameLockFileIdentity(left: LockFileIdentity | null, right: LockF
 
 const RECORDINGS_LOCK_BASENAME = ".agenthub.recordings.lock"
 
-/** Lock path used by pre-N59 builds, kept only to recognize and retire it safely. */
+/** Lock path used by pre-builds, kept only to recognize and retire it safely. */
 export function legacyRecordingsLockPath(directory: string): string {
   return join(directory, RECORDINGS_LOCK_BASENAME)
 }
@@ -847,7 +847,7 @@ export function openDatabaseWithGate(file: string, options: { readOnly?: boolean
       try { handle.close() } catch (error) { closeError = error }
       if (isOpen()) throw closeError ?? new Error("database_close_unconfirmed")
       if (closeError) {
-        // N38c: the handle is closed but the close reported a failure. Keep the
+        // the handle is closed but the close reported a failure. Keep the
         // shared lease so reopen stays protected; only a later successful close
         // or the final dispose may release it.
         throw closeError
@@ -856,7 +856,7 @@ export function openDatabaseWithGate(file: string, options: { readOnly?: boolean
     }
     const reopen = () => {
       if (disposed) throw new Error("snapshot_lock_already_released")
-      // N53: an active provider keeps its handle; N55: identity is never re-resolved.
+      // an active provider keeps its handle; identity is never re-resolved.
       if (leaseActive && !closing && isOpen()) {
         verifyIdentity(identity)
         return handle
@@ -895,7 +895,7 @@ export function openDatabaseWithGate(file: string, options: { readOnly?: boolean
       let closeError: unknown = null
       try { if (isOpen()) handle.close() } catch (error) { closeError = error }
       if (isOpen()) {
-        // N38e: the handle survived the close attempt. Keep the provider's shared
+        // the handle survived the close attempt. Keep the provider's shared
         // lease and its registration so the final close can be retried safely.
         throw closeError ?? new Error("database_close_unconfirmed")
       }

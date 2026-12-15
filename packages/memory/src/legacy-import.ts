@@ -607,7 +607,7 @@ async function hasCommitMarker(db: MemoryDatabase, id: string): Promise<boolean>
 
 /** Roll-forward of a durable commit: files first, then the SQL marker. Never rolls back. */
 async function finalizeCommittedImport(db: MemoryDatabase, root: string, journal: LegacyImportJournal): Promise<void> {
-  // N21c: the journal enters a recoverable finalizing phase before anything is
+  // the journal enters a recoverable finalizing phase before anything is
   // removed. Recovery completes the same sequence whether or not the marker
   // and staging are still present.
   await writeImportJournal(root, { ...journal, state: "finalizing", updated_at: new Date().toISOString() })
@@ -642,7 +642,7 @@ async function fileDigestIfRegular(path: string): Promise<string | null> {
   }
 }
 
-/** N22b: all rollback evidence is checked before the first mutation. */
+/** all rollback evidence is checked before the first mutation. */
 async function rollbackEvidenceForName(root: string, journal: LegacyImportJournal, name: string): Promise<"restore" | "already_restored" | "remove" | "none"> {
   const target = confined(join(root, "originals"), name)
   const backup = confined(join(root, journal.staging, "rollback"), name)
@@ -683,7 +683,7 @@ async function rollbackImportFiles(root: string, journal: LegacyImportJournal): 
   await assertRollbackEvidence(root, journal)
   const directory = join(root, "originals")
   for (const name of [...journal.names].reverse()) {
-    // N22b: revalidate under the same lock immediately before mutating.
+    // revalidate under the same lock immediately before mutating.
     const action = await rollbackEvidenceForName(root, journal, name)
     const target = confined(directory, name)
     const backup = confined(join(root, journal.staging, "rollback"), name)
@@ -729,7 +729,7 @@ function cancelScheduledCleanup(directory: string): void {
   cleanupTasks.delete(directory)
 }
 
-/** N23: close() cancels timers and waits for the attempt already in flight. */
+/** close() cancels timers and waits for the attempt already in flight. */
 export async function closeLegacyImportCleanup(directory: string): Promise<void> {
   const task = cleanupTasks.get(directory)
   if (!task) return
@@ -791,9 +791,9 @@ function scheduleCommittedCleanup(db: MemoryDatabase, directory: string, journal
     try {
       task.inFlight = withLegacyImportLock(directory, () => db.withOriginals(async () => {
         if (cleanupTasks.get(directory) !== task || task.cancelled) return
-        // N23: a closed database ends the task without rescheduling.
+        // a closed database ends the task without rescheduling.
         await db.query("SELECT 1")
-        // N20b: the retry uses the same full classification as recovery. An
+        // the retry uses the same full classification as recovery. An
         // unreadable or foreign journal/staging/marker is never treated as absent.
         await cleanupCommittedImport(db, directory, journal.id)
       }))
@@ -852,8 +852,8 @@ export interface LegacyImportRecovery {
 
 /** Resolves an interrupted legacy import before the memory opens: the COMMIT marker decides SQL and files together. */
 export async function recoverLegacyImports(db: MemoryDatabase, directory: string): Promise<LegacyImportRecovery> {
-  // N63f: with no journal or staging, the first reader stays in stop.initialize.
-  // N21c still blocks a SQL marker without a journal, read through the open writer.
+  // with no journal or staging, the first reader stays in stop.initialize.
+  // still blocks a SQL marker without a journal, read through the open writer.
   if (!(await legacyImportFilesPending(directory))) {
     const markerIds = await commitMarkerIds(db, true)
     if (markerIds.length) throw legacyStateUncertain("marker_without_journal")
@@ -932,7 +932,7 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
     return await withLegacyImportLock(store.directory, async () => {
       await mkdir(store.directory, { recursive: true, mode: 0o700 })
       return await store.db.withOriginals(async () => {
-      // N21: preconditions are checked inside the critical section, before staging.
+      // preconditions are checked inside the critical section, before staging.
       const pending = await classifyLegacyImport(store.db, store.directory)
       if (pending.journalError || pending.journal || pending.staging.length || pending.markerIds.length) {
         throw new Error("legacy_import_cleanup_pending")
@@ -1089,7 +1089,7 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
           return { ...result, cleanup_pending: true }
         }
       } catch (error) {
-        // N21b: a failed marker read is not proof that COMMIT did not happen.
+        // a failed marker read is not proof that COMMIT did not happen.
         let marker = false
         if (publication) {
           try {

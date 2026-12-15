@@ -15,6 +15,7 @@ import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone, SnapshotWorkerSource } from "./snapshot-worker.js"
 import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, isReservedRecordingsLockName, legacyRecordingsLockPath, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, restartRequiredError } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
+import { rebindPublishedMigration } from "./legacy-postgres.js"
 import { fsyncDirectory, fsyncDirectorySync, isCurrentRestoreTempNonce, renameWithRetryAsync, renameWithRetrySync, restoreTempNonce } from "./durable-fs.js"
 import { databaseFileIdentity } from "./database-path.js"
 
@@ -121,7 +122,7 @@ export interface SnapshotJournal {
   restore_phases?: Record<string, RestorePhase>
   /** Intent and expected content hash persisted before a destination rename. */
   restore_intents?: Record<string, { action: "install" | "restore"; sha256: string }>
-  /** Durable N47 sidecar quarantine intents and completions. */
+  /** Durable sidecar quarantine intents and completions. */
   restore_warnings?: SnapshotRestoreWarning[]
   /** Post-checkpoint hashes that must be durable before restore_complete is published. */
   restore_final_hashes?: Record<string, string>
@@ -1064,7 +1065,7 @@ export class SnapshotStore {
   /** Verifies, extracts and authenticates a snapshot into staging; activation happens on next startup. */
   async prepareRestore(snapshot: string, options: { allowUnauthenticated?: boolean } = {}): Promise<{ restart_required: true; generation: string; staging: string }> {
     return withSnapshotLock(this.directory, async () => {
-      // N30a: source I/O, authentication and archive hashes happen before any data handle is suspended.
+      // source I/O, authentication and archive hashes happen before any data handle is suspended.
       const source = await this.stageSnapshotSource(snapshot)
       let manifest: SnapshotManifest, authenticated = true
       try {
@@ -1113,7 +1114,7 @@ export class SnapshotStore {
               targets: this.targets, manifest, authenticated, updated_at: now(),
             })
             journalDurable = true
-            // N32b: the marker is durable before startup can transform any destination.
+            // the marker is durable before startup can transform any destination.
             writeRestoreMarkers([this.targets.memoryDb, this.targets.hubDb, this.targets.decisionsDb], journalFile(this.directory, manifest.generation), manifest.generation)
             return { restart_required: true, generation: manifest.generation, staging }
           } catch (error) {
@@ -1122,7 +1123,7 @@ export class SnapshotStore {
               throw restoreDurabilityUnknown(error)
             }
             // Pre-publication failure: remove staging and temporary source while
-            // the exclusive locks are still held, then let N30e reopen providers.
+            // the exclusive locks are still held, then let reopen providers.
             if (staging) await rm(staging, { recursive: true, force: true }).catch(() => undefined)
             if (source.temporary) await rm(source.path, { force: true }).catch(() => undefined)
             throw error
@@ -1206,7 +1207,7 @@ function retireReservedLocks(path: string): void {
   }
 }
 
-/** N59d: no tree containing a pre-N59 lock is moved or removed while that lock is live. */
+/** no tree containing a pre-lock is moved or removed while that lock is live. */
 function prepareTreeMutation(path: string): void {
   if (!existsSync(path)) return
   const info = lstatSync(path)
@@ -1215,7 +1216,7 @@ function prepareTreeMutation(path: string): void {
   retireReservedLocks(path)
 }
 
-/** N48e/N59e: one durable publication path for every tree rename. */
+/** one durable publication path for every tree rename. */
 function publishDurableTree(source: string, destination: string): void {
   if (!existsSync(source)) throw new Error("restore_saved_missing")
   const sourceInfo = lstatSync(source)
@@ -1241,7 +1242,7 @@ function quarantineMoveSync(directory: string, path: string, target = quarantine
   return target
 }
 
-// N47c: restore warnings live outside the journal so deleting a terminal journal cannot lose them.
+// restore warnings live outside the journal so deleting a terminal journal cannot lose them.
 interface RestoreDiagnostics {
   version: 1
   warnings: SnapshotRestoreWarning[]
@@ -1276,7 +1277,7 @@ function writeRestoreDiagnostics(directory: string, warnings: SnapshotRestoreWar
   restoreDiagnosticsState(directory).lastGood = warnings
 }
 
-// N47h/N47j/N47k/N47l: restore diagnostics writes are serialized by a dedicated
+// restore diagnostics writes are serialized by a dedicated
 // file lock, never the data lock. Reads use the atomically published file, so
 // they never wait for a writer. The lock name must not start with ".restore-":
 // restore scans treat that prefix as orphan debris.
@@ -1541,7 +1542,7 @@ function requireRestoreDiagnosticsWrite(result: RestoreDiagnosticsWriteResult): 
   return result.warning
 }
 
-/** N47f: journal warnings are imported once per id and never re-added. */
+/** journal warnings are imported once per id and never re-added. */
 function importRestoreWarningOnce(directory: string, warning: SnapshotRestoreWarning): RestoreDiagnosticsWriteStatus {
   const normalized = normalizeRestoreWarning(warning)
   return updateRestoreDiagnostics(directory, warnings => {
@@ -1560,7 +1561,7 @@ function pendingRestoreWarnings(directory: string, _consumer?: string): Snapshot
   return readRestoreWarningsPublished(directory).filter(warning => restoreWarningVisible(warning))
 }
 
-// N47i: only a durable pending intent is real recovery work. Visible warnings
+// only a durable pending intent is real recovery work. Visible warnings
 // are diagnostics output and must not force the exclusive recovery path.
 function hasPendingRestoreIntents(directory: string): boolean {
   return readRestoreWarningsPublished(directory).some(warning => warning.status === "intent")
@@ -1709,7 +1710,7 @@ function cleanupStaleRestoreTemps(directory: string, lockFiles: readonly string[
   }
 }
 
-/** N47m: diagnostics temporaries are cleaned only under the diagnostics lock. */
+/** diagnostics temporaries are cleaned only under the diagnostics lock. */
 function cleanupRestoreDiagnosticsTemps(directory: string): void {
   const backups = join(directory, "backups")
   if (!staleRestoreTemp(backups, DIAGNOSTICS_TEMP_PATTERN)) return
@@ -1728,7 +1729,7 @@ function cleanupRestoreDiagnosticsTemps(directory: string): void {
       }
     })
   } catch (error) {
-    // N47m: diagnostics cleanup never forces the data-exclusive path. A busy
+    // diagnostics cleanup never forces the data-exclusive path. A busy
     // diagnostics lock leaves the temp for the next startup.
     if (!isRestoreDiagnosticsBusy(error)) throw error
   }
@@ -1754,7 +1755,7 @@ function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFil
   }
   if (options.desktopRecordings && existsSync(options.desktopRecordings)
     && readdirSync(options.desktopRecordings).some(name => /^\.backup-pause-/.test(name) || isReservedRecordingsLockName(name))) return true
-  // N47i: visible warnings are not recovery work; only a durable pending intent is.
+  // visible warnings are not recovery work; only a durable pending intent is.
   if (hasPendingRestoreIntents(directory)) return true
   return false
 }
@@ -1804,7 +1805,7 @@ function recoverSnapshotsAtStartupWithLock(directory: string, vault: Vault, opti
 }
 
 /**
- * N63f: cheap startup triage. False only when recoveryNeeded and the
+ * cheap startup triage. False only when recoveryNeeded and the
  * diagnostics cleanup would both find nothing to do, so a hot start skips the
  * snapshot lock and all diagnostics reads.
  */
@@ -1840,13 +1841,13 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, optio
   restoreDiagnosticsRecoveryWaitMs = 0
   try {
     const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
-    // N47m: diagnostics temps are cleaned with the diagnostics lock only and
+    // diagnostics temps are cleaned with the diagnostics lock only and
     // never force the data-exclusive recovery path.
     cleanupRestoreDiagnosticsTemps(directory)
     return withSnapshotLockSync(directory, () => {
       const lockPaths = dataLockPaths(dataLockFiles(lockTargets))
       const closedPending = lockPaths.some(path => dataAdmissionForLockPath(path) === "closed-pending")
-      // N56: the journal can name destinations outside the current configuration.
+      // the journal can name destinations outside the current configuration.
       // Resolve the complete union before any marker is written.
       const recoveryFiles = recoveryLockFiles(directory, options)
       if (closedPending) {
@@ -1856,7 +1857,7 @@ export function recoverSnapshotsAtStartup(directory: string, vault: Vault, optio
       let needed = false
       try { needed = recoveryNeeded(directory, options, recoveryFiles) } finally { release() }
       if (!needed) {
-        // N47i: no recovery work; still surface visible warnings, but never take
+        // no recovery work; still surface visible warnings, but never take
         // the database exclusive path just to read diagnostics.
         const warnings = pendingRestoreWarnings(directory)
         return { action: "none", ...(warnings.length ? { warnings } : {}) }
@@ -1877,7 +1878,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   }
   sweepOrphanPauses(options.desktopRecordings, directory)
   const journals = readJournals(directory)
-  // N59d: detect a live pre-N59 lock before any recovery step moves data.
+  // detect a live pre-lock before any recovery step moves data.
   const preflight = new Set<string>()
   for (const { state } of journals) {
     if (state.targets) {
@@ -1894,6 +1895,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   // A diagnostics file can outlive its journal; finish any intent it still carries.
   completePendingRestoreWarnings(directory, { generation: "", backup_id: "", state: "restoring", updated_at: now() })
   const recoveryResult = (action: SnapshotRecoveryResult["action"]): SnapshotRecoveryResult => {
+    if (action === "restored") rebindPublishedMigration(directory)
     const list = pendingRestoreWarnings(directory)
     return { action, ...(list.length ? { warnings: list } : {}) }
   }
@@ -1979,7 +1981,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (!candidates.some(item => verifyAuth(manifest, item.key))) throw new Error("snapshot_auth_invalid")
     }
     verifyStagedSync(pending.staging, pending.manifest)
-    // N26a: consolidate legitimate WAL into the base before any intent, then save only the base.
+    // consolidate legitimate WAL into the base before any intent, then save only the base.
     consolidateRestoreDatabases(pending.targets)
     const restorePlan = buildRestorePlan(pending)
     pending.restore_plan = restorePlan
@@ -2000,7 +2002,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   } catch (error) {
     if (completeDurable) throw error
     if (error instanceof RestoreDiagnosticsBusyError) throw error
-    // N26e: once final_prepared is durable, an I/O failure is retried forward on
+    // once final_prepared is durable, an I/O failure is retried forward on
     // the next boot; rolling back here could discard a partially published final set.
     if (finalPrepared && !(error instanceof RestoreIndeterminate)) {
       throw new Error(`snapshot_recovery_pending:${error instanceof Error ? error.message : String(error)}`)
@@ -2134,9 +2136,9 @@ function cleanupRestoreArtifacts(directory: string, state: SnapshotJournal): voi
   }
 }
 
-/** N25 terminal close: only apartados are removed; public databases and sidecars are never touched. */
+/** terminal close: only apartados are removed; public databases and sidecars are never touched. */
 function finalizeTerminalJournal(directory: string, state: SnapshotJournal): void {
-  // N47l: the journal is not retired while any of its warnings is unpublished.
+  // the journal is not retired while any of its warnings is unpublished.
   for (const warning of state.restore_warnings ?? []) {
     if (importRestoreWarningOnce(directory, warning) === "busy") throw new RestoreDiagnosticsBusyError()
   }
@@ -2161,7 +2163,7 @@ function retireLegacyRecordingsLock(directory: string): void {
   let present = false
   try { present = readdirSync(directory).some(name => isReservedRecordingsLockName(name)) } catch { return }
   if (!present) return
-  // N59c: a pre-N59 lock may still be active. Only a free probe permits removal.
+  // a pre-lock may still be active. Only a free probe permits removal.
   if (probeLockState(legacy, { create: false }) !== "free") return
   for (const name of readdirSync(directory)) {
     if (isReservedRecordingsLockName(name)) rmSync(join(directory, name), { recursive: true, force: true })
@@ -2496,7 +2498,7 @@ function buildRestorePlan(state: SnapshotJournal): SnapshotRestorePlan {
     for (const { component } of DATABASE_RESTORE_COMPONENTS) {
       const path = restoreComponentPath(target, component)
       if (component !== "database") {
-        // N26a/N27: WAL and SHM are never part of the saved set or its evidence.
+        // WAL and SHM are never part of the saved set or its evidence.
         components[component] = false
         continue
       }
@@ -2709,7 +2711,7 @@ function restoreDatabaseComponent(directory: string, state: SnapshotJournal, rol
   const existed = restoreComponentExisted(destination, component)
   let generation = fileGeneration(path, destination, component)
   if (component === "wal") {
-    // N46b: once the base verifies as saved, an unexpected auxiliary is evidence
+    // once the base verifies as saved, an unexpected auxiliary is evidence
     // to quarantine, not a reason to block the component.
     const baseSaved = fileGeneration(restoreComponentPath(target, "database"), destination, "database") === "saved"
     if (baseSaved && (generation === "staged" || generation === "unknown")) {
@@ -2776,7 +2778,7 @@ function ancestorIdentities(path: string): DirectoryIdentity[] {
   return identities
 }
 
-/** N48c: reject a rebuild whose destination is, or is inside, any source directory. */
+/** reject a rebuild whose destination is, or is inside, any source directory. */
 function assertDirectoryNotNested(source: string, destination: string): void {
   const sourceId = directoryIdentity(source)
   if (!sourceId) return
@@ -2868,7 +2870,7 @@ function restoreDirectoryComponent(directory: string, state: SnapshotJournal, ro
   const candidates = reconstructionCandidates(rollback, key)
   const direct = candidates.find(path => directoryInventoryMatches(path, expected))
   if (direct) {
-    // N48a: a completed private reconstruction is published by rename, never copied over.
+    // a completed private reconstruction is published by rename, never copied over.
     setRestoreIntent(directory, state, key, "directory", "restore", expected.sha256)
     setRestorePhase(directory, state, key, "directory", "restoring")
     assertReservedLocksFree(direct)
@@ -2982,7 +2984,7 @@ function quarantineSidecar(directory: string, key: string, component: "wal" | "s
     status: "intent",
     updated_at: now(),
   }
-  // N47c: the intent is durable in the diagnostics file before the public sidecar moves.
+  // the intent is durable in the diagnostics file before the public sidecar moves.
   const durable = upsertRestoreWarning(directory, state, warning)
   state.updated_at = now()
   journalSync(directory, state)
@@ -3045,9 +3047,9 @@ function mergeStateWarning(state: SnapshotJournal, warning: SnapshotRestoreWarni
   else warnings.push(warning)
 }
 
-/** N47b/N47c/N47d: completes quarantine intents that were durable before a crash. */
+/** completes quarantine intents that were durable before a crash. */
 function completePendingRestoreWarnings(directory: string, state: SnapshotJournal): boolean {
-  // N47f/N47l: journal warnings are imported once per id and must be durable
+  // journal warnings are imported once per id and must be durable
   // before recovery moves files or retires the journal.
   for (const warning of state.restore_warnings ?? []) {
     if (importRestoreWarningOnce(directory, warning) === "busy") throw new RestoreDiagnosticsBusyError()
@@ -3066,7 +3068,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
       const detail = warningFileDetail(target)
       warning.status = detail.bytes === warning.bytes && detail.sha256 === warning.sha256 ? "completed" : "invalid"
       if (sourceExists) {
-        // The recorded move landed and a new sidecar appeared at the source. N47d:
+        // The recorded move landed and a new sidecar appeared at the source. 
         // reuse the intent for this (generation, source, SHA) instead of duplicating it.
         const extra = warningFileDetail(source)
         const existing = findSidecarWarning(directory, warning.generation, source, extra.sha256)
@@ -3110,7 +3112,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
           }
           const durableExtra = requireRestoreDiagnosticsWrite(upsertRestoreDiagnosticWarning(directory, extraWarning))
           if (inState) mergeStateWarning(state, durableExtra)
-          // N47c/N47l: the intent is durable before the new sidecar moves.
+          // the intent is durable before the new sidecar moves.
           quarantineMoveSync(directory, source, extraTarget)
           durableExtra.status = "completed"
           durableExtra.updated_at = now()
@@ -3128,7 +3130,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
         warning.status = "completed"
       }
     } else {
-      // N47d: a missing source is only missing when no quarantined copy has its SHA.
+      // a missing source is only missing when no quarantined copy has its SHA.
       const found = findQuarantinedFile(directory, warning.sha256 ?? "", warning.bytes)
       if (found) {
         warning.status = "completed"
@@ -3183,7 +3185,7 @@ function fsyncFileSync(path: string): void {
   try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
-/** N48d: every file, then every directory bottom-up, before a tree is published. */
+/** every file, then every directory bottom-up, before a tree is published. */
 function fsyncTree(directory: string): void {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name)
@@ -3235,7 +3237,7 @@ function expectedFinalDirectoryInventory(destination: SnapshotRestoreDestination
   return inventoryFromFiles([...prior.filter(file => !stagedPaths.has(file.path)), ...staged])
 }
 
-/** N26b/c: transforms staged databases and directory trees privately, then persists final hashes. */
+/** /c: transforms staged databases and directory trees privately, then persists final hashes. */
 function preparePrivateRestore(directory: string, state: SnapshotJournal, vault: Vault): void {
   if (!state.staging || !state.targets || !state.restore_plan || !state.manifest) throw new Error("restore_journal_invalid")
   const backups = join(directory, "backups")
@@ -3508,7 +3510,7 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
   }
 }
 
-/** N25 durable close after the final images are public and verified. */
+/** durable close after the final images are public and verified. */
 function completeRestoredJournal(directory: string, state: SnapshotJournal): void {
   const complete: SnapshotJournal = { ...state, state: "restore_complete", updated_at: now() }
   journalSync(directory, complete)
@@ -3561,7 +3563,7 @@ function rollbackStagedRestore(directory: string, state: SnapshotJournal): void 
     if (!destination) continue
     restoreDirectoryComponent(directory, state, rollback, key, destination)
   }
-  // N46: after the saved bases are back, a WAL/SHM that appeared while restoring is
+  // after the saved bases are back, a WAL/SHM that appeared while restoring is
   // quarantined; only a base that does not verify blocks.
   quarantineUnexpectedSidecars(directory, state)
   verifyRollbackDestinations(directory, state)
