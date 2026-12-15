@@ -11,7 +11,7 @@
   },
   "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "tsc -b && node scripts/build-embedding-worker.mjs",
+    "build": "tsc -b && node scripts/build-embedding-worker.mjs && node scripts/build-schema.mjs",
     "typecheck": "tsc -b --pretty false",
     "test": "vitest run"
   },

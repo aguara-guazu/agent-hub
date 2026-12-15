@@ -836,13 +836,20 @@ async function classifyLegacyImport(db: MemoryDatabase, directory: string): Prom
   return { journal, journalError, markerIds, staging }
 }
 
+let cleanDirectory: { path: string; stamp: string } | undefined
+
 async function legacyImportFilesPending(directory: string): Promise<boolean> {
   if (existsSync(importJournalPath(directory))) return true
+  const info = await lstat(directory, { bigint: true })
+  const stamp = `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}`
+  if (info.isDirectory() && cleanDirectory?.path === directory && cleanDirectory.stamp === stamp) return false
   const entries = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return []
     throw error
   })
-  return entries.some(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))
+  const pending = entries.some(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))
+  if (!pending && info.isDirectory()) cleanDirectory = { path: directory, stamp }
+  return pending
 }
 
 export interface LegacyImportRecovery {

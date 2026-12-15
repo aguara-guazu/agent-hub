@@ -44,7 +44,7 @@ import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, visibleRestoreWarnings, markRestoreWarningsLogged, acknowledgeRestoreWarnings as ackRestoreWarnings, type SnapshotReceipt } from "./snapshot.js"
-import { acquireDataOpenPermit, acquireFileLocks, openDatabaseWithGate } from "./file-lock.js"
+import { admissionError, dataAdmissionForFile, acquireDataOpenPermit, acquireFileLocks, openDatabaseWithGate } from "./file-lock.js"
 import { recoverLegacyImports, closeLegacyImportCleanup } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
@@ -149,6 +149,12 @@ export class MemoryService {
     const { store } = await this.get()
     return refreshProjectTasks(store, this.vault, projectId, 'assistant', { fetcher: this.fetcher, jiraMcp: this.jiraMcp, sinceMinutes })
   }
+  checkAdmission() {
+    if (this.admissionDb) return this.admissionDb.checkAdmission()
+    const status = dataAdmissionForFile(databaseFile(this.directory))
+    if (status !== "open") throw admissionError(status)
+  }
+
   async get(): Promise<NonNullable<MemoryService["current"]>> {
     if (this.current) return this.current
     this.initializing ??= this.initialize().catch(async error => {
@@ -203,6 +209,8 @@ export class MemoryService {
       if (code === "legacy_publication_unresolved" || code === "legacy_import_conflict" || code === "memory_aux_present") return null
       throw error
     }
+    // The local schema child closes admission while publishing. Join that startup instead of racing its lock.
+    if (this.initializing) await this.initializing.catch(() => undefined)
     const permit = acquireDataOpenPermit(file)
     try {
       // Absence proven by a strict lstat inside the shared permit, so a restore cannot complete between the

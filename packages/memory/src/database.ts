@@ -360,7 +360,7 @@ export class MemoryDatabase implements Sql {
     }
   }
 
-  private lane(role: EngineRole): Lane {
+  checkAdmission(): void {
     if (this.restartRequired) throw this.providerError ?? restartRequiredError()
     if (this.lockPath) {
       const admission = dataAdmissionForLockPath(this.lockPath)
@@ -369,6 +369,10 @@ export class MemoryDatabase implements Sql {
     }
     if (this.suspended) throw new DatabaseError("La base de memoria está suspendida", "database_suspended")
     if (this.closed) throw new DatabaseError('La base de memoria se cerró')
+  }
+
+  private lane(role: EngineRole): Lane {
+    this.checkAdmission()
     const busy = this.options.busyTimeoutMs ?? 30_000
     // A private in-memory database is one connection shared by every lane.
     if (this.file === ":memory:") {
@@ -561,6 +565,7 @@ export class MemoryDatabase implements Sql {
         throw new MemoryMigrationError(`child_versions=${result.versions.join(",")}`)
       }
       this.reopenAfterChild()
+      this.warmReaders()
       await this.verifySchemaVersions()
       return (result.applied ?? 0) > 0
     } catch (error) {

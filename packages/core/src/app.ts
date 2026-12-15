@@ -364,7 +364,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     return agent
   }
 
-  const memoryRef: { service?: { vault: any; google: any; get(): Promise<any> } } = {}
+  const memoryRef: { service?: { vault: any; google: any; checkAdmission(): void; get(): Promise<any> } } = {}
   if (settings.localMode) {
     const memoryDirectory = process.env.AGENTHUB_MEMORY_DIR || join(dirname(settings.databasePath), 'memory')
     const owner = ensureLocalOwner(store)
@@ -1019,8 +1019,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
   // ============================================================ meta
   fastify.get('/health', async (_request, reply) => {
     try {
-      const current = await memoryRef.service?.get()
-      await current?.db.query('SELECT 1')
+      memoryRef.service?.checkAdmission()
     } catch (error) {
       const code = (error as { code?: string }).code
       if (code === 'restart_required' || code === 'database_admission_closed') {

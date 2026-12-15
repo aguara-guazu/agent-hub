@@ -1,6 +1,6 @@
-import { availabilityMigration } from './connectors/calendar-window.js'
+import { availabilityMigration } from "./connectors/calendar-schema.js"
 import { scheduleArchiveMigration } from './schedules/project-archive.js'
-import { archiveMigration } from './projects/archive.js'
+import { archiveMigration } from "./projects/archive-schema.js"
 import { assistantArchiveMigration, assistantMigration, portfolioMigration, notificationMigration, overviewCaseMigration, assistantSessionMigration, retireAssistantTurnLimit } from './assistants/schema.js'
 import { legacyImportMarkerMigration } from "./legacy-marker.js"
 import { MEDIA_EMBEDDING_PENDING } from "./media-embedding.js"

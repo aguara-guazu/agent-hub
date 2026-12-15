@@ -1,7 +1,9 @@
 // Short-lived migration process. Runs on process.execPath with
 // ELECTRON_RUN_AS_NODE=1; the service process never keeps this working set.
 import { compactMigration } from "./projects/change-history.js"
-import { changeBackfillMigration } from "./migrations.js"
+import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { changeBackfillMigration, migrations } from "./migrations.js"
 import { SqliteEngine } from "./database-engine.js"
 import { acquireFileLocks } from "./file-lock.js"
 import { applyMigrations } from "./migration-apply.js"
@@ -43,6 +45,14 @@ function errorCode(error: unknown): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function freshSchema(): string | null {
+  try {
+    const artifact = JSON.parse(readFileSync(new URL("./fresh-schema.json", import.meta.url), "utf8"))
+    const hash = createHash("sha256").update(JSON.stringify(migrations)).digest("hex")
+    return artifact.hash === hash && typeof artifact.sql === "string" ? artifact.sql : null
+  } catch { return null }
 }
 
 async function main(): Promise<void> {
@@ -112,8 +122,13 @@ async function main(): Promise<void> {
     let applied = 0
     engine.exec("BEGIN IMMEDIATE")
     try {
+      const direct = !versions.length && !engine.query("SELECT 1 FROM sqlite_schema LIMIT 1").length ? freshSchema() : null
       engine.exec("CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
-      applied = await applyMigrations({
+      if (direct) {
+        engine.exec(direct)
+        applied = migrations.length
+        engine.many("INSERT INTO schema_versions(version) VALUES($1)", migrations.map((_, i) => [i + 1]))
+      } else applied = await applyMigrations({
         exec: sql => {
           checkpoint()
           if (sql === changeBackfillMigration) compactMigration(engine!, checkpoint)

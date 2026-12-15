@@ -40,10 +40,6 @@ export function personalCalendar(calendar: string, event: Record<string, any>, a
   return calendar === 'primary' || calendar === account || !!event.organizer?.self || !!event.attendees?.some((a: any) => a.self)
 }
 
-export const availabilityMigration = `CREATE TABLE calendar_availability_cache(
-  connector_id TEXT NOT NULL REFERENCES connectors(id) ON DELETE CASCADE, calendar TEXT NOT NULL,
-  refreshed_at TIMESTAMP NOT NULL, slots JSON NOT NULL, PRIMARY KEY(connector_id,calendar));`
-
 /** One read per configured calendar per minute, shared by concurrent scans and notification clients. */
 export function calendarAvailability(db: Sql, google: GoogleAuth, fetcher = fetch) {
   let pending: Promise<CalendarWindow> | undefined, cached: { at: number; window: CalendarWindow } | undefined
