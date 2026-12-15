@@ -93,9 +93,13 @@ export interface SnapshotRestoreWarning {
   sha256?: string
   status: "intent" | "completed" | "missing" | "invalid" | "blocked"
   updated_at: string
+  /** First time this warning was recorded; starts the 30-day visibility window. */
+  created_at?: string
+  /** Set only by the explicit ack route; a logged warning is not acknowledged. */
+  acknowledged_at?: string
+  /** hub.log is written at most once per id; this is not an acknowledgement. */
+  logged_at?: string
   message?: string
-  /** Consumers that already logged and exposed this warning. */
-  delivered_to?: string[]
 }
 
 export interface SnapshotRecoveryResult {
@@ -1271,68 +1275,132 @@ function writeRestoreDiagnostics(directory: string, warnings: SnapshotRestoreWar
   fsyncDirectorySync(dir)
 }
 
+const RESTORE_WARNING_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
 function restoreWarningIdentity(warning: SnapshotRestoreWarning): string {
+  if (warning.code === "restore_sidecar_quarantined" && warning.generation && warning.source && warning.sha256) {
+    return createHash("sha256").update(`restore-sidecar\u0000${warning.generation}\u0000${warning.source}\u0000${warning.sha256}`).digest("hex")
+  }
   if (typeof warning.id === "string" && warning.id) return warning.id
   return createHash("sha256").update(restoreWarningKey(warning)).digest("hex")
 }
 
 function normalizeRestoreWarning(warning: SnapshotRestoreWarning): SnapshotRestoreWarning {
+  const { delivered_to: _legacyDeliveredTo, ...rest } = warning as SnapshotRestoreWarning & { delivered_to?: unknown }
+  const id = restoreWarningIdentity(warning)
+  const fallback = warning.updated_at || new Date().toISOString()
+  const parsedCreated = typeof warning.created_at === "string" ? Date.parse(warning.created_at) : NaN
+  const created_at = Number.isFinite(parsedCreated) ? warning.created_at! : fallback
   return {
-    ...warning,
-    id: restoreWarningIdentity(warning),
-    delivered_to: Array.isArray(warning.delivered_to) ? [...warning.delivered_to] : [],
+    ...rest,
+    id,
+    created_at,
+    ...(typeof warning.acknowledged_at === "string" ? { acknowledged_at: warning.acknowledged_at } : {}),
+    ...(typeof warning.logged_at === "string" ? { logged_at: warning.logged_at } : {}),
   }
+}
+
+function warningStatusRank(status: SnapshotRestoreWarning["status"]): number {
+  if (status === "completed") return 4
+  if (status === "invalid") return 3
+  if (status === "missing") return 2
+  if (status === "blocked") return 1
+  return 0
+}
+
+function mergeRestoreWarning(previous: SnapshotRestoreWarning, incoming: SnapshotRestoreWarning): SnapshotRestoreWarning {
+  const merged: SnapshotRestoreWarning = { ...previous, ...incoming }
+  if (warningStatusRank(previous.status) > warningStatusRank(incoming.status)) merged.status = previous.status
+  const previousCreated = Date.parse(previous.created_at ?? "")
+  const incomingCreated = Date.parse(incoming.created_at ?? "")
+  if (Number.isFinite(previousCreated) && (!Number.isFinite(incomingCreated) || previousCreated < incomingCreated)) {
+    if (previous.created_at) merged.created_at = previous.created_at
+  }
+  const acknowledged = previous.acknowledged_at ?? incoming.acknowledged_at
+  if (acknowledged) merged.acknowledged_at = acknowledged
+  else delete merged.acknowledged_at
+  const logged = [previous.logged_at, incoming.logged_at].filter((value): value is string => typeof value === "string").sort().at(-1)
+  if (logged) merged.logged_at = logged
+  else delete merged.logged_at
+  return merged
 }
 
 function mergeRestoreWarnings(existing: SnapshotRestoreWarning[], incoming: SnapshotRestoreWarning[]): SnapshotRestoreWarning[] {
   const merged = new Map<string, SnapshotRestoreWarning>()
   for (const warning of existing) {
     const normalized = normalizeRestoreWarning(warning)
-    merged.set(normalized.id!, normalized)
+    const previous = merged.get(normalized.id!)
+    merged.set(normalized.id!, previous ? mergeRestoreWarning(previous, normalized) : normalized)
   }
   for (const warning of incoming) {
     const normalized = normalizeRestoreWarning(warning)
     const previous = merged.get(normalized.id!)
-    merged.set(normalized.id!, {
-      ...previous,
-      ...normalized,
-      delivered_to: previous?.delivered_to ?? normalized.delivered_to ?? [],
-    })
+    merged.set(normalized.id!, previous ? mergeRestoreWarning(previous, normalized) : normalized)
   }
   return [...merged.values()]
 }
 
+function loadRestoreWarnings(directory: string): SnapshotRestoreWarning[] {
+  return mergeRestoreWarnings(readRestoreDiagnostics(directory), [])
+}
+
 function upsertRestoreDiagnosticWarning(directory: string, warning: SnapshotRestoreWarning): SnapshotRestoreWarning {
   const normalized = normalizeRestoreWarning(warning)
-  const warnings = mergeRestoreWarnings(readRestoreDiagnostics(directory), [normalized])
+  const warnings = mergeRestoreWarnings(loadRestoreWarnings(directory), [normalized])
   writeRestoreDiagnostics(directory, warnings)
   return warnings.find(item => item.id === normalized.id) ?? normalized
 }
 
-function pendingRestoreWarnings(directory: string, consumer: string): SnapshotRestoreWarning[] {
-  return readRestoreDiagnostics(directory)
-    .map(normalizeRestoreWarning)
-    .filter(warning => !(warning.delivered_to ?? []).includes(consumer))
+/** N47f: journal warnings are imported once per id and never re-added. */
+function importRestoreWarningOnce(directory: string, warning: SnapshotRestoreWarning): void {
+  const normalized = normalizeRestoreWarning(warning)
+  if (loadRestoreWarnings(directory).some(item => item.id === normalized.id)) return
+  upsertRestoreDiagnosticWarning(directory, normalized)
 }
 
-function hasUndeliveredRestoreWarnings(directory: string, consumer: string): boolean {
+function restoreWarningVisible(warning: SnapshotRestoreWarning, at = Date.now()): boolean {
+  if (warning.acknowledged_at) return false
+  const created = Date.parse(warning.created_at ?? warning.updated_at)
+  return !Number.isFinite(created) || at - created < RESTORE_WARNING_TTL_MS
+}
+
+function pendingRestoreWarnings(directory: string, _consumer?: string): SnapshotRestoreWarning[] {
+  return loadRestoreWarnings(directory).filter(warning => restoreWarningVisible(warning))
+}
+
+function hasUndeliveredRestoreWarnings(directory: string, consumer?: string): boolean {
   return pendingRestoreWarnings(directory, consumer).length > 0
 }
 
-export function markRestoreWarningsDelivered(directory: string, ids: readonly string[], consumer: string): void {
+export function visibleRestoreWarnings(directory: string): SnapshotRestoreWarning[] {
+  return pendingRestoreWarnings(directory)
+}
+
+export function markRestoreWarningsLogged(directory: string, ids: readonly string[]): void {
   if (!ids.length) return
   const wanted = new Set(ids)
-  const warnings = readRestoreDiagnostics(directory).map(normalizeRestoreWarning)
+  const warnings = loadRestoreWarnings(directory)
   let changed = false
   for (const warning of warnings) {
-    if (!wanted.has(warning.id!)) continue
-    const delivered = new Set(warning.delivered_to ?? [])
-    if (delivered.has(consumer)) continue
-    delivered.add(consumer)
-    warning.delivered_to = [...delivered]
+    if (!wanted.has(warning.id!) || warning.logged_at) continue
+    warning.logged_at = new Date().toISOString()
     changed = true
   }
   if (changed) writeRestoreDiagnostics(directory, warnings)
+}
+
+export function acknowledgeRestoreWarnings(directory: string, ids: readonly string[]): { acknowledged: string[] } {
+  if (!ids.length) return { acknowledged: [] }
+  const wanted = new Set(ids)
+  const warnings = loadRestoreWarnings(directory)
+  const acknowledged: string[] = []
+  for (const warning of warnings) {
+    if (!wanted.has(warning.id!) || warning.acknowledged_at) continue
+    warning.acknowledged_at = new Date().toISOString()
+    acknowledged.push(warning.id!)
+  }
+  if (acknowledged.length) writeRestoreDiagnostics(directory, warnings)
+  return { acknowledged }
 }
 
 function uniqueLockTargets(files: readonly string[]): string[] {
@@ -1388,6 +1456,7 @@ function processAlive(pid: number): boolean {
 
 const TEMP_NONCE_PATTERN = String.raw`(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]+)`
 const JOURNAL_TEMP_PATTERN = new RegExp(`^journal(?:-[0-9a-f-]+)?\\.json\\.(\\d+)\\.(${TEMP_NONCE_PATTERN})\\.tmp$`)
+const DIAGNOSTICS_TEMP_PATTERN = new RegExp(`^restore-diagnostics\\.json\\.(\\d+)\\.(${TEMP_NONCE_PATTERN})\\.tmp$`)
 
 function markerTempPattern(file: string): RegExp {
   const marker = restoreMarkerPathForFile(file)
@@ -1409,17 +1478,23 @@ function staleRestoreTemp(directory: string, pattern: RegExp): boolean {
 }
 
 function cleanupStaleRestoreTemps(directory: string, lockFiles: readonly string[]): void {
-  const locations = new Map<string, RegExp>()
-  locations.set(join(directory, "backups"), JOURNAL_TEMP_PATTERN)
+  const locations = new Map<string, RegExp[]>()
+  const add = (dir: string, pattern: RegExp) => {
+    const patterns = locations.get(dir) ?? []
+    patterns.push(pattern)
+    locations.set(dir, patterns)
+  }
+  add(join(directory, "backups"), JOURNAL_TEMP_PATTERN)
+  add(join(directory, "backups"), DIAGNOSTICS_TEMP_PATTERN)
   for (const file of lockFiles) {
     const marker = restoreMarkerPathForFile(file)
-    locations.set(dirname(marker), markerTempPattern(file))
+    add(dirname(marker), markerTempPattern(file))
   }
-  for (const [dir, pattern] of locations) {
+  for (const [dir, patterns] of locations) {
     let names: string[]
     try { names = readdirSync(dir) } catch { continue }
     for (const name of names) {
-      const match = pattern.exec(name)
+      const match = patterns.map(pattern => pattern.exec(name)).find(Boolean)
       if (!match) continue
       const pid = Number(match[1])
       if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue
@@ -1442,6 +1517,7 @@ function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFil
   }
   if (names.some(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
   if (staleRestoreTemp(backups, JOURNAL_TEMP_PATTERN)) return true
+  if (staleRestoreTemp(backups, DIAGNOSTICS_TEMP_PATTERN)) return true
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
   const lockFiles = recoveryFiles ?? dataLockFiles(lockTargets)
   if (lockFiles.some(file => existsSync(restoreMarkerPathForFile(file)))) return true
@@ -1455,8 +1531,7 @@ function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFil
   return false
 }
 
-function recoverLegacyLockBusy(directory: string, options: SnapshotOptions, error: LegacyRecordingsLockBusy): SnapshotRecoveryResult {
-  const consumer = options.consumer ?? "recovery"
+function recoverLegacyLockBusy(directory: string, _options: SnapshotOptions, error: LegacyRecordingsLockBusy): SnapshotRecoveryResult {
   const restorable = new Set(["restore_prepared", "restoring", "final_prepared", "restore_complete", "closed", "indeterminate"])
   const entry = readJournals(directory).find(item => restorable.has(item.state.state))
   const generation = entry?.state.generation ?? "unknown"
@@ -1482,16 +1557,12 @@ function recoverLegacyLockBusy(directory: string, options: SnapshotOptions, erro
   } else {
     upsertRestoreDiagnosticWarning(directory, warning)
   }
-  const warnings = pendingRestoreWarnings(directory, consumer)
-  const result: SnapshotRecoveryResult = {
+  const warnings = pendingRestoreWarnings(directory)
+  return {
     action: "none",
     error: "legacy_recordings_lock_busy",
     ...(warnings.length ? { warnings } : {}),
   }
-  if (!options.consumer && warnings.length) {
-    markRestoreWarningsDelivered(directory, warnings.map(item => item.id!), consumer)
-  }
-  return result
 }
 
 function recoverSnapshotsAtStartupWithLock(directory: string, vault: Vault, options: SnapshotOptions, recoveryFiles: readonly string[]): SnapshotRecoveryResult {
@@ -1547,21 +1618,8 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   }
   // A diagnostics file can outlive its journal; finish any intent it still carries.
   completePendingRestoreWarnings(directory, { generation: "", backup_id: "", state: "restoring", updated_at: now() })
-  const warningStates = journals.map(entry => entry.state)
-  const consumer = options.consumer ?? "recovery"
   const recoveryResult = (action: SnapshotRecoveryResult["action"]): SnapshotRecoveryResult => {
-    const warnings = new Map<string, SnapshotRestoreWarning>()
-    for (const warning of pendingRestoreWarnings(directory, consumer)) warnings.set(warning.id!, warning)
-    for (const state of warningStates) {
-      for (const warning of state.restore_warnings ?? []) {
-        const normalized = normalizeRestoreWarning(warning)
-        if (!warnings.has(normalized.id!)) warnings.set(normalized.id!, normalized)
-      }
-    }
-    const list = [...warnings.values()]
-    if (!options.consumer && list.length) {
-      markRestoreWarningsDelivered(directory, list.map(item => item.id!), consumer)
-    }
+    const list = pendingRestoreWarnings(directory)
     return { action, ...(list.length ? { warnings: list } : {}) }
   }
   for (const entry of journals) {
@@ -1652,13 +1710,11 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     pending.restore_plan = restorePlan
     validateDestinationForOpen(directory, pending, "saved")
     active = { ...pending, state: "restoring", restore_plan: restorePlan, updated_at: now() }
-    warningStates.push(active)
     writeRestoreMarkers([pending.targets.memoryDb, pending.targets.hubDb, pending.targets.decisionsDb], journalFile(directory, pending.generation), pending.generation)
     journalSync(directory, active)
     vault.save("p2p-reconcile-pending", { at: now(), snapshot: pending.snapshot ?? null })
     preparePrivateRestore(directory, active, vault)
     const prepared: SnapshotJournal = { ...active, state: "final_prepared", updated_at: now() }
-    warningStates.push(prepared)
     journalSync(directory, prepared)
     active = prepared
     finalPrepared = true
@@ -1810,7 +1866,7 @@ function finalizeTerminalJournal(directory: string, state: SnapshotJournal): voi
   } else if (state.state !== "closed") {
     throw new Error("snapshot_restore_terminal_invalid")
   }
-  if (readRestoreDiagnostics(directory).some(warning => warning.status === "intent" && (warning.generation === state.generation || warning.generation === undefined))) {
+  if (loadRestoreWarnings(directory).some(warning => warning.status === "intent" && (warning.generation === state.generation || warning.generation === undefined))) {
     throw new Error("snapshot_restore_cleanup_pending:warnings")
   }
   rmSync(journalFile(directory, state.generation), { force: true })
@@ -2671,11 +2727,50 @@ function updateStateWarning(state: SnapshotJournal, warning: SnapshotRestoreWarn
   if (index >= 0) warnings[index] = { ...warnings[index], ...warning }
 }
 
-/** N47b/N47c: completes quarantine intents that were durable before a crash. */
+function findRestoreWarning(directory: string, predicate: (warning: SnapshotRestoreWarning) => boolean): SnapshotRestoreWarning | undefined {
+  return loadRestoreWarnings(directory).find(predicate)
+}
+
+function findSidecarWarning(directory: string, generation: string | undefined, source: string, sha256: string): SnapshotRestoreWarning | undefined {
+  return findRestoreWarning(directory, warning => warning.code === "restore_sidecar_quarantined"
+    && warning.generation === generation && warning.source === source && warning.sha256 === sha256
+    && (warning.status === "intent" || warning.status === "completed"))
+}
+
+function findQuarantinedFile(directory: string, sha256: string, bytes: number | undefined): string | null {
+  if (!sha256) return null
+  const root = join(directory, "backups", "quarantine")
+  const walk = (dir: string): string | null => {
+    let entries: import("node:fs").Dirent[]
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return null }
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        const found = walk(path)
+        if (found) return found
+      } else if (entry.isFile() && !entry.isSymbolicLink()) {
+        const detail = warningFileDetail(path)
+        if (detail.sha256 === sha256 && (bytes === undefined || detail.bytes === bytes)) return path
+      }
+    }
+    return null
+  }
+  return walk(root)
+}
+
+function mergeStateWarning(state: SnapshotJournal, warning: SnapshotRestoreWarning): void {
+  const warnings = state.restore_warnings ?? (state.restore_warnings = [])
+  const index = warnings.findIndex(item => restoreWarningIdentity(item) === restoreWarningIdentity(warning))
+  if (index >= 0) warnings[index] = { ...warnings[index], ...warning }
+  else warnings.push(warning)
+}
+
+/** N47b/N47c/N47d: completes quarantine intents that were durable before a crash. */
 function completePendingRestoreWarnings(directory: string, state: SnapshotJournal): boolean {
-  for (const warning of state.restore_warnings ?? []) upsertRestoreDiagnosticWarning(directory, warning)
+  // N47f: the journal is imported once per id; diagnostics is the only source afterwards.
+  for (const warning of state.restore_warnings ?? []) importRestoreWarningOnce(directory, warning)
   let changed = false
-  const diagnostics = readRestoreDiagnostics(directory)
+  const diagnostics = loadRestoreWarnings(directory)
   for (const stored of diagnostics) {
     if (stored.code !== "restore_sidecar_quarantined" || stored.status !== "intent") continue
     const warning = normalizeRestoreWarning(stored)
@@ -2688,34 +2783,57 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
       const detail = warningFileDetail(target)
       warning.status = detail.bytes === warning.bytes && detail.sha256 === warning.sha256 ? "completed" : "invalid"
       if (sourceExists) {
-        // The recorded move landed and a new sidecar appeared at the source.
-        const extraTarget = quarantineTargetPath(directory, source)
+        // The recorded move landed and a new sidecar appeared at the source. N47d:
+        // reuse the intent for this (generation, source, SHA) instead of duplicating it.
         const extra = warningFileDetail(source)
-        const extraWarning: SnapshotRestoreWarning = {
-          id: randomUUID(),
-          code: "restore_sidecar_quarantined",
-          generation: warning.generation ?? state.generation,
-          database: warning.database ?? "",
-          component: warning.component ?? "wal",
-          component_name: warning.component_name ?? warning.component ?? "wal",
-          source,
-          quarantine_path: extraTarget,
-          path: extraTarget,
-          bytes: extra.bytes,
-          sha256: extra.sha256,
-          status: "intent",
-          updated_at: now(),
+        const existing = findSidecarWarning(directory, warning.generation, source, extra.sha256)
+        if (existing) {
+          const reuseTarget = existing.quarantine_path || quarantineTargetPath(directory, source)
+          if (existsSync(reuseTarget) && warningFileDetail(reuseTarget).sha256 === extra.sha256) {
+            removeDurableSync(source)
+          } else {
+            if (existsSync(reuseTarget)) {
+              rmSync(reuseTarget, { force: true })
+              fsyncDirectorySync(dirname(reuseTarget))
+            }
+            quarantineMoveSync(directory, source, reuseTarget)
+          }
+          const reused: SnapshotRestoreWarning = {
+            ...existing,
+            quarantine_path: reuseTarget,
+            path: reuseTarget,
+            bytes: extra.bytes,
+            sha256: extra.sha256,
+            status: "completed",
+            updated_at: now(),
+          }
+          const durableExtra = upsertRestoreDiagnosticWarning(directory, reused)
+          if (inState) mergeStateWarning(state, durableExtra)
+        } else {
+          const extraTarget = quarantineTargetPath(directory, source)
+          const extraWarning: SnapshotRestoreWarning = {
+            code: "restore_sidecar_quarantined",
+            generation: warning.generation ?? state.generation,
+            database: warning.database ?? "",
+            component: warning.component ?? "wal",
+            component_name: warning.component_name ?? warning.component ?? "wal",
+            source,
+            quarantine_path: extraTarget,
+            path: extraTarget,
+            bytes: extra.bytes,
+            sha256: extra.sha256,
+            status: "intent",
+            updated_at: now(),
+          }
+          const durableExtra = upsertRestoreDiagnosticWarning(directory, extraWarning)
+          if (inState) mergeStateWarning(state, durableExtra)
+          // N47c: the intent is durable before the new sidecar moves.
+          quarantineMoveSync(directory, source, extraTarget)
+          durableExtra.status = "completed"
+          durableExtra.updated_at = now()
+          upsertRestoreDiagnosticWarning(directory, durableExtra)
+          if (inState) mergeStateWarning(state, durableExtra)
         }
-        const durableExtra = upsertRestoreDiagnosticWarning(directory, extraWarning)
-        if (inState) {
-          state.restore_warnings!.push(durableExtra)
-          changed = true
-        }
-        quarantineMoveSync(directory, source, extraTarget)
-        durableExtra.status = "completed"
-        durableExtra.updated_at = now()
-        upsertRestoreDiagnosticWarning(directory, durableExtra)
-        if (inState) updateStateWarning(state, durableExtra)
       }
     } else if (sourceExists) {
       const detail = warningFileDetail(source)
@@ -2726,11 +2844,19 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
         warning.status = "completed"
       }
     } else {
-      warning.status = "missing"
+      // N47d: a missing source is only missing when no quarantined copy has its SHA.
+      const found = findQuarantinedFile(directory, warning.sha256 ?? "", warning.bytes)
+      if (found) {
+        warning.status = "completed"
+        warning.quarantine_path = found
+        warning.path = found
+      } else {
+        warning.status = "missing"
+      }
     }
     warning.updated_at = now()
-    upsertRestoreDiagnosticWarning(directory, warning)
-    if (inState) updateStateWarning(state, warning)
+    const durableWarning = upsertRestoreDiagnosticWarning(directory, warning)
+    if (inState) updateStateWarning(state, durableWarning)
     changed = true
   }
   return changed

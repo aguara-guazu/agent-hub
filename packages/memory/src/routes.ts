@@ -85,6 +85,10 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   registerProjectAutomationRoutes(app, async () => (await service.get()).operations.projectAutomation, options.authorize)
   sharingRoutes(app, service, options.authorize)
   app.get('/api/memory/status', { preHandler: auth }, () => service.status())
+  app.post('/api/memory/restore-warnings/ack', { preHandler: auth }, async request => {
+    const input = parse(z.object({ ids: z.array(z.string().min(1).max(200)).max(1000) }).strict(), request.body)
+    return service.acknowledgeRestoreWarnings(input.ids)
+  })
   app.get("/api/memory/revision", { preHandler: auth }, async request => {
     const { since } = parse(z.object({ since: z.coerce.number().int().nonnegative().default(0) }), request.query)
     await service.get()
