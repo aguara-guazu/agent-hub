@@ -127,6 +127,12 @@ exports.default = async (context) => {
   }
   if (context.electronPlatformName !== 'darwin') return
   const appPath = join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`)
-  if (Arch[context.arch] === 'arm64') compileSwapHelper(context.packager.projectDir, resources)
+  if (Arch[context.arch] === "arm64") {
+    compileSwapHelper(context.packager.projectDir, resources)
+    const vectorPath = join(resources, "bin", "agenthub-vectors")
+    execFileSync("rustc", ["--edition=2021", "--target", "aarch64-apple-darwin", "-O", "-D", "warnings",
+      join(context.packager.projectDir, "packages", "memory", "native", "vectors.rs"), "-o", vectorPath], { stdio: "inherit" })
+    execFileSync("codesign", ["--force", "--sign", "-", vectorPath])
+  }
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', appPath], { stdio: 'inherit' })
 }

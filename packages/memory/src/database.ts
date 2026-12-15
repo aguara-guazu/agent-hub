@@ -1,3 +1,4 @@
+import { closeAccelerator } from "./projects/vector-sidecar.js"
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { closeSync, existsSync, openSync, statSync } from "node:fs"
 import { dirname, join } from 'node:path'
@@ -650,6 +651,7 @@ export class MemoryDatabase implements Sql {
       try { await reopen } catch { /* resume records the failure */ }
     }
     await this.closeLanesShared()
+    closeAccelerator(this)
     const release = this.sharedLock
     this.sharedLock = null
     release?.()

@@ -1,3 +1,4 @@
+import { accelerator } from "./vector-sidecar.js"
 import { setImmediate } from "node:timers/promises"
 import { queryVector, type MemoryDatabase, type TransactionSql } from "../database.js"
 
@@ -43,7 +44,7 @@ async function indexFor(db: MemoryDatabase, sql: TransactionSql, corpus: Corpus,
     if (size <= limit || size * (width + 4) > capacity) return
     cache.entries.delete(corpus)
     for (const [key, other] of cache.entries) {
-      if (size * (width + 4) + other.values.byteLength + other.scales.byteLength > capacity) cache.entries.delete(key)
+      if (size * (width + 4) + other.scales.length * (other.width + 4) > capacity) cache.entries.delete(key)
     }
     const index: Index = { version, model, width, slots: new Map(), values: new Int8Array(size * width), scales: new Float32Array(size) }
     const join = corpus === "embeddings" ? "fragments r ON r.id=emb.fragment_id" : "entities r ON r.id=emb.entity_id"
@@ -113,5 +114,21 @@ export async function vectorCandidates(db: MemoryDatabase, sql: TransactionSql, 
   if (count <= limit) return
   const needle = new Int8Array(query.length)
   quantize(queryVector(query).$vector, needle, 0)
-  return shortlist(await scoreJS(index, needle, slots.subarray(0, count)), ids)
+  const eligible = slots.subarray(0, count)
+  const scores = await accelerator(db).score(corpus === "embeddings" ? 0 : 1, index, needle, eligible)
+  if (scores) return shortlist(scores, ids)
+  let local = index
+  if (!local.values.length) {
+    // The child holding the index exited. Rebuild on the same snapshot and rebind every slot.
+    caches.get(db)?.entries.delete(corpus)
+    const rebuilt = await indexFor(db, sql, corpus, model, query.length)
+    if (!rebuilt?.values.length) return
+    local = rebuilt
+    for (let i = 0; i < count; i++) {
+      const slot = local.slots.get(ids[i]!)
+      if (slot === undefined) return
+      eligible[i] = slot
+    }
+  }
+  return shortlist(await scoreJS(local, needle, eligible), ids)
 }
