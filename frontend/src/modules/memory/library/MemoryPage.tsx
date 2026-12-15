@@ -7,7 +7,7 @@ import { Input, Select } from "../../../components/ui/fields"
 import { Icon } from "../../../components/Icon"
 import type { Option } from "../../../components/ui/fields"
 import { useT } from "../../../i18n/useT"
-import { ENTITY_KINDS, entityHref, excerpt, isEntityKind, useMemoryPages, useMemoryQuery, type Fragment, type MemoryEntity, type Page, type SearchPage } from "../memory-view"
+import { ENTITY_KINDS, entityHref, excerpt, isEntityKind, useMemoryPages, useMemoryQuery, useMemoryReady, type Fragment, type MemoryEntity, type Page, type SearchPage } from "../memory-view"
 import { NewCollectionPanel } from "./NewCollectionPanel"
 import { NewNoteDialog } from "./NewNoteDialog"
 import { useEntityOptions } from "./pickers"
@@ -61,6 +61,8 @@ function FilterSelect<T extends string>({ label, value, options, anyLabel, onCha
 export default function MemoryPage() {
   const { t, plural } = useT("memory")
   const filters = useFilters(), navigate = useNavigate()
+  // Nada se crea hasta que la memoria esté lista.
+  const ready = useMemoryReady().data?.ready === true
   const [text, setText] = useState(filters.q)
   // La URL es la fuente de verdad; el campo local evita escribir el historial en cada tecla.
   useEffect(() => { setText(filters.q) }, [filters.q])
@@ -79,10 +81,10 @@ export default function MemoryPage() {
       <div className="page">
         <div className="ph">
           <div className="ph-text"><h1 className="h1">{t("title")}</h1></div>
-          <div className="ph-actions">
+          {ready && <div className="ph-actions">
             <Button variant="primary" icon="add" onClick={() => filters.set({ new: "note" })}>{t("newNote.action")}</Button>
             <MoreMenu items={[{ label: t("collection.newAction"), icon: "add", onSelect: () => filters.set({ new: "collection" }) }]} />
-          </div>
+          </div>}
         </div>
         <MemoryGate>
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--sp-3)" }}>
@@ -96,8 +98,8 @@ export default function MemoryPage() {
           <Results filters={filters} hasFilters={hasFilters} onClear={clearFilters} onConnect={() => navigate("/settings?section=fuentes")} plural={plural} />
         </MemoryGate>
       </div>
-      {filters.creating === "collection" && <NewCollectionPanel onClose={closeCreate} />}
-      {filters.creating === "note" && <NewNoteDialog onClose={closeCreate} projectId={filters.project} />}
+      {ready && filters.creating === "collection" && <NewCollectionPanel onClose={closeCreate} />}
+      {ready && filters.creating === "note" && <NewNoteDialog onClose={closeCreate} projectId={filters.project} />}
     </div>
   )
 }

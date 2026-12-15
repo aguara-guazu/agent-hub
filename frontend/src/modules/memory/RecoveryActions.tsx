@@ -1,14 +1,34 @@
-import { Button } from "../../components/ui"
+import { useState } from "react"
+import { Button, ConfirmDialog } from "../../components/ui"
 import { useT } from "../../i18n/useT"
-import { useOfflineBackups, useRestoreOffline, useRetryMigration } from "./memory-view"
+import { useMemoryStatus } from "../../lib/memory"
+import { useOfflineBackups, useRecoverCopy, useRestoreOffline, useRestorePrepared } from "./memory-view"
 
-/** Las dos salidas cuando falta la memoria local. Restaurar un respaldo es la preferida: no depende de PostgreSQL ni de abrir la base. */
+/**
+ * Las salidas cuando falta la memoria local, una a la vez y solo cuando existen: recuperar la copia importada,
+ * o restaurar la última copia de seguridad verificada. No hay botón de importar: PostgreSQL no se toca.
+ */
 export function RecoveryActions() {
   const { t } = useT("memory")
-  const backups = useOfflineBackups(), restore = useRestoreOffline(), retry = useRetryMigration()
-  const newest = backups.data?.items?.[0]
+  const status = useMemoryStatus()
+  const code = status.data?.migration?.code
+  const surviving = code === "legacy_surviving_copy"
+  const prepared = useRestorePrepared()
+  const backups = useOfflineBackups(!surviving && !prepared)
+  const restore = useRestoreOffline(), recover = useRecoverCopy()
+  const [confirm, setConfirm] = useState(false)
+  const busy = restore.isPending || recover.isPending
+  if (prepared) return <span className="xs" role="status">{t("gate.restartNotice")}</span>
+  if (surviving) return <Button small variant="primary" disabled={busy} onClick={() => recover.mutate()}>{t("gate.recoverCopy")}</Button>
+  if (backups.isPending) return <span className="xs t3" role="status">{t("gate.lookingForBackups")}</span>
+  if (backups.error) return <span className="xs t3" role="status">{t("gate.backupsFailed", { reason: backups.error instanceof Error ? backups.error.message : "" })}</span>
+  const latest = backups.data.items.filter(item => item.verified).sort((a, b) => b.created_at.localeCompare(a.created_at))[0]
+  if (!latest) return <span className="xs t3" role="status">{t("gate.noBackup", { code: code ?? status.data?.code ?? "legacy_evidence" })}</span>
+  const date = new Date(latest.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
   return <>
-    {newest && <Button small variant="primary" disabled={restore.isPending} onClick={() => restore.mutate(newest.id)}>{t("gate.restoreBackup")}</Button>}
-    <Button small variant={newest ? undefined : "primary"} disabled={retry.isPending} onClick={() => retry.mutate()}>{t("gate.importAgain")}</Button>
+    <Button small variant="primary" disabled={busy} onClick={() => setConfirm(true)}>{t("gate.restoreBackup")}</Button>
+    <ConfirmDialog open={confirm} title={t("gate.restoreTitle", { date })} message={t("gate.restoreMessage")} confirmLabel={t("gate.restoreConfirm")}
+      busy={restore.isPending} onClose={() => { if (!restore.isPending) setConfirm(false) }}
+      onConfirm={() => restore.mutate(latest.id, { onSettled: () => setConfirm(false) })} />
   </>
 }

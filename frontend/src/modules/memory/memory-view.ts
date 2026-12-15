@@ -109,8 +109,13 @@ export function useMemoryReady() {
 }
 
 /** Native copies that can be restored while the memory waits for an import; the answer is 409 once it is ready. */
-export function useOfflineBackups() {
-  return useQuery({ queryKey: ["memory-offline-backups"], retry: false, queryFn: () => api.get<{ items: Array<{ id: string; created_at: string }> }>("/memory/migration/backups") })
+export function useOfflineBackups(enabled = true) {
+  return useQuery({ queryKey: ["memory-offline-backups"], retry: false, enabled, queryFn: () => api.get<{ items: Array<{ id: string; created_at: string; bytes: number; verified: boolean }> }>("/memory/migration/backups") })
+}
+
+/** Once a restore is prepared the notice to restart stays, whichever screen shows the recovery. */
+export function useRestorePrepared(): boolean {
+  return useQuery({ queryKey: ["memory-restore-prepared"], queryFn: () => false, enabled: false, initialData: false, staleTime: Infinity }).data === true
 }
 
 export function useRestoreOffline() {
@@ -119,14 +124,21 @@ export function useRestoreOffline() {
   const cache = useQueryClient()
   return useMutation({
     mutationFn: (id: string) => api.post("/memory/migration/restore", { id }),
-    onSuccess: () => { void cache.invalidateQueries({ queryKey: ["memory-status"] }); toast.success(t("gate.restoreDone")) },
-    onError: () => toast.error(t("gate.restoreFailed")),
+    onSuccess: () => { cache.setQueryData(["memory-restore-prepared"], true); void cache.invalidateQueries({ queryKey: ["memory-status"] }); toast.success(t("gate.restoreDone")) },
+    onError: error => toast.error(t("gate.restoreFailed"), error instanceof Error ? error.message : undefined),
   })
 }
 
-export function useRetryMigration() {
+/** Publishes the surviving sealed copy right away; the refusal comes back typed and is shown as it is. */
+export function useRecoverCopy() {
+  const { t } = useT("memory")
+  const toast = useToast()
   const cache = useQueryClient()
-  return useMutation({ mutationFn: () => api.post("/memory/migration/retry"), onSuccess: () => void cache.invalidateQueries({ queryKey: ["memory-status"] }) })
+  return useMutation({
+    mutationFn: () => api.post("/memory/migration/recover-copy"),
+    onSuccess: () => { void cache.invalidateQueries({ queryKey: ["memory-status"] }); toast.success(t("gate.recoverDone")) },
+    onError: error => toast.error(t("gate.recoverFailed"), error instanceof Error ? error.message : undefined),
+  })
 }
 
 export function entityHref(entity: { id: string; kind?: string }): string {

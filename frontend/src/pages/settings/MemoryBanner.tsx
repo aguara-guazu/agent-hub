@@ -1,8 +1,6 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query"
 import type { ReactNode } from "react"
 import { Banner, Button } from "../../components/ui"
 import { useT } from "../../i18n"
-import { api } from "../../lib/api"
 import { useMemoryStatus } from "../../lib/memory"
 import { RecoveryActions } from "../../modules/memory/RecoveryActions"
 import { workerActive, workerRetrying } from "./memory"
@@ -14,8 +12,6 @@ import { workerActive, workerRetrying } from "./memory"
 export function useMemoryBanner(own: ReactNode = null): ReactNode {
   const { t } = useT("settings")
   const status = useMemoryStatus()
-  const cache = useQueryClient()
-  const retryMigration = useMutation({ mutationFn: () => api.post("/memory/migration/retry"), onSuccess: () => cache.invalidateQueries({ queryKey: ["memory-status"] }) })
   const data = status.data
   if (status.error) return <Banner tone="danger" action={<Button small onClick={() => void status.refetch()}>{t("page.memory.retry")}</Button>}>{t("page.memory.unreachable")}</Banner>
   if (!data) return own
@@ -27,7 +23,7 @@ export function useMemoryBanner(own: ReactNode = null): ReactNode {
   }
   if (data.state === "migration_pending" && data.migration?.blocking) return <Banner tone="warn">{t("page.memory.waiting")}</Banner>
   if (data.state === "migration_pending" && data.migration?.action_required) return <Banner tone="warn" action={<RecoveryActions />}>{t("page.memory.actionRequired")}</Banner>
-  if (data.state === "migration_pending") return <Banner tone="warn" action={<Button small disabled={retryMigration.isPending} onClick={() => retryMigration.mutate()}>{t("page.memory.retryMigration")}</Button>}>{t("page.memory.migrationPending")}</Banner>
+  if (data.state === "migration_pending") return <Banner tone="warn">{t("page.memory.migrationPending")}</Banner>
   if (own) return own
   if (data.ready && workerRetrying(data)) return <Banner tone="warn">{t("page.memory.workerRetrying")}</Banner>
   if (data.ready && !workerActive(data)) return <Banner tone="warn">{t("page.memory.workerIdle")}</Banner>

@@ -4,7 +4,7 @@ import { Button, Tag } from "../../../components/ui/basics"
 import { Empty, ErrorState, Loading } from "../../../components/ui/display"
 import { useFormat, useT } from "../../../i18n/useT"
 import { RecoveryActions } from "../RecoveryActions"
-import { highlightParts, isEntityKind, useMemoryReady, useRetryMigration } from "../memory-view"
+import { highlightParts, isEntityKind, useMemoryReady } from "../memory-view"
 
 const MARK_STYLE = { background: "var(--accent-weak)", color: "var(--text)", borderRadius: "var(--r-sm)", padding: "0 2px" }
 
@@ -35,7 +35,7 @@ export function useListDate() {
 
 /** Muestra el contenido solo cuando la memoria local está lista; si no, el estado correspondiente con una acción. */
 export function MemoryGate({ children }: { children: ReactNode }) {
-  const { t } = useT("memory"), { t: common } = useT("common"), status = useMemoryReady(), retry = useRetryMigration()
+  const { t } = useT("memory"), { t: common } = useT("common"), status = useMemoryReady()
   if (status.isPending) return <Loading label={t("gate.connecting")} />
   if (status.error) return <ErrorState error={status.error} onRetry={() => void status.refetch()} />
   const data = status.data
@@ -50,7 +50,7 @@ export function MemoryGate({ children }: { children: ReactNode }) {
     return <Empty tone="warn" icon="warning" title={t("gate.actionRequiredTitle")} detail={t("gate.actionRequiredDetail")} action={<RecoveryActions />} />
   }
   if (data.state === "migration_pending") {
-    return <Empty tone="danger" icon="warning" title={t("gate.pendingTitle")} detail={t("gate.pendingDetail")} action={<Button small disabled={retry.isPending} onClick={() => retry.mutate()}>{t("gate.retryMigration")}</Button>} />
+    return <Empty tone="warn" icon="warning" title={t("gate.pendingTitle")} detail={t("gate.pendingDetail")} />
   }
   if (!data.ready) {
     return <Empty tone="danger" icon="error" title={t("gate.unavailableTitle")} detail={t("gate.unavailableDetail")} action={<Button small onClick={() => void status.refetch()}>{common("actions.retry")}</Button>} />
