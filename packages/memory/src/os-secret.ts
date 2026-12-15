@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Vault } from "./config.js"
 import { acquireFileLockSync } from "./file-lock.js"
@@ -207,21 +206,20 @@ function sameKeyList(a: BackupAuthKey[], b: BackupAuthKey[]): boolean {
   return remaining.length === 0
 }
 
-function withKeychainLock<T>(action: () => T): T {
-  const owner = typeof process.getuid === "function" ? String(process.getuid()) : "user"
-  const release = acquireFileLockSync(join(tmpdir(), `agenthub-backup-auth-${owner}.lock`), { timeoutMs: 30_000 })
+function withKeychainLock<T>(vault: Vault, action: () => T): T {
+  const release = acquireFileLockSync(join(vault.directory, ".backup-auth.lock"), { timeoutMs: 30_000 })
   try { return action() } finally { release() }
 }
 
 function uniqueKeys(keys: BackupAuthKey[]): BackupAuthKey[] {
   const result: BackupAuthKey[] = []
-  for (const key of keys) if (!result.some(existing => sameKey(existing, key))) result.push(key)
+  for (const key of keys) if (!result.some(existing => existing.generation === key.generation && sameKey(existing, key))) result.push(key)
   return result
 }
 
 function verifyWrite(account: string, expected: BackupAuthKey): void {
   const stored = readKey(account)
-  if (!stored || !sameKey(stored, expected)) throw new Error("backup_keychain_write_failed")
+  if (!stored || stored.generation !== expected.generation || !sameKey(stored, expected)) throw new Error("backup_keychain_write_failed")
 }
 
 function migrateLegacy(vault: Vault, legacy: Buffer): BackupAuthKey {
@@ -241,7 +239,7 @@ function backupAuthKeyLocked(vault: Vault, create: boolean): BackupAuthKey | nul
     if (legacy && create) {
       // Finish an interrupted migration before signing; never leave the old plaintext key behind.
       const previous = readPrevious()
-      if (!previous.some(item => sameKey(item, { key: legacy, generation: "legacy" }))) {
+      if (!previous.some(item => item.generation === "legacy" && sameKey(item, { key: legacy, generation: "legacy" }))) {
         const next = uniqueKeys([...previous, { key: legacy, generation: "legacy" }])
         keychainWrite(PREVIOUS_ACCOUNT, encodePrevious(next), false)
         if (!sameKeyList(readPrevious(), next)) throw new Error("backup_auth_key_migration_failed")
@@ -265,7 +263,7 @@ function backupAuthKeyLocked(vault: Vault, create: boolean): BackupAuthKey | nul
 export function backupAuthKey(vault: Vault, create: boolean): BackupAuthKey | null {
   const env = envKey()
   if (env) return env
-  return withKeychainLock(() => backupAuthKeyLocked(vault, create))
+  return withKeychainLock(vault, () => backupAuthKeyLocked(vault, create))
 }
 
 /** Every key that can verify an existing snapshot, newest first. */
@@ -282,7 +280,7 @@ function backupAuthKeysLocked(vault: Vault): BackupAuthKey[] {
 export function backupAuthKeys(vault: Vault): BackupAuthKey[] {
   const env = envKey()
   if (env) return [env]
-  return withKeychainLock(() => backupAuthKeysLocked(vault))
+  return withKeychainLock(vault, () => backupAuthKeysLocked(vault))
 }
 
 /** Rotates the signing key while keeping prior generations available for verification. */
@@ -300,6 +298,6 @@ function rotateBackupAuthKeyLocked(): BackupAuthKey {
   return created
 }
 
-export function rotateBackupAuthKey(): BackupAuthKey {
-  return withKeychainLock(() => rotateBackupAuthKeyLocked())
+export function rotateBackupAuthKey(vault: Vault): BackupAuthKey {
+  return withKeychainLock(vault, () => rotateBackupAuthKeyLocked())
 }
