@@ -26,7 +26,7 @@ const SIDECARS = ["-wal", "-shm", "-journal"] as const
 const TOMB_MARK = "reserva.json"
 const TOMB_KIND = "agenthub-legacy-import-reservation"
 /** Attempts of this process that reserved a tombstone and have not published: its own retry is not new evidence. */
-const mineTombs = new Set<string>()
+const retryReservations = new Map<string, string>()
 const PROVENANCE_KEY = LEGACY_IMPORT_KEY
 /** State file of 0.15.12. It is only evidence on the cold path, when no database exists. */
 const LEGACY_STATE_FILE = "migration.json"
@@ -52,9 +52,9 @@ export interface MigrationState {
   table?: string; copied: number; total: number
   tables: Record<string, number>
   error?: string; detail?: string; next_attempt_at?: string
-  /** Evidence of an earlier import without a database: waits for an explicit retry instead of importing on its own. */
+  /** Evidence of an earlier import without a database: only verified local recovery is offered. */
   action_required?: boolean
-  /** The diagnosis comes from activity or from a reading that failed: there is nothing to authorize, only to wait. */
+  /** The diagnosis comes from activity or from a reading that failed: wait until the blocker clears. */
   blocking?: boolean
   /** Machine-readable reason of the diagnosis, for the interface. */
   code?: string
@@ -147,19 +147,16 @@ function present(path: string): boolean {
 /** Activity this recent in a 0.15.12 state file or temporary means its importer may still be running. */
 const LIVE_WINDOW_MS = 10 * 60_000
 const EVIDENCE_LIMIT = 5000
-const STAMP_SHA_LIMIT = 1_048_576
 
 const evidenceDigest = (found: Map<string, string>): string =>
   createHash("sha256").update([...found].map(([label, stamp]) => `${label}=${stamp}`).sort().join("\n")).digest("hex")
 
-/** Type, identity, size, both change times and, for small regular files, the content hash. */
+/** Only metadata is sampled during inventory. */
 function entryStamp(path: string): string {
   try {
     const info = lstatSync(path, { bigint: true })
-    let sha = ""
-    if (info.isFile() && info.size < BigInt(STAMP_SHA_LIMIT)) { try { sha = createHash("sha256").update(readFileSync(path)).digest("hex") } catch { sha = "ilegible" } }
     const type = info.isDirectory() ? "d" : info.isFile() ? "f" : info.isSymbolicLink() ? "l" : "o"
-    return `${type}:${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${sha}`
+    return `${type}:${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
   } catch (error) { return `error:${(error as NodeJS.ErrnoException).code ?? "?"}` }
 }
 
@@ -181,8 +178,8 @@ function walkEvidence(root: string, prefix: string, found: Map<string, string>, 
  * reading content: any memory.sqlite* entry (except an empty memory.sqlite, our staging and the reservation
  * of the attempt in course), any migration.json* entry in any form, restore markers and diagnostics, and any
  * entry at all under backups, recursively, quarantine included. If a listing or an lstat fails, that is
- * evidence too. Content only goes into the stamp, so that any change is a different set.
- * A false positive costs a click; a false negative costs data.
+ * evidence too. A change to metadata invalidates the inventory.
+ * Uncertain inventory blocks automatic import.
  */
 function collectEvidence(directory: string, ownAttempt?: string, linked = false): Map<string, string> {
   const found = new Map<string, string>()
@@ -199,11 +196,11 @@ function collectEvidence(directory: string, ownAttempt?: string, linked = false)
         try { const info = lstatSync(path); empty = info.isFile() && info.size === 0 } catch { /* kept as evidence */ }
         if (empty) continue
       } else if (STAGING_NAME.test(name)) {
-        if (ownAttempt && name.startsWith(`${STAGING_PREFIX}${ownAttempt}`)) continue
+        if (ownAttempt && name === `${STAGING_PREFIX}${ownAttempt}`) continue
       } else if (name === OLD_WORKER_TEMP) {
         // The reservation of the attempt in course, or of one this process interrupted before publishing, is not a sign.
         const tomb = readTomb(directory)
-        if (tomb.kind === "own" && (tomb.attempt === ownAttempt || mineTombs.has(tomb.attempt))) continue
+        if (tomb.kind === "own" && (tomb.attempt === ownAttempt || retryReservations.get(progressKey(directory)) === tomb.identity)) continue
       }
       found.set(name, entryStamp(path))
     } else if (name.startsWith(LEGACY_STATE_FILE) || name === "restore-diagnostics.json" || /\.restore\.json(\.tmp)?$/.test(name)) {
@@ -217,7 +214,7 @@ function collectEvidence(directory: string, ownAttempt?: string, linked = false)
  * Whether another importer may be running now, read from the content of the 0.15.12 files. 0.15.12 records
  * no pid or lock: the only liveness signal is the updated_at it rewrites with each batch and the mtime of its
  * files. Each file has its own probe. A reading that fails, or dates that do not add up, leave the activity
- * INDETERMINATE: that blocks and is not authorizable.
+ * INDETERMINATE: that blocks immediate recovery.
  */
 function collectActivity(directory: string): { activity: string[]; indeterminate: string[] } {
   const activity: string[] = [], indeterminate: string[] = []
@@ -230,10 +227,13 @@ function collectActivity(directory: string): { activity: string[]; indeterminate
       const mtime = Number(info.mtimeNs / 1_000_000n)
       if (mtime > now + 60_000) { indeterminate.push(`${name}: fecha futura`); return }
       if (now - mtime < LIVE_WINDOW_MS) activity.push(`${name} reciente`)
-      if (!info.isFile() || name === OLD_WORKER_TEMP || name.startsWith(`${OLD_WORKER_TEMP}-`)) return
+      if (!info.isFile()) { indeterminate.push(`${name}: indeterminado, entrada no regular`); return }
+      if (name === OLD_WORKER_TEMP || name.startsWith(`${OLD_WORKER_TEMP}-`)) return
+      if (info.size > 1_048_576n) { indeterminate.push(`${name}: indeterminado, tamaño inválido`); return }
       const text = readFileSync(path, "utf8")
       let value: { state?: unknown; updated_at?: unknown }
-      try { value = (JSON.parse(text) ?? {}) as typeof value } catch { return }
+      try { value = JSON.parse(text) as typeof value } catch { indeterminate.push(`${name}: indeterminado, JSON inválido`); return }
+      if (!value || !["running", "completed", "failed"].includes(String(value.state))) { indeterminate.push(`${name}: indeterminado, estado inválido`); return }
       if (value.state !== "running") return
       const updated = typeof value.updated_at === "string" ? Date.parse(value.updated_at) : Number.NaN
       if (Number.isNaN(updated) || updated > now + 60_000) indeterminate.push(`${name}: en curso sin fecha coherente`)
@@ -260,10 +260,7 @@ function fsyncFile(path: string): void {
   try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
-/**
- * Effective PostgreSQL origin: host, port and database as the driver will resolve them, including ?host=.
- * A DSN that is not a URL has no origin we can compare, so it cannot be authorized.
- */
+/** Non-secret provenance hint, never used to select or authorize a database. */
 function sourceOrigin(url: string): string | null {
   try {
     const parsed = new URL(url), query = parsed.searchParams
@@ -622,8 +619,11 @@ function discardUnpublished(directory: string, attempt: string): boolean {
     if (SIDECARS.some(suffix => lstatOrNull(path + suffix))) return false
     const after = lstatOrNull(path)
     if (!after?.isFile() || after.nlink !== 1n || !sameFile(before, after) || before.ctimeNs !== after.ctimeNs) return false
+    const reservation = readTomb(directory)
+    if (reservation.kind !== "own" || reservation.attempt !== attempt) return false
     unlinkSync(path)
     fsyncDirectorySync(directory)
+    retryReservations.set(progressKey(directory), reservation.identity)
     return true
   } catch { return false }
 }
@@ -727,7 +727,7 @@ function needsAction(message: string, detail: string, extra: { blocking?: boolea
  * while the reservation exists. It stays after publishing as a tombstone: with a lost database it is
  * evidence for both importers. Only the mark of the attempt in course counts as ours.
  */
-function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attempt: string; staging?: { dev: string; ino: string } } | { kind: "foreign" } {
+function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attempt: string; identity: string; staging?: { dev: string; ino: string } } | { kind: "foreign" } {
   const path = join(directory, OLD_WORKER_TEMP)
   const info = lstatOrNull(path)
   if (!info) return { kind: "absent" }
@@ -735,9 +735,23 @@ function readTomb(directory: string): { kind: "absent" } | { kind: "own"; attemp
   try {
     // The mark, and at most an empty database file moved in by an attempt of ours.
     const entries = readdirSync(path)
-    if (!entries.includes(TOMB_MARK) || !lstatOrNull(join(path, TOMB_MARK))?.isFile() || entries.some(name => name !== TOMB_MARK && name !== `${TOMB_MARK}.tmp` && !/^empty-[0-9a-f-]{36}$/.test(name))) return { kind: "foreign" }
-    const mark = JSON.parse(readFileSync(join(path, TOMB_MARK), "utf8")) as { version?: unknown; kind?: unknown; attempt?: unknown; staging?: { dev: string; ino: string } }
-    return mark.version === 1 && mark.kind === TOMB_KIND && typeof mark.attempt === "string" && ATTEMPT_ID.test(mark.attempt) ? { kind: "own", attempt: mark.attempt, ...(mark.staging ? { staging: mark.staging } : {}) } : { kind: "foreign" }
+    const marker = join(path, TOMB_MARK), file = lstatOrNull(marker)
+    if (!entries.includes(TOMB_MARK) || !file?.isFile() || file.nlink !== 1n || file.size > 4096n ||
+        !info.dev || !info.ino || !file.dev || !file.ino) return { kind: "foreign" }
+    type Identity = { dev: string; ino: string }
+    const mark = JSON.parse(readFileSync(marker, "utf8")) as {
+      version: number; kind: string; attempt: string; staging?: Identity; empty?: Identity & { name: string }
+    }
+    if (mark.version !== 1 || mark.kind !== TOMB_KIND || typeof mark.attempt !== "string" || !ATTEMPT_ID.test(mark.attempt)) return { kind: "foreign" }
+    for (const entry of entries) {
+      if (entry === TOMB_MARK) continue
+      if (entry !== `empty-${mark.attempt}` || entry !== mark.empty?.name) return { kind: "foreign" }
+      const empty = lstatOrNull(join(path, entry))
+      if (!empty?.isFile() || empty.nlink !== 1n || empty.size || !empty.dev || !empty.ino ||
+        String(empty.dev) !== mark.empty.dev || String(empty.ino) !== mark.empty.ino) return { kind: "foreign" }
+    }
+    const identity = [info.dev, info.ino, info.ctimeNs, file.dev, file.ino, file.ctimeNs, mark.attempt].join(":")
+    return { kind: "own", attempt: mark.attempt, identity, ...(mark.staging ? { staging: mark.staging } : {}) }
   } catch { return { kind: "foreign" } }
 }
 
@@ -756,44 +770,44 @@ function reserveTomb(directory: string, attempt: string, previous: ReturnType<ty
   try { mkdirSync(path, { mode: 0o700 }) } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
     const current = readTomb(directory)
-    if (previous.kind !== "own" || current.kind !== "own" || current.attempt !== previous.attempt || !mineTombs.has(current.attempt)) throw needsAction("Hay algo que no es de esta versión en el lugar de la reserva de la importación. No se borra ni se adopta: revisalo y cerrá cualquier versión anterior de Agent Hub.", OLD_WORKER_TEMP)
+    if (previous.kind !== "own" || current.kind !== "own" || current.attempt !== previous.attempt || previous.identity !== current.identity || retryReservations.get(progressKey(directory)) !== current.identity) throw needsAction("Hay algo que no es de esta versión en el lugar de la reserva de la importación. No se borra ni se adopta: revisalo y cerrá cualquier versión anterior de Agent Hub.", OLD_WORKER_TEMP)
     created = false
   }
   fsyncDirectorySync(directory)
   writeMark(path, { version: 1, kind: TOMB_KIND, attempt })
-  mineTombs.add(attempt)
+  retryReservations.delete(progressKey(directory))
   return created ? "created" : "reused"
 }
 
-type StagingSeal = "sealed" | "unsealed" | "unknown"
-/**
- * Whether a staging file is provably incomplete: it opens read-only and has no legacy_import row, and nothing
- * else (a sidecar, an error) leaves room for doubt. Sealed or doubtful copies are never deleted automatically.
- */
-function inspectStaging(path: string): StagingSeal {
-  // A hot rollback journal is doubt. A WAL left by a cut holds rows the main file does not: it is read
-  // through a plain read-only connection so the seal row is seen wherever it is.
-  if (lstatOrNull(`${path}-journal`)) return "unknown"
-  const wal = Boolean(lstatOrNull(`${path}-wal`) || lstatOrNull(`${path}-shm`))
-  let db: DatabaseSync | null = null
+/** A sidecar can contain the seal even if the main image does not. */
+function inspectStaging(path: string): "sealed" | "unsealed" | "unknown" {
+  if (SIDECARS.some(suffix => lstatOrNull(path + suffix))) return "unknown"
+  const db = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true })
   try {
-    db = new DatabaseSync(wal ? path : `${pathToFileURL(path).href}?immutable=1`, { readOnly: true })
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='settings'").get()) return "unsealed"
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='settings'").get()) return "unknown"
     return db.prepare("SELECT 1 FROM settings WHERE key=?").get(PROVENANCE_KEY) ? "sealed" : "unsealed"
-  } catch { return "unknown" } finally { try { db?.close() } catch { /* read-only handle */ } }
+  } finally { db.close() }
 }
 
-/** Deletes only the stagings proven incomplete (and no tombstone with them); returns the ones kept as surviving copies. */
-function settleStaging(directory: string): string[] {
-  const kept: string[] = []
-  for (const name of readdirSync(directory)) {
-    const match = /^memory\.sqlite\.legacy-([0-9a-f-]{36})$/.exec(name)
-    if (!match) continue
-    if (!discardUnpublished(directory, match[1]!)) { kept.push(name); continue }
-    // The interrupted attempt's own reservation stays on disk; this process may retry over it.
-    mineTombs.add(match[1]!)
-  }
-  return kept
+const verifiedCopies = new Map<string, string>()
+function survivingCopy(directory: string, refresh: boolean): string | null {
+  const tomb = readTomb(directory)
+  if (tomb.kind !== "own") return null
+  const path = stagingFile(directory, tomb.attempt)
+  try {
+    const info = lstatOrNull(path)
+    if (!info?.isFile() || info.nlink !== 1n || SIDECARS.some(s => lstatOrNull(path + s))) return null
+    assertReservation(directory, tomb.attempt, info)
+    const id = tomb.identity + ":" + entryStamp(path)
+    if (refresh || verifiedCopies.get(directory) !== id) {
+      const row = readProvenance(path)
+      if (row.attempt !== tomb.attempt || row.source !== "postgres") return null
+      verifyImage(path, row)
+      assertStagingIntact(path, stampOf(info))
+      verifiedCopies.set(directory, id)
+    }
+    return tomb.attempt
+  } catch { return null }
 }
 
 /** The surviving copy's own provenance row, read without touching the file. */
@@ -834,9 +848,9 @@ export async function recoverSurvivingCopy(directory: string): Promise<void> {
     if (inspectDataFile(directory) === "database") throw typed("memory_present", "La memoria local ya existe.")
     const activity = collectActivity(directory)
     if (activity.activity.length || activity.indeterminate.length) throw typed("migration_activity", "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.")
-    const sealed = settleStaging(directory).filter(name => inspectStaging(join(directory, name)) === "sealed")
-    if (sealed.length !== 1) throw typed("legacy_copy_not_found", sealed.length ? "Hay más de una copia importada: no se elige una sola." : "No hay una copia importada y sellada para recuperar.")
-    const name = sealed[0]!, attempt = name.slice(STAGING_PREFIX.length), path = join(directory, name)
+    const attempt = survivingCopy(directory, true)
+    if (!attempt) throw typed("legacy_copy_not_found", "No hay una copia importada y sellada para recuperar.")
+    const path = stagingFile(directory, attempt)
     const info = lstatOrNull(path)
     if (!info?.isFile() || info.nlink !== 1n) throw typed("legacy_copy_invalid", "La copia importada ya no es un archivo regular único.")
     try {
@@ -850,11 +864,11 @@ export async function recoverSurvivingCopy(directory: string): Promise<void> {
       if ((error as NodeJS.ErrnoException).code === "legacy_link_unsupported") throw error
       throw typed((error as { code?: string }).code === "legacy_publication_unresolved" ? "legacy_publication_unresolved" : "legacy_copy_conflict", error instanceof Error ? error.message : String(error))
     }
-    mineTombs.clear()
+    retryReservations.delete(progressKey(directory))
   } finally { await release().catch(() => undefined) }
 }
 
-function checkEvidence(directory: string, evidence: Map<string, string>, surviving: string[]): void {
+function checkEvidence(directory: string, evidence: Map<string, string>): void {
   const activity = collectActivity(directory)
   const blocked = [...activity.activity, ...activity.indeterminate]
   if (blocked.length) {
@@ -863,8 +877,9 @@ function checkEvidence(directory: string, evidence: Map<string, string>, survivi
       : "Hay una importación de otra versión de Agent Hub en curso o reciente sobre estos datos. Cerrá esa versión y esperá a que termine.", blocked.join("; "), { blocking: true })
   }
   if (evidence.size) {
-    throw surviving.length
-      ? needsAction("Quedó una copia importada y verificada de PostgreSQL, pero falta la memoria local. Podés recuperarla: se publica tal cual.", surviving.join("; "), { code: "legacy_surviving_copy" })
+    const surviving = survivingCopy(directory, false)
+    throw surviving
+      ? needsAction("Quedó una copia importada y verificada de PostgreSQL, pero falta la memoria local. Podés recuperarla: se publica tal cual.", surviving, { code: "legacy_surviving_copy" })
       : needsAction("Hay indicios de una importación anterior y falta la memoria local. PostgreSQL no se tocó. Si tenés abierta una versión anterior de Agent Hub, cerrala; después restaurá una copia de seguridad o pedí ayuda con el código del diagnóstico.", [...evidence.keys()].slice(0, 20).join("; "))
   }
 }
@@ -877,7 +892,7 @@ export function migrationDiagnosis(directory: string): MigrationState | null {
   try {
     assertNoRestore(directory)
     const evidence = collectEvidence(directory)
-    checkEvidence(directory, evidence, [...evidence.keys()].filter(name => STAGING_NAME.test(name) && ATTEMPT_ID.test(name.slice(STAGING_PREFIX.length))))
+    checkEvidence(directory, evidence)
     progress.delete(key)
     return null
   } catch (error) {
@@ -887,7 +902,7 @@ export function migrationDiagnosis(directory: string): MigrationState | null {
     delete state.code
     delete state.blocking
     if (reason.detail) state.detail = reason.detail
-    if (reason.code) state.code = reason.code
+    if (reason.code) state.code = reason.code === "legacy_surviving_copy" && previous.code === "legacy_link_unsupported" ? previous.code : reason.code
     if (reason.blocking) state.blocking = true
     touch(state)
     progress.set(key, state)
@@ -916,11 +931,10 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
       touch(state)
       return result()
     }
-    // Stagings proven incomplete go; sealed or doubtful ones stay as surviving copies.
-    const surviving = settleStaging(directory)
     const previousTomb = readTomb(directory)
+    if (previousTomb.kind === "own") discardUnpublished(directory, previousTomb.attempt)
     const evidence = collectEvidence(directory)
-    checkEvidence(directory, evidence, surviving)
+    checkEvidence(directory, evidence)
     // The URL is read once and validated; the same value is used to connect.
     const url = legacyDatabaseUrl(vault)
     if (!url) throw new Error("No hay una base PostgreSQL configurada para migrar")
@@ -936,7 +950,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     await publishStaging(directory, attempt, stamp, evidenceDigest(evidence), signal)
     // The managed cluster is stopped only after the image is public; its data directory stays in place.
     await stopManagedDatabase(directory).catch(() => undefined)
-    mineTombs.clear()
+    retryReservations.delete(progressKey(directory))
     state.state = "completed"
     touch(state)
     return result()

@@ -1,5 +1,5 @@
 import type { MemoryService } from "./service.js"
-import { migrateLegacyMemory, migrationDue, needsMigration } from "./legacy-postgres.js"
+import { migrateLegacyMemory, migrationDiagnosis, migrationDue, needsMigration } from "./legacy-postgres.js"
 
 /** Job execution shares the core's MemoryService and its single SQLite writer. */
 const MAX_PARALLEL_JOBS = 10
@@ -96,7 +96,7 @@ export class MemoryJobLoop {
       try {
         // The legacy import runs before MemoryService can open its database; HTTP reports the same migration state.
         if (needsMigration(this.directory, this.service.vault)) {
-          if (migrationDue(this.directory)) await migrateLegacyMemory(this.directory, this.service.vault, signal)
+          if (!migrationDiagnosis(this.directory)?.action_required && migrationDue(this.directory)) await migrateLegacyMemory(this.directory, this.service.vault, signal)
           else await this.wait(2_000, this.observedGeneration, false)
           continue
         }
