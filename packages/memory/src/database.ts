@@ -166,6 +166,8 @@ export class MemoryDatabase implements Sql {
   private readonly lockPath: string | null
   private laneClose: Promise<void> | null = null
   private closePromise: Promise<void> | null = null
+  /** Recycled lanes stay in the close set until their worker termination is confirmed. */
+  private pendingLanes = new Set<Lane>()
 
   constructor(readonly file: string, private readonly options: { readers?: number; busyTimeoutMs?: number } = {}) {
     this.directory = dirname(file)
@@ -237,7 +239,7 @@ export class MemoryDatabase implements Sql {
   }
 
   private laneList(): Lane[] {
-    return [...this.readers, this.writer, this.lock].filter((lane): lane is Lane => Boolean(lane))
+    return [...new Set([...this.readers, this.writer, this.lock, ...this.pendingLanes].filter((lane): lane is Lane => Boolean(lane)))]
   }
 
   private async closeLanes(): Promise<void> {
@@ -245,17 +247,23 @@ export class MemoryDatabase implements Sql {
     const results = await Promise.allSettled(lanes.map(lane => lane.close()))
     const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (failed) throw failed.reason
-    // N38f: references are dropped only after every lane confirmed its close.
+    // N38f/N38i: references are dropped only after every lane confirmed its close.
     this.readers = []
     this.writer = null
     this.lock = null
+    this.pendingLanes.clear()
   }
 
   private closeLanesShared(): Promise<void> {
     if (this.laneClose) return this.laneClose
     const promise = this.closeLanes()
     this.laneClose = promise
-    promise.catch(() => { if (this.laneClose === promise) this.laneClose = null })
+    // N38h: the promise belongs to this lane generation only. Clear it on both
+    // success and failure so a reopened generation gets its own close.
+    promise.then(
+      () => { if (this.laneClose === promise) this.laneClose = null },
+      () => { if (this.laneClose === promise) this.laneClose = null },
+    )
     return promise
   }
 
@@ -403,7 +411,12 @@ export class MemoryDatabase implements Sql {
   private async recycleWriter(): Promise<void> {
     const writer = this.writer
     this.writer = null
-    if (writer) await writer.close()
+    if (!writer) return
+    // N38i: a recycled lane stays in the pending close set until its worker
+    // termination is confirmed. If close fails, close()/suspend() retry it.
+    this.pendingLanes.add(writer)
+    await writer.close()
+    this.pendingLanes.delete(writer)
   }
 
   /**
