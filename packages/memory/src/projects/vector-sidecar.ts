@@ -5,9 +5,9 @@ import type { Readable, Writable } from "node:stream"
 
 type Child = ChildProcessByStdio<Writable, Readable, null>
 type Payload = { width: number; scales: Float32Array; values: Int8Array }
-const binary = process.platform === "darwin" && process.arch === "arm64"
-  && import.meta.url.endsWith("/Resources/app/packages/memory/dist/projects/vector-sidecar.js")
-  ? fileURLToPath(new URL("../../../../../bin/agenthub-vectors", import.meta.url)) : ""
+const packaged = import.meta.url.match(/^(.*\/Resources)\/app\/(?:packages|node_modules\/@agenthub)\/memory\/dist\/projects\/vector-sidecar\.js$/)
+const binary = process.platform === "darwin" && process.arch === "arm64" && packaged
+  ? fileURLToPath(new URL(packaged[1] + "/bin/agenthub-vectors")) : ""
 const bytes = (view: ArrayBufferView) => Buffer.from(view.buffer, view.byteOffset, view.byteLength)
 
 // Only dense u32 slots cross the pipe. SQLite IDs and all visibility decisions stay on the read snapshot.

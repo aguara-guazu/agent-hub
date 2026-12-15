@@ -14,6 +14,12 @@ const ENTITY_TEXT = (row: string) => `${row}.title || char(10) || COALESCE(${row
   || char(10) || COALESCE(${row}.data->>'email','') || char(10) || COALESCE(${row}.data->>'category','') || char(10) || COALESCE(${row}.data->>'status','')`
 
 export const changeBackfillMigration = "SELECT 1 /* changes: compressed history */"
+const versionTriggers = `${["embeddings", "entity_embeddings"].map(table => ["INSERT", "DELETE", "UPDATE"].map(op => `
+CREATE TRIGGER ${table}_version_${op} AFTER ${op} ON ${table} BEGIN
+ INSERT INTO vector_versions VALUES('${table}',hex(randomblob(16)))
+ ON CONFLICT(corpus) DO UPDATE SET token=excluded.token;
+END;`).join("")).join("")}
+`
 export const migrations = [String.raw`
 CREATE TABLE entities (
   rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
@@ -1662,10 +1668,34 @@ CREATE INDEX sources_active_current ON sources(current_version_id,entity_id) WHE
 CREATE INDEX entities_recent ON entities(updated_at DESC,id);
 `, `
 CREATE TABLE vector_versions(corpus TEXT PRIMARY KEY,token TEXT NOT NULL) WITHOUT ROWID;
-${["embeddings", "entity_embeddings"].map(table => ["INSERT", "DELETE", "UPDATE"].map(op => `
-CREATE TRIGGER ${table}_version_${op} AFTER ${op} ON ${table} BEGIN
- INSERT INTO vector_versions VALUES('${table}',hex(randomblob(16)))
- ON CONFLICT(corpus) DO UPDATE SET token=excluded.token;
-END;`).join("")).join("")}
-INSERT INTO vector_versions VALUES('embeddings','initial'),('entity_embeddings','initial');
+${versionTriggers}INSERT INTO vector_versions VALUES('embeddings','initial'),('entity_embeddings','initial');
+`, `
+DROP TRIGGER invalidate_fragment_vectors;
+${["embeddings", "entity_embeddings"].map(table => {
+  const entity = table === "entity_embeddings"
+  const key = entity ? "entity_id" : "fragment_id"
+  const hash = entity ? ",content_hash" : ""
+  return `
+CREATE TABLE ${table}_half (
+  ${key} TEXT REFERENCES ${entity ? "entities" : "fragments"}(id) ON DELETE CASCADE,
+  model TEXT NOT NULL, dimension INTEGER NOT NULL, embedding BLOB NOT NULL,
+  ${entity ? "content_hash TEXT NOT NULL," : ""}
+  created_at TIMESTAMP NOT NULL DEFAULT ${NOW}, PRIMARY KEY(${key},model),
+  CHECK(length(embedding)=dimension*2)
+);
+INSERT INTO ${table}_half SELECT ${key},model,dimension,memory_fp16(embedding)${hash},created_at FROM ${table};
+DROP TABLE ${table};
+ALTER TABLE ${table}_half RENAME TO ${table};
+CREATE INDEX ${table}_model_dimension ON ${table}(model,dimension,${key}${hash});
+CREATE TRIGGER ${table}_index_models AFTER INSERT ON ${table} BEGIN
+ INSERT OR IGNORE INTO index_models(model) VALUES (NEW.model);
+END;`
+}).join("")}
+${versionTriggers}
+CREATE TRIGGER invalidate_fragment_vectors AFTER UPDATE OF text,version_id ON fragments
+WHEN (OLD.text IS NOT NEW.text OR OLD.version_id IS NOT NEW.version_id)
+  AND COALESCE(NEW.metadata->>'media_embedding','false') NOT IN ('true','1',1)
+BEGIN
+ DELETE FROM embeddings WHERE fragment_id=NEW.id;
+END;
 `]

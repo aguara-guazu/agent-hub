@@ -1,0 +1,203 @@
+import { promisify } from "node:util"
+import { execFile, spawnSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, statfsSync, unlinkSync, writeFileSync } from "node:fs"
+import { copyFile } from "node:fs/promises"
+import { join, resolve } from "node:path"
+import type { Vault } from "./config.js"
+import { SqliteEngine } from "./database-engine.js"
+import { MEMORY_FILE, PREVIOUS_MEMORY_FILE } from "./database-path.js"
+import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
+import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
+import { migrationBlockers } from "./legacy-postgres.js"
+import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
+import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
+import { restoreStateBlock } from "./restore-state.js"
+import { SnapshotStore } from "./snapshot.js"
+
+const auxiliaries = ["-wal", "-shm", "-journal"]
+const counted = ["entities", "sources", "versions", "fragments", "embeddings", "entity_embeddings",
+  "links", "fragment_projects", "changes", "jobs", "shared_events", "interhub_events"]
+const fail = (reason: string): never => { throw new MemoryMigrationError(reason) }
+
+function stat(file: string) {
+  try { return lstatSync(file, { bigint: true }) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+}
+function stamp(file: string) {
+  const info = stat(file)
+  if (!info) return null
+  if (!info.isFile()) return fail("upgrade_not_regular")
+  return [info.dev, info.ino, info.size, info.mtimeNs].join("/")
+}
+function origin(file: string) {
+  for (const suffix of ["", ...auxiliaries]) {
+    const info = stat(file + suffix)
+    if (info && (!info.isFile() || info.nlink !== 1n)) fail("upgrade_ambiguous_source")
+  }
+  if (stat(file + "-journal")) fail("upgrade_pending_journal")
+  return JSON.stringify([stamp(file), stamp(file + "-wal")])
+}
+
+// The old SQLite runtime predates admission locks. A busy or inconclusive OS probe blocks the cut.
+function requireOffline(directory: string, file: string) {
+  if (migrationBlockers(directory).length) fail("upgrade_legacy_busy")
+  if (process.platform === "win32") {
+    const probe = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference='Stop'; $f=[IO.File]::Open($env:AH_UPGRADE_FILE,'Open','Read','None'); $f.Dispose()"],
+    { env: { ...process.env, AH_UPGRADE_FILE: file }, windowsHide: true, timeout: 5000 })
+    if (probe.error || probe.status !== 0) fail("upgrade_runtime_unconfirmed")
+  } else {
+    const probe = spawnSync(process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof", ["-nP", "-Fp", "--", file],
+      { timeout: 5000, encoding: "utf8" })
+    if (probe.error || probe.status !== 1 || probe.stdout || probe.stderr) fail("upgrade_runtime_unconfirmed")
+  }
+}
+
+function inspect(file: string, compact: boolean) {
+  const engine = new SqliteEngine(file, compact ? "writer" : "maintenance")
+  try {
+    if (compact) {
+      engine.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA page_size=4096; VACUUM")
+      if (engine.query("PRAGMA page_size")[0]?.page_size !== 4096) fail("upgrade_page_size")
+      if (engine.query("PRAGMA quick_check(1)")[0]?.quick_check !== "ok" ||
+        engine.query("SELECT 1 FROM pragma_foreign_key_check LIMIT 1").length) fail("upgrade_integrity")
+    }
+    const counts = new Map<string, number>()
+    for (const table of counted) {
+      if (engine.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=$1", [table]).length) {
+        counts.set(table, Number(engine.query(`SELECT count(*) AS n FROM ${table}`)[0]!.n))
+      }
+    }
+    return counts
+  } finally { engine.close() }
+}
+
+type Receipt = { attempt: string; source: string; sealed: string; backup: string; published?: true }
+function persistReceipt(directory: string, receipt: string, data: Receipt) {
+  const temp = join(directory, ".upgrade-receipt-" + randomUUID())
+  writeFileSync(temp, JSON.stringify(data), { flag: "wx", mode: 0o600, flush: true })
+  if (data.published) {
+    if (readReceipt(receipt)?.attempt !== data.attempt) fail("upgrade_receipt_changed")
+  } else if (stat(receipt)) fail("upgrade_receipt_exists")
+  renameWithRetrySync(temp, receipt)
+  fsyncDirectorySync(directory)
+}
+function readReceipt(file: string): Receipt | undefined {
+  const info = stat(file)
+  if (!info) return
+  if (!info.isFile() || info.nlink !== 1n || info.size > 4096n) return fail("upgrade_receipt_invalid")
+  const data = JSON.parse(readFileSync(file, "utf8"))
+  if (![data.attempt, data.backup].every(value => typeof value === "string" && /^[0-9a-f-]{36}$/.test(value))
+    || typeof data.source !== "string" || typeof data.sealed !== "string") return fail("upgrade_receipt_invalid")
+  return data
+}
+
+async function prepare(directory: string, source: string, vault: Vault, fingerprint: string): Promise<Receipt> {
+  const attempt = randomUUID(), work = join(directory, ".upgrade-" + attempt)
+  const stage = join(work, MEMORY_FILE)
+  const disk = statfsSync(directory, { bigint: true })
+  const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
+  if (disk.bavail * disk.bsize < 4n * size + 1024n ** 3n) return fail("upgrade_space")
+  mkdirSync(work, { mode: 0o700 })
+  for (const suffix of ["", "-wal"]) {
+    if (suffix && !stat(source + suffix)?.size) continue
+    if (process.platform === "darwin") {
+      await promisify(execFile)("/bin/cp", ["-cn", source + suffix, stage + suffix])
+    } else await copyFile(source + suffix, stage + suffix, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+  }
+  if (origin(source) !== fingerprint) fail("upgrade_source_changed")
+  const versions = readMigrationVersions(stage)
+  if (!versions.length) fail("upgrade_unknown_schema")
+  validateMigrationVersions(versions)
+  const before = inspect(stage, false)
+  if (!before.has("entities") || !before.has("fragments")) fail("upgrade_unknown_schema")
+  const backups = new SnapshotStore(directory, vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
+    desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+  // F1 takes its SQLite writer barrier on the private copy. Never checkpoint the rollback image.
+  backups.targets.memoryDb = stage
+  const capture = await backups.create({ reason: "upgrade-v1" })
+  const manifest = await backups.verify(capture.path)
+  for (const [name, count] of before) if (manifest.counts[name] !== count) fail("upgrade_snapshot_count")
+  await runMigrationChild(stage, 30 * 60_000)
+  if (validateMigrationVersions(readMigrationVersions(stage)) !== "current") fail("upgrade_incomplete")
+  const after = inspect(stage, true)
+  for (const [name, count] of before) if (after.get(name) !== count) fail("upgrade_count")
+  const sealed = stamp(stage)
+  if (!sealed) return fail("upgrade_missing_stage")
+  fsyncDirectorySync(work)
+  return { attempt, source: fingerprint, sealed, backup: capture.id }
+}
+
+export async function upgradeMemory(directory: string, vault: Vault) {
+  const source = join(directory, PREVIOUS_MEMORY_FILE), target = join(directory, MEMORY_FILE)
+  const receipt = join(directory, ".upgrade-v1.json")
+  if (!stat(source)?.size && !stat(receipt)) {
+    if (auxiliaries.some(suffix => stat(source + suffix))) fail("upgrade_orphan_auxiliary")
+    return
+  }
+  const release = await acquireFileLock(join(directory, ".upgrade.lock"), { timeoutMs: 1_800_000 })
+  try {
+    const saved = readReceipt(receipt)
+    const fingerprint = origin(source)
+    if (saved && saved.source !== fingerprint) fail("upgrade_source_changed")
+    const current = stat(target)
+    if (saved?.published === true) {
+      if (!current?.isFile() || current.nlink !== 1n || !current.size) fail("upgrade_published_missing")
+      return
+    }
+    if (current && !saved) fail("upgrade_ambiguous_destination")
+    if (!stat(source)?.size || restoreStateBlock(source) || restoreStateBlock(target)) fail("upgrade_not_admitted")
+    requireOffline(directory, source)
+    const item = saved ?? await prepare(directory, source, vault, fingerprint)
+    const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
+    if (saved) {
+      const snapshot = await new SnapshotStore(directory, vault).verify(join(directory, "backups", item.backup + ".ahb"))
+      if (snapshot.id !== item.backup) fail("upgrade_backup_changed")
+    }
+    const unlock = await acquireFileLocks([target], { timeoutMs: 60_000 })
+    try {
+      requireOffline(directory, source)
+      if (origin(source) !== item.source || restoreStateBlock(source) || restoreStateBlock(target)
+        || !stat(work)?.isDirectory()
+        || auxiliaries.some(suffix => stat(stage + suffix) || stat(target + suffix))) fail("upgrade_cut_changed")
+      if (saved && !stat(stage) && stamp(target) === item.sealed && stat(target)?.nlink === 1n) {
+        fsyncDirectorySync(work)
+        persistReceipt(directory, receipt, { ...item, published: true })
+        return
+      }
+      if (stamp(stage) !== item.sealed) fail("upgrade_stage_changed")
+      if (!saved) {
+        if (stat(target) || stat(stage)?.nlink !== 1n) fail("upgrade_destination_conflict")
+        persistReceipt(directory, receipt, item)
+      }
+      if (!stat(target)) {
+        if (stat(stage)?.nlink !== 1n) fail("upgrade_stage_alias")
+        linkSync(stage, target)
+      }
+      fsyncDirectorySync(directory)
+      if (stat(target)?.nlink !== 2n || stamp(target) !== item.sealed || stamp(stage) !== item.sealed) fail("upgrade_alias_unproven")
+      unlinkSync(stage)
+      fsyncDirectorySync(work)
+      persistReceipt(directory, receipt, { ...item, published: true })
+    } finally { await unlock() }
+  } finally { await release() }
+}
+
+const pending = new Map<string, Promise<void>>()
+export function pendingUpgrade(directory: string, vault: Vault) {
+  const key = resolve(directory)
+  const active = pending.get(key)
+  if (active) return active
+  let names: string[]
+  try { names = readdirSync(key) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+    throw error
+  }
+  if (!names.some(name => name === ".upgrade-v1.json" || name === PREVIOUS_MEMORY_FILE ||
+    auxiliaries.some(suffix => name === PREVIOUS_MEMORY_FILE + suffix))) return
+  const operation = upgradeMemory(key, vault).finally(() => { pending.delete(key) })
+  pending.set(key, operation)
+  return operation
+}

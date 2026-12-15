@@ -7,9 +7,9 @@ import { setTimeout, clearTimeout } from "node:timers"
 
 // No model download: verify the exact packaged worker and all of its runtime dependencies.
 const path = process.argv[2] ?? "packages/memory/dist/embedding-worker.js"
-for (const forceWasm of [false, true]) await new Promise((resolveCheck, reject) => {
+await new Promise((resolveCheck, reject) => {
   const child = fork(resolve(path), [], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", AGENTHUB_EMBEDDING_WORKER_DATA: JSON.stringify({ checkRuntime: true, install: false, forceWasm }) },
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", AGENTHUB_EMBEDDING_WORKER_DATA: JSON.stringify({ checkRuntime: true, install: false }) },
     execArgv: [],
     serialization: "advanced",
     stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -28,7 +28,7 @@ for (const forceWasm of [false, true]) await new Promise((resolveCheck, reject) 
   child.once("exit", code => { if (!settled) finish(new Error(`Embedding runtime exited before ready (${code})`)) })
   child.on("message", message => {
     if (message?.type !== "runtime-ready") return finish(new Error("Unexpected embedding runtime response"))
-    console.log(`Embedding runtime ready (${forceWasm ? "WASM" : "platform default"})`)
+    console.log("Native embedding runtime ready")
     finish()
   })
 })

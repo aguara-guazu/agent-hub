@@ -1,3 +1,4 @@
+import { unpackVector } from "../database-engine.js"
 import { accelerator } from "./vector-sidecar.js"
 import { setImmediate } from "node:timers/promises"
 import { queryVector, type MemoryDatabase, type TransactionSql } from "../database.js"
@@ -53,9 +54,8 @@ async function indexFor(db: MemoryDatabase, sql: TransactionSql, corpus: Corpus,
     for await (const batch of rows) {
       for (const { rid, embedding } of batch) {
         const slot = index.slots.size
-        if (!Number.isSafeInteger(rid) || embedding.byteLength !== width * 4) throw new Error("invalid_embedding")
-        const data = embedding.byteOffset % 4 ? Uint8Array.from(embedding) : embedding
-        const input = new Float32Array(data.buffer, data.byteOffset, width)
+        if (!Number.isSafeInteger(rid) || embedding.byteLength !== width * 2) throw new Error("invalid_embedding")
+        const input = unpackVector(embedding)
         index.slots.set(rid, slot)
         index.scales[slot] = quantize(input, index.values, slot * width)
       }

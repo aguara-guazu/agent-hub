@@ -1,6 +1,9 @@
 import { realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 
+export const MEMORY_FILE = "memory-v1.sqlite"
+export const PREVIOUS_MEMORY_FILE = "memory.sqlite"
+
 /**
  * Physical identity of a SQLite database. Resolving only the parent directory is not enough:
  * a symlink to the file can put its WAL/SHM under a different lock.

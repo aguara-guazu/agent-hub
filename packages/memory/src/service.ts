@@ -1,3 +1,4 @@
+import { pendingUpgrade } from "./upgrade.js"
 import { resumeSequences } from "./sharing/sequences.js"
 import { quarantineExports } from "./projects/export-lease.js"
 import { randomUUID } from "node:crypto"
@@ -206,7 +207,11 @@ export class MemoryService {
     // The local schema child closes admission while publishing. Join that startup instead of racing its lock.
     if (this.initializing) await this.initializing.catch(() => undefined)
     try {
-      if (!this.current && !singleDatabase(this.directory)) await recoverPublication(this.directory)
+      if (!this.current) {
+        const upgrade = pendingUpgrade(this.directory, this.vault)
+        if (upgrade) await upgrade
+        if (!singleDatabase(this.directory)) await recoverPublication(this.directory)
+      }
     } catch (error) {
       // A data file in conflict leaves the memory unavailable with its code; the Hub still listens to report it.
       const code = (error as { code?: string }).code
@@ -272,6 +277,8 @@ export class MemoryService {
     }
   }
   private async initialize(): Promise<NonNullable<MemoryService["current"]>> {
+    const upgrade = pendingUpgrade(this.directory, this.vault)
+    if (upgrade) await upgrade
     // Start the probe worker synchronously while Fastify is still registering routes.
     if (!singleDatabase(this.directory)) {
       try { await recoverPublication(this.directory) } catch (error) {

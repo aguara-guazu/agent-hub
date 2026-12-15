@@ -17,7 +17,7 @@ import type { SnapshotWorkerInput, SnapshotWorkerDone, SnapshotWorkerSource } fr
 import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, isReservedRecordingsLockName, legacyRecordingsLockPath, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, restartRequiredError } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
 import { fsyncDirectory, fsyncDirectorySync, isCurrentRestoreTempNonce, renameWithRetryAsync, renameWithRetrySync, restoreTempNonce } from "./durable-fs.js"
-import { databaseFileIdentity } from "./database-path.js"
+import { databaseFileIdentity, MEMORY_FILE } from "./database-path.js"
 
 const MAGIC = Buffer.from("AHUBSNAP1\n", "utf8")
 const FORMAT = "agenthub-snapshot-v1"
@@ -446,6 +446,9 @@ function protectedSnapshots(directory: string, memoryDatabase?: string): Set<str
     .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
   const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
+  for (const { state } of readJournals(directory)) {
+    if (state.reason === "upgrade-v1" && state.state === "published" && state.snapshot) protectedPaths.add(state.snapshot)
+  }
   let confirmed: string | undefined
   try {
     const path = join(directory, "backups", confirmedUpdateFile)
@@ -473,7 +476,7 @@ function protectedSnapshots(directory: string, memoryDatabase?: string): Set<str
 }
 function targets(directory: string, hubDatabase?: string, desktopRecordings?: string): SnapshotTargets {
   return {
-    memoryDb: join(directory, "memory.sqlite"),
+    memoryDb: join(directory, MEMORY_FILE),
     decisionsDb: join(directory, "decisions.sqlite"),
     hubDb: hubDatabase ?? process.env.AGENTHUB_DATABASE_PATH ?? join(dirname(directory), "hub.db"),
     originals: join(directory, "originals"),
@@ -625,7 +628,14 @@ export class SnapshotStore {
         await fsyncDirectory(this.backups)
         await journal(this.directory, { ...journalState, state: "published", snapshot: finalPath, manifest, updated_at: now() })
         let retention: RetentionReport
-        try { retention = await this.rotateLocked() }
+        try {
+          if (opts.reason === "upgrade-v1") {
+            const archives = await this.list()
+            const bytes = archives.reduce((sum, entry) => sum + entry.bytes, 0)
+            const cap = this.options.retentionBytes ?? DEFAULT_CAP
+            retention = { kept: archives.length, bytes, cap, excess: Math.max(0, bytes - cap), removed: [], errors: [], quarantined: [] }
+          } else retention = await this.rotateLocked()
+        }
         catch (error) { retention = { kept: 1, removed: [], bytes: 0, cap: this.options.retentionBytes ?? DEFAULT_CAP, excess: 0, errors: [error instanceof Error ? error.message : String(error)], quarantined: [] } }
         return { id, snapshot_id: id, generation, path: finalPath, download_url: `/api/memory/backups/${id}/download`, bytes: (await stat(finalPath)).size, created_at: createdAt, exported_at: createdAt, includes_credentials: false, compression: manifest.compression, databases: manifest.databases, counts: manifest.counts, retention }
       } catch (error) {

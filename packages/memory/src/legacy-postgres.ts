@@ -17,7 +17,9 @@ import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { startManagedDatabase } from "./runtime.js"
 
-export const DATABASE_FILE = "memory.sqlite"
+import { MEMORY_FILE, PREVIOUS_MEMORY_FILE } from "./database-path.js"
+
+export const DATABASE_FILE = MEMORY_FILE
 /** Fixed temporary of the 0.15.12 importer, which does not take the import mutex. */
 const OLD_WORKER_TEMP = "memory.sqlite.migrating"
 const STAGING_PREFIX = "memory.sqlite.legacy-"
@@ -87,6 +89,11 @@ export function inspectDataFile(directory: string): DataFileState {
   if (info && (info.isSymbolicLink() || !info.isFile())) throw conflict("El archivo de la memoria no es un archivo regular", "no_regular")
   if (info && info.size > 0n) return "database"
   for (const suffix of SIDECARS) if (lstatOrNull(`${databaseFile(directory)}${suffix}`)) throw typedConflict("memory_aux_present", "Hay archivos auxiliares de SQLite sin su base. Se conservan: no se importa ni se restaura sobre ellos.", suffix)
+  const previous = join(directory, PREVIOUS_MEMORY_FILE)
+  const old = lstatOrNull(previous)
+  if (old && !old.isFile()) throw conflict("Revisá la ubicación de la memoria anterior", "no_regular")
+  if (old?.size || lstatOrNull(join(directory, ".upgrade-v1.json"))) return "database"
+  if (SIDECARS.some(suffix => lstatOrNull(previous + suffix))) throw typedConflict("memory_aux_present", "Hay archivos auxiliares de la memoria anterior.", "legacy")
   return info ? "empty" : "absent"
 }
 /** An empty file (opened too early by someone else) does not count as a database. */
@@ -213,9 +220,9 @@ function collectEvidence(directory: string, ownAttempt?: string, linked = false)
     const path = join(directory, name)
     if (name === "backups") {
       walkEvidence(path, "backups", found, { left: EVIDENCE_LIMIT })
-    } else if (name.startsWith(DATABASE_FILE)) {
-      if (name === DATABASE_FILE) {
-        if (linked) continue
+    } else if (name.startsWith(DATABASE_FILE) || name.startsWith(PREVIOUS_MEMORY_FILE)) {
+      if (name === DATABASE_FILE || name === PREVIOUS_MEMORY_FILE) {
+        if (linked && name === DATABASE_FILE) continue
         let empty = false
         try { const info = lstatSync(path); empty = info.isFile() && info.size === 0 } catch { /* kept as evidence */ }
         if (empty) continue

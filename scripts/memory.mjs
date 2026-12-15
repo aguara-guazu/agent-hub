@@ -68,5 +68,5 @@ if (command === 'down') {
       }
     }
   } else if (command !== 'up') throw new Error('Usá up, down, demo, dev o test')
-  console.log(`Memoria preparada en ${join(directory, 'memory.sqlite')}.`)
+  console.log(`Memoria preparada en ${join(directory, "memory-v1.sqlite")}.`)
 }

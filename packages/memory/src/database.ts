@@ -1,3 +1,4 @@
+import { packVector, unpackVector } from "./database-engine.js"
 import { closeAccelerator } from "./projects/vector-sidecar.js"
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { closeSync, existsSync, openSync, statSync } from "node:fs"
@@ -30,21 +31,23 @@ export class DatabaseError extends Error {
   constructor(message: string, readonly code?: string, readonly errcode?: number) { super(message) }
 }
 
-/** Float32 unit vector as stored in `embeddings`/`entity_embeddings`; `vec_distance` is then 1 - dot product. */
-export function vector(values: readonly number[]): Uint8Array {
+function normalized(values: readonly number[]): Float32Array {
   const out = new Float32Array(values.length)
   let norm = 0
   for (const value of values) norm += value * value
   norm = Math.sqrt(norm)
   if (norm > 0) for (let i = 0; i < values.length; i++) out[i] = values[i]! / norm
-  return new Uint8Array(out.buffer)
+  return out
+}
+export function vector(values: readonly number[]): Uint8Array {
+  return packVector(normalized(values))
 }
 /** Search vector parameter for `vec_distance(embedding, $n)`; bound once per statement instead of per row. */
 export function queryVector(values: readonly number[]): { $vector: Float32Array } {
-  return { $vector: new Float32Array(vector(values).buffer) }
+  return { $vector: normalized(values) }
 }
 export function vectorValues(blob: Uint8Array): number[] {
-  return Array.from(new Float32Array(blob.slice().buffer))
+  return Array.from(unpackVector(blob))
 }
 /** Converts a value from PostgreSQL rows or JSON backups into the storage form of a SQLite column type. */
 export function storageConverter(type: string): (value: unknown) => unknown {

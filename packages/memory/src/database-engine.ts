@@ -144,13 +144,53 @@ function normalizeTimestamp(value: unknown): string | null {
   if (Number.isNaN(date.getTime())) throw new Error(`Fecha inválida: ${String(value)}`)
   return date.toISOString()
 }
-/** Cosine distance between unit vectors stored as float32 BLOBs (see `vector()` in database.ts). */
+// Float16Array is native in packaged Electron. Keep the same nearest-even rounding on Node 22.
+const Half = (globalThis as unknown as { Float16Array?: Float32ArrayConstructor }).Float16Array
+export function packVector(values: Float32Array): Uint8Array {
+  if (Half) return new Uint8Array(new Half(values).buffer)
+  const words = new Uint16Array(values.length)
+  const bits = new Uint32Array(values.buffer, values.byteOffset, values.length)
+  for (let i = 0; i < values.length; i++) {
+    const raw = bits[i]!, sign = (raw >>> 16) & 0x8000, exp = (raw >>> 23) & 255
+    if (exp > 142) { words[i] = sign | 0x7c00 | (Number.isNaN(values[i]) ? 512 : 0); continue }
+    if (exp < 102) { words[i] = sign; continue }
+    const shift = Math.max(13, 126 - exp)
+    const mantissa = (raw & 0x7fffff) | 0x800000
+    const rounded = (mantissa + (1 << (shift - 1)) - 1 + ((mantissa >>> shift) & 1)) >>> shift
+    words[i] = sign | (Math.max(0, exp - 113) * 1024 + rounded)
+  }
+  return new Uint8Array(words.buffer)
+}
+
+export function unpackVector(blob: Uint8Array): Float32Array {
+  const data = blob.byteOffset % 2 ? Uint8Array.from(blob) : blob
+  const n = data.byteLength / 2
+  if (Half) return new Float32Array(new Half(data.buffer, data.byteOffset, n))
+  const words = new Uint16Array(data.buffer, data.byteOffset, n)
+  const values = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const raw = words[i]!, sign = raw & 0x8000 ? -1 : 1, exp = (raw >>> 10) & 31, mantissa = raw & 1023
+    values[i] = sign * (exp === 31 ? (mantissa ? NaN : Infinity)
+      : exp ? (1024 + mantissa) * 2 ** (exp - 25) : mantissa * 2 ** -24)
+  }
+  return values
+}
+
+function convertVector(value: unknown) {
+  if (!(value instanceof Uint8Array) || value.byteLength % 4) throw new Error("invalid_f32_vector")
+  const data = value.byteOffset % 4 ? Uint8Array.from(value) : value
+  const vector = new Float32Array(data.buffer, data.byteOffset, data.byteLength / 4)
+  const packed = packVector(vector)
+  if (!unpackVector(packed).every(Number.isFinite)) throw new Error("invalid_f16_vector")
+  return packed
+}
+
+/** The registered query stays f32. Both operands of a stored pair come from the same schema. */
 function vectorDistance(a: unknown, b: unknown): number | null {
   if (!(a instanceof Uint8Array)) return null
-  const y = typeof b === 'number' ? queryVectors.get(b) : b instanceof Uint8Array
-    ? (b.byteOffset % 4 === 0 ? new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4) : new Float32Array(b.slice().buffer)) : undefined
-  if (!y || y.length * 4 !== a.byteLength) return null
-  const x = a.byteOffset % 4 === 0 ? new Float32Array(a.buffer, a.byteOffset, a.byteLength / 4) : new Float32Array(a.slice().buffer)
+  const y = typeof b === "number" ? queryVectors.get(b) : b instanceof Uint8Array ? unpackVector(b) : undefined
+  if (!y || y.length * 2 !== a.byteLength) return null
+  const x = unpackVector(a)
   let dot = 0
   for (let i = 0; i < x.length; i++) dot += x[i]! * y[i]!
   return 1 - dot
@@ -182,6 +222,7 @@ export function registerFunctions(db: DatabaseSync): void {
   db.function('jsonb_contains', { deterministic: true }, (a: unknown, b: unknown) => a === null || b === null ? null : contains(parseJson(a), parseJson(b)) ? 1 : 0)
   db.function('memory_entity_text', { deterministic: true }, (title: unknown, data: unknown) => entityText(title, data))
   db.function('ts', { deterministic: true }, normalizeTimestamp)
+  db.function("memory_fp16", { deterministic: true }, convertVector)
   db.function('vec_distance', { deterministic: true }, vectorDistance)
 }
 

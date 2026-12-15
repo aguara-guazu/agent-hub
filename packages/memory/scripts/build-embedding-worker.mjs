@@ -10,6 +10,9 @@ await build({ entryPoints: [resolve(root, 'src/embedding-worker.ts')], outfile: 
   plugins: [{ name: 'local-onnx', setup(build) {
     build.onResolve({ filter: /^@huggingface\/transformers$/ }, () => ({ path: transformers }))
     build.onResolve({ filter: /\/onnx-node\.js$/ }, () => ({ path: resolve(root, 'scripts/onnx-local.mjs') }))
+    // The Electron worker always selects the native Node backend.
+    build.onResolve({ filter: /^onnxruntime-web(\/webgpu)?$/ }, () => ({ path: "web", namespace: "node-only" }))
+    build.onLoad({ filter: /.*/, namespace: "node-only" }, () => ({ contents: "export {}" }))
     // 4.3.1 discovers tokenizer filenames over HTTP even with local_files_only. Our pinned model has two known files.
     build.onResolve({ filter: /\/get_tokenizer_files\.js$/ }, () => ({ path: 'tokenizer-files', namespace: 'pinned-model' }))
     build.onLoad({ filter: /.*/, namespace: 'pinned-model' }, () => ({ contents: 'export async function get_tokenizer_files() { return ["tokenizer.json", "tokenizer_config.json"] }', loader: 'js' }))
