@@ -540,16 +540,33 @@ function assertStagingIntact(staging: string, stamp: FileStamp): void {
  * name only ever refers to a complete file. Filesystems without hard links get one rename after
  * the caller re-checked absence and the staging; a rename that crosses devices aborts and never copies.
  */
-function publishFile(directory: string, staging: string, target: string, stamp: FileStamp): void {
+function assertPublishable(directory: string, staging: string, target: string, stamp: FileStamp, attempt: string): void {
+  // The exact reservation (the mark's attempt), the staging's identity, an absent target and no auxiliary file anywhere.
+  const tomb = readTomb(directory)
+  if (tomb.kind !== "own" || tomb.attempt !== attempt) throw conflict("La reserva de este intento ya no es la vigente")
+  assertTargetAbsent(target)
+  assertStagingIntact(staging, stamp)
+}
+
+/** Two names, one regular file with nlink=2, and no auxiliary file on either name: the only state in which the alias may go. */
+function aliasIsSafe(staging: string, target: string, stamp: FileStamp): boolean {
+  const current = lstatOrNull(target), alias = lstatOrNull(staging)
+  if (!(current?.isFile() && alias?.isFile() && current.nlink === 2n && alias.nlink === 2n && sameFile(current, alias))) return false
+  if (current.dev !== stamp.dev || current.ino !== stamp.ino || stamp.ino === 0n || stamp.dev === 0n) return false
+  return ![target, staging].some(name => SIDECARS.some(suffix => lstatOrNull(`${name}${suffix}`)))
+}
+
+function publishFile(directory: string, staging: string, target: string, stamp: FileStamp, attempt: string): void {
   try { linkSync(staging, target) } catch (error) {
     if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
-    assertTargetAbsent(target)
-    assertStagingIntact(staging, stamp)
-    renameWithRetrySync(staging, target, () => { assertTargetAbsent(target); assertStagingIntact(staging, stamp) })
+    assertPublishable(directory, staging, target, stamp, attempt)
+    renameWithRetrySync(staging, target, () => assertPublishable(directory, staging, target, stamp, attempt))
     fsyncDirectorySync(directory)
     return
   }
   fsyncDirectorySync(directory)
+  // After the fsync and before the alias goes: same inode, nlink 2 and no auxiliary file.
+  if (!aliasIsSafe(staging, target, stamp)) throw unresolved("los dos nombres ya no son el staging verificado sin auxiliares")
   unlinkSync(staging)
   fsyncDirectorySync(directory)
 }
@@ -575,10 +592,7 @@ function settlePublication(directory: string, staging: string, target: string, s
     return "published"
   }
   fsyncDirectorySync(directory)
-  const proof = () => {
-    const current = lstatOrNull(target), alias = lstatOrNull(staging)
-    return Boolean(current?.isFile() && alias?.isFile() && current.nlink === 2n && alias.nlink === 2n && ours(current) && sameFile(current, alias))
-  }
+  const proof = () => aliasIsSafe(staging, target, stamp)
   if (!proof()) throw unresolved("el destino no es el staging verificado con dos nombres")
   unlinkSync(staging)
   fsyncDirectorySync(directory)
@@ -605,12 +619,11 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
     const blocked = restoreStateBlock(target)
     if (blocked) throw failure("Hay una restauración pendiente; la importación espera", blocked)
     moved = moveEmptyIntoTomb(directory, target, attempt)
-    assertTargetAbsent(target)
-    assertStagingIntact(staging, stamp)
+    assertPublishable(directory, staging, target, stamp, attempt)
     // Immediately before the link: a 0.15.12 importer must have its .migrating to reach its own rename.
     revalidateEvidence(directory, startDigest, attempt)
     assertStillOwned(signal)
-    try { publishFile(directory, staging, target, stamp) } catch (error) {
+    try { publishFile(directory, staging, target, stamp, attempt) } catch (error) {
       // Inspect by name and by file identity before deciding; a published file is never undone.
       if (settlePublication(directory, staging, target, stamp) === "absent") throw error
     }
@@ -659,7 +672,8 @@ export async function recoverPublication(directory: string): Promise<void> {
       fsyncDirectorySync(directory)
       // Proof after the fsync and right before the unlink, bound to the inode read at the start.
       const current = lstatOrNull(target), other = lstatOrNull(alias)
-      if (!(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, published) && sameFile(current, other))) {
+      const auxiliary = [target, alias].some(name => SIDECARS.some(suffix => lstatOrNull(`${name}${suffix}`)))
+      if (auxiliary || !(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, published) && sameFile(current, other))) {
         throw unresolved(`nlink=${published.nlink}; no existe el alias exacto del intento`)
       }
       unlinkSync(alias)
