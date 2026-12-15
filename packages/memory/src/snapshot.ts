@@ -1,3 +1,4 @@
+import { sequenceFloor, type SequenceFloor } from "./sharing/sequences.js"
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 import { createReadStream, existsSync } from "node:fs"
 import { lstat, mkdir, open, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises"
@@ -3324,9 +3325,7 @@ function preparePrivateRestore(directory: string, state: SnapshotJournal, vault:
   }
   const memory = join(databases, "memory.sqlite")
   if (existsSync(memory)) {
-    const floor = vault.read<SequenceFloor>("p2p-sequence-floor") ?? {}
-    const positions = vault.read<SignerPositions>("p2p-sequence-positions") ?? {}
-    applySequenceFloor(memory, floor, positions)
+    applySequenceFloor(memory, sequenceFloor(vault))
     reconcileRestoredMemory(memory, state.manifest.created_at)
   }
   const hashes: Record<string, string> = {}
@@ -3675,175 +3674,10 @@ function reconcileRestoredMemory(path: string, exportedAt: string): void {
   } catch (error) { try { db.exec("ROLLBACK") } catch { /* no transaction */ } throw error } finally { db.close() }
 }
 
-export interface SequenceQuery {
-  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>
-  afterCommit?(fn: () => void): void
-}
-
-export interface SequencePosition {
-  at: string
-  id: string
-  origin_seq?: number | null
-}
-
-export interface SequenceFloor {
-  /** Legacy timestamp floors; never used to set sqlite_sequence. */
-  shared_events?: number
-  interhub_events?: number
-  /** Actual local AUTOINCREMENT high-water marks, safe to carry across a restore. */
-  local_seq?: { shared_events?: number; interhub_events?: number }
-}
-
-export interface SequenceEvent {
-  kind: "shared_events" | "interhub_events"
-  signer: string
-  at: string
-  id: string
-  origin_seq?: number | null
-}
-
-type SignerPositions = Record<string, { shared_events?: SequencePosition; interhub_events?: SequencePosition }>
-
-function comparePosition(a: SequencePosition, b: SequencePosition): number {
-  const aSeq = typeof a.origin_seq === "number" && Number.isSafeInteger(a.origin_seq) ? a.origin_seq : null
-  const bSeq = typeof b.origin_seq === "number" && Number.isSafeInteger(b.origin_seq) ? b.origin_seq : null
-  if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq > bSeq ? 1 : -1
-  if (a.at !== b.at) return a.at > b.at ? 1 : -1
-  if (a.id !== b.id) return a.id > b.id ? 1 : -1
-  return 0
-}
-
-function validPosition(value: unknown): value is SequencePosition {
-  if (!value || typeof value !== "object") return false
-  const position = value as SequencePosition
-  return typeof position.at === "string" && typeof position.id === "string"
-}
-
-function originMillis(value: string): number {
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : 0
-}
-
-async function hasTable(sql: SequenceQuery, table: string): Promise<boolean> {
-  return (await sql.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=$1", [table])).length > 0
-}
-
-async function upsertPosition(sql: SequenceQuery, signer: string, kind: SequenceEvent["kind"], position: SequencePosition): Promise<boolean> {
-  const current = (await sql.query<{ origin_seq: number | null; at: string; event_id: string }>(
-    "SELECT origin_seq,at,event_id FROM p2p_signer_positions WHERE signer=$1 AND kind=$2", [signer, kind]))[0]
-  const existing: SequencePosition | null = current ? { origin_seq: current.origin_seq, at: current.at, id: current.event_id } : null
-  if (existing && comparePosition(position, existing) <= 0) return false
-  await sql.query(`INSERT INTO p2p_signer_positions(signer,kind,origin_seq,at,event_id,updated_at)
-    VALUES($1,$2,$3,$4,$5,now()) ON CONFLICT(signer,kind) DO UPDATE SET
-      origin_seq=excluded.origin_seq,at=excluded.at,event_id=excluded.event_id,updated_at=excluded.updated_at`,
-  [signer, kind, position.origin_seq ?? null, position.at, position.id])
-  return true
-}
-
-function mergePosition(target: SignerPositions, signer: string, kind: SequenceEvent["kind"], position: SequencePosition): void {
-  const current = target[signer] ?? {}
-  const existing = current[kind]
-  if (!existing || comparePosition(position, existing) > 0) current[kind] = position
-  target[signer] = current
-}
-
-async function scannedPositions(sql: SequenceQuery, kind: SequenceEvent["kind"]): Promise<Array<{ signer: string; position: SequencePosition }>> {
-  if (!await hasTable(sql, kind)) return []
-  const rows = kind === "shared_events"
-    ? await sql.query<{ signer: string; at: string; id: string; origin_seq: number | null }>("SELECT COALESCE(document->>'author','') AS signer,document->>'created_at' AS at,id,document->>'origin_seq' AS origin_seq FROM shared_events")
-    : await sql.query<{ signer: string; at: string; id: string; origin_seq: number | null }>("SELECT origin_hub_id AS signer,envelope->>'occurred_at' AS at,id,envelope->>'origin_seq' AS origin_seq FROM interhub_events")
-  const positions = new Map<string, SequencePosition>()
-  for (const row of rows) {
-    if (!row.signer || !row.at || !row.id) continue
-    const position: SequencePosition = { at: row.at, id: row.id, origin_seq: row.origin_seq ?? null }
-    const current = positions.get(row.signer)
-    if (!current || comparePosition(position, current) > 0) positions.set(row.signer, position)
-  }
-  return [...positions].map(([signer, position]) => ({ signer, position }))
-}
-
-/**
- * Persists per-signer origin positions and the real local AUTOINCREMENT high-water marks in the same
- * transaction as the event insert. Vault keeps a portable copy for restore; legacy timestamp floors
- * remain for older readers but are never used as sqlite_sequence values.
- */
-export async function recordSequenceFloorFrom(sql: SequenceQuery, vault: Vault, event?: SequenceEvent): Promise<{ shared_events: number; interhub_events: number }> {
-  const previous = vault.read<SequenceFloor>("p2p-sequence-floor") ?? {}
-  const floor = { shared_events: previous.shared_events ?? 0, interhub_events: previous.interhub_events ?? 0 }
-  const stored = vault.read<Record<string, { shared_events?: number; interhub_events?: number }>>("p2p-sequence-floors") ?? {}
-  const legacy: Record<string, { shared_events?: number; interhub_events?: number }> = {}
-  for (const [signer, value] of Object.entries(stored)) {
-    if (typeof value?.shared_events === "number" || typeof value?.interhub_events === "number") legacy[signer] = { ...value }
-  }
-  const positions = vault.read<SignerPositions>("p2p-sequence-positions") ?? {}
-  const canPersist = await hasTable(sql, "p2p_signer_positions")
-  const apply = async (signer: string, kind: SequenceEvent["kind"], position: SequencePosition) => {
-    if (!signer || !position.at || !position.id) return
-    const millis = originMillis(position.at)
-    if (millis) {
-      floor[kind] = Math.max(floor[kind], millis)
-      const current = legacy[signer] ?? {}
-      current[kind] = Math.max(current[kind] ?? 0, millis)
-      legacy[signer] = current
-    }
-    mergePosition(positions, signer, kind, position)
-    if (canPersist) await upsertPosition(sql, signer, kind, position)
-  }
-  if (event) await apply(event.signer, event.kind, { at: event.at, id: event.id, origin_seq: event.origin_seq ?? null })
-  else {
-    for (const kind of ["shared_events", "interhub_events"] as const) {
-      for (const { signer, position } of await scannedPositions(sql, kind)) await apply(signer, kind, position)
-    }
-  }
-  const localSeq = { shared_events: 0, interhub_events: 0 }
-  for (const table of ["shared_events", "interhub_events"] as const) {
-    if (!await hasTable(sql, table)) continue
-    const row = (await sql.query<{ seq: number }>(`SELECT COALESCE(MAX(seq),0) AS seq FROM ${table}`))[0]
-    localSeq[table] = Math.max(0, Number(row?.seq ?? 0))
-  }
-  if (await hasTable(sql, "p2p_sequence_state")) {
-    await sql.query(`INSERT INTO p2p_sequence_state(id,shared_events_seq,interhub_events_seq,updated_at)
-      VALUES(1,$1,$2,now()) ON CONFLICT(id) DO UPDATE SET
-        shared_events_seq=MAX(p2p_sequence_state.shared_events_seq,excluded.shared_events_seq),
-        interhub_events_seq=MAX(p2p_sequence_state.interhub_events_seq,excluded.interhub_events_seq),updated_at=excluded.updated_at`,
-    [localSeq.shared_events, localSeq.interhub_events])
-  }
-  vault.save("p2p-sequence-floors", legacy)
-  vault.save("p2p-sequence-positions", positions)
-  vault.save("p2p-sequence-floor", { ...floor, local_seq: localSeq })
-  return floor
-}
-
-export async function recordSequenceFloor(dbPath: string, vault: Vault): Promise<{ shared_events: number; interhub_events: number }> {
-  if (!existsSync(dbPath)) return recordSequenceFloorFrom({ query: async () => [] }, vault)
-  const gated = openDatabaseWithGate(dbPath, { readOnly: true })
-  try {
-    const db = gated.db
-    return await recordSequenceFloorFrom({ query: async <T,>(sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[])) as T[] }, vault)
-  } finally { gated.release() }
-}
-
-export function applySequenceFloor(dbPath: string, floor: SequenceFloor, positions?: SignerPositions): void {
+export function applySequenceFloor(dbPath: string, floor: SequenceFloor): void {
   if (!existsSync(dbPath)) return
   const db = new DatabaseSync(dbPath)
   try {
-    if (positions) {
-      const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='p2p_signer_positions'").get()
-      if (table) {
-        for (const [signer, kinds] of Object.entries(positions)) {
-          for (const kind of ["shared_events", "interhub_events"] as const) {
-            const position = kinds[kind]
-            if (!validPosition(position)) continue
-            const current = db.prepare("SELECT origin_seq,at,event_id FROM p2p_signer_positions WHERE signer=? AND kind=?").get(signer, kind) as { origin_seq: number | null; at: string; event_id: string } | undefined
-            const existing: SequencePosition | null = current ? { origin_seq: current.origin_seq, at: current.at, id: current.event_id } : null
-            if (existing && comparePosition(position, existing) <= 0) continue
-            db.prepare(`INSERT INTO p2p_signer_positions(signer,kind,origin_seq,at,event_id,updated_at) VALUES(?,?,?,?,?,?)
-              ON CONFLICT(signer,kind) DO UPDATE SET origin_seq=excluded.origin_seq,at=excluded.at,event_id=excluded.event_id,updated_at=excluded.updated_at`)
-              .run(signer, kind, position.origin_seq ?? null, position.at, position.id, new Date().toISOString())
-          }
-        }
-      }
-    }
     const hasSequence = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sqlite_sequence'").get()
     if (!hasSequence) return
     const state = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='p2p_sequence_state'").get()

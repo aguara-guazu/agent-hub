@@ -1,3 +1,4 @@
+import { resumeSequences } from "./sharing/sequences.js"
 import { quarantineExports } from "./projects/export-lease.js"
 import { randomUUID } from "node:crypto"
 import type { ModuleEnabled } from '@agenthub/shared/modules'
@@ -272,9 +273,15 @@ export class MemoryService {
       if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "database_hardlink_unsupported") throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
-    try { await recoverLegacyImports(db, this.directory) } catch (error) {
+    try {
+      await recoverLegacyImports(db, this.directory)
+    } catch (error) {
       await db.close().catch(() => undefined)
       throw new MemoryError(503, `No se pudo recuperar la importación heredada: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    try { await db.transaction(sql => resumeSequences(sql, this.vault)) } catch (error) {
+      await db.close().catch(() => undefined)
+      throw error
     }
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))

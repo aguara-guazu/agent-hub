@@ -1625,4 +1625,12 @@ ALTER TABLE changes ADD COLUMN values_version INTEGER CHECK (
  (values_version IS NULL AND values_z IS NULL) OR
  (values_version IS 1 AND typeof(values_z)='blob' AND before_value IS NULL AND after_value IS NULL));
 CREATE INDEX changes_uncompressed ON changes(created_at) WHERE values_z IS NULL;
-`, changeBackfillMigration]
+`, changeBackfillMigration, `
+CREATE TABLE p2p_voided(kind TEXT NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(kind,seq));
+CREATE TRIGGER shared_position_delete AFTER DELETE ON shared_events BEGIN
+ DELETE FROM p2p_signer_positions WHERE kind='shared_events' AND event_id=OLD.id;
+END;
+CREATE TRIGGER interhub_position_delete AFTER DELETE ON interhub_events BEGIN
+ DELETE FROM p2p_signer_positions WHERE kind='interhub_events' AND event_id=OLD.id;
+END;
+`]

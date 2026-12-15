@@ -9,7 +9,7 @@ import { active, type Member } from "../sharing/schema.js"
 import { canonical, digest, publicIdentity, publicIdentitySchema, signature, validSignature, validateIdentity, type Identity, type PublicIdentity } from "../sharing/crypto.js"
 import { INTERHUB_REMOTE_CLI_KIND, interhubChatPayloadSchema, interhubRemoteSessionId } from "./chat.js"
 import { settleChannelProject, sharedProjectUsable } from "./project-association.js"
-import { recordSequenceFloorFrom } from "../snapshot.js"
+import { prepareSequence, recordSequenceFloorFrom } from "../sharing/sequences.js"
 
 /** Upper bound of one envelope on the wire; the largest legitimate payload is a 16 000 character message. */
 export const MAX_ENVELOPE_BYTES = 96_000
@@ -207,6 +207,7 @@ export class InterhubNetwork {
     const envelope = await this.signEnvelope({ version: 1, channel_id: channelId, origin_agent_id: originAgentId, kind, occurred_at: new Date().toISOString(), payload })
     check(Buffer.byteLength(canonical(envelope)) <= MAX_ENVELOPE_BYTES, "Evento inter-hub demasiado grande", 413)
     await this.store.db.transaction(async sql => {
+      await prepareSequence(sql, this.vault.directory, "interhub_events")
       const inserted = await sql.query<{ seq: number }>("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now()) RETURNING seq",
         [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
       if (inserted.length) await recordSequenceFloorFrom(sql, this.vault, {
@@ -333,6 +334,7 @@ export class InterhubNetwork {
     if (known && (await this.store.db.query("SELECT 1 FROM interhub_events WHERE id=$1", [known]))[0]) return { stored: false }
     const verified = await this.verify(raw, via), event = verified.envelope, local = await this.localIdentity()
     const inserted = await this.store.db.transaction(async sql => {
+      await prepareSequence(sql, this.vault.directory, "interhub_events")
       const rows = await sql.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING seq",
         [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
       if (rows.length) await recordSequenceFloorFrom(sql, this.vault, {
