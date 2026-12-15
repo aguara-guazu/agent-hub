@@ -1273,49 +1273,167 @@ function writeRestoreDiagnostics(directory: string, warnings: SnapshotRestoreWar
   try { writeFileSync(fd, JSON.stringify(body)); fsyncSync(fd) } finally { closeSync(fd) }
   renameWithRetrySync(temp, path)
   fsyncDirectorySync(dir)
+  restoreDiagnosticsState(directory).lastGood = warnings
 }
 
-// N47h: every read-modify-write of restore-diagnostics.json is serialized by a
-// dedicated file lock, never the data lock. A process that already holds it is
-// reentrant; a timeout leaves the last published version visible. The name must
-// not start with ".restore-": restore scans treat that prefix as orphan debris.
+// N47h/N47j/N47k/N47l: restore diagnostics writes are serialized by a dedicated
+// file lock, never the data lock. Reads use the atomically published file, so
+// they never wait for a writer. The lock name must not start with ".restore-":
+// restore scans treat that prefix as orphan debris.
 const RESTORE_DIAGNOSTICS_LOCK = "restore-diagnostics.lock"
 const RESTORE_DIAGNOSTICS_LOCK_TIMEOUT_MS = 2_000
-let restoreDiagnosticsLockDepth = 0
+const RESTORE_DIAGNOSTICS_RECOVERY_WAIT_BUDGET_MS = 10_000
+const RESTORE_DIAGNOSTICS_READ_RETRIES = 3
+const RESTORE_DIAGNOSTICS_READ_RETRY_MS = 20
 
-function withRestoreDiagnosticsLock<T>(directory: string, action: () => T, fallback: () => T): T {
-  if (restoreDiagnosticsLockDepth > 0) return action()
+type RestoreDiagnosticsWriteStatus = "published" | "already_present" | "busy"
+type RestoreDiagnosticsWriteResult =
+  | { status: "published" | "already_present"; warning: SnapshotRestoreWarning }
+  | { status: "busy" }
+
+export class RestoreDiagnosticsBusyError extends Error {
+  readonly code = "restore_diagnostics_busy"
+  readonly statusCode = 503
+  readonly retryAfter = 1
+  constructor() {
+    super("restore_diagnostics_busy")
+    this.name = "RestoreDiagnosticsBusyError"
+  }
+}
+
+interface RestoreDiagnosticsState {
+  depth: number
+  lastGood: SnapshotRestoreWarning[] | null
+}
+
+const restoreDiagnosticsStates = new Map<string, RestoreDiagnosticsState>()
+let restoreDiagnosticsRecoveryActive = false
+let restoreDiagnosticsRecoveryWaitMs = 0
+
+function restoreDiagnosticsScope(directory: string): string {
+  try { return realpathSync(directory) } catch { return resolve(directory) }
+}
+
+function restoreDiagnosticsState(directory: string): RestoreDiagnosticsState {
+  const key = restoreDiagnosticsScope(directory)
+  let state = restoreDiagnosticsStates.get(key)
+  if (!state) {
+    state = { depth: 0, lastGood: null }
+    restoreDiagnosticsStates.set(key, state)
+  }
+  return state
+}
+
+function isRestoreDiagnosticsBusy(error: unknown): boolean {
+  return error instanceof RestoreDiagnosticsBusyError
+    || (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "restore_diagnostics_busy")
+}
+
+function pauseSync(ms: number): void {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function restoreDiagnosticsLockBudgetMs(): number {
+  if (!restoreDiagnosticsRecoveryActive) return RESTORE_DIAGNOSTICS_LOCK_TIMEOUT_MS
+  return Math.max(0, Math.min(
+    RESTORE_DIAGNOSTICS_LOCK_TIMEOUT_MS,
+    RESTORE_DIAGNOSTICS_RECOVERY_WAIT_BUDGET_MS - restoreDiagnosticsRecoveryWaitMs,
+  ))
+}
+
+// Retries with backoff. During recovery the cumulative wait is capped so several
+// timed-out writes cannot add up to a 16 s startup.
+function acquireRestoreDiagnosticsLock(directory: string): () => void {
+  const budget = restoreDiagnosticsLockBudgetMs()
+  if (budget <= 0) throw new RestoreDiagnosticsBusyError()
+  const started = Date.now()
+  const deadline = started + budget
+  let delay = 10
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      try {
+        return acquireFileLockSync(join(directory, "backups", RESTORE_DIAGNOSTICS_LOCK), {
+          timeoutMs: Math.max(1, Math.min(50, remaining)),
+          retryMs: 5,
+        })
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "snapshot_lock_timeout") throw error
+        const left = deadline - Date.now()
+        if (left <= 0) break
+        pauseSync(Math.min(delay, left))
+        delay = Math.min(delay * 2, 200)
+      }
+    }
+  } finally {
+    if (restoreDiagnosticsRecoveryActive) restoreDiagnosticsRecoveryWaitMs += Date.now() - started
+  }
+  throw new RestoreDiagnosticsBusyError()
+}
+
+function withRestoreDiagnosticsLock<T>(directory: string, action: () => T): T {
+  const state = restoreDiagnosticsState(directory)
+  if (state.depth > 0) {
+    try {
+      hubLog(directory).event("backup", "restore_diagnostics_reentrant", {})
+    } catch { /* diagnostics are best effort */ }
+    const error = new Error("restore_diagnostics_reentrant") as Error & { code?: string }
+    error.code = "restore_diagnostics_reentrant"
+    throw error
+  }
   let release: (() => void) | null = null
   try {
-    release = acquireFileLockSync(join(directory, "backups", RESTORE_DIAGNOSTICS_LOCK), { timeoutMs: RESTORE_DIAGNOSTICS_LOCK_TIMEOUT_MS })
+    release = acquireRestoreDiagnosticsLock(directory)
   } catch (error) {
-    try {
-      hubLog(directory).event("backup", "restore_diagnostics_lock_timeout", {
-        error: error instanceof Error ? error.message : String(error),
-      })
-    } catch { /* diagnostics are best effort */ }
-    return fallback()
+    if (isRestoreDiagnosticsBusy(error)) {
+      try {
+        hubLog(directory).event("backup", "restore_diagnostics_lock_timeout", {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      } catch { /* diagnostics are best effort */ }
+    }
+    throw error
   }
-  restoreDiagnosticsLockDepth += 1
+  state.depth += 1
   try { return action() } finally {
-    restoreDiagnosticsLockDepth -= 1
+    state.depth -= 1
     release()
   }
 }
 
-function updateRestoreDiagnostics(directory: string, mutate: (warnings: SnapshotRestoreWarning[]) => SnapshotRestoreWarning[] | null): boolean {
-  return withRestoreDiagnosticsLock(directory, () => {
-    const warnings = mutate(loadRestoreWarnings(directory))
-    if (!warnings) return false
-    writeRestoreDiagnostics(directory, warnings)
-    return true
-  }, () => false)
+function updateRestoreDiagnostics(directory: string, mutate: (warnings: SnapshotRestoreWarning[]) => SnapshotRestoreWarning[] | null): RestoreDiagnosticsWriteStatus {
+  try {
+    return withRestoreDiagnosticsLock(directory, () => {
+      const warnings = mutate(loadRestoreWarnings(directory))
+      if (!warnings) return "already_present"
+      writeRestoreDiagnostics(directory, warnings)
+      return "published"
+    })
+  } catch (error) {
+    if (isRestoreDiagnosticsBusy(error)) return "busy"
+    throw error
+  }
 }
 
-// Reads never block on a writer: the atomic rename always exposes a complete
-// published version, and a lock timeout falls back to that same version.
-function readRestoreWarningsLocked(directory: string): SnapshotRestoreWarning[] {
-  return withRestoreDiagnosticsLock(directory, () => loadRestoreWarnings(directory), () => loadRestoreWarnings(directory))
+// Reads never take the diagnostics lock: writers publish by atomic rename, so a
+// reader sees a complete old or new version. A short retry covers Windows
+// replace semantics; the last good in-memory copy is the final fallback.
+function readRestoreWarningsPublished(directory: string): SnapshotRestoreWarning[] {
+  const state = restoreDiagnosticsState(directory)
+  let failure: unknown = null
+  for (let attempt = 0; attempt < RESTORE_DIAGNOSTICS_READ_RETRIES; attempt++) {
+    try {
+      const warnings = readRestoreDiagnostics(directory)
+      state.lastGood = warnings
+      return mergeRestoreWarnings(warnings, [])
+    } catch (error) {
+      failure = error
+      if (attempt + 1 < RESTORE_DIAGNOSTICS_READ_RETRIES) pauseSync(RESTORE_DIAGNOSTICS_READ_RETRY_MS)
+    }
+  }
+  if (state.lastGood !== null) return mergeRestoreWarnings(state.lastGood, [])
+  throw failure
 }
 
 const RESTORE_WARNING_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -1389,26 +1507,44 @@ function mergeRestoreWarnings(existing: SnapshotRestoreWarning[], incoming: Snap
 }
 
 function loadRestoreWarnings(directory: string): SnapshotRestoreWarning[] {
-  return mergeRestoreWarnings(readRestoreDiagnostics(directory), [])
+  const warnings = readRestoreDiagnostics(directory)
+  restoreDiagnosticsState(directory).lastGood = warnings
+  return mergeRestoreWarnings(warnings, [])
 }
 
-function upsertRestoreDiagnosticWarning(directory: string, warning: SnapshotRestoreWarning): SnapshotRestoreWarning {
+function sameRestoreWarnings(a: readonly SnapshotRestoreWarning[], b: readonly SnapshotRestoreWarning[]): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function upsertRestoreDiagnosticWarning(directory: string, warning: SnapshotRestoreWarning): RestoreDiagnosticsWriteResult {
   const normalized = normalizeRestoreWarning(warning)
-  return withRestoreDiagnosticsLock(directory, () => {
-    const warnings = mergeRestoreWarnings(loadRestoreWarnings(directory), [normalized])
-    writeRestoreDiagnostics(directory, warnings)
-    return warnings.find(item => item.id === normalized.id) ?? normalized
-  }, () => {
-    // Lock timeout: keep the last published version and return the merged view.
-    const warnings = mergeRestoreWarnings(loadRestoreWarnings(directory), [normalized])
-    return warnings.find(item => item.id === normalized.id) ?? normalized
-  })
+  let durable: SnapshotRestoreWarning | undefined
+  let status: RestoreDiagnosticsWriteStatus
+  try {
+    status = withRestoreDiagnosticsLock(directory, () => {
+      const current = loadRestoreWarnings(directory)
+      const warnings = mergeRestoreWarnings(current, [normalized])
+      durable = warnings.find(item => item.id === normalized.id) ?? normalized
+      if (sameRestoreWarnings(current, warnings)) return "already_present"
+      writeRestoreDiagnostics(directory, warnings)
+      return "published"
+    })
+  } catch (error) {
+    if (!isRestoreDiagnosticsBusy(error)) throw error
+    status = "busy"
+  }
+  return status === "busy" ? { status } : { status, warning: durable! }
+}
+
+function requireRestoreDiagnosticsWrite(result: RestoreDiagnosticsWriteResult): SnapshotRestoreWarning {
+  if (result.status === "busy") throw new RestoreDiagnosticsBusyError()
+  return result.warning
 }
 
 /** N47f: journal warnings are imported once per id and never re-added. */
-function importRestoreWarningOnce(directory: string, warning: SnapshotRestoreWarning): void {
+function importRestoreWarningOnce(directory: string, warning: SnapshotRestoreWarning): RestoreDiagnosticsWriteStatus {
   const normalized = normalizeRestoreWarning(warning)
-  updateRestoreDiagnostics(directory, warnings => {
+  return updateRestoreDiagnostics(directory, warnings => {
     if (warnings.some(item => item.id === normalized.id)) return null
     return mergeRestoreWarnings(warnings, [normalized])
   })
@@ -1421,13 +1557,13 @@ function restoreWarningVisible(warning: SnapshotRestoreWarning, at = Date.now())
 }
 
 function pendingRestoreWarnings(directory: string, _consumer?: string): SnapshotRestoreWarning[] {
-  return readRestoreWarningsLocked(directory).filter(warning => restoreWarningVisible(warning))
+  return readRestoreWarningsPublished(directory).filter(warning => restoreWarningVisible(warning))
 }
 
 // N47i: only a durable pending intent is real recovery work. Visible warnings
 // are diagnostics output and must not force the exclusive recovery path.
 function hasPendingRestoreIntents(directory: string): boolean {
-  return readRestoreWarningsLocked(directory).some(warning => warning.status === "intent")
+  return readRestoreWarningsPublished(directory).some(warning => warning.status === "intent")
 }
 
 export function visibleRestoreWarnings(directory: string): SnapshotRestoreWarning[] {
@@ -1448,22 +1584,27 @@ export function markRestoreWarningsLogged(directory: string, ids: readonly strin
   })
 }
 
-export function acknowledgeRestoreWarnings(directory: string, ids: readonly string[]): { acknowledged: string[] } {
-  if (!ids.length) return { acknowledged: [] }
+export function acknowledgeRestoreWarnings(directory: string, ids: readonly string[]): { acknowledged: string[]; already_acknowledged: string[] } {
+  if (!ids.length) return { acknowledged: [], already_acknowledged: [] }
   const wanted = new Set(ids)
   const acknowledged: string[] = []
-  const written = withRestoreDiagnosticsLock(directory, () => {
+  const alreadyAcknowledged: string[] = []
+  withRestoreDiagnosticsLock(directory, () => {
     const warnings = loadRestoreWarnings(directory)
+    let changed = false
     for (const warning of warnings) {
-      if (!wanted.has(warning.id!) || warning.acknowledged_at) continue
+      if (!wanted.has(warning.id!)) continue
+      if (warning.acknowledged_at) {
+        alreadyAcknowledged.push(warning.id!)
+        continue
+      }
       warning.acknowledged_at = new Date().toISOString()
       acknowledged.push(warning.id!)
+      changed = true
     }
-    if (!acknowledged.length) return false
-    writeRestoreDiagnostics(directory, warnings)
-    return true
-  }, () => false)
-  return { acknowledged: written ? acknowledged : [] }
+    if (changed) writeRestoreDiagnostics(directory, warnings)
+  })
+  return { acknowledged, already_acknowledged: alreadyAcknowledged }
 }
 
 function uniqueLockTargets(files: readonly string[]): string[] {
@@ -1505,6 +1646,7 @@ function withRecoveryLocksSync<T>(files: readonly string[], action: () => T): T 
   let failure: unknown = null
   try { result = action() } catch (error) { failure = error }
   try { release() } catch (error) { failure ??= error }
+  if (isRestoreDiagnosticsBusy(failure)) throw failure
   if (failure) throw new Error(`${failure instanceof Error ? failure.message : String(failure)}${detail}`)
   return result as T
 }
@@ -1618,7 +1760,8 @@ function recoverLegacyLockBusy(directory: string, _options: SnapshotOptions, err
     upsertRestoreWarning(directory, next, warning)
     journalSync(directory, next)
   } else {
-    upsertRestoreDiagnosticWarning(directory, warning)
+    const result = upsertRestoreDiagnosticWarning(directory, warning)
+    if (result.status === "busy") throw new RestoreDiagnosticsBusyError()
   }
   const warnings = pendingRestoreWarnings(directory)
   return {
@@ -1639,27 +1782,36 @@ function recoverSnapshotsAtStartupWithLock(directory: string, vault: Vault, opti
 
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
 export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): SnapshotRecoveryResult {
-  const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
-  return withSnapshotLockSync(directory, () => {
-    const lockPaths = dataLockPaths(dataLockFiles(lockTargets))
-    const closedPending = lockPaths.some(path => dataAdmissionForLockPath(path) === "closed-pending")
-    // N56: the journal can name destinations outside the current configuration.
-    // Resolve the complete union before any marker is written.
-    const recoveryFiles = recoveryLockFiles(directory, options)
-    if (closedPending) {
+  const previousActive = restoreDiagnosticsRecoveryActive
+  const previousWait = restoreDiagnosticsRecoveryWaitMs
+  restoreDiagnosticsRecoveryActive = true
+  restoreDiagnosticsRecoveryWaitMs = 0
+  try {
+    const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
+    return withSnapshotLockSync(directory, () => {
+      const lockPaths = dataLockPaths(dataLockFiles(lockTargets))
+      const closedPending = lockPaths.some(path => dataAdmissionForLockPath(path) === "closed-pending")
+      // N56: the journal can name destinations outside the current configuration.
+      // Resolve the complete union before any marker is written.
+      const recoveryFiles = recoveryLockFiles(directory, options)
+      if (closedPending) {
+        return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupWithLock(directory, vault, options, recoveryFiles))
+      }
+      const release = acquireSharedLocksSync(dataLockFiles(lockTargets))
+      let needed = false
+      try { needed = recoveryNeeded(directory, options, recoveryFiles) } finally { release() }
+      if (!needed) {
+        // N47i: no recovery work; still surface visible warnings, but never take
+        // the database exclusive path just to read diagnostics.
+        const warnings = pendingRestoreWarnings(directory)
+        return { action: "none", ...(warnings.length ? { warnings } : {}) }
+      }
       return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupWithLock(directory, vault, options, recoveryFiles))
-    }
-    const release = acquireSharedLocksSync(dataLockFiles(lockTargets))
-    let needed = false
-    try { needed = recoveryNeeded(directory, options, recoveryFiles) } finally { release() }
-    if (!needed) {
-      // N47i: no recovery work; still surface visible warnings, but never take
-      // the database exclusive path just to read diagnostics.
-      const warnings = pendingRestoreWarnings(directory)
-      return { action: "none", ...(warnings.length ? { warnings } : {}) }
-    }
-    return withRecoveryLocksSync(recoveryFiles, () => recoverSnapshotsAtStartupWithLock(directory, vault, options, recoveryFiles))
-  })
+    })
+  } finally {
+    restoreDiagnosticsRecoveryActive = previousActive
+    restoreDiagnosticsRecoveryWaitMs = previousWait
+  }
 }
 
 function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, options: SnapshotOptions = {}, recoveryFiles: readonly string[] = []): SnapshotRecoveryResult {
@@ -1792,6 +1944,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     return recoveryResult("restored")
   } catch (error) {
     if (completeDurable) throw error
+    if (error instanceof RestoreDiagnosticsBusyError) throw error
     // N26e: once final_prepared is durable, an I/O failure is retried forward on
     // the next boot; rolling back here could discard a partially published final set.
     if (finalPrepared && !(error instanceof RestoreIndeterminate)) {
@@ -1928,14 +2081,18 @@ function cleanupRestoreArtifacts(directory: string, state: SnapshotJournal): voi
 
 /** N25 terminal close: only apartados are removed; public databases and sidecars are never touched. */
 function finalizeTerminalJournal(directory: string, state: SnapshotJournal): void {
+  // N47l: the journal is not retired while any of its warnings is unpublished.
+  for (const warning of state.restore_warnings ?? []) {
+    if (importRestoreWarningOnce(directory, warning) === "busy") throw new RestoreDiagnosticsBusyError()
+  }
+  if (readRestoreWarningsPublished(directory).some(warning => warning.status === "intent" && (warning.generation === state.generation || warning.generation === undefined))) {
+    throw new Error("snapshot_restore_cleanup_pending:warnings")
+  }
   cleanupRestoreArtifacts(directory, state)
   if (state.state === "restore_complete") {
     journalSync(directory, { ...state, state: "closed", updated_at: now() })
   } else if (state.state !== "closed") {
     throw new Error("snapshot_restore_terminal_invalid")
-  }
-  if (loadRestoreWarnings(directory).some(warning => warning.status === "intent" && (warning.generation === state.generation || warning.generation === undefined))) {
-    throw new Error("snapshot_restore_cleanup_pending:warnings")
   }
   rmSync(journalFile(directory, state.generation), { force: true })
   fsyncDirectorySync(join(directory, "backups"))
@@ -2724,7 +2881,7 @@ function restoreWarningKey(warning: Pick<SnapshotRestoreWarning, "code" | "datab
 }
 
 function upsertRestoreWarning(directory: string, state: SnapshotJournal, warning: SnapshotRestoreWarning): SnapshotRestoreWarning {
-  const durable = upsertRestoreDiagnosticWarning(directory, warning)
+  const durable = requireRestoreDiagnosticsWrite(upsertRestoreDiagnosticWarning(directory, warning))
   const warnings = state.restore_warnings ?? (state.restore_warnings = [])
   const index = warnings.findIndex(item => restoreWarningIdentity(item) === durable.id)
   if (index >= 0) warnings[index] = { ...warnings[index], ...durable }
@@ -2796,7 +2953,7 @@ function updateStateWarning(state: SnapshotJournal, warning: SnapshotRestoreWarn
 }
 
 function findRestoreWarning(directory: string, predicate: (warning: SnapshotRestoreWarning) => boolean): SnapshotRestoreWarning | undefined {
-  return loadRestoreWarnings(directory).find(predicate)
+  return readRestoreWarningsPublished(directory).find(predicate)
 }
 
 function findSidecarWarning(directory: string, generation: string | undefined, source: string, sha256: string): SnapshotRestoreWarning | undefined {
@@ -2835,10 +2992,13 @@ function mergeStateWarning(state: SnapshotJournal, warning: SnapshotRestoreWarni
 
 /** N47b/N47c/N47d: completes quarantine intents that were durable before a crash. */
 function completePendingRestoreWarnings(directory: string, state: SnapshotJournal): boolean {
-  // N47f: the journal is imported once per id; diagnostics is the only source afterwards.
-  for (const warning of state.restore_warnings ?? []) importRestoreWarningOnce(directory, warning)
+  // N47f/N47l: journal warnings are imported once per id and must be durable
+  // before recovery moves files or retires the journal.
+  for (const warning of state.restore_warnings ?? []) {
+    if (importRestoreWarningOnce(directory, warning) === "busy") throw new RestoreDiagnosticsBusyError()
+  }
   let changed = false
-  const diagnostics = readRestoreWarningsLocked(directory)
+  const diagnostics = readRestoreWarningsPublished(directory)
   for (const stored of diagnostics) {
     if (stored.code !== "restore_sidecar_quarantined" || stored.status !== "intent") continue
     const warning = normalizeRestoreWarning(stored)
@@ -2875,7 +3035,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
             status: "completed",
             updated_at: now(),
           }
-          const durableExtra = upsertRestoreDiagnosticWarning(directory, reused)
+          const durableExtra = requireRestoreDiagnosticsWrite(upsertRestoreDiagnosticWarning(directory, reused))
           if (inState) mergeStateWarning(state, durableExtra)
         } else {
           const extraTarget = quarantineTargetPath(directory, source)
@@ -2893,14 +3053,14 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
             status: "intent",
             updated_at: now(),
           }
-          const durableExtra = upsertRestoreDiagnosticWarning(directory, extraWarning)
+          const durableExtra = requireRestoreDiagnosticsWrite(upsertRestoreDiagnosticWarning(directory, extraWarning))
           if (inState) mergeStateWarning(state, durableExtra)
-          // N47c: the intent is durable before the new sidecar moves.
+          // N47c/N47l: the intent is durable before the new sidecar moves.
           quarantineMoveSync(directory, source, extraTarget)
           durableExtra.status = "completed"
           durableExtra.updated_at = now()
-          upsertRestoreDiagnosticWarning(directory, durableExtra)
-          if (inState) mergeStateWarning(state, durableExtra)
+          const completed = requireRestoreDiagnosticsWrite(upsertRestoreDiagnosticWarning(directory, durableExtra))
+          if (inState) mergeStateWarning(state, completed)
         }
       }
     } else if (sourceExists) {
@@ -2908,6 +3068,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
       if (detail.bytes !== warning.bytes || detail.sha256 !== warning.sha256) {
         warning.status = "invalid"
       } else {
+        // The intent came from the published diagnostics file, so the move is durable.
         quarantineMoveSync(directory, source, target)
         warning.status = "completed"
       }
@@ -2923,7 +3084,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
       }
     }
     warning.updated_at = now()
-    const durableWarning = upsertRestoreDiagnosticWarning(directory, warning)
+    const durableWarning = requireRestoreDiagnosticsWrite(upsertRestoreDiagnosticWarning(directory, warning))
     if (inState) updateStateWarning(state, durableWarning)
     changed = true
   }

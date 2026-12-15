@@ -256,6 +256,9 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     if (statusCode === 503 && code === "database_admission_closed") {
       return reply.code(503).send({ detail: "database_admission_closed", code: "database_admission_closed" })
     }
+    if (statusCode === 503 && code === "restore_diagnostics_busy") {
+      return reply.code(503).header("Retry-After", "1").send({ detail: "restore_diagnostics_busy", code: "restore_diagnostics_busy" })
+    }
     if (statusCode && statusCode >= 400 && statusCode < 500) {
       return reply.code(statusCode).send({ detail: error instanceof Error ? error.message : 'Solicitud inválida' })
     }

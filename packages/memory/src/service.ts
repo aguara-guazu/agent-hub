@@ -400,8 +400,8 @@ export class MemoryService {
         detail: error instanceof MemoryError ? error.message : 'La memoria local no está disponible', warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
   }
-  /** Explicit, idempotent acknowledgement for restore warnings (N47e). */
-  acknowledgeRestoreWarnings(ids: readonly string[]): { acknowledged: string[] } {
+  /** Explicit, idempotent acknowledgement for restore warnings (N47e/N47j). */
+  acknowledgeRestoreWarnings(ids: readonly string[]): { acknowledged: string[]; already_acknowledged: string[] } {
     return ackRestoreWarnings(this.directory, ids)
   }
   async aiSettings(): Promise<AIConfig> {
