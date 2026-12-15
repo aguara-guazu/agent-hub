@@ -1508,4 +1508,106 @@ CREATE INDEX IF NOT EXISTS assistant_profiles_active_project ON assistant_profil
 CREATE INDEX IF NOT EXISTS entities_fact_pending_cover ON entities(kind,(data->>'review_state'),(data->>'category'),id) WHERE kind='fact' AND data->>'review_state'='pending';
 CREATE INDEX IF NOT EXISTS entities_fact_stale_cover ON entities(kind,(data->>'stale'),(data->>'category'),id) WHERE kind='fact' AND data->>'stale' IN (1,'true');
 CREATE INDEX IF NOT EXISTS entities_source_kind_id ON entities(kind,id) WHERE kind IN ('meeting','document','message','issue','note');
+`, String.raw`
+-- Dirty hints only for cataloged models; generations are sparse.
+-- Wildcard rows fan out when a model is activated through materializeDirty.
+DROP TRIGGER IF EXISTS entities_index_dirty_insert;
+CREATE TRIGGER entities_index_dirty_insert AFTER INSERT ON entities
+WHEN EXISTS(SELECT 1 FROM index_models)
+  AND NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL BEGIN
+ INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+ VALUES(NEW.id,'*',0,${NOW})
+ ON CONFLICT(entity_id,model) DO UPDATE SET generation=0,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS entities_index_dirty_update;
+CREATE TRIGGER entities_index_dirty_update AFTER UPDATE OF title,data ON entities
+WHEN (OLD.title IS NOT NEW.title OR OLD.data IS NOT NEW.data) AND EXISTS(SELECT 1 FROM index_models) BEGIN
+ INSERT INTO entity_index_generation(entity_id,generation) VALUES(NEW.id,1)
+ ON CONFLICT(entity_id) DO UPDATE SET generation=entity_index_generation.generation+1;
+ DELETE FROM entity_index_dirty WHERE entity_id=NEW.id;
+ INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+ SELECT NEW.id,'*',generation,${NOW} FROM entity_index_generation WHERE entity_id=NEW.id
+   AND NEW.data->>'memory_state' IS NOT 'archived' AND NEW.data->>'merged_into' IS NULL
+ ON CONFLICT(entity_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS fragments_index_dirty_insert;
+CREATE TRIGGER fragments_index_dirty_insert AFTER INSERT ON fragments
+WHEN EXISTS(SELECT 1 FROM index_models) BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.version_id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS fragments_index_dirty_update;
+CREATE TRIGGER fragments_index_dirty_update AFTER UPDATE OF text,version_id ON fragments
+WHEN (OLD.text IS NOT NEW.text OR OLD.version_id IS NOT NEW.version_id) AND EXISTS(SELECT 1 FROM index_models) BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(OLD.version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ DELETE FROM version_index_dirty WHERE version_id=OLD.version_id;
+ INSERT INTO version_index_generation(version_id,generation)
+ SELECT NEW.version_id,1 WHERE NEW.version_id<>OLD.version_id
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.version_id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS versions_index_dirty_insert;
+CREATE TRIGGER versions_index_dirty_insert AFTER INSERT ON versions
+WHEN EXISTS(SELECT 1 FROM index_models) BEGIN
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ VALUES(NEW.id,'*',0,${NOW})
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=0,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS sources_index_dirty_current;
+CREATE TRIGGER sources_index_dirty_current AFTER UPDATE OF current_version_id ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.current_version_id IS NOT NEW.current_version_id
+  AND EXISTS(SELECT 1 FROM index_models) BEGIN
+ INSERT INTO version_index_generation(version_id,generation)
+ SELECT OLD.current_version_id,1 WHERE OLD.current_version_id IS NOT NULL
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ DELETE FROM version_index_dirty WHERE version_id=OLD.current_version_id;
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.current_version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.current_version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.current_version_id
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+DROP TRIGGER IF EXISTS sources_index_dirty_active;
+CREATE TRIGGER sources_index_dirty_active AFTER UPDATE OF status ON sources
+WHEN NEW.current_version_id IS NOT NULL AND OLD.status IS NOT NEW.status
+  AND EXISTS(SELECT 1 FROM index_models) BEGIN
+ INSERT INTO version_index_generation(version_id,generation) VALUES(NEW.current_version_id,1)
+ ON CONFLICT(version_id) DO UPDATE SET generation=version_index_generation.generation+1;
+ DELETE FROM version_index_dirty WHERE version_id=NEW.current_version_id;
+ INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+ SELECT NEW.current_version_id,'*',generation,${NOW} FROM version_index_generation WHERE version_id=NEW.current_version_id
+   AND NEW.status='active'
+ ON CONFLICT(version_id,model) DO UPDATE SET generation=excluded.generation,changed_at=excluded.changed_at;
+END;
+
+-- Preserve pending hints for models that are already cataloged, then reset
+-- generations: absent rows mean generation 0 and are created on first increment.
+INSERT INTO entity_index_dirty(entity_id,model,generation,changed_at)
+SELECT d.entity_id,m.model,0,d.changed_at FROM entity_index_dirty d JOIN index_models m WHERE d.model='*'
+ON CONFLICT(entity_id,model) DO UPDATE SET generation=0,changed_at=excluded.changed_at;
+INSERT INTO version_index_dirty(version_id,model,generation,changed_at)
+SELECT d.version_id,m.model,0,d.changed_at FROM version_index_dirty d JOIN index_models m WHERE d.model='*'
+ON CONFLICT(version_id,model) DO UPDATE SET generation=0,changed_at=excluded.changed_at;
+DELETE FROM entity_index_dirty WHERE model='*';
+DELETE FROM version_index_dirty WHERE model='*';
+DELETE FROM entity_index_dirty WHERE NOT EXISTS(SELECT 1 FROM index_models);
+DELETE FROM version_index_dirty WHERE NOT EXISTS(SELECT 1 FROM index_models);
+UPDATE entity_index_dirty SET generation=0;
+UPDATE version_index_dirty SET generation=0;
+DELETE FROM entity_index_generation;
+DELETE FROM version_index_generation;
+
+-- Unused fact indexes.
+DROP INDEX IF EXISTS entities_fact_state;
+DROP INDEX IF EXISTS entities_fact_pending;
+DROP INDEX IF EXISTS entities_fact_stale_true;
+-- Keep only kind, order expression and id.
+DROP INDEX IF EXISTS entities_kind_order;
+CREATE INDEX entities_kind_order ON entities(kind,COALESCE(data->>'occurred_at',created_at) DESC,id);
 `]

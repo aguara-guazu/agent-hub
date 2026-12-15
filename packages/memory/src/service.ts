@@ -12,7 +12,7 @@ import { MediaRuntime } from './transcriptions/media-runtime.js'
 import { NativeEmbeddingPool } from './native-embeddings.js'
 import { NATIVE_EMBEDDING_MODEL } from './embedding-model.js'
 import { z } from 'zod'
-import { MemoryDatabase } from './database.js'
+import { MemoryDatabase, openMemoryDatabase } from './database.js'
 import { Vault, defaultAI, localUrl, type AIConfig } from './config.js'
 import { MemoryStore } from './store.js'
 import { MemoryOperations } from './operations.js'
@@ -242,9 +242,9 @@ export class MemoryService {
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
     }
     verifyPublishedMigration(this.directory)
-    const db = new MemoryDatabase(databaseFile(this.directory))
-    try { await db.migrate() } catch {
-      await db.close().catch(() => undefined)
+    let db: MemoryDatabase
+    try { db = await openMemoryDatabase(databaseFile(this.directory)) } catch (error) {
+      if ((error as { code?: string }).code === 'memory_migration_failed') throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
     if (hasLegacyMigrationEvidence(this.directory, this.vault)) {
