@@ -1611,4 +1611,7 @@ DROP INDEX IF EXISTS entities_fact_stale_true;
 -- Keep only kind, order expression and id.
 DROP INDEX IF EXISTS entities_kind_order;
 CREATE INDEX entities_kind_order ON entities(kind,COALESCE(data->>'occurred_at',created_at) DESC,id);
-`, legacyImportMarkerMigration]
+`, legacyImportMarkerMigration, `
+CREATE INDEX IF NOT EXISTS entities_order ON entities(COALESCE(data->>'occurred_at',created_at) DESC,id)
+WHERE data->>'memory_state' IS NOT 'archived';
+`]
