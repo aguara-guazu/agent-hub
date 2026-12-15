@@ -15,7 +15,6 @@ import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone, SnapshotWorkerSource } from "./snapshot-worker.js"
 import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, isReservedRecordingsLockName, legacyRecordingsLockPath, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, restartRequiredError } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
-import { rebindPublishedMigration } from "./legacy-postgres.js"
 import { fsyncDirectory, fsyncDirectorySync, isCurrentRestoreTempNonce, renameWithRetryAsync, renameWithRetrySync, restoreTempNonce } from "./durable-fs.js"
 import { databaseFileIdentity } from "./database-path.js"
 
@@ -3529,13 +3528,6 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
 /** durable close after the final images are public and verified. */
 function completeRestoredJournal(directory: string, state: SnapshotJournal): void {
   if (state.state !== "final_prepared") throw new Error("restore_journal_invalid")
-  // Rebind only from the recoverable final_prepared state. The restore journal's
-  // final hash is the authority; the public path is re-checked before trusting it.
-  if (state.restore_plan?.destinations.memoryDb?.staged) {
-    const expected = state.restore_final_hashes?.memoryDb
-    if (!expected) throw new Error("restore_final_hashes_missing")
-    rebindPublishedMigration(directory, expected)
-  }
   const complete: SnapshotJournal = { ...state, state: "restore_complete", updated_at: now() }
   journalSync(directory, complete)
   finalizeTerminalJournal(directory, complete)

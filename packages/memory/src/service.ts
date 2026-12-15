@@ -28,7 +28,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { assertDataDirectoryIdentity, consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration, verifyPublishedMigrationIfPending, type MigrationState } from "./legacy-postgres.js"
+import { databaseFile, migrationState, needsMigration } from "./legacy-postgres.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -192,12 +192,8 @@ export class MemoryService {
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
-    await verifyPublishedMigrationIfPending(this.directory)
     const permit = acquireDataOpenPermit(file)
     try {
-      // The shared lock is held across verification and open; a publisher needs
-      // the exclusive and cannot interpose between both steps.
-      verifyPublishedMigration(this.directory)
       const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return undefined
         throw error
@@ -249,23 +245,19 @@ export class MemoryService {
       if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
       else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
     }
-    await verifyPublishedMigrationIfPending(this.directory)
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
     }
     let db: MemoryDatabase
     try {
-      db = await openMemoryDatabase(databaseFile(this.directory), () => verifyPublishedMigration(this.directory))
+      db = await openMemoryDatabase(databaseFile(this.directory))
       this.admissionDb = db
       this.admittedAt = Date.now()
     } catch (error) {
       const code = (error as { code?: string }).code
       if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict" || code === "legacy_migration_state_unreadable" || code === "database_hardlink_unsupported") throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
-    }
-    if (hasLegacyMigrationEvidence(this.directory, this.vault)) {
-      await reconcilePublishedMigration(this.directory, db)
     }
     try { await recoverLegacyImports(db, this.directory) } catch (error) {
       await db.close().catch(() => undefined)
@@ -322,8 +314,6 @@ export class MemoryService {
     await operations.interhub.ready
     const current: NonNullable<MemoryService["current"]> = { db, store, snapshots, ai, operations, runner, network, hints, stop }
     if (this.orchestrationOwner) current.schedules = this.createSchedules(db, store, ai, operations)
-    // Consume the publication proof only after every initialization step succeeded.
-    await consumePublishedMigration(this.directory)
     this.current = current
     void this.scheduleMaintenanceQuickCheck()
     return current
@@ -465,27 +455,7 @@ export class MemoryService {
     const restoreWarnings = visibleRestoreWarnings(this.directory)
     const configuration = { database_configured: true, google_client_configured: this.vault.has("google-client"),
       deepseek_configured: this.vault.has("deepseek"), google_redirect_url: this.google.redirectUrl }
-    try {
-      await verifyPublishedMigrationIfPending(this.directory)
-    } catch (error) {
-      const code = (error as { code?: string }).code
-      let migration: MigrationState | null = null
-      try { migration = migrationState(this.directory) } catch { /* reported by code below */ }
-      return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0,
-        ai: defaultAI, ...(code ? { code } : {}), migration,
-        detail: code ?? (error instanceof Error ? error.message : "La memoria local no está disponible"),
-        warnings: restoreWarnings, restore_warnings: restoreWarnings }
-    }
     if (needsMigration(this.directory, this.vault)) {
-      try {
-        assertDataDirectoryIdentity(this.directory)
-      } catch (error) {
-        const code = (error as { code?: string }).code
-        return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0,
-          ai: defaultAI, ...(code ? { code } : {}),
-          detail: code ?? (error instanceof Error ? error.message : "La memoria local no está disponible"),
-          warnings: restoreWarnings, restore_warnings: restoreWarnings }
-      }
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === "failed" ? "migration_pending" as const : "migrating" as const, ...configuration, counts: {}, pending_jobs: 0,
         ai: defaultAI, migration, detail: migration?.state === "failed" ? migration.error : "La memoria se está migrando a su nuevo formato", warnings: restoreWarnings, restore_warnings: restoreWarnings }
