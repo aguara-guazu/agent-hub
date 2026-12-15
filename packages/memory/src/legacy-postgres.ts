@@ -3,7 +3,7 @@
 // The image is built in a private sibling file and describes itself through a provenance row:
 // nothing outside the image tracks whether an import is complete.
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, rmSync, statSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, rmSync, statSync, unlinkSync, type BigIntStats } from "node:fs"
 import { open } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -11,9 +11,10 @@ import { pathToFileURL } from "node:url"
 import pg from "pg"
 import type { Vault } from "./config.js"
 import { MemoryDatabase, storageConverter } from "./database.js"
-import { fsyncDirectorySync } from "./durable-fs.js"
-import { acquireFileLock } from "./file-lock.js"
-import { startManagedDatabase } from "./runtime.js"
+import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
+import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
+import { restoreStateBlock } from "./restore-state.js"
+import { startManagedDatabase, stopManagedDatabase } from "./runtime.js"
 
 export const DATABASE_FILE = "memory.sqlite"
 /** Fixed temporary of the 0.15.12 importer, which does not take the import mutex. */
@@ -24,6 +25,9 @@ const SIDECARS = ["-wal", "-shm", "-journal"] as const
 const PROVENANCE_KEY = "legacy_import"
 const PROVENANCE_VERSION = 1
 const MUTEX_TIMEOUT_MS = 600_000
+const EXCLUSIVE_TIMEOUT_MS = 60_000
+/** link(2) failures that mean "this filesystem cannot hard link": publication falls back to rename. */
+const LINK_UNSUPPORTED = new Set(["EXDEV", "EPERM", "ENOTSUP", "EOPNOTSUPP"])
 const RETRY_DELAY_MS = 5 * 60_000
 /** Insertion order satisfies foreign keys; checks are also deferred and verified at the end. */
 const TABLES = ["entities", "connectors", "sources", "versions", "identities", "fragments", "fragment_projects", "links", "evidence", "link_evidence",
@@ -36,7 +40,7 @@ const introducedIn = (table: string) => table === "entity_embeddings" ? 2
   : ["tasks", "task_evidence", "task_events", "agent_sessions", "agent_notes"].includes(table) ? 3 : 1
 
 export interface MigrationState {
-  state: "running" | "failed" | "staged" | "completed"
+  state: "running" | "failed" | "completed"
   started_at: string; updated_at: string; attempts: number
   table?: string; copied: number; total: number
   tables: Record<string, number>
@@ -84,7 +88,6 @@ export async function requestMigrationRetry(directory: string): Promise<void> {
 }
 export function migrationDue(directory: string): boolean {
   const state = progress.get(progressKey(directory))
-  if (state?.state === "staged") return false
   return state?.state !== "failed" || !state.next_attempt_at || Date.parse(state.next_attempt_at) <= Date.now()
 }
 
@@ -177,11 +180,11 @@ function verifyImage(file: string, expected: Provenance): void {
 }
 
 /**
- * Copies PostgreSQL into `memory.sqlite.legacy-<attempt>` and returns it sealed and verified.
+ * Copies PostgreSQL into `memory.sqlite.legacy-<attempt>` and returns the stamp of the sealed, verified file.
  * The file is not published here. The caller holds the import mutex and no data lock: the
  * MemoryDatabase handle is closed before anything waits for an exclusive.
  */
-async function importToStaging(directory: string, vault: Vault, attempt: string, state: MigrationState, signal?: AbortSignal): Promise<string> {
+async function importToStaging(directory: string, vault: Vault, attempt: string, state: MigrationState, signal?: AbortSignal): Promise<FileStamp> {
   const url = legacyDatabaseUrl(vault)
   if (!url) throw new Error("No hay una base PostgreSQL configurada para migrar")
   const staging = stagingFile(directory, attempt)
@@ -269,7 +272,7 @@ async function importToStaging(directory: string, vault: Vault, attempt: string,
     sealImage(staging)
     verifyImage(staging, provenance)
     verified = true
-    return staging
+    return stampOf(lstatSync(staging, { bigint: true }))
   } finally {
     if (source) {
       if (transaction) await source.query("ROLLBACK").catch(() => undefined)
@@ -278,6 +281,125 @@ async function importToStaging(directory: string, vault: Vault, attempt: string,
     await target?.close().catch(() => undefined)
     if (!verified) removeStaging(directory, attempt)
   }
+}
+
+/** What the sealed staging file looked like when it was verified; held in memory, never persisted. */
+interface FileStamp { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }
+const stampOf = (info: BigIntStats): FileStamp => ({ dev: info.dev, ino: info.ino, size: info.size, mtimeNs: info.mtimeNs })
+
+function lstatOrNull(path: string): BigIntStats | null {
+  try { return lstatSync(path, { bigint: true }) } catch (error) {
+    // Only ENOENT is absence; any other error blocks the decision.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+}
+/** Physical equality. A zero dev or ino (some Windows volumes) proves nothing. */
+function sameFile(left: BigIntStats, right: BigIntStats): boolean {
+  return left.ino !== 0n && left.dev !== 0n && left.ino === right.ino && left.dev === right.dev
+}
+function conflict(message: string, detail?: string): Error {
+  return Object.assign(failure(message, detail), { code: "legacy_import_conflict" })
+}
+
+/** The public name must be free: no entry at all, and no orphan -wal, -shm or -journal without a base. */
+function assertTargetAbsent(target: string): void {
+  const info = lstatOrNull(target)
+  if (info) throw conflict("Ya existe un archivo en el destino de la memoria", info.isFile() ? "memory.sqlite" : "no_regular")
+  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) throw conflict("Hay archivos auxiliares de SQLite sin su base", suffix)
+}
+
+function assertStagingIntact(staging: string, stamp: FileStamp): void {
+  const info = lstatOrNull(staging)
+  if (!info?.isFile() || info.nlink !== 1n) throw conflict("El staging verificado ya no es un archivo regular único")
+  const now = stampOf(info)
+  if (now.dev !== stamp.dev || now.ino !== stamp.ino || now.size !== stamp.size || now.mtimeNs !== stamp.mtimeNs) throw conflict("El staging verificado cambió antes de publicarse")
+  for (const suffix of SIDECARS) if (lstatOrNull(`${staging}${suffix}`)) throw conflict("El staging verificado tiene archivos auxiliares", suffix)
+}
+
+/**
+ * Publishes `staging` as `target`: link, directory fsync, alias unlink, directory fsync. The
+ * name only ever refers to a complete file. Filesystems without hard links get one rename after
+ * the caller re-checked absence; a rename that crosses devices aborts and never copies.
+ */
+function publishFile(directory: string, staging: string, target: string): void {
+  try { linkSync(staging, target) } catch (error) {
+    if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
+    assertTargetAbsent(target)
+    renameWithRetrySync(staging, target)
+    fsyncDirectorySync(directory)
+    return
+  }
+  fsyncDirectorySync(directory)
+  unlinkSync(staging)
+  fsyncDirectorySync(directory)
+}
+
+/** Reads the physical outcome of an interrupted publish. "published" only once the directory fsync repeats cleanly. */
+function settlePublication(directory: string, staging: string, target: string): "absent" | "published" {
+  const published = lstatOrNull(target)
+  if (!published) return "absent"
+  if (!published.isFile()) throw conflict("El destino de la memoria no es un archivo regular")
+  const alias = lstatOrNull(staging)
+  if (alias) {
+    if (!sameFile(published, alias)) throw conflict("Otro proceso publicó una memoria durante la importación")
+    unlinkSync(staging)
+  }
+  fsyncDirectorySync(directory)
+  return "published"
+}
+
+/** An image that did not become public is rebuilt from PostgreSQL. A staging that is the public file's second name stays for recovery. */
+function discardUnpublished(directory: string, attempt: string): void {
+  try {
+    const staging = lstatOrNull(stagingFile(directory, attempt)), published = lstatOrNull(databaseFile(directory))
+    if (staging && !(published && sameFile(published, staging))) removeStaging(directory, attempt)
+  } catch { /* the next attempt clears abandoned staging names under the mutex */ }
+}
+
+/**
+ * Decides and publishes under the data exclusive. The shared lock is never held while waiting
+ * for it: the staging handle was closed before this point.
+ */
+async function publishStaging(directory: string, attempt: string, stamp: FileStamp): Promise<void> {
+  const target = databaseFile(directory), staging = stagingFile(directory, attempt)
+  const release = await acquireFileLocks([target], { timeoutMs: EXCLUSIVE_TIMEOUT_MS })
+  try {
+    const blocked = restoreStateBlock(target)
+    if (blocked) throw failure("Hay una restauración pendiente; la importación espera", blocked)
+    assertTargetAbsent(target)
+    assertStagingIntact(staging, stamp)
+    try { publishFile(directory, staging, target) } catch (error) {
+      // Inspect by name and by file identity before deciding; a published file is never undone.
+      if (settlePublication(directory, staging, target) === "absent") throw error
+    }
+  } finally { await release().catch(() => undefined) }
+}
+
+/**
+ * A cut between link and unlink leaves the database with two names. Before anything opens it, the
+ * alias is retired only when it is a regular file named like an attempt and is physically the
+ * same file as the public one, checked under the exclusive. Without that proof nothing is deleted.
+ */
+export async function recoverPublication(directory: string): Promise<void> {
+  const target = databaseFile(directory)
+  const first = lstatOrNull(target)
+  if (!first?.isFile() || first.nlink < 2n) return
+  const releaseMutex = await acquireFileLock(importMutex(directory), { timeoutMs: MUTEX_TIMEOUT_MS })
+  try {
+    const release = await acquireFileLocks([target], { timeoutMs: EXCLUSIVE_TIMEOUT_MS })
+    try {
+      const published = lstatOrNull(target)
+      if (!published?.isFile() || published.nlink < 2n) return
+      const aliases = readdirSync(directory).filter(name => STAGING_NAME.test(name) && !SIDECARS.some(suffix => name.endsWith(suffix)))
+        .filter(name => { const info = lstatOrNull(join(directory, name)); return Boolean(info?.isFile() && sameFile(published, info)) })
+      if (published.nlink !== 2n || aliases.length !== 1) {
+        throw Object.assign(failure("La memoria tiene más de un nombre y no se pudo comprobar cuál retirar", `nlink=${published.nlink}; alias=${aliases.length}`), { code: "legacy_publication_unresolved" })
+      }
+      unlinkSync(join(directory, aliases[0]!))
+      fsyncDirectorySync(directory)
+    } finally { await release().catch(() => undefined) }
+  } finally { await releaseMutex().catch(() => undefined) }
 }
 
 async function runMigration(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
@@ -300,9 +422,16 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     }
     assertNoOldWorkerFiles(directory)
     removeAbandonedStaging(directory)
-    await importToStaging(directory, vault, randomUUID(), state, signal)
+    const attempt = randomUUID()
+    const stamp = await importToStaging(directory, vault, attempt, state, signal)
     delete state.table
-    state.state = "staged"
+    try { await publishStaging(directory, attempt, stamp) } catch (error) {
+      discardUnpublished(directory, attempt)
+      throw error
+    }
+    // The managed cluster is stopped only after the image is public; its data directory stays in place.
+    await stopManagedDatabase(directory).catch(() => undefined)
+    state.state = "completed"
     touch(state)
     return result()
   } catch (error) {

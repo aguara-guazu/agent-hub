@@ -28,7 +28,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, migrationState, needsMigration } from "./legacy-postgres.js"
+import { databaseFile, migrationState, needsMigration, recoverPublication } from "./legacy-postgres.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -192,6 +192,7 @@ export class MemoryService {
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
+    await recoverPublication(this.directory)
     const permit = acquireDataOpenPermit(file)
     try {
       const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
@@ -245,6 +246,7 @@ export class MemoryService {
       if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
       else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
     }
+    await recoverPublication(this.directory)
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
