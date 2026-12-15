@@ -108,6 +108,22 @@ export function useMemoryReady() {
   })
 }
 
+/** Native copies that can be restored while the memory waits for an import; the answer is 409 once it is ready. */
+export function useOfflineBackups() {
+  return useQuery({ queryKey: ["memory-offline-backups"], retry: false, queryFn: () => api.get<{ items: Array<{ id: string; created_at: string }> }>("/memory/migration/backups") })
+}
+
+export function useRestoreOffline() {
+  const { t } = useT("memory")
+  const toast = useToast()
+  const cache = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api.post("/memory/migration/restore", { id }),
+    onSuccess: () => { void cache.invalidateQueries({ queryKey: ["memory-status"] }); toast.success(t("gate.restoreDone")) },
+    onError: () => toast.error(t("gate.restoreFailed")),
+  })
+}
+
 export function useRetryMigration() {
   const cache = useQueryClient()
   return useMutation({ mutationFn: () => api.post("/memory/migration/retry"), onSuccess: () => void cache.invalidateQueries({ queryKey: ["memory-status"] }) })

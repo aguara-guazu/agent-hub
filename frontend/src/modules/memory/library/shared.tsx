@@ -3,6 +3,7 @@ import type { ReactNode } from "react"
 import { Button, Tag } from "../../../components/ui/basics"
 import { Empty, ErrorState, Loading } from "../../../components/ui/display"
 import { useFormat, useT } from "../../../i18n/useT"
+import { RecoveryActions } from "../RecoveryActions"
 import { highlightParts, isEntityKind, useMemoryReady, useRetryMigration } from "../memory-view"
 
 const MARK_STYLE = { background: "var(--accent-weak)", color: "var(--text)", borderRadius: "var(--r-sm)", padding: "0 2px" }
@@ -46,7 +47,7 @@ export function MemoryGate({ children }: { children: ReactNode }) {
     return <Empty tone="warn" icon="sync" title={t("gate.waitingTitle")} detail={t("gate.waitingDetail")} />
   }
   if (data.state === "migration_pending" && data.migration?.action_required) {
-    return <Empty tone="warn" icon="warning" title={t("gate.actionRequiredTitle")} detail={t("gate.actionRequiredDetail")} action={<Button small disabled={retry.isPending} onClick={() => retry.mutate()}>{t("gate.importAgain")}</Button>} />
+    return <Empty tone="warn" icon="warning" title={t("gate.actionRequiredTitle")} detail={t("gate.actionRequiredDetail")} action={<RecoveryActions />} />
   }
   if (data.state === "migration_pending") {
     return <Empty tone="danger" icon="warning" title={t("gate.pendingTitle")} detail={t("gate.pendingDetail")} action={<Button small disabled={retry.isPending} onClick={() => retry.mutate()}>{t("gate.retryMigration")}</Button>} />

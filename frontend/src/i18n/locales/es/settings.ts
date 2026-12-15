@@ -14,7 +14,6 @@ const settings = {
       migrationPending: "La actualización de la memoria no se completó. Los datos anteriores siguen intactos.",
       retryMigration: "Reintentar actualización",
       actionRequired: "Falta la memoria local. Cerrá la versión anterior de Agent Hub. Podés importar los datos anteriores, pero podrían faltar cambios recientes.",
-      importAgain: "Importar memoria de nuevo",
       waiting: "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos: este aviso se actualiza solo.",
       workerIdle: "El procesamiento en segundo plano está detenido: lo nuevo espera hasta que vuelva el servicio.",
       workerRetrying: "El procesamiento en segundo plano está reintentando tras un error.",

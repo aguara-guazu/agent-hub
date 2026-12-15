@@ -16,7 +16,6 @@ const settings = {
       migrationPending: "The memory upgrade didn't finish. Previous data is intact.",
       retryMigration: "Retry upgrade",
       actionRequired: "Local memory is missing. Close the previous version of Agent Hub. You can import the previous data, but recent changes may be missing.",
-      importAgain: "Import memory again",
       waiting: "Another import is running or couldn't be checked. Close the previous version of Agent Hub and wait a few minutes: this notice updates by itself.",
       workerIdle: "Background processing is stopped: new items wait until the service is back.",
       workerRetrying: "Background processing is retrying after an error.",

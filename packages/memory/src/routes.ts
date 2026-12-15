@@ -124,6 +124,11 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     try { return await (await service.get()).operations.call(input.operation, input.input, actor.id, undefined, controller.signal) }
     finally { reply.raw.off('close', abort) }
   })
+  app.get("/api/memory/migration/backups", { preHandler: auth }, async () => ({ items: await service.offlineBackups() }))
+  app.post("/api/memory/migration/restore", { preHandler: auth }, async request => service.admission.track("backup", async () => {
+    const input = parse(z.object({ id }).strict(), request.body)
+    return service.prepareOfflineRestore(input.id)
+  }))
   app.post('/api/memory/migration/retry', { preHandler: auth }, async () => {
     const outcome = await requestMigrationRetry(options.directory)
     // A retry that enables nothing is never a 200: the caller gets the reason as a code.

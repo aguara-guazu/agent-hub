@@ -463,6 +463,23 @@ export class MemoryService {
     if (!schedules) return
     await startClockThenRecover(schedules.runtime, this.moduleEnabled("agents") ? createFleetRecovery(db, operations.usage, operations.fleet, operations.usageNotices, operations.teams ? { restart: input => operations.teams!.continueMemberFresh(input.member_id, input.generation) } : undefined) : undefined)
   }
+  /**
+   * Native copies that can be restored while the memory is waiting for an import. The SnapshotStore used here
+   * never opens the SQLite: it lists and stages files, and the restore is applied by the startup recovery.
+   */
+  private offlineSnapshots(): SnapshotStore {
+    if (!needsMigration(this.directory, this.vault)) throw new MemoryError(409, "La memoria local está disponible: no hace falta restaurar desde acá.", false, "restore_not_needed")
+    return new SnapshotStore(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0", desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+  }
+  async offlineBackups() {
+    return (await this.offlineSnapshots().list()).filter(backup => backup.header_valid).sort((a, b) => b.created_at.localeCompare(a.created_at))
+  }
+  async prepareOfflineRestore(backupId: string) {
+    const snapshots = this.offlineSnapshots()
+    const backup = (await snapshots.list()).find(item => item.id === backupId && item.header_valid)
+    if (!backup) throw new MemoryError(404, "No se encontró ese respaldo", false, "backup_not_found")
+    return snapshots.prepareRestore(backup.path)
+  }
   async status() {
     const restoreWarnings = visibleRestoreWarnings(this.directory)
     const configuration = { database_configured: true, google_client_configured: this.vault.has("google-client"),

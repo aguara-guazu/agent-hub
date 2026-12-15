@@ -4,6 +4,7 @@ import { Banner, Button } from "../../components/ui"
 import { useT } from "../../i18n"
 import { api } from "../../lib/api"
 import { useMemoryStatus } from "../../lib/memory"
+import { RecoveryActions } from "../../modules/memory/RecoveryActions"
 import { workerActive, workerRetrying } from "./memory"
 
 /**
@@ -25,7 +26,7 @@ export function useMemoryBanner(own: ReactNode = null): ReactNode {
     return <Banner tone="neutral">{percent === null ? t("page.memory.migrating") : t("page.memory.migratingPercent", { percent })}</Banner>
   }
   if (data.state === "migration_pending" && data.migration?.blocking) return <Banner tone="warn">{t("page.memory.waiting")}</Banner>
-  if (data.state === "migration_pending" && data.migration?.action_required) return <Banner tone="warn" action={<Button small disabled={retryMigration.isPending} onClick={() => retryMigration.mutate()}>{t("page.memory.importAgain")}</Button>}>{t("page.memory.actionRequired")}</Banner>
+  if (data.state === "migration_pending" && data.migration?.action_required) return <Banner tone="warn" action={<RecoveryActions />}>{t("page.memory.actionRequired")}</Banner>
   if (data.state === "migration_pending") return <Banner tone="warn" action={<Button small disabled={retryMigration.isPending} onClick={() => retryMigration.mutate()}>{t("page.memory.retryMigration")}</Button>}>{t("page.memory.migrationPending")}</Banner>
   if (own) return own
   if (data.ready && workerRetrying(data)) return <Banner tone="warn">{t("page.memory.workerRetrying")}</Banner>
