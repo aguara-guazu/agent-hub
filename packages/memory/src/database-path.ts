@@ -4,6 +4,20 @@ import { basename, dirname, join, resolve } from "node:path"
 export const MEMORY_FILE = "memory-v1.sqlite"
 export const PREVIOUS_MEMORY_FILE = "memory.sqlite"
 
+// The lock may create intermediate directories. Resolve the existing prefix first
+// so that the lock and the new file agree even under a symlink such as macOS /tmp.
+function resolveNewDatabase(absolute: string): string {
+  let parent = dirname(absolute)
+  let suffix = basename(absolute)
+  for (;;) {
+    try { return join(realpathSync(parent), suffix) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(parent) === parent) throw error
+    }
+    suffix = join(basename(parent), suffix)
+    parent = dirname(parent)
+  }
+}
+
 /**
  * Physical identity of a SQLite database. Resolving only the parent directory is not enough:
  * a symlink to the file can put its WAL/SHM under a different lock.
@@ -18,11 +32,7 @@ export function physicalDatabasePath(file: string): string {
     const code = (error as NodeJS.ErrnoException).code
     if (code !== "ENOENT") throw error
   }
-  let parent = dirname(absolute)
-  try { parent = realpathSync(parent) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-  }
-  return join(parent, basename(absolute))
+  return resolveNewDatabase(absolute)
 }
 
 /**
@@ -37,11 +47,7 @@ export function physicalDatabasePathForLock(file: string): string {
     const code = (error as NodeJS.ErrnoException).code
     if (code !== "ENOENT") throw error
   }
-  let parent = dirname(absolute)
-  try { parent = realpathSync(parent) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-  }
-  return join(parent, basename(absolute))
+  return resolveNewDatabase(absolute)
 }
 
 /** The lock lives beside the resolved database, where SQLite creates WAL and SHM. */
