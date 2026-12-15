@@ -1,5 +1,7 @@
 // Short-lived migration process. Runs on process.execPath with
 // ELECTRON_RUN_AS_NODE=1; the service process never keeps this working set.
+import { compactMigration } from "./projects/change-history.js"
+import { changeBackfillMigration } from "./migrations.js"
 import { SqliteEngine } from "./database-engine.js"
 import { acquireFileLocks } from "./file-lock.js"
 import { applyMigrations } from "./migration-apply.js"
@@ -112,7 +114,11 @@ async function main(): Promise<void> {
     try {
       engine.exec("CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
       applied = await applyMigrations({
-        exec: sql => { checkpoint(); engine!.exec(sql) },
+        exec: sql => {
+          checkpoint()
+          if (sql === changeBackfillMigration) compactMigration(engine!, checkpoint)
+          engine!.exec(sql)
+        },
         query: <T,>(sql: string, params?: unknown[]) => { checkpoint(); return engine!.query(sql, params) as T[] },
       }, new Set(versions))
       if (applied > 0 && process.env.AGENTHUB_MIGRATION_QUICK_CHECK === "1") {

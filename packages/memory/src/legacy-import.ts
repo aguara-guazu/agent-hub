@@ -960,7 +960,7 @@ export async function importLegacyJson(store: MemoryStore, path: string): Promis
         await sql.many(current.insert, rows)
       }
       const columnsFor = async (table: string) => {
-        const columns = await sql.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid'`)
+        const columns = await sql.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid' AND name NOT IN ('values_z','values_version')`)
         check(columns.length > 0, `Tabla desconocida en el respaldo: ${table}`)
         return columns
       }

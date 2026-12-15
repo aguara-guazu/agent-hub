@@ -13,6 +13,7 @@ const NOW = `(strftime('%Y-%m-%dT%H:%M:%fZ','now'))`
 const ENTITY_TEXT = (row: string) => `${row}.title || char(10) || COALESCE(${row}.data->>'description','') || char(10) || COALESCE(${row}.data->>'text','')
   || char(10) || COALESCE(${row}.data->>'email','') || char(10) || COALESCE(${row}.data->>'category','') || char(10) || COALESCE(${row}.data->>'status','')`
 
+export const changeBackfillMigration = "SELECT 1 /* changes: compressed history */"
 export const migrations = [String.raw`
 CREATE TABLE entities (
   rid INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
@@ -1618,4 +1619,10 @@ WHERE data->>'memory_state' IS NOT 'archived';
 CREATE TABLE job_history(kind TEXT PRIMARY KEY,completed INTEGER NOT NULL,input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL);
 CREATE INDEX jobs_completed_age ON jobs(updated_at) WHERE state='completed';
 CREATE INDEX jobs_connector_history ON jobs(kind,payload->>'connector_id',updated_at) WHERE kind IN ('sync','gmail');
-`]
+`, `
+ALTER TABLE changes ADD COLUMN values_z BLOB;
+ALTER TABLE changes ADD COLUMN values_version INTEGER CHECK (
+ (values_version IS NULL AND values_z IS NULL) OR
+ (values_version IS 1 AND typeof(values_z)='blob' AND before_value IS NULL AND after_value IS NULL));
+CREATE INDEX changes_uncompressed ON changes(created_at) WHERE values_z IS NULL;
+`, changeBackfillMigration]

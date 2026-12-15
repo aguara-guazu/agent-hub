@@ -1,3 +1,4 @@
+import { portableChange } from "./projects/change-history.js"
 import { markExport, withExportLease } from "./projects/export-lease.js"
 import { mkdir, open, readFile, rm, writeFile, unlink } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
@@ -47,6 +48,7 @@ async function exportOriginals(store: MemoryStore) {
         let first = true
         for await (const rows of sql.batches(`SELECT * FROM ${table}`)) {
           for (const row of rows) {
+            if (table === "changes") portableChange(row)
             // Session routing keys and process bindings are local credentials, not portable history.
             if (table === 'chat_sessions') Object.assign(row, { key_hash: `restored:${randomUUID()}`, native_id: null, gateway_session_id:null, process_id: null, process_started: null, lease_until: null, state: 'offline', closed_at: exportedAt, capability: 'next_turn', orca_terminal: null, team_seen:false, bootstrap_sent_at:null, bootstrap_attempts:0 })
             // Vectors keep the pgvector text form so backups stay interchangeable with earlier versions.
@@ -115,7 +117,7 @@ async function restoreOriginals(store: MemoryStore, raw: unknown) {
     check(!(await sql.query('SELECT id FROM entities LIMIT 1')).length, 'La restauración requiere una memoria vacía para preservar los datos existentes', 409)
     await sql.query('PRAGMA defer_foreign_keys=ON')
     for (const table of tables) {
-      const columns = await sql.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid'`)
+      const columns = await sql.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid' AND name NOT IN ('values_z','values_version')`)
       const rows = (backup.tables[table] ?? []).map((row): Record<string,unknown> => normalizeBackupRow(table,row,backup.schema_version,backup.exported_at))
       const keys = [...new Set(rows.flatMap(row => Object.keys(row)))].filter(k => k !== 'search_text')
       check(keys.every(k => columns.some(c => c.name === k)), 'El respaldo contiene columnas desconocidas')

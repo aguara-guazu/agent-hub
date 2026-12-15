@@ -42,7 +42,7 @@ const TABLES = ["entities", "connectors", "sources", "versions", "identities", "
   "tasks", "task_evidence", "task_events", "agent_sessions", "agent_notes"] as const
 const BATCH = 2000
 /** Columns added to SQLite after PostgreSQL was retired: the source never had them and they stay NULL. */
-const SQLITE_ONLY_COLUMNS: Readonly<Record<string, readonly string[]>> = { tasks: ["assignee_account_id", "due_at"] }
+const SQLITE_ONLY_COLUMNS: Readonly<Record<string, readonly string[]>> = { changes: ["values_z", "values_version"], tasks: ["assignee_account_id", "due_at"] }
 const introducedIn = (table: string) => table === "entity_embeddings" ? 2
   : ["tasks", "task_evidence", "task_events", "agent_sessions", "agent_notes"].includes(table) ? 3 : 1
 
