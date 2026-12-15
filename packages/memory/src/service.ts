@@ -128,7 +128,7 @@ export class MemoryService {
   private maintenanceTimer: ReturnType<typeof setTimeout> | null = null
   private jobs: MemoryJobLoop | null = null
   private sharingChanged: (() => void) | undefined
-  private revision = 0
+  private revision = 1
   private readonly revisionWaiters = new Set<() => void>()
   private readonly revisionLog: Array<{ revision: number; resources: string[] }> = []
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,

@@ -51,11 +51,13 @@ export function useMemoryRevision() {
         try {
           const result = await api.get<{ revision: number; resources?: string[] }>(`/memory/revision?since=${revision ?? 0}`)
           if (stopped) break
+          const unchanged = result.revision === (revision ?? 0)
           if (result.revision !== revision) {
             // The first response is the baseline: queries may have read before it arrived.
             if (revision === undefined || visible) invalidate(revision === undefined ? undefined : result.resources)
             revision = result.revision
           }
+          if (unchanged) await pause()
         } catch {
           if (stopped) break
           await pause()
