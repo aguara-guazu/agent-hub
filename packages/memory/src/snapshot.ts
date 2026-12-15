@@ -438,11 +438,25 @@ async function withExclusiveDataLocks<T>(targets: SnapshotTargets, action: () =>
   const release = await acquireFileLocks(dataLockFiles(targets))
   try { return await action() } finally { await release() }
 }
+const confirmedUpdateFile = "confirmed-update.json"
+
 function protectedSnapshots(directory: string, memoryDatabase?: string): Set<string> {
   const updates = readJournals(directory)
     .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
   const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
+  let confirmed: string | undefined
+  try {
+    const path = join(directory, "backups", confirmedUpdateFile)
+    if (lstatSync(path).isFile()) {
+      const record = JSON.parse(readFileSync(path, "utf8"))
+      const found = updates.find(({ state }) => state.backup_id === record.id && state.generation === record.generation)
+      if (record.version === 1 && found && lstatSync(join(directory, "backups", record.id + ".ahb")).isFile()) confirmed = record.id
+    }
+  } catch { /* Sin evidencia durable se conservan todas las actualizaciones. */ }
+  for (const { state } of updates) {
+    if (!confirmed || confirmed === state.backup_id) protectedPaths.add(join(directory, "backups", state.backup_id + ".ahb"))
+  }
   if (memoryDatabase && existsSync(memoryDatabase)) {
     const gated = openDatabaseWithGate(memoryDatabase, { readOnly: true })
     try {
@@ -890,6 +904,27 @@ export class SnapshotStore {
     return result.sort((a, b) => b.created_at.localeCompare(a.created_at))
   }
 
+  async confirmUpdate(id: string) {
+    await withSnapshotLock(this.directory, async () => {
+      const entry = readJournals(this.directory).find(({ state }) =>
+        state.state === "published" && state.reason === "update" && state.backup_id === id)
+      if (!entry || !SNAPSHOT_ID.test(id)) throw new Error("update_backup_unknown")
+      const path = join(this.backups, id + ".ahb")
+      if (!(await lstat(path)).isFile()) throw new Error("update_backup_missing")
+      const { manifest } = await readHeader(path)
+      if (manifest.id !== id || manifest.generation !== entry.state.generation) throw new Error("update_backup_changed")
+      const destination = join(this.backups, confirmedUpdateFile)
+      const temp = destination + "." + randomUUID() + ".tmp"
+      const handle = await open(temp, "wx", 0o600)
+      try {
+        await handle.writeFile(JSON.stringify({ version: 1, id, generation: manifest.generation }))
+        await handle.sync()
+      } finally { await handle.close() }
+      await renameWithRetryAsync(temp, destination)
+      await fsyncDirectory(this.backups)
+    })
+  }
+
   async rotate(): Promise<RetentionReport> {
     return withSnapshotLock(this.directory, () => withSharedDataLocks(this.targets, () => this.rotateLocked()))
   }
@@ -906,7 +941,9 @@ export class SnapshotStore {
       .filter(({ state }) => (state.state === "restore_prepared" || state.state === "restoring" || state.state === "restore_complete" || state.state === "indeterminate") && state.snapshot)
       .map(({ state }) => state.snapshot!)
     for (const path of restoreSnapshots) keep.add(path)
+    const published = new Set(readJournals(this.directory).filter(({ state }) => state.state === "published").map(({ state }) => state.backup_id))
     for (const item of listed) {
+      if (!published.has(item.id) || item.path !== join(this.backups, item.id + ".ahb")) keep.add(item.path)
       if (keep.has(item.path)) continue
       if (!item.verified) { errors.push(`No se pudo verificar ${item.id}; se conserva`); continue }
       await rm(item.path, { force: true }).then(() => removed.push(item.id), error => errors.push(`${item.id}: ${error instanceof Error ? error.message : String(error)}`))
@@ -932,7 +969,7 @@ export class SnapshotStore {
     const uid = typeof process.getuid === "function" ? process.getuid() : null
     for (const name of await readdir(this.backups)) {
       if (!(name.endsWith(".tmp") || name.startsWith(".tmp-") || name.startsWith(".verify-") || name.startsWith(".restore-") || name.startsWith(".rollback-")) || name === ".lock") continue
-      if (protectedNames.has(name)) continue
+      if (protectedNames.has(name) || name.endsWith(".json.tmp")) continue
       const path = join(this.backups, name)
       const info = await lstat(path).catch(() => null)
       if (!info || info.isSymbolicLink()) continue

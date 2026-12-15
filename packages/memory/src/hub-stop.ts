@@ -62,6 +62,7 @@ export class HubStopCoordinator {
     fleet?: HubTeamRuntime
     admission: AdmissionGate
     backup(reason?: string): Promise<BackupReceipt>
+    confirmUpdate?(id: string): Promise<void>
     log: HubLog
     startupTransaction?: string
     legacyGateways?(): Promise<import("./update-drain.js").LegacyGatewayScan>
@@ -376,6 +377,10 @@ export class HubStopCoordinator {
         })
         this.log(stopId, "applied", { drain_boot_id: bootId, transaction_id: transactionId ?? null })
         stop = await this.requireStop(stopId)
+      }
+      if (stop.reason === "update" && this.deps.confirmUpdate) {
+        check(stop.backup_id, "Falta el respaldo de la actualización.", 409)
+        await this.deps.confirmUpdate(stop.backup_id)
       }
       check(drain.requestCommittedStop(), "No se pudo programar el cierre del core; reintentá el mismo commit.", 503)
       clearTimeout(this.timer)

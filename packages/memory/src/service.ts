@@ -299,6 +299,7 @@ export class MemoryService {
     operations.chat.usageEnabled=this.usageEnabled
     const stop: HubStopCoordinator = new HubStopCoordinator({ db, chat: operations.chat,
       ...(operations.fleet instanceof HubTeamRuntime ? { fleet: operations.fleet } : {}), admission: this.admission,
+      confirmUpdate: id => snapshots.confirmUpdate(id),
       backup: (reason?: string) => this.createSnapshot({ requireFleetIdle: false, ...(reason ? { reason } : {}) }), log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
       ...(this.legacyGateways ? { legacyGateways: this.legacyGateways } : {}) })
     if (this.orchestrationOwner) {
