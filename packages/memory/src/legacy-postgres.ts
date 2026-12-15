@@ -513,8 +513,12 @@ async function readPublishedLegacyMarker(query: SqlQuery): Promise<Record<string
  * the already admitted writer so reconciliation never opens a second database.
  */
 export async function reconcilePublishedMigration(directory: string, db: MemoryDatabase): Promise<MigrationState | null> {
+  const stateExists = existsSync(join(directory, STATE_FILE))
+  const consumedExists = existsSync(consumedStateMarker(directory))
+  if (!stateExists && !consumedExists) return null
   const consumed = readConsumedState(directory)
   if (consumed?.database && validConsumedState(directory, consumed)) return null
+  if (!stateExists) return null
   const current = migrationState(directory)
   if ((current?.state === "completed" || current?.state === "verified") && !current.state_sync_pending) return current
   if (!hasDatabase(directory)) return current
@@ -612,11 +616,14 @@ function unlinkTemporaryWithIdentity(
  * admissible before the first open; once `verified`, the sidecars are ours.
  */
 export function verifyPublishedMigration(directory: string, state?: MigrationState | null): DurableFileIdentity | null {
+  const stateExists = state === undefined ? existsSync(join(directory, STATE_FILE)) : true
+  if (state === undefined && !stateExists && !existsSync(consumedStateMarker(directory))) return null
   const consumed = readConsumedState(directory)
   if (consumed?.database) {
     const valid = validConsumedState(directory, consumed)
     if (valid?.database) return valid.database
   }
+  if (state === undefined && !stateExists) return null
   const current = state === undefined ? migrationState(directory) : state
   if (!current) return null
   if (current.publication_intent) {
@@ -803,8 +810,12 @@ export async function verifyPublishedMigrationIfPending(directory: string): Prom
 
 /** Consume the durable first-open proof only after the service opened successfully. */
 export async function consumePublishedMigration(directory: string): Promise<void> {
+  const stateExists = existsSync(join(directory, STATE_FILE))
+  const consumedExists = existsSync(consumedStateMarker(directory))
+  if (!stateExists && !consumedExists) return
   const consumed = readConsumedState(directory)
   if (consumed?.database && validConsumedState(directory, consumed)) return
+  if (!stateExists) return
   const current = migrationState(directory)
   if (!current) return
   if (!current.pending_verification) {
