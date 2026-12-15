@@ -1,4 +1,5 @@
-import { spawn, execFile, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
+import { launchFleet, signalFleet } from "./fleet-launcher.js"
+import { execFile, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants, statSync } from "node:fs"
 import { inspectNativeProcess } from '@agenthub/gateway'
@@ -687,7 +688,7 @@ export class FleetProcessManager {
     const env = { ...(input.env ?? process.env) }
     for (const key of Object.keys(env)) if (/^(AGENTHUB_|ORCA_|ELECTRON_RUN_AS_NODE$|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$|CODEX_THREAD_ID$)/i.test(key)) delete env[key]
     if (input.isolate_connectors && input.cli === 'claude_code') env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
-    const launcher = this.options.launcher ?? ((command, argv, { binaryPath: _diagnosticPath, ...options }) => spawn(command, argv, { ...options, stdio: "pipe" }))
+    const launcher = this.options.launcher ?? launchFleet
     const command = input.cli === "claude_code" ? "claude" : input.cli === "kiro" ? "kiro-cli" : "codex"
     // Resolve once with the effective launcher environment. The path is diagnostic only: executing it would change Windows PATHEXT semantics.
     const binaryPath = input.binary_path ?? this.options.binaryPath ?? resolveExecutable(command, env)
@@ -750,7 +751,14 @@ export class FleetProcessManager {
       }
     })
     child.once("error", () => { this.fail(s, "fleet_spawn_failed"); void this.observeExit(s, null, null).finally(closed) })
-    child.once("exit", (code, signal) => { void this.observeExit(s, code, signal) })
+    let direct: { code: number | null; signal: NodeJS.Signals | null } | undefined
+    child.on("message", message => {
+      if (typeof message === "object" && message && "type" in message && message.type === "fleet_exit") {
+        const result = message as { code?: number; signal?: NodeJS.Signals }
+        direct = { code: result.code ?? null, signal: result.signal ?? null }
+      }
+    })
+    child.once("exit", (code, signal) => { void this.observeExit(s, direct ? direct.code : code, direct ? direct.signal : signal) })
     child.once('close', () => {
       void this.observeExit(s, null, null).finally(() => {
         buffer = ""; closed()
@@ -991,22 +999,11 @@ export class FleetProcessManager {
         s.status.hub_signal_at = new Date().toISOString()
       }
     }
-    if (process.platform === "win32") {
-      const killed = await new Promise<boolean>(resolve => {
-        execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 1_000, windowsHide: true }, error => resolve(!error))
-      })
-      if (!killed) return "unverified"
-      record("taskkill /T /F")
-      return "sent"
-    }
     try {
-      process.kill(-pid, signal)
+      if (!await signalFleet(s.child, signal)) return s.exited ? "absent" : "unverified"
       record(signal)
       return "sent"
-    } catch {
-      // The signal did not reach an owned process group. Child exit evidence is recorded separately by observeExit.
-      return "absent"
-    }
+    } catch { return "unverified" }
   }
   private terminate(s: Session): Promise<void> {
     if (s.cleanup) return s.cleanup
@@ -1020,13 +1017,12 @@ export class FleetProcessManager {
       try {
         await Promise.race([s.closed, new Promise<void>(resolve => { timer = setTimeout(resolve, delay) })])
       } finally { clearTimeout(timer) }
-      // The direct child's exit ends ownership; descendants left behind need the F3 supervisor.
       const kill = await this.signal(s, "SIGKILL")
       try {
         await Promise.race([s.closed, new Promise<void>(resolve => { timer = setTimeout(resolve, delay) })])
       } finally { clearTimeout(timer) }
       s.child.stdout.destroy(); s.child.stderr.destroy()
-      const uncertain = term === "unverified" || kill === "unverified"
+      const uncertain = !s.exited || term === "unverified" || kill === "unverified"
       s.status.cleanup_state = uncertain ? "uncertain" : "complete"
       if (uncertain) {
         s.status.cleanup_error = "fleet_process_identity_unverified"

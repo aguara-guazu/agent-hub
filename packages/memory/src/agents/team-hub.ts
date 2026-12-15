@@ -1,7 +1,8 @@
 import { residentApproval, residentAgent } from './resident-team.js'
 import { hubLog } from "../report.js"
 import { unavailableActivity, type FleetActivity } from './fleet-activity.js'
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from "node:child_process"
+import { launchFleet } from "./fleet-launcher.js"
 import { randomUUID, createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readdir, realpath, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -118,9 +119,7 @@ export class HubTeamRuntime implements TeamOrca {
       launcher: (command, args, launchOptions) => {
         const configured = { ...launchOptions, env: this.cleanEnv(launchOptions.env ?? this.env) }
         if (options.launcher) return options.launcher(command, args, configured)
-        const { binaryPath: _diagnosticPath, ...spawnOptions } = configured
-        // Keep libuv's normal launcher resolution; the resolved path is only diagnostic (PATHEXT/.cmd on Windows).
-        return spawn(command, args, { ...spawnOptions, stdio: "pipe" })
+        return launchFleet(command, args, configured)
       },
       onEvent: event => this.enqueue(event.id, async () => {
         if (event.state === 'starting') {
