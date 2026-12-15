@@ -15,6 +15,8 @@ const settings = {
       migratingPercent: "Memory is being upgraded: {{percent}}%.",
       migrationPending: "The memory upgrade didn't finish. Previous data is intact.",
       retryMigration: "Retry upgrade",
+      actionRequired: "Local memory is missing and there are signs it existed before. If an older version of Agent Hub is open, close it. Then restore a backup or import again from the previous PostgreSQL; your previous data is intact.",
+      importAgain: "Import again",
       workerIdle: "Background processing is stopped: new items wait until the service is back.",
       workerRetrying: "Background processing is retrying after an error.",
       retry: "Retry",

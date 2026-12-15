@@ -13,6 +13,8 @@ const settings = {
       migratingPercent: "La memoria se está actualizando: {{percent}} %.",
       migrationPending: "La actualización de la memoria no se completó. Los datos anteriores siguen intactos.",
       retryMigration: "Reintentar actualización",
+      actionRequired: "Falta la memoria local y hay indicios de que ya existió. Si tenés abierta una versión anterior de Agent Hub, cerrala. Después restaurá una copia de seguridad o importá de nuevo desde el PostgreSQL anterior; los datos anteriores siguen intactos.",
+      importAgain: "Importar de nuevo",
       workerIdle: "El procesamiento en segundo plano está detenido: lo nuevo espera hasta que vuelva el servicio.",
       workerRetrying: "El procesamiento en segundo plano está reintentando tras un error.",
       retry: "Reintentar",

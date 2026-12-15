@@ -42,6 +42,9 @@ export function MemoryGate({ children }: { children: ReactNode }) {
     const total = data.migration?.total ?? 0, copied = data.migration?.copied ?? 0
     return <Empty icon="sync" title={t("gate.migratingTitle")} detail={total ? t("gate.migratingProgress", { percent: Math.floor((copied * 100) / total) }) : t("gate.migratingPreparing")} />
   }
+  if (data.state === "migration_pending" && data.migration?.action_required) {
+    return <Empty tone="danger" icon="warning" title={t("gate.actionRequiredTitle")} detail={t("gate.actionRequiredDetail")} action={<Button small disabled={retry.isPending} onClick={() => retry.mutate()}>{t("gate.importAgain")}</Button>} />
+  }
   if (data.state === "migration_pending") {
     return <Empty tone="danger" icon="warning" title={t("gate.pendingTitle")} detail={t("gate.pendingDetail")} action={<Button small disabled={retry.isPending} onClick={() => retry.mutate()}>{t("gate.retryMigration")}</Button>} />
   }

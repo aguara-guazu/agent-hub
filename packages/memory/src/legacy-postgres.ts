@@ -24,6 +24,7 @@ const OLD_WORKER_TEMP = "memory.sqlite.migrating"
 const STAGING_PREFIX = "memory.sqlite.legacy-"
 const STAGING_NAME = /^memory\.sqlite\.legacy-[0-9a-f-]{36}(?:-wal|-shm|-journal)?$/
 const SIDECARS = ["-wal", "-shm", "-journal"] as const
+const EMPTY_PREFIX = "memory.sqlite.empty-"
 const PROVENANCE_KEY = LEGACY_IMPORT_KEY
 /** State file of 0.15.12. It is only evidence on the cold path, when no database exists. */
 const LEGACY_STATE_FILE = "migration.json"
@@ -91,7 +92,6 @@ export function needsMigration(directory: string, vault: Vault): boolean {
 /** Progress and retry schedule live in memory: a new process starts from the image on disk. */
 const progress = new Map<string, MigrationState>()
 const active = new Map<string, Promise<MigrationState>>()
-const explicitImport = new Set<string>()
 const progressKey = (directory: string) => resolve(directory)
 const touch = (state: MigrationState) => { state.updated_at = new Date().toISOString() }
 
@@ -99,13 +99,28 @@ export function migrationState(directory: string): MigrationState | null {
   const state = progress.get(progressKey(directory))
   return state ? { ...state, tables: { ...state.tables } } : null
 }
+/**
+ * A retry that answers an evidence diagnosis is a one-use authorization: bound to the evidence and the
+ * source seen when it was granted, consumed when the next attempt starts, and never able to skip
+ * activity from another importer.
+ */
+interface Authorization { digest: string; fingerprint: string }
+const authorizations = new Map<string, Authorization>()
+/** Source fingerprint of the last evidence diagnosis, kept to bind the authorization to that source. */
+const diagnosed = new Map<string, string>()
+
 /** Lets the next worker iteration retry a failed migration immediately. */
 export async function requestMigrationRetry(directory: string): Promise<void> {
   const key = progressKey(directory)
   const state = progress.get(key)
   if (state?.state !== "failed") return
-  // The explicit action that D2 asks for: this attempt may import despite the evidence.
-  if (state.action_required) explicitImport.add(key)
+  if (state.action_required) {
+    const fingerprint = diagnosed.get(key)
+    try {
+      const current = collectEvidence(directory)
+      if (fingerprint && !current.activity.length) authorizations.set(key, { digest: evidenceDigest(current.found), fingerprint })
+    } catch { /* without a reading of the evidence there is nothing to authorize */ }
+  }
   state.next_attempt_at = new Date().toISOString()
   touch(state)
 }
@@ -113,7 +128,7 @@ export function migrationDue(directory: string): boolean {
   const key = progressKey(directory)
   const state = progress.get(key)
   if (state?.state !== "failed") return true
-  if (state.action_required && !explicitImport.has(key)) return false
+  if (state.action_required && !authorizations.has(key)) return false
   return !state.next_attempt_at || Date.parse(state.next_attempt_at) <= Date.now()
 }
 
@@ -142,33 +157,91 @@ function present(path: string): boolean {
   }
 }
 
+/** Activity this recent in a 0.15.12 state file or temporary means its importer may still be running. */
+const LIVE_WINDOW_MS = 10 * 60_000
+
+interface Evidence {
+  /** Label of each sign of an earlier import, with a stamp that changes when the sign changes. */
+  found: Map<string, string>
+  /** Signs of an importer that may be running right now. These are never skipped by an authorization. */
+  activity: string[]
+}
+const evidenceDigest = (found: Map<string, string>): string =>
+  createHash("sha256").update([...found].map(([label, stamp]) => `${label}=${stamp}`).sort().join("\n")).digest("hex")
+const namesDigest = (names: string[]): string => createHash("sha256").update([...names].sort().join("\n")).digest("hex")
+const stampText = (info: BigIntStats): string => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`
+
+function readTextOrNull(path: string): string | null {
+  try { return readFileSync(path, "utf8") } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+}
+function recordedState(text: string): { state: unknown; updated: number } {
+  try {
+    const value = JSON.parse(text) as { state?: unknown; updated_at?: unknown } | null
+    return { state: value?.state, updated: typeof value?.updated_at === "string" ? Date.parse(value.updated_at) : Number.NaN }
+  } catch { return { state: undefined, updated: Number.NaN } }
+}
+
 /**
- * Signs of an earlier import, read only on the cold path (no memory.sqlite). Any of them means the
- * data may have existed and was lost, so the import is not automatic. PostgreSQL is never removed.
- *   - migration.json of 0.15.12 saying completed (running and failed allow a retry);
+ * Signs of an earlier import or of a lost database, read only on the cold path (no memory.sqlite).
+ * Any of them means the data may have existed, so the import is not automatic. PostgreSQL is never removed.
+ *   - migration.json of 0.15.12 saying completed, or a migration.json.tmp that contradicts it;
  *   - a memory.sqlite.migrating, whose owner may still be a 0.15.12 worker;
- *   - a SQLite image inside backups or snapshots.
- * An unreadable or unrecognised state file counts as contradictory evidence, never as absence.
+ *   - native copies (.ahb), restore journals and their leftovers, and SQLite images in snapshot folders.
+ * A sign that cannot be read, or that has an unknown shape, counts as a sign, never as absence.
+ * 0.15.12 records no pid or lock: the only liveness evidence is the updated_at it rewrites with each
+ * batch in migration.json and the modification time of its files.
  */
-function legacyEvidence(directory: string): string[] {
-  const found: string[] = []
-  let text: string | null = null
-  try { text = readFileSync(join(directory, LEGACY_STATE_FILE), "utf8") } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") found.push(`${LEGACY_STATE_FILE} ilegible`)
+function collectEvidence(directory: string): Evidence {
+  const found = new Map<string, string>(), activity: string[] = []
+  const now = Date.now()
+  const recent = (info: BigIntStats) => now - Number(info.mtimeNs / 1_000_000n) < LIVE_WINDOW_MS
+  const probe = (label: string, action: () => void) => {
+    try { action() } catch { found.set(`${label} ilegible`, "ilegible") }
   }
-  if (text !== null) {
-    let recorded: unknown
-    try { recorded = (JSON.parse(text) as { state?: unknown } | null)?.state } catch { /* classified below */ }
-    if (recorded === "completed" || recorded === "verified") found.push(`${LEGACY_STATE_FILE}: ${recorded}`)
-    else if (recorded !== "running" && recorded !== "failed") found.push(`${LEGACY_STATE_FILE} con contenido no reconocido`)
+  probe(LEGACY_STATE_FILE, () => {
+    const path = join(directory, LEGACY_STATE_FILE), info = lstatOrNull(path)
+    const text = info ? readTextOrNull(path) : null
+    const main = text === null ? null : recordedState(text)
+    if (main && info) {
+      if (main.state === "completed" || main.state === "verified") found.set(`${LEGACY_STATE_FILE}: ${main.state}`, stampText(info))
+      else if (main.state !== "running" && main.state !== "failed") found.set(`${LEGACY_STATE_FILE} con contenido no reconocido`, stampText(info))
+      else if (main.state === "running" && (now - main.updated < LIVE_WINDOW_MS || recent(info))) activity.push(`${LEGACY_STATE_FILE}: en curso`)
+    }
+    const tempPath = `${path}.tmp`, tempInfo = lstatOrNull(tempPath)
+    if (!tempInfo) return
+    const temp = recordedState(readTextOrNull(tempPath) ?? "")
+    if (temp.state === "completed" || temp.state === "verified") {
+      if (main?.state !== temp.state) found.set(`${LEGACY_STATE_FILE}.tmp contradice al principal`, stampText(tempInfo))
+    } else if (temp.state !== "running" && temp.state !== "failed") found.set(`${LEGACY_STATE_FILE}.tmp con contenido no reconocido`, stampText(tempInfo))
+    if (recent(tempInfo)) activity.push(`${LEGACY_STATE_FILE}.tmp reciente`)
+  })
+  for (const suffix of ["", ...SIDECARS]) {
+    const name = `${OLD_WORKER_TEMP}${suffix}`
+    probe(name, () => {
+      const info = lstatOrNull(join(directory, name))
+      if (!info) return
+      found.set(name, stampText(info))
+      if (recent(info)) activity.push(`${name} reciente`)
+    })
   }
-  for (const suffix of ["", ...SIDECARS]) if (present(join(directory, `${OLD_WORKER_TEMP}${suffix}`))) found.push(`${OLD_WORKER_TEMP}${suffix}`)
-  const backups = join(directory, "backups")
-  let names: string[] = []
-  try { names = readdirSync(backups) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error }
-  const images = names.filter(name => !name.startsWith(".") && (present(join(backups, name, DATABASE_FILE)) || present(join(backups, name, "databases", DATABASE_FILE))))
-  if (images.length) found.push(`${images.length} copia(s) de ${DATABASE_FILE} en backups`)
-  return found
+  probe("backups", () => {
+    const backups = join(directory, "backups")
+    let names: string[] = []
+    try { names = readdirSync(backups) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error }
+    const native = names.filter(name => name.endsWith(".ahb"))
+    if (native.length) found.set("copias nativas (.ahb) en backups", namesDigest(native))
+    const journals = names.filter(name => /^journal(-[0-9a-f-]+)?\.json$/.test(name))
+    if (journals.length) found.set("journals de restauración en backups", namesDigest(journals))
+    const leftovers = names.filter(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name === "restore-diagnostics.json")
+    if (leftovers.length) found.set("restos de copia o restauración en backups", namesDigest(leftovers))
+    const images = names.filter(name => !name.startsWith(".") && !name.endsWith(".ahb")
+      && (present(join(backups, name, DATABASE_FILE)) || present(join(backups, name, "databases", DATABASE_FILE))))
+    if (images.length) found.set(`copias de ${DATABASE_FILE} en backups`, namesDigest(images))
+  })
+  return { found, activity }
 }
 
 /** A pending restore is resolved before any import decision; the restored image is then respected as it is. */
@@ -412,13 +485,34 @@ function assertTargetAbsent(target: string): void {
   if (info) throw conflict("Ya existe un archivo en el destino de la memoria", info.isFile() ? "memory.sqlite" : "no_regular")
 }
 
-/** Under the exclusive, a regular zero-byte file with no sidecar is the same as no file (as in 0.15.12). */
-function retireEmptyTarget(directory: string, target: string): void {
+/**
+ * Under the exclusive, a regular zero-byte file with no sidecar is the same as no file. It is moved to a
+ * private name rather than deleted, and only a verified publication discards it.
+ */
+function setAsideEmptyTarget(directory: string, target: string, attempt: string): string | null {
   const info = lstatOrNull(target)
-  if (!info?.isFile() || info.size !== 0n) return
-  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) return
-  unlinkSync(target)
+  if (!info?.isFile() || info.size !== 0n) return null
+  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) return null
+  const aside = join(directory, `${EMPTY_PREFIX}${attempt}`)
+  if (lstatOrNull(aside)) throw conflict("Ya existe el apartado del archivo vacío")
+  renameWithRetrySync(target, aside)
+  // The moved file must still be what was inspected, and nothing may have opened the public name meanwhile.
+  const moved = lstatOrNull(aside)
+  const sidecar = SIDECARS.find(suffix => lstatOrNull(`${target}${suffix}`))
+  if (!moved?.isFile() || moved.nlink !== 1n || moved.size !== 0n || sidecar) {
+    if (!lstatOrNull(target)) renameWithRetrySync(aside, target)
+    throw conflict("El archivo vacío cambió mientras se apartaba", sidecar ?? "apartado")
+  }
   fsyncDirectorySync(directory)
+  return aside
+}
+
+/** Any sign that did not exist when the attempt started, or any activity, means another importer or a restore got here first. */
+function revalidateEvidence(directory: string, allowed: Map<string, string>): void {
+  const current = collectEvidence(directory)
+  if (current.activity.length) throw conflict("Otra importación está en curso sobre estos datos", current.activity.join("; "))
+  const added = [...current.found].filter(([label, stamp]) => allowed.get(label) !== stamp).map(([label]) => label)
+  if (added.length) throw conflict("Apareció evidencia de otra importación o restauración antes de publicar", added.join("; "))
 }
 
 function assertStagingIntact(staging: string, stamp: FileStamp): void {
@@ -437,7 +531,6 @@ function assertStagingIntact(staging: string, stamp: FileStamp): void {
 function publishFile(directory: string, staging: string, target: string, stamp: FileStamp): void {
   try { linkSync(staging, target) } catch (error) {
     if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
-    retireEmptyTarget(directory, target)
     assertTargetAbsent(target)
     assertStagingIntact(staging, stamp)
     renameWithRetrySync(staging, target)
@@ -476,19 +569,30 @@ function discardUnpublished(directory: string, attempt: string): void {
  * Decides and publishes under the data exclusive. The shared lock is never held while waiting
  * for it: the staging handle was closed before this point.
  */
-async function publishStaging(directory: string, attempt: string, stamp: FileStamp): Promise<void> {
+async function publishStaging(directory: string, attempt: string, stamp: FileStamp, allowed: Map<string, string>): Promise<void> {
   const target = databaseFile(directory), staging = stagingFile(directory, attempt)
   const release = await acquireFileLocks([target], { timeoutMs: EXCLUSIVE_TIMEOUT_MS })
+  let aside: string | null = null
   try {
     const blocked = restoreStateBlock(target)
     if (blocked) throw failure("Hay una restauración pendiente; la importación espera", blocked)
-    retireEmptyTarget(directory, target)
+    aside = setAsideEmptyTarget(directory, target, attempt)
     assertTargetAbsent(target)
     assertStagingIntact(staging, stamp)
+    // Immediately before the link: a 0.15.12 importer must have its .migrating to reach its own rename.
+    revalidateEvidence(directory, allowed)
     try { publishFile(directory, staging, target, stamp) } catch (error) {
       // Inspect by name and by file identity before deciding; a published file is never undone.
       if (settlePublication(directory, staging, target) === "absent") throw error
     }
+    if (aside) {
+      try { rmSync(aside, { force: true }); fsyncDirectorySync(directory) } catch { /* the private name is harmless once the image is public */ }
+      aside = null
+    }
+  } catch (error) {
+    // Nothing became public: the empty file goes back to its name.
+    if (aside) { try { if (!lstatOrNull(target)) renameWithRetrySync(aside, target) } catch { /* it stays under its private name */ } }
+    throw error
   } finally { await release().catch(() => undefined) }
 }
 
@@ -549,6 +653,9 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
   const state: MigrationState = { state: "running", started_at: now, updated_at: now, attempts: (previous?.attempts ?? 0) + 1, copied: 0, total: 0, tables: {} }
   progress.set(key, state)
   const result = () => ({ ...state, tables: { ...state.tables } })
+  // Consumed as the attempt starts, whatever its outcome.
+  const authorization = authorizations.get(key)
+  authorizations.delete(key)
   let release: (() => Promise<void>) | null = null
   try {
     // A second instance waits here without holding any data lock, still reported as running.
@@ -561,15 +668,22 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
       touch(state)
       return result()
     }
-    const evidence = legacyEvidence(directory)
-    if (evidence.length && !explicitImport.delete(key)) {
-      throw Object.assign(failure("Hay indicios de una importación anterior y falta la memoria local. Si tenés abierta una versión anterior de Agent Hub, cerrala. Después restaurá una copia de seguridad o pedí importar de nuevo desde el PostgreSQL anterior.", evidence.join("; ")), { actionRequired: true })
+    const url = legacyDatabaseUrl(vault)
+    const fingerprint = url ? sourceFingerprint(url) : ""
+    const evidence = collectEvidence(directory)
+    const needsAction = (message: string, detail: string) => Object.assign(failure(message, detail), { actionRequired: true, fingerprint })
+    if (evidence.activity.length) {
+      throw needsAction("Hay una importación de otra versión de Agent Hub en curso o reciente sobre estos datos. Cerrá esa versión y esperá a que termine.", evidence.activity.join("; "))
+    }
+    const authorized = authorization?.digest === evidenceDigest(evidence.found) && authorization.fingerprint === fingerprint
+    if (evidence.found.size && !authorized) {
+      throw needsAction("Hay indicios de una importación anterior y falta la memoria local. Si tenés abierta una versión anterior de Agent Hub, cerrala. Después restaurá una copia de seguridad o pedí importar de nuevo desde el PostgreSQL anterior.", [...evidence.found.keys()].join("; "))
     }
     removeAbandonedStaging(directory)
     const attempt = randomUUID()
     const stamp = await importToStaging(directory, vault, attempt, state, signal)
     delete state.table
-    try { await publishStaging(directory, attempt, stamp) } catch (error) {
+    try { await publishStaging(directory, attempt, stamp, evidence.found) } catch (error) {
       discardUnpublished(directory, attempt)
       throw error
     }
@@ -585,8 +699,10 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     state.error = error instanceof Error ? error.message : String(error)
     const detail = (error as { detail?: string }).detail
     if (detail) state.detail = detail
-    if ((error as { actionRequired?: boolean }).actionRequired) state.action_required = true
-    else state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
+    if ((error as { actionRequired?: boolean }).actionRequired) {
+      state.action_required = true
+      diagnosed.set(key, (error as { fingerprint?: string }).fingerprint ?? "")
+    } else state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
     touch(state)
     return result()
   } finally {
