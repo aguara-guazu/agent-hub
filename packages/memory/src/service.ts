@@ -129,6 +129,7 @@ export class MemoryService {
   private maintenanceTimer: ReturnType<typeof setTimeout> | null = null
   private jobs: MemoryJobLoop | null = null
   private sharingChanged: (() => void) | undefined
+  private reconciling = false
   private revision = 1
   private readonly revisionWaiters = new Set<() => void>()
   private readonly revisionLog: Array<{ revision: number; resources: string[] }> = []
@@ -317,7 +318,8 @@ export class MemoryService {
       sweepIssueDrafts(this.directory)
     }
     const runner = new JobRunner(store, ai, this.vault, this.google, () => this.aiSettings(), this.fetcher, this.media, id => this.moduleEnabled(id))
-    const sharingEnabled = () => operations.sharingEnabled()
+    const sharingEnabled = () => this.reconciling
+      ? this.moduleEnabled("memory") && this.moduleEnabled("sharing") : operations.sharingEnabled()
     const network = new SharedNetwork(operations.sharing, sharingEnabled)
     // Inter-hub channels ride the same P2P network; the tools reach it through these services.
     operations.interhub = createInterhubServices(store, { network, events: operations.chat.events, enabled: sharingEnabled })
@@ -473,21 +475,32 @@ export class MemoryService {
   /** Explicit user override after a restore: tries the local reconciliation, then releases the network gate. */
   async resumeNetwork(): Promise<{ resumed: true }> {
     const current = await this.get()
-    // A failed local reconciliation must keep the network gate closed.
-    await current.operations.interhub.reconcileProjectsStrict()
-    current.operations.interhub.reconcileTransport()
-    this.vault.delete("p2p-reconcile-pending")
+    this.reconciling = true
+    try {
+      await current.operations.interhub.reconcileProjectsStrict()
+      current.operations.interhub.reconcileTransport()
+      // Every new authenticated connection repeats the exchange, including peers offline during restore.
+      const online = await current.network.reconcile()
+      if (!online) hubLog(this.directory).event("backup", "p2p_reconcile_offline", {})
+      this.vault.delete("p2p-reconcile-pending")
+    } catch (error) {
+      await current.network.stop()
+      throw error
+    } finally { this.reconciling = false }
     await this.refreshSharingNetwork()
     return { resumed: true }
   }
   private async reconcileRestoredNetwork() {
     if (!this.vault.read("p2p-reconcile-pending")) return
-    // Sequence continuity with peers cannot be proven locally. Keep the gate closed until the person resumes it.
-    hubLog(this.directory).event("backup", "p2p_reconcile_pending", {})
+    if (this.moduleEnabled("memory") && this.moduleEnabled("sharing")) await this.resumeNetwork()
   }
   async refreshSharingNetwork() {
     const current = this.current ?? await this.initializing?.catch(() => null)
     if (!current) return
+    if (!this.reconciling && this.moduleEnabled("sharing") && this.moduleEnabled("memory") && this.vault.read("p2p-reconcile-pending")) {
+      await this.resumeNetwork()
+      return
+    }
     if (current.operations.sharingEnabled()) {
       await current.operations.interhub.reconcileProjects()
       await current.network.resume()

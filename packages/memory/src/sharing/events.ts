@@ -88,7 +88,7 @@ export class SharedEvents extends SharedProjects {
         [event.id, event.project, JSON.stringify(event), JSON.stringify(payload), via])
       if (inserted.length) await recordSequenceFloorFrom(sql, this.vault, {
         kind: "shared_events", signer: event.author, at: event.created_at, id: event.id,
-        origin_seq: (event as unknown as { origin_seq?: number }).origin_seq ?? null,
+        origin_seq: event.origin_seq ?? null,
       })
     })
     if (payload.kind === 'receipt') receiptObservers.get(this.store)?.(payload.message)

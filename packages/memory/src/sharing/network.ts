@@ -1,3 +1,5 @@
+import { missing, positions, positionsSchema, POSITIONS_V1, sequenceReply } from "./positions.js"
+import { randomUUID } from "node:crypto"
 import { createRequire } from 'node:module'
 import { type Duplex } from 'node:stream'
 import { z } from 'zod'
@@ -20,6 +22,7 @@ interface Swarm {
 
 /** Authenticated peer handed to a NetworkExtension: identity and keys come from the verified hello, never from later frames. */
 export interface NetworkPeer {
+  readonly positions?: boolean
   readonly identity: PublicIdentity
   readonly localNoise: string
   readonly remoteNoise: string
@@ -36,6 +39,7 @@ export interface NetworkTopic { topic: string; server: boolean; client: boolean;
 export interface NetworkExtension {
   topics(): Promise<NetworkTopic[]>
   connected(peer: NetworkPeer): Promise<void>
+  exchange?(peer: NetworkPeer): Promise<void>
   frame(peer: NetworkPeer, frame: Record<string, unknown>, bytes: number): Promise<void>
   disconnected(peer: NetworkPeer): void
   tick(peers: NetworkPeer[]): Promise<void>
@@ -55,7 +59,7 @@ const helloSchema = z.object({ type: z.literal('hello'), identity: z.object({ id
 
 interface Transfer { acknowledged: number; served: number; pulling: boolean }
 interface Connection {
-  socket: PeerSocket; offer: () => Promise<void>; idle: () => Promise<void>; projects: () => string[]
+  exchange: () => Promise<void>; socket: PeerSocket; offer: () => Promise<void>; idle: () => Promise<void>; projects: () => string[]
   identity: () => string | undefined; transfers: Map<string, Transfer>; peer: () => NetworkPeer | null
 }
 
@@ -73,6 +77,13 @@ export class SharedNetwork {
   private extension: NetworkExtension | null = null
   constructor(readonly sharing: SharedPublications, private enabled = () => true) {}
   async resume() { this.stopped = false; await this.start() }
+  async reconcile() {
+    await this.resume()
+    await this.running
+    const online = [...this.connections].filter(connection => connection.peer()?.positions)
+    await Promise.all(online.map(connection => connection.exchange()))
+    return online.length
+  }
   attach(extension: NetworkExtension) { this.extension = extension }
   /** Authenticated peers currently connected. */
   peers(): NetworkPeer[] { return [...this.connections].map(c => c.peer()).filter((p): p is NetworkPeer => !!p && !p.closed()) }
@@ -202,6 +213,8 @@ export class SharedNetwork {
     if (this.stopped || socket.destroyed || !swarm) { socket.destroy(); return }
     let remote: z.infer<typeof helloSchema> | null = null, buffer = Buffer.alloc(0), queue = Promise.resolve(), pending = 0, queuedBytes = 0
     const cursors = new Map<string, number>(), offered = new Map<string, string>(), requested = new Set<string>()
+    const capable = this.joined.size < 1000 && !this.joined.has(POSITIONS_V1)
+    const exchanged = new Set<string>()
     const transfers = new Map<string, Transfer>()
     const remoteKey = socket.remotePublicKey.toString('hex')
     const timeout = setTimeout(() => {
@@ -255,7 +268,10 @@ export class SharedNetwork {
         if (offered.get(id) === revision) continue
         offered.set(id, revision)
         if (!transfers.has(id)) transfers.set(id, { acknowledged: 0, served: 0, pulling: false })
-        await send({ type: 'offer', packet, last: row!.seq })
+        const allowedPositions = peer?.positions && !project.conflict && active(me)
+          && active(project.policy.members.find(member => member.identity.id === remote!.identity.id))
+        const extra = allowedPositions ? { positions: await positions(this.sharing.store.db, "shared_events", id) } : {}
+        await send({ type: "offer", packet, last: row!.seq, ...extra })
       }
     }
     const dataAccess = async (projectId: string) => {
@@ -272,9 +288,29 @@ export class SharedNetwork {
       return project
     }
     let peer: NetworkPeer | null = null
-    const entry = { socket, offer, idle: () => queue, projects: () => remote?.projects ?? [], identity: () => remote?.identity.id, transfers, peer: () => peer }; this.connections.add(entry)
+    const replies = new Map<string, () => void>()
+    const exchange = async () => {
+      if (!peer?.positions || socket.destroyed) return
+      exchanged.clear()
+      offered.clear()
+      await offer()
+      await this.extension?.exchange?.(peer)
+      const request = randomUUID()
+      await new Promise<void>((resolve, reject) => {
+        const done = () => { clearTimeout(timer); replies.delete(request); resolve() }
+        const timer = setTimeout(() => { socket.destroy(); done() }, HELLO_TIMEOUT_MS)
+        replies.set(request, done)
+        void send({ type: "positions_request", request }).catch(error => {
+          clearTimeout(timer)
+          replies.delete(request)
+          reject(error)
+        })
+      })
+    }
+    const entry = { exchange, socket, offer, idle: () => queue, projects: () => remote?.projects ?? [], identity: () => remote?.identity.id, transfers, peer: () => peer }; this.connections.add(entry)
     socket.once('close', () => {
       clearTimeout(timeout)
+      for (const resolve of replies.values()) resolve()
       void queue.finally(() => { this.connections.delete(entry); if (peer) this.extension?.disconnected(peer) })
     })
     const receive = async (frame: any, bytes: number) => {
@@ -287,13 +323,23 @@ export class SharedNetwork {
         const identity = publicIdentity(hello.identity)
         const remoteNoise = socket.remotePublicKey.toString('hex')
         // Hyperswarm may replace the PeerInfo of a key (duplicate swaps, GC); a later lookup tags the current one.
-        peer = { identity, localNoise: swarm.keyPair.publicKey.toString('hex'), remoteNoise,
+        const negotiated = capable && hello.projects.includes(POSITIONS_V1)
+        if (negotiated) hello.projects = hello.projects.filter(id => id !== POSITIONS_V1)
+        peer = { identity, positions: negotiated, localNoise: swarm.keyPair.publicKey.toString('hex'), remoteNoise,
           topics: () => [...new Set([...(info?.topics ?? []), ...(swarm.peers?.get(remoteNoise)?.topics ?? [])].map(t => t.toString('hex')))], send, closed: () => socket.destroyed }
         await offer()
         if (this.extension) void this.extension.connected(peer).catch(() => {})
         return
       }
-      if (typeof frame.type === 'string' && frame.type.startsWith('ih_')) {
+      if (peer?.positions && frame.type === "positions_request") {
+        const request = parse(z.string().uuid(), frame.request)
+        offered.clear()
+        await offer()
+        await this.extension?.exchange?.(peer)
+        await send({ type: "positions_sent", request })
+      } else if (peer?.positions && frame.type === "positions_sent") {
+        replies.get(parse(z.string().uuid(), frame.request))?.()
+      } else if (typeof frame.type === "string" && frame.type.startsWith("ih_")) {
         check(this.extension && peer, 'Mensaje P2P desconocido')
         await this.extension.frame(peer, frame, bytes)
       } else if (frame.type === 'offer') {
@@ -304,6 +350,11 @@ export class SharedNetwork {
         await this.sharing.importInvitation(frame.packet)
         if (!await dataAccess(id)) return
         await offer()
+        if (peer?.positions && frame.positions && !exchanged.has(id)) {
+          const remotePositions = parse(positionsSchema, frame.positions)
+          exchanged.add(id)
+          if (missing(await positions(this.sharing.store.db, "shared_events", id), remotePositions)) cursors.delete(id)
+        }
         if (!requested.has(id) && (!cursors.has(id) || Number(frame.last) > cursors.get(id)!)) {
           requested.add(id); await send({ type: 'pull', project: id, after: cursors.get(id) ?? 0 })
         }
@@ -327,7 +378,8 @@ export class SharedNetwork {
           return state.policy.history.includes(r.document.id) || active(author) && (author!.role !== 'reader' || r.payload.kind === 'receipt')
         })
         transfer.served = rows.at(-1)?.seq ?? frame.after
-        await send({ type: 'page', project, cursor: transfer.served, rows: transferable.map(r => ({ seq: r.seq, document: r.document })) })
+        const reply = peer?.positions ? await sequenceReply(this.sharing.store.db, "shared_events", frame.after) : {}
+        await send({ type: "page", project, cursor: transfer.served, ...reply, rows: transferable.map(r => ({ seq: r.seq, document: r.document })) })
       } else if (frame.type === 'page') {
         const project = String(frame.project)
         if (!await dataAccess(project)) return
@@ -358,7 +410,7 @@ export class SharedNetwork {
           .finally(() => { pending--; queuedBytes -= line.length })
       }
     })
-    const body = { type: 'hello' as const, identity: publicIdentity(who), noise_key: swarm.keyPair.publicKey.toString('hex'), created_at: new Date().toISOString(), projects: [...this.joined] }
+    const body = { type: 'hello' as const, identity: publicIdentity(who), noise_key: swarm.keyPair.publicKey.toString('hex'), created_at: new Date().toISOString(), projects: capable ? [...this.joined, POSITIONS_V1] : [...this.joined] }
     await send({ ...body, signature: signature(body, who) })
   }
   async status() {

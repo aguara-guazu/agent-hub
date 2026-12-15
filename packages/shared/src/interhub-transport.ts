@@ -10,6 +10,7 @@ export interface InterHubEnvelope<T = unknown> {
   version: typeof INTERHUB_TRANSPORT_VERSION
   id: string
   channel_id: string
+  origin_seq?: number | undefined
   origin_hub_id: string
   origin_peer_public_key: string
   origin_agent_id: string | null

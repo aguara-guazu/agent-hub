@@ -67,7 +67,7 @@ const membershipSchema = z.object({ action: z.enum(["joined", "removed"]), hub_i
 const codeSchema = z.object({ action: z.enum(["revoked", "regenerated"]), generation: z.number().int().nonnegative() }).strict()
 const projectSchema = z.object({ project_id: uuid }).strict()
 const envelopeSchema = z.object({
-  version: z.literal(1), id: uuid, channel_id: uuid, origin_hub_id: hubId, origin_peer_public_key: z.string().min(1).max(200),
+  version: z.literal(1), origin_seq: z.number().int().positive().optional(), id: uuid, channel_id: uuid, origin_hub_id: hubId, origin_peer_public_key: z.string().min(1).max(200),
   origin_agent_id: z.string().max(200).nullable(), kind: z.enum(["membership", "message", "thread", "presence", "escalation", "code", "project"]),
   occurred_at: iso, payload: z.unknown(), signature: z.string().min(1).max(200),
 }).strict()
@@ -212,7 +212,7 @@ export class InterhubNetwork {
         [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
       if (inserted.length) await recordSequenceFloorFrom(sql, this.vault, {
         kind: "interhub_events", signer: envelope.origin_hub_id, at: envelope.occurred_at, id: envelope.id,
-        origin_seq: (envelope as unknown as { origin_seq?: number }).origin_seq ?? null,
+        origin_seq: envelope.origin_seq ?? null,
       })
     })
     return envelope
@@ -339,7 +339,7 @@ export class InterhubNetwork {
         [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
       if (rows.length) await recordSequenceFloorFrom(sql, this.vault, {
         kind: "interhub_events", signer: event.origin_hub_id, at: event.occurred_at, id: event.id,
-        origin_seq: (event as unknown as { origin_seq?: number }).origin_seq ?? null,
+        origin_seq: event.origin_seq ?? null,
       })
       return rows
     })
