@@ -385,6 +385,14 @@ export class MemoryDatabase implements Sql {
     return lane.hold(() => lane.send<T[]>({ op: 'query', sql, params }))
   }
 
+  /** N63f: startup reconciliation reads through the admitted writer, before any reader opens. */
+  async queryWriter<T = Record<string, any>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    const active = this.current()
+    if (active) return active.sql.query<T>(sql, params)
+    const lane = this.lane('writer')
+    return lane.hold(() => lane.send<T[]>({ op: 'query', sql, params }))
+  }
+
   async transaction<T>(fn: (sql: TransactionSql) => Promise<T>, mode: 'write' | 'read' = 'write'): Promise<T> {
     const active = this.current()
     if (active) {

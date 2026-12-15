@@ -1803,8 +1803,37 @@ function recoverSnapshotsAtStartupWithLock(directory: string, vault: Vault, opti
   }
 }
 
+/**
+ * N63f: cheap startup triage. False only when recoveryNeeded and the
+ * diagnostics cleanup would both find nothing to do, so a hot start skips the
+ * snapshot lock and all diagnostics reads.
+ */
+export function snapshotRecoveryPending(directory: string, options: SnapshotOptions = {}): boolean {
+  const backups = join(directory, "backups")
+  let names: string[] = []
+  try { names = readdirSync(backups) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  if (names.some(name => name === "journal.json" || /^journal-[0-9a-f-]+\.json$/.test(name))) return true
+  if (names.some(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
+  if (names.includes("restore-diagnostics.json")) return true
+  if (staleRestoreTemp(backups, JOURNAL_TEMP_PATTERN)) return true
+  if (staleRestoreTemp(backups, DIAGNOSTICS_TEMP_PATTERN)) return true
+  const lockFiles = dataLockFiles(targets(directory, options.hubDatabase, options.desktopRecordings))
+  if (dataLockPaths(lockFiles).some(path => dataAdmissionForLockPath(path) === "closed-pending")) return true
+  for (const file of lockFiles) {
+    const marker = restoreMarkerPathForFile(file)
+    if (existsSync(marker)) return true
+    if (staleRestoreTemp(dirname(marker), markerTempPattern(file))) return true
+  }
+  if (options.desktopRecordings && existsSync(options.desktopRecordings)
+    && readdirSync(options.desktopRecordings).some(name => /^\.backup-pause-/.test(name) || isReservedRecordingsLockName(name))) return true
+  return false
+}
+
 /** Startup recovery: discards interrupted captures and completes or rolls back a staged restore before services open. */
 export function recoverSnapshotsAtStartup(directory: string, vault: Vault, options: SnapshotOptions = {}): SnapshotRecoveryResult {
+  if (!snapshotRecoveryPending(directory, options)) return { action: "none" }
   const previousActive = restoreDiagnosticsRecoveryActive
   const previousWait = restoreDiagnosticsRecoveryWaitMs
   restoreDiagnosticsRecoveryActive = true

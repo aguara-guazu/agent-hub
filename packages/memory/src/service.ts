@@ -26,7 +26,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, migrationState, needsMigration, verifyPublishedMigration } from './legacy-postgres.js'
+import { databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration } from './legacy-postgres.js'
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -246,6 +246,9 @@ export class MemoryService {
     try { await db.migrate() } catch {
       await db.close().catch(() => undefined)
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
+    }
+    if (hasLegacyMigrationEvidence(this.directory, this.vault)) {
+      await reconcilePublishedMigration(this.directory, db)
     }
     try { await recoverLegacyImports(db, this.directory) } catch (error) {
       await db.close().catch(() => undefined)

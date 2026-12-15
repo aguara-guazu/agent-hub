@@ -2,12 +2,12 @@
 // The PostgreSQL cluster, its data directory and the `database` credential are never modified;
 // the SQLite file only appears at its final path after every table count and foreign key verifies.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants as fsConstants, copyFileSync, createReadStream, existsSync, fsyncSync, linkSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants as fsConstants, copyFileSync, createReadStream, existsSync, fstatSync, fsyncSync, linkSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import pg from 'pg'
 import { MemoryDatabase, storageConverter } from './database.js'
-import { acquireDataOpenPermit, acquireFileLocks, acquireSharedLocks, openDatabaseWithGate } from './file-lock.js'
+import { acquireDataOpenPermit, acquireFileLocks, acquireSharedLocks } from './file-lock.js'
 import { restoreStateBlock } from './restore-state.js'
 import { fsyncDirectorySync, renameWithRetrySync } from './durable-fs.js'
 import type { Vault } from './config.js'
@@ -112,20 +112,26 @@ function destinationIsEmptyOrAbsent(directory: string): boolean {
 }
 
 /** N39c: empty destinations are preserved, never deleted, before migration. */
-function quarantineEmptyDestination(directory: string): void {
+function quarantineEmptyDestination(directory: string): string | null {
   const file = databaseFile(directory)
-  if (!existsSync(file)) return
-  renameWithRetrySync(file, `${file}.empty-${Date.now()}`)
+  if (!existsSync(file)) return null
+  const quarantined = `${file}.empty-${Date.now()}`
+  renameWithRetrySync(file, quarantined)
   fsyncDirectorySync(directory)
+  return quarantined
+}
+
+/** N63f: a normal SQLite install has neither a legacy source nor migration state. */
+export function hasLegacyMigrationEvidence(directory: string, vault: Vault): boolean {
+  return existsSync(join(directory, STATE_FILE)) || Boolean(process.env.AGENTHUB_MEMORY_DATABASE_URL) || vault.has('database')
 }
 
 export function needsMigration(directory: string, vault: Vault): boolean {
   const release = acquireDataOpenPermit(databaseFile(directory))
   try {
-    if (hasDatabase(directory)) {
-      reconcileMigrationState(directory)
-      return false
-    }
+    // N63f: do not open SQLite just to reconcile a migration that never happened.
+    if (!hasLegacyMigrationEvidence(directory, vault)) return false
+    if (hasDatabase(directory)) return false
     return destinationIsEmptyOrAbsent(directory) && Boolean(legacyDatabaseUrl(vault))
   } finally {
     release()
@@ -136,27 +142,31 @@ export function migrationState(directory: string): MigrationState | null {
   try { return JSON.parse(readFileSync(join(directory, STATE_FILE), 'utf8')) as MigrationState } catch { return null }
 }
 
-function readPublishedLegacyMarker(directory: string): Record<string, unknown> | null {
-  let gated: ReturnType<typeof openDatabaseWithGate> | null = null
+type SqlQuery = (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>
+
+async function readPublishedLegacyMarker(query: SqlQuery): Promise<Record<string, unknown> | null> {
   try {
-    gated = openDatabaseWithGate(databaseFile(directory), { readOnly: true, timeout: 250 })
-    const row = gated.db.prepare("SELECT value FROM settings WHERE key='legacy_postgres'").get() as { value?: unknown } | undefined
-    if (!row) return null
-    const value = typeof row.value === 'string' ? JSON.parse(row.value) : row.value
+    const rows = await query("SELECT value FROM settings WHERE key='legacy_postgres'")
+    const value = rows[0]?.value
+    if (typeof value === 'string') {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null
+    }
     return value && typeof value === 'object' ? value as Record<string, unknown> : null
   } catch {
     return null
-  } finally {
-    try { gated?.release() } catch { /* already closed */ }
   }
 }
 
-/** N39b: the published database is the source of truth; sync migration.json on the next startup. */
-function reconcileMigrationState(directory: string): MigrationState | null {
+/**
+ * N39b/N63f: the published database is the source of truth. The caller passes
+ * the already admitted writer so reconciliation never opens a second database.
+ */
+export async function reconcilePublishedMigration(directory: string, db: MemoryDatabase): Promise<MigrationState | null> {
   const current = migrationState(directory)
   if (current?.state === 'completed' && !current.state_sync_pending) return current
   if (!hasDatabase(directory)) return current
-  const marker = readPublishedLegacyMarker(directory)
+  const marker = await readPublishedLegacyMarker((sql, params) => db.queryWriter(sql, params))
   if (!marker) return current
   const completed: MigrationState = {
     state: 'completed',
@@ -177,7 +187,7 @@ function reconcileMigrationState(directory: string): MigrationState | null {
   }
 }
 
-/** N39d: same sidecar and identity checks immediately before the first open. */
+/** N39d/N39e: same sidecar and identity checks immediately before the first open. */
 export function verifyPublishedMigration(directory: string): void {
   const pending = pendingPublishedVerification
   if (!pending || pending.key !== migrationKey(directory)) return
@@ -189,13 +199,40 @@ export function verifyPublishedMigration(directory: string): void {
       code: 'legacy_import_conflict', detail: `${file}${sidecar}`,
     })
   }
-  const info = statSync(file)
-  if (info.dev !== pending.identity.dev || info.ino !== pending.identity.ino) {
-    throw Object.assign(new Error('legacy_import_conflict: la memoria migrada cambió antes de abrirse'), {
-      code: 'legacy_import_conflict', detail: `dev+ino ${info.dev}:${info.ino} != ${pending.identity.dev}:${pending.identity.ino}`,
-    })
+  if (pending.identity.sha256) {
+    const sha256 = sha256File(file)
+    if (sha256 !== pending.identity.sha256) {
+      throw Object.assign(new Error('legacy_import_conflict: la memoria migrada cambió antes de abrirse'), {
+        code: 'legacy_import_conflict', detail: `sha256 ${sha256} != ${pending.identity.sha256}`,
+      })
+    }
+  } else {
+    const info = statSync(file)
+    if (info.dev !== pending.identity.dev || info.ino !== pending.identity.ino) {
+      throw Object.assign(new Error('legacy_import_conflict: la memoria migrada cambió antes de abrirse'), {
+        code: 'legacy_import_conflict', detail: `dev+ino ${info.dev}:${info.ino} != ${pending.identity.dev}:${pending.identity.ino}`,
+      })
+    }
   }
   pendingPublishedVerification = null
+}
+
+function sha256Fd(fd: number): string {
+  const hash = createHash('sha256')
+  const buffer = Buffer.alloc(1024 * 1024)
+  let position = 0
+  for (;;) {
+    const bytes = readSync(fd, buffer, 0, buffer.length, position)
+    if (bytes <= 0) break
+    hash.update(buffer.subarray(0, bytes))
+    position += bytes
+  }
+  return hash.digest('hex')
+}
+
+function sha256File(path: string): string {
+  const fd = openSync(path, 'r')
+  try { return sha256Fd(fd) } finally { closeSync(fd) }
 }
 
 function saveState(directory: string, state: MigrationState): void {
@@ -276,7 +313,7 @@ function cleanupAbandonedMigrationTemps(directory: string, current: string): voi
   }
 }
 
-interface PublishedIdentity { dev: number; ino: number }
+interface PublishedIdentity { dev: number; ino: number; sha256?: string }
 
 function migrationConflict(detail: string): Error {
   return Object.assign(new Error('legacy_import_conflict: la memoria SQLite de destino apareció o cambió durante la migración; se conservan ambas copias'), {
@@ -284,7 +321,7 @@ function migrationConflict(detail: string): Error {
   })
 }
 
-/** N39d: publish without replacing a destination created by a writer outside the Hub. */
+/** N39d/N39e: publish without replacing a destination created by a writer outside the Hub. */
 function publishMigratedFile(temp: string, destination: string): PublishedIdentity {
   let linked = false
   try {
@@ -292,7 +329,7 @@ function publishMigratedFile(temp: string, destination: string): PublishedIdenti
     linked = true
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code === 'EEXIST') throw migrationConflict(`destino existente; temp=${temp}`)
+    if (code === 'EEXIST') throw migrationConflict('destino existente')
     if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EXDEV') throw error
   }
   let identity: PublishedIdentity
@@ -300,8 +337,8 @@ function publishMigratedFile(temp: string, destination: string): PublishedIdenti
     const source = statSync(temp)
     const target = statSync(destination)
     if (source.dev !== target.dev || source.ino !== target.ino) {
-      try { unlinkSync(destination) } catch { /* already gone */ }
-      throw new Error('legacy_import_publish_identity_mismatch')
+      // N39e: never unlink a destination that may belong to another writer.
+      throw migrationConflict(`identidad de publicación distinta; destino=${destination}`)
     }
     identity = { dev: target.dev, ino: target.ino }
   } else {
@@ -309,24 +346,41 @@ function publishMigratedFile(temp: string, destination: string): PublishedIdenti
     try {
       copyFileSync(temp, destination, fsConstants.COPYFILE_EXCL)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw migrationConflict(`destino existente; temp=${temp}`)
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw migrationConflict('destino existente')
       throw error
     }
     const fd = openSync(destination, 'r+')
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-    const info = statSync(destination)
-    identity = { dev: info.dev, ino: info.ino }
+    try {
+      fsyncSync(fd)
+      const info = fstatSync(fd)
+      const sha256 = sha256Fd(fd)
+      const tempSha256 = sha256File(temp)
+      const byPath = statSync(destination)
+      if (sha256 !== tempSha256 || byPath.dev !== info.dev || byPath.ino !== info.ino) {
+        // N39e: the destination and the temporary are both preserved.
+        throw migrationConflict(`la copia publicada no coincide con el temporal; destino=${destination}`)
+      }
+      identity = { dev: info.dev, ino: info.ino, sha256 }
+    } finally {
+      closeSync(fd)
+    }
   }
   const sidecar = SIDECAR_SUFFIXES.find(suffix => existsSync(`${destination}${suffix}`))
   if (sidecar) {
-    try {
-      const info = statSync(destination)
-      if (info.dev === identity.dev && info.ino === identity.ino) {
-        unlinkSync(destination)
-        fsyncDirectorySync(dirname(destination))
+    let info: ReturnType<typeof statSync> | null = null
+    try { info = statSync(destination) } catch { /* absent or replaced */ }
+    if (info && info.dev === identity.dev && info.ino === identity.ino) {
+      // N39e: retire our publication by rename, never by unlink.
+      const conflictPath = `${destination}.conflict-${Date.now()}`
+      renameWithRetrySync(destination, conflictPath)
+      fsyncDirectorySync(dirname(destination))
+      let renamed: ReturnType<typeof statSync> | null = null
+      try { renamed = statSync(conflictPath) } catch { /* already gone */ }
+      if (!renamed || renamed.dev !== identity.dev || renamed.ino !== identity.ino) {
+        throw migrationConflict(`apareció ${destination}${sidecar}; publicación retirada=${conflictPath} con identidad no verificada`)
       }
-    } catch { /* the conflict preserves the temporary */ }
-    throw migrationConflict(`apareció ${destination}${sidecar}; temp=${temp}`)
+    }
+    throw migrationConflict(`apareció ${destination}${sidecar}`)
   }
   return identity
 }
@@ -348,14 +402,29 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
     let initialDestination: DestinationEvidence
     try { initialDestination = await destinationEvidence(directory) } finally { await releaseShared() }
     if (!destinationIsEmptyOrAbsent(directory)) {
-      throw migrationConflict(`destino existente; temp=${temp}`)
+      throw migrationConflict('destino existente')
     }
     if (initialDestination.exists) {
       // N39c: preserve an empty destination under the exclusive before migrating.
       const releaseEmpty = await acquireFileLocks([databaseFile(directory)])
       try {
-        if (!destinationIsEmptyOrAbsent(directory)) throw migrationConflict(`destino existente; temp=${temp}`)
-        quarantineEmptyDestination(directory)
+        if (!destinationIsEmptyOrAbsent(directory)) throw migrationConflict('destino existente')
+        const quarantined = quarantineEmptyDestination(directory)
+        if (quarantined) {
+          // N39g: a foreign writer may have filled the empty file before the rename.
+          const file = databaseFile(directory)
+          let empty = false
+          try { empty = statSync(quarantined).size === 0 } catch { /* the conflict below preserves the path */ }
+          const sidecar = SIDECAR_SUFFIXES.find(suffix => existsSync(`${file}${suffix}`))
+          if (!empty || sidecar) {
+            try { linkSync(quarantined, file) } catch { /* EEXIST or no hard links leaves both copies */ }
+            fsyncDirectorySync(directory)
+            throw Object.assign(new Error('legacy_import_empty_quarantine_not_empty'), {
+              code: 'legacy_import_empty_quarantine_not_empty',
+              detail: `${quarantined}${sidecar ? `; sidecar=${file}${sidecar}` : ''}`,
+            })
+          }
+        }
       } finally {
         await releaseEmpty()
       }
@@ -449,7 +518,7 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
       const current = await destinationEvidence(directory)
       if (!sameDestination(initialDestination, current) || current.exists || sidecarsPresent(current)) {
         const relation = !initialDestination.exists ? 'apareció' : sameDestination(initialDestination, current) ? 'ya existía' : 'cambió'
-        throw migrationConflict(`${relation}; temp=${temp}`)
+        throw migrationConflict(relation)
       }
       const destination = databaseFile(directory)
       publishedIdentity = publishMigratedFile(temp, destination)
@@ -488,7 +557,8 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
     const failed: MigrationState = { ...state, state: 'failed', error: error instanceof Error ? error.message : String(error),
       next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString() }
     const detail = (error as { detail?: string }).detail
-    const details = [detail, tempCreated ? `temp=${temp}` : null].filter((value): value is string => Boolean(value))
+    // N39f: name the temporary at most once and only while it exists.
+    const details = [detail, tempCreated && existsSync(temp) ? `temp=${temp}` : null].filter((value): value is string => Boolean(value))
     if (details.length) failed.detail = details.join('; ')
     saveState(directory, failed)
     return failed

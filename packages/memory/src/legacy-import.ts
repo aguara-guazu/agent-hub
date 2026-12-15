@@ -590,10 +590,11 @@ class OriginalPublication {
   }
 }
 
-async function commitMarkerIds(db: MemoryDatabase): Promise<string[]> {
-  const table = await db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'")
+async function commitMarkerIds(db: MemoryDatabase, writer = false): Promise<string[]> {
+  const query = <T,>(sql: string, params: unknown[] = []) => writer ? db.queryWriter<T>(sql, params) : db.query<T>(sql, params)
+  const table = await query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='legacy_import_commits'")
   if (!table.length) return []
-  const rows = await db.query<{ id: string }>("SELECT id FROM legacy_import_commits ORDER BY id")
+  const rows = await query<{ id: string }>("SELECT id FROM legacy_import_commits ORDER BY id")
   return rows.map(row => row.id)
 }
 
@@ -835,14 +836,13 @@ async function classifyLegacyImport(db: MemoryDatabase, directory: string): Prom
   return { journal, journalError, markerIds, staging }
 }
 
-async function legacyImportWorkPending(db: MemoryDatabase, directory: string): Promise<boolean> {
+async function legacyImportFilesPending(directory: string): Promise<boolean> {
   if (existsSync(importJournalPath(directory))) return true
   const entries = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return []
     throw error
   })
-  if (entries.some(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))) return true
-  return hasAnyCommitMarker(db)
+  return entries.some(entry => entry.isDirectory() && IMPORT_STAGING.test(entry.name))
 }
 
 export interface LegacyImportRecovery {
@@ -852,8 +852,13 @@ export interface LegacyImportRecovery {
 
 /** Resolves an interrupted legacy import before the memory opens: the COMMIT marker decides SQL and files together. */
 export async function recoverLegacyImports(db: MemoryDatabase, directory: string): Promise<LegacyImportRecovery> {
-  // N63a: a normal startup must not open the originals lock worker when there is nothing to recover.
-  if (!(await legacyImportWorkPending(db, directory))) return { action: "none" }
+  // N63f: with no journal or staging, the first reader stays in stop.initialize.
+  // N21c still blocks a SQL marker without a journal, read through the open writer.
+  if (!(await legacyImportFilesPending(directory))) {
+    const markerIds = await commitMarkerIds(db, true)
+    if (markerIds.length) throw legacyStateUncertain("marker_without_journal")
+    return { action: "none" }
+  }
   return withLegacyImportLock(directory, () => db.withOriginals(async () => {
     const state = await classifyLegacyImport(db, directory)
     if (state.journalError) throw legacyStateUncertain("journal_invalid")
