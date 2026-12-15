@@ -27,7 +27,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration } from "./legacy-postgres.js"
+import { consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration, verifyPublishedMigrationIfPending } from "./legacy-postgres.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -187,8 +187,8 @@ export class MemoryService {
   }
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
-    verifyPublishedMigration(this.directory)
     const file = databaseFile(this.directory)
+    await verifyPublishedMigrationIfPending(this.directory)
     const permit = acquireDataOpenPermit(file)
     try {
       const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
@@ -242,6 +242,7 @@ export class MemoryService {
       if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
       else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
     }
+    await verifyPublishedMigrationIfPending(this.directory)
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
@@ -252,7 +253,7 @@ export class MemoryService {
       this.admittedAt = Date.now()
     } catch (error) {
       const code = (error as { code?: string }).code
-      if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict") throw error
+      if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict" || code === "legacy_migration_state_unreadable" || code === "database_hardlink_unsupported") throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
     if (hasLegacyMigrationEvidence(this.directory, this.vault)) {
@@ -262,7 +263,6 @@ export class MemoryService {
       await db.close().catch(() => undefined)
       throw new MemoryError(503, `No se pudo recuperar la importación heredada: ${error instanceof Error ? error.message : String(error)}`)
     }
-    consumePublishedMigration(this.directory)
     // Consumption links are best effort: a failed backfill must not keep the memory from opening.
     await backfillLinks(db).catch(error => hubLog(this.directory).event("service", "consumption_backfill_failed", { error: error instanceof Error ? error.name : "unknown" }))
     const store = new MemoryStore(db, this.directory, (resource = "memory") => { this.jobs?.kick(); this.sharingChanged?.(); this.noteRevision(resource) })
@@ -313,10 +313,13 @@ export class MemoryService {
     if (this.orchestrationOwner) { observeReceipts(store, message => hints.observe(message)); void hints.sweep().catch(() => undefined) }
     // The service is published only after the project backfill settled, so the first read already sees repaired channels.
     await operations.interhub.ready
-    this.current = { db, store, snapshots, ai, operations, runner, network, hints, stop }
-    if (this.orchestrationOwner) this.current.schedules = this.createSchedules(db, store, ai, operations)
+    const current: NonNullable<MemoryService["current"]> = { db, store, snapshots, ai, operations, runner, network, hints, stop }
+    if (this.orchestrationOwner) current.schedules = this.createSchedules(db, store, ai, operations)
+    // Consume the publication proof only after every initialization step succeeded.
+    await consumePublishedMigration(this.directory)
+    this.current = current
     void this.scheduleMaintenanceQuickCheck()
-    return this.current
+    return current
   }
   /** Arms the one-shot post-migration integrity check; it runs only when the marker exists. */
   private scheduleMaintenanceQuickCheck(): void {

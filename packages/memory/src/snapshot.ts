@@ -1895,7 +1895,6 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
   // A diagnostics file can outlive its journal; finish any intent it still carries.
   completePendingRestoreWarnings(directory, { generation: "", backup_id: "", state: "restoring", updated_at: now() })
   const recoveryResult = (action: SnapshotRecoveryResult["action"]): SnapshotRecoveryResult => {
-    if (action === "restored") rebindPublishedMigration(directory)
     const list = pendingRestoreWarnings(directory)
     return { action, ...(list.length ? { warnings: list } : {}) }
   }
@@ -1925,6 +1924,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
     } else if (state.state === "restore_complete" || state.state === "closed") {
       try {
+        rebindPublishedMigration(directory)
         finalizeTerminalJournal(directory, state)
         changed = true
       } catch (error) {
@@ -3068,7 +3068,7 @@ function completePendingRestoreWarnings(directory: string, state: SnapshotJourna
       const detail = warningFileDetail(target)
       warning.status = detail.bytes === warning.bytes && detail.sha256 === warning.sha256 ? "completed" : "invalid"
       if (sourceExists) {
-        // The recorded move landed and a new sidecar appeared at the source. 
+        // The recorded move landed and a new sidecar appeared at the source.
         // reuse the intent for this (generation, source, SHA) instead of duplicating it.
         const extra = warningFileDetail(source)
         const existing = findSidecarWarning(directory, warning.generation, source, extra.sha256)
@@ -3512,6 +3512,9 @@ function publishPreparedRestore(directory: string, state: SnapshotJournal): void
 
 /** durable close after the final images are public and verified. */
 function completeRestoredJournal(directory: string, state: SnapshotJournal): void {
+  // Rebind the legacy publication to the restored identity before the journal
+  // becomes terminal; recovery repeats this step if the process stops here.
+  rebindPublishedMigration(directory)
   const complete: SnapshotJournal = { ...state, state: "restore_complete", updated_at: now() }
   journalSync(directory, complete)
   finalizeTerminalJournal(directory, complete)

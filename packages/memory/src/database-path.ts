@@ -22,9 +22,28 @@ export function physicalDatabasePath(file: string): string {
   return join(parent, basename(absolute))
 }
 
+/**
+ * Lock path for a database that may be a pending two-link publication.
+ * Identity checks still reject unsupported hard links before opening it.
+ */
+export function physicalDatabasePathForLock(file: string): string {
+  const absolute = resolve(file)
+  try {
+    return realpathSync(absolute)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== "ENOENT") throw error
+  }
+  let parent = dirname(absolute)
+  try { parent = realpathSync(parent) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  return join(parent, basename(absolute))
+}
+
 /** The lock lives beside the resolved database, where SQLite creates WAL and SHM. */
 export function databaseLockPath(file: string): string {
-  return join(dirname(physicalDatabasePath(file)), ".agenthub.lock")
+  return join(dirname(physicalDatabasePathForLock(file)), ".agenthub.lock")
 }
 
 export interface DatabaseFileIdentity { path: string; dev: number; ino: number }

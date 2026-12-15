@@ -125,7 +125,7 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     finally { reply.raw.off('close', abort) }
   })
   app.post('/api/memory/migration/retry', { preHandler: auth }, async () => {
-    requestMigrationRetry(options.directory)
+    await requestMigrationRetry(options.directory)
     return service.status()
   })
   let defaultsTimer: ReturnType<typeof setInterval> | undefined

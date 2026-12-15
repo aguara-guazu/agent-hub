@@ -4,10 +4,10 @@
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, constants as fsConstants, copyFileSync, createReadStream, existsSync, fstatSync, fsyncSync, linkSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { open, stat } from "node:fs/promises"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import pg from 'pg'
 import { MemoryDatabase, storageConverter } from './database.js'
-import { acquireDataOpenPermit, acquireFileLocks, acquireSharedLocks } from "./file-lock.js"
+import { acquireDataOpenPermit, acquireFileLock, acquireFileLocks, acquireFileLocksSync, acquireSharedLocks } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
 import type { Vault } from './config.js'
@@ -33,6 +33,10 @@ export interface PendingVerification {
   ino?: number
   sha256?: string
   verify_sha?: boolean
+  /** Temporary link created before publication; used only to recover an interrupted link. */
+  temp_path?: string
+  temp_dev?: number
+  temp_ino?: number
 }
 
 export interface MigrationState {
@@ -41,6 +45,8 @@ export interface MigrationState {
   table?: string; copied: number; total: number
   tables: Record<string, number>
   error?: string; detail?: string; next_attempt_at?: string
+  /** Distinguishes the attempt that owns the final transition. */
+  attempt_id?: string
   /** SQLite is published but migration.json could not be synced yet. */
   state_sync_pending?: boolean
   /** physical identity published for the first-open verification. */
@@ -149,7 +155,31 @@ export function needsMigration(directory: string, vault: Vault): boolean {
 }
 
 export function migrationState(directory: string): MigrationState | null {
-  try { return JSON.parse(readFileSync(join(directory, STATE_FILE), 'utf8')) as MigrationState } catch { return null }
+  const path = join(directory, STATE_FILE)
+  let raw: string
+  try {
+    raw = readFileSync(path, "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw migrationStateUnreadable(`lectura: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw migrationStateUnreadable(`parseo: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw migrationStateUnreadable("contenido")
+  const state = (parsed as { state?: unknown }).state
+  if (state !== "running" && state !== "failed" && state !== "completed") throw migrationStateUnreadable("estado")
+  return parsed as MigrationState
+}
+
+function migrationStateUnreadable(detail: string): Error {
+  return Object.assign(new Error("legacy_migration_state_unreadable"), {
+    code: "legacy_migration_state_unreadable",
+    detail,
+  })
 }
 
 type SqlQuery = (sql: string, params?: unknown[]) => Promise<Record<string, unknown>[]>
@@ -178,24 +208,61 @@ export async function reconcilePublishedMigration(directory: string, db: MemoryD
   if (!hasDatabase(directory)) return current
   const marker = await readPublishedLegacyMarker((sql, params) => db.queryWriter(sql, params))
   if (!marker) return current
-  const completed: MigrationState = {
-    state: "completed",
-    started_at: current?.started_at ?? new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-    attempts: current?.attempts ?? 0,
-    copied: current?.copied ?? 0,
-    total: current?.total ?? 0,
-    tables: (marker.tables && typeof marker.tables === "object" ? marker.tables : current?.tables ?? {}) as Record<string, number>,
-    ...(typeof current?.published_dev === "number" ? { published_dev: current.published_dev } : {}),
-    ...(typeof current?.published_ino === "number" ? { published_ino: current.published_ino } : {}),
-    ...(current?.pending_verification ? { pending_verification: current.pending_verification } : {}),
+  return withMigrationStateLock(directory, () => {
+    const latest = migrationState(directory)
+    if (latest?.state === "completed" && !latest.state_sync_pending) return latest
+    const completed: MigrationState = {
+      state: "completed",
+      started_at: latest?.started_at ?? new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      attempts: latest?.attempts ?? 0,
+      copied: latest?.copied ?? 0,
+      total: latest?.total ?? 0,
+      tables: (marker.tables && typeof marker.tables === "object" ? marker.tables : latest?.tables ?? {}) as Record<string, number>,
+      ...(typeof latest?.published_dev === "number" ? { published_dev: latest.published_dev } : {}),
+      ...(typeof latest?.published_ino === "number" ? { published_ino: latest.published_ino } : {}),
+      ...(latest?.pending_verification ? { pending_verification: latest.pending_verification } : {}),
+    }
+    try {
+      saveState(directory, completed)
+      return completed
+    } catch {
+      return latest
+    }
+  })
+}
+
+function hardlinkUnsupported(detail: string): Error {
+  return Object.assign(new Error("database_hardlink_unsupported"), { code: "database_hardlink_unsupported", detail })
+}
+
+/** Completes an interrupted link publication, but only when the recorded temporary is the second link. */
+function recoverPendingTemporary(directory: string, pending: PendingVerification, file: string): { dev: number; ino: number } | null {
+  const info = statSync(file)
+  if (info.nlink <= 1) return null
+  if (info.nlink !== 2 || !pending.temp_path || typeof pending.temp_dev !== "number" || typeof pending.temp_ino !== "number") {
+    throw hardlinkUnsupported(`nlink=${info.nlink}`)
   }
+  if (dirname(resolve(pending.temp_path)) !== resolve(directory)) throw hardlinkUnsupported("ruta temporal fuera del directorio")
+  let temporary: ReturnType<typeof statSync>
   try {
-    saveState(directory, completed)
-    return migrationState(directory) ?? completed
-  } catch {
-    return current
+    temporary = statSync(pending.temp_path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    const current = statSync(file)
+    if (current.nlink === 1) return null
+    throw hardlinkUnsupported("falta el temporal registrado")
   }
+  if (temporary.dev !== pending.temp_dev || temporary.ino !== pending.temp_ino || temporary.dev !== info.dev || temporary.ino !== info.ino) {
+    throw hardlinkUnsupported("el segundo enlace no coincide con el temporal registrado")
+  }
+  try { unlinkSync(pending.temp_path) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  fsyncDirectorySync(directory)
+  const current = statSync(file)
+  if (current.nlink !== 1) throw hardlinkUnsupported(`nlink=${current.nlink}`)
+  return { dev: temporary.dev, ino: temporary.ino }
 }
 
 /** First-open verification from durable state; a missing destination never creates an empty database. */
@@ -213,21 +280,24 @@ export function verifyPublishedMigration(directory: string): void {
       code: "legacy_migration_published_missing", detail: file,
     })
   }
+  const recovered = recoverPendingTemporary(directory, pending, file)
   const sidecar = SIDECAR_SUFFIXES.find(suffix => existsSync(`${file}${suffix}`))
   if (sidecar) {
     throw Object.assign(new Error("legacy_import_conflict: apareció un archivo lateral antes de abrir la memoria migrada"), {
       code: "legacy_import_conflict", detail: `${file}${sidecar}`,
     })
   }
-  if (typeof pending.dev !== "number" || typeof pending.ino !== "number") {
+  const expectedDev = pending.dev ?? recovered?.dev ?? pending.temp_dev
+  const expectedIno = pending.ino ?? recovered?.ino ?? pending.temp_ino
+  if (typeof expectedDev !== "number" || typeof expectedIno !== "number") {
     throw Object.assign(new Error("legacy_import_conflict: la publicación quedó sin identidad durable"), {
       code: "legacy_import_conflict", detail: pending.path,
     })
   }
   const info = statSync(file)
-  if (info.dev !== pending.dev || info.ino !== pending.ino) {
+  if (info.dev !== expectedDev || info.ino !== expectedIno) {
     throw Object.assign(new Error("legacy_import_conflict: la memoria migrada cambió antes de abrirse"), {
-      code: "legacy_import_conflict", detail: `dev+ino ${info.dev}:${info.ino} != ${pending.dev}:${pending.ino}`,
+      code: "legacy_import_conflict", detail: `dev+ino ${info.dev}:${info.ino} != ${expectedDev}:${expectedIno}`,
     })
   }
   if (pending.verify_sha) {
@@ -245,13 +315,44 @@ export function verifyPublishedMigration(directory: string): void {
   }
 }
 
+/** Verifies a pending publication under the shared data lock; the hot path does no lock work. */
+export async function verifyPublishedMigrationIfPending(directory: string): Promise<void> {
+  const state = migrationState(directory)
+  if (!state?.pending_verification) return
+  const release = await acquireSharedLocks([databaseFile(directory)])
+  try {
+    verifyPublishedMigration(directory)
+  } finally {
+    await release()
+  }
+}
+
 /** Consume the durable first-open proof only after the service opened successfully. */
-export function consumePublishedMigration(directory: string): void {
-  const current = migrationState(directory)
-  if (!current?.pending_verification) return
-  const next = { ...current }
-  delete next.pending_verification
-  try { saveState(directory, next) } catch { /* a failed consume only repeats the verification */ }
+export async function consumePublishedMigration(directory: string): Promise<void> {
+  const initial = migrationState(directory)
+  if (!initial?.pending_verification) return
+  const consume = (): void => {
+    const current = migrationState(directory)
+    if (!current?.pending_verification) return
+    verifyPublishedMigration(directory)
+    const next = { ...current }
+    delete next.pending_verification
+    saveState(directory, next)
+  }
+  // Keep the historical synchronous path when no live provider holds the lock.
+  try {
+    const release = acquireFileLocksSync([databaseFile(directory)])
+    try { consume() } finally { release() }
+    return
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (message === "snapshot_lock_reentrant") {
+      consume()
+      return
+    }
+    if (message !== "snapshot_lock_handles_open") throw error
+  }
+  await withMigrationStateLock(directory, consume)
 }
 
 /** A legitimate restore publishes a new physical identity for the pending first open. */
@@ -262,11 +363,15 @@ export function rebindPublishedMigration(directory: string): void {
   const file = databaseFile(directory)
   const info = statSync(file)
   const rebound: PendingVerification = {
+    ...pending,
     path: file,
     dev: info.dev,
     ino: info.ino,
     ...(pending.verify_sha ? { verify_sha: true, sha256: sha256File(file) } : {}),
   }
+  delete rebound.temp_path
+  delete rebound.temp_dev
+  delete rebound.temp_ino
   saveState(directory, { ...current, pending_verification: rebound })
 }
 
@@ -302,10 +407,34 @@ function saveState(directory: string, state: MigrationState): void {
   }
 }
 
+/** Runs one state transition under the data exclusive, after reading the current state. */
+async function withMigrationStateLock<T>(directory: string, action: () => T | Promise<T>): Promise<T> {
+  const release = await acquireFileLocks([databaseFile(directory)])
+  try {
+    return await action()
+  } finally {
+    await release()
+  }
+}
+
+function preservePending(next: MigrationState, current: MigrationState | null): MigrationState {
+  if (!next.pending_verification && current?.pending_verification) {
+    return { ...next, pending_verification: current.pending_verification }
+  }
+  return next
+}
+
+function samePendingIdentity(left: PendingVerification | undefined, right: PendingVerification | undefined): boolean {
+  if (!left || !right) return left === right
+  return left.path === right.path && left.dev === right.dev && left.ino === right.ino
+}
+
 /** Lets the next worker iteration retry a failed migration immediately. */
-export function requestMigrationRetry(directory: string): void {
-  const state = migrationState(directory)
-  if (state?.state === 'failed') saveState(directory, { ...state, next_attempt_at: new Date().toISOString() })
+export async function requestMigrationRetry(directory: string): Promise<void> {
+  await withMigrationStateLock(directory, () => {
+    const state = migrationState(directory)
+    if (state?.state === "failed") saveState(directory, { ...state, next_attempt_at: new Date().toISOString() })
+  })
 }
 
 export function migrationDue(directory: string): boolean {
@@ -328,12 +457,34 @@ async function postgresFailure(directory: string): Promise<string | undefined> {
 
 const activeMigrations = new Map<string, Promise<MigrationState>>()
 
+function legacyMigrationMutex(directory: string): string {
+  return join(directory, "backups", ".legacy-migration.lock")
+}
+
 /** one migration per process and physical destination; concurrent callers share the result. */
 export function migrateLegacyMemory(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
   const key = migrationKey(directory)
   const existing = activeMigrations.get(key)
   if (existing) return existing
-  const promise = runLegacyMigration(directory, vault, signal).finally(() => {
+  const start = async (): Promise<MigrationState> => {
+    const current = migrationState(directory)
+    if (current?.pending_verification) {
+      const verified = await withMigrationStateLock(directory, () => {
+        const latest = migrationState(directory)
+        if (!latest?.pending_verification) return latest
+        verifyPublishedMigration(directory)
+        return { ...latest, state: "completed" as const }
+      })
+      if (verified) return verified
+    }
+    const release = await acquireFileLock(legacyMigrationMutex(directory), { timeoutMs: 600_000 })
+    try {
+      return await runLegacyMigration(directory, vault, signal)
+    } finally {
+      await release()
+    }
+  }
+  const promise = start().finally(() => {
     if (activeMigrations.get(key) === promise) activeMigrations.delete(key)
   })
   activeMigrations.set(key, promise)
@@ -438,8 +589,6 @@ function publishMigratedFile(temp: string, destination: string): PublishedIdenti
 }
 
 async function runLegacyMigration(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
-  const previous = migrationState(directory)
-  const state: MigrationState = { state: 'running', started_at: new Date().toISOString(), updated_at: '', attempts: (previous?.attempts ?? 0) + 1, copied: 0, total: 0, tables: {} }
   const temp = join(directory, `${MIGRATING_FILE}-${process.pid}-${randomUUID()}`)
   let tempCreated = false
   let target: MemoryDatabase | null = null
@@ -448,8 +597,35 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
   let publishAttempted = false
   let publishedIdentity: PublishedIdentity | undefined
   let pendingVerification: PendingVerification | undefined
-  try {
+  let completedState: MigrationState | null = null
+  const started = await withMigrationStateLock(directory, () => {
+    const previous = migrationState(directory)
+    if (previous?.pending_verification) {
+      verifyPublishedMigration(directory)
+      return { skip: { ...previous, state: "completed" as const } }
+    }
+    const next: MigrationState = {
+      state: "running",
+      started_at: new Date().toISOString(),
+      updated_at: "",
+      attempts: (previous?.attempts ?? 0) + 1,
+      copied: 0,
+      total: 0,
+      tables: {},
+      attempt_id: randomUUID(),
+    }
+    saveState(directory, next)
+    return { state: next }
+  })
+  if ("skip" in started) return started.skip
+  const state = started.state
+  const saveProgress = (): void => {
+    const current = migrationState(directory)
+    if (current?.pending_verification || current?.state === "completed") return
+    if (current?.attempt_id && current.attempt_id !== state.attempt_id) return
     saveState(directory, state)
+  }
+  try {
     const url = legacyDatabaseUrl(vault)
     // the initial fingerprint is taken under the destination shared lock.
     const releaseShared = await acquireSharedLocks([databaseFile(directory)])
@@ -514,7 +690,7 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
     if (unexpected.length) throw new Error(`El esquema PostgreSQL contiene tablas incompatibles con su versión: ${unexpected.join(', ')}`)
     for (const table of tables) state.tables[table] = (await query<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`))[0]!.n
     state.total = Object.values(state.tables).reduce((a, b) => a + b, 0)
-    saveState(directory, state)
+    saveProgress()
 
     target = new MemoryDatabase(temp, { readers: 1 })
     await target.migrate()
@@ -542,7 +718,7 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
         const values = rows.map(row => names.map((name, i) => converters[i]!(row[name])))
         await target.transaction(sql => sql.many(insert, values))
         state.copied += rows.length
-        saveState(directory, state)
+        saveProgress()
       }
       await query('CLOSE migration_rows')
     }
@@ -575,8 +751,20 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
         throw migrationConflict(relation)
       }
       const destination = databaseFile(directory)
-      const intent: PendingVerification = { path: destination }
-      saveState(directory, { ...state, state: "running", pending_verification: intent })
+      const temporary = statSync(temp)
+      const intent: PendingVerification = {
+        path: destination,
+        temp_path: temp,
+        temp_dev: temporary.dev,
+        temp_ino: temporary.ino,
+      }
+      const currentAtPublish = migrationState(directory)
+      if (currentAtPublish?.pending_verification) {
+        verifyPublishedMigration(directory)
+        throw migrationConflict("ya existe una publicación pendiente")
+      }
+      saveState(directory, preservePending({ ...state, state: "running", pending_verification: intent }, currentAtPublish))
+      pendingVerification = intent
       publishAttempted = true
       publishedIdentity = publishMigratedFile(temp, destination)
       published = true
@@ -584,40 +772,72 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
         path: destination,
         dev: publishedIdentity.dev,
         ino: publishedIdentity.ino,
+        temp_path: temp,
+        temp_dev: temporary.dev,
+        temp_ino: temporary.ino,
         ...(publishedIdentity.verifySha && publishedIdentity.sha256 ? { sha256: publishedIdentity.sha256, verify_sha: true } : {}),
       }
-      saveState(directory, { ...state, state: "running", pending_verification: pendingVerification })
+      saveState(directory, preservePending({ ...state, state: "running", pending_verification: pendingVerification }, migrationState(directory)))
       unlinkSync(temp)
       fsyncDirectorySync(directory)
+      const info = statSync(destination)
+      if (info.dev !== pendingVerification.dev || info.ino !== pendingVerification.ino) {
+        published = false
+        throw migrationConflict("la identidad publicada cambió antes de finalizar")
+      }
+      if (pendingVerification.verify_sha && pendingVerification.sha256 && sha256File(destination) !== pendingVerification.sha256) {
+        published = false
+        throw migrationConflict("el SHA publicado cambió antes de finalizar")
+      }
+      const currentBeforeComplete = migrationState(directory)
+      if (currentBeforeComplete?.pending_verification && !samePendingIdentity(currentBeforeComplete.pending_verification, pendingVerification)) {
+        throw migrationConflict("el pendiente cambió durante la finalización")
+      }
+      const completed: MigrationState = {
+        ...state,
+        state: "completed",
+        published_dev: publishedIdentity.dev,
+        published_ino: publishedIdentity.ino,
+        pending_verification: pendingVerification,
+      }
+      delete completed.table
+      saveState(directory, preservePending(completed, currentBeforeComplete))
+      completedState = completed
     } finally {
       await release()
     }
     await stopManagedDatabase(directory).catch(() => undefined)
-    const completed: MigrationState = {
-      ...state,
-      state: "completed",
-      ...(publishedIdentity ? { published_dev: publishedIdentity.dev, published_ino: publishedIdentity.ino } : {}),
-      ...(pendingVerification ? { pending_verification: pendingVerification } : {}),
-    }
-    delete completed.table
-    try {
-      saveState(directory, completed)
-      return completed
-    } catch {
-      // the published database is authoritative; sync on the next startup.
-      return { ...completed, state_sync_pending: true }
-    }
+    return completedState!
   } catch (error) {
     if (published) {
       const completed: MigrationState = {
         ...state,
         state: "completed",
         ...(publishedIdentity ? { published_dev: publishedIdentity.dev, published_ino: publishedIdentity.ino } : {}),
-      ...(pendingVerification ? { pending_verification: pendingVerification } : {}),
+        ...(pendingVerification ? { pending_verification: pendingVerification } : {}),
         state_sync_pending: true,
       }
       delete completed.table
-      return completed
+      try {
+        return await withMigrationStateLock(directory, () => {
+          const current = migrationState(directory)
+          const pending = current?.pending_verification
+          if (pending) {
+            const file = databaseFile(directory)
+            let info: ReturnType<typeof statSync>
+            try { info = statSync(file) } catch { return current }
+            if (info.dev !== pending.dev || info.ino !== pending.ino) return current
+          }
+          const next = current?.pending_verification
+            ? { ...completed, pending_verification: current.pending_verification }
+            : completed
+          saveState(directory, next)
+          return next
+        })
+      } catch (error) {
+        if ((error as { code?: string }).code === "legacy_migration_state_unreadable") throw error
+        return completed
+      }
     }
     const failed: MigrationState = { ...state, state: 'failed', error: error instanceof Error ? error.message : String(error),
       next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString() }
@@ -627,7 +847,16 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
     // name the temporary at most once and only while it exists.
     const details = [detail, tempCreated && existsSync(temp) ? `temp=${temp}` : null].filter((value): value is string => Boolean(value))
     if (details.length) failed.detail = details.join("; ")
-    saveState(directory, failed)
+    try {
+      await withMigrationStateLock(directory, () => {
+        const current = migrationState(directory)
+        if (current?.pending_verification || current?.state === "completed") return
+        saveState(directory, preservePending(failed, current))
+      })
+    } catch (error) {
+      if ((error as { code?: string }).code === "legacy_migration_state_unreadable") throw error
+      // The next startup reports the unreadable state instead of admitting a substitute.
+    }
     return failed
   } finally {
     await target?.close().catch(() => undefined)
