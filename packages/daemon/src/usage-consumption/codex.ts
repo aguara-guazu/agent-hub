@@ -195,17 +195,17 @@ export async function readCodexSession(link: LinkCursor, home: string): Promise<
   const path = link.file_path ?? (await findRollout(join(process.env.CODEX_HOME || join(home, ".codex"), "sessions"), link.native_session_id))
   if (!path) return null
   const state = priorState(link.scan_state)
-  const read = await readFrom(path, link.file_path ? link.file_offset : 0).catch(() => null)
-  if (!read) return null
-  if (read.restarted) {
-    state.chars = {}
-    state.tools = {}
-    state.pending_compaction = false
-  }
   const pending = new Map<string, Pending>()
-  scanLines(read.text, state, pending, link.native_session_id)
+  const offset = await readFrom(path, link.file_path ? link.file_offset : 0, (text, restarted) => {
+    if (restarted) {
+      state.chars = {}
+      state.tools = {}
+      state.pending_compaction = false
+    } else scanLines(text, state, pending, link.native_session_id)
+  }).catch(() => null)
+  if (offset === null) return null
   return {
     events: toEvents(pending, link.hub_session_id, link.native_session_id),
-    cursor: { file_path: path, file_offset: read.offset, scan_state: state },
+    cursor: { file_path: path, file_offset: offset, scan_state: state },
   }
 }

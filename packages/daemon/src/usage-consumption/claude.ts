@@ -185,25 +185,30 @@ export async function readClaudeSession(link: LinkCursor, home: string): Promise
   const mainPath = link.file_path ?? (await findMainFile(link.native_session_id, home))
   if (!mainPath) return null
   const state = priorState(link.scan_state)
-  const main = await readFrom(mainPath, link.file_path ? link.file_offset : 0).catch(() => null)
-  if (!main) return null
-  if (main.restarted) {
-    state.chars = {}
-    state.tools = {}
-    state.pending_compaction = false
-  }
   const pending = new Map<string, Pending>()
-  scanLines(main.text, state, pending, mainPath, false)
+  const offset = await readFrom(mainPath, link.file_path ? link.file_offset : 0, (text, restarted) => {
+    if (restarted) {
+      state.chars = {}
+      state.tools = {}
+      state.pending_compaction = false
+    } else scanLines(text, state, pending, mainPath, false)
+  }).catch(() => null)
+  if (offset === null) return null
   for (const path of await subagentFiles(mainPath, link.native_session_id)) {
-    const read = await readFrom(path, state.offsets[path] ?? 0).catch(() => null)
-    if (!read) continue
-    const scan = read.restarted ? emptyScan() : (state.subagents[path] ?? emptyScan())
-    scanLines(read.text, scan, pending, path, true)
+    const previous = state.subagents[path] ?? emptyScan()
+    let scan = structuredClone(previous)
+    const entries = new Map<string, Pending>()
+    const next = await readFrom(path, state.offsets[path] ?? 0, (text, restarted) => {
+      if (restarted) scan = emptyScan()
+      else scanLines(text, scan, entries, path, true)
+    }).catch(() => null)
+    if (next === null) continue
+    for (const [key, entry] of entries) pending.set(key, entry)
     state.subagents[path] = scan
-    state.offsets[path] = read.offset
+    state.offsets[path] = next
   }
   return {
     events: toEvents(pending, link.hub_session_id, link.native_session_id),
-    cursor: { file_path: mainPath, file_offset: main.offset, scan_state: state },
+    cursor: { file_path: mainPath, file_offset: offset, scan_state: state },
   }
 }
