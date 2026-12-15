@@ -21,8 +21,9 @@ export function useMemoryBanner(own: ReactNode = null): ReactNode {
     const percent = total ? Math.floor((data.migration?.copied ?? 0) * 100 / total) : null
     return <Banner tone="neutral">{percent === null ? t("page.memory.migrating") : t("page.memory.migratingPercent", { percent })}</Banner>
   }
+  if (data.migration?.code === "restore_pending") return <Banner tone="warn"><RecoveryActions /></Banner>
   if (data.state === "migration_pending" && data.migration?.blocking) return <Banner tone="warn">{t("page.memory.waiting")}</Banner>
-  if (data.state === "migration_pending" && data.migration?.action_required) return <Banner tone="warn" action={<RecoveryActions />}>{t("page.memory.actionRequired")}</Banner>
+  if (data.state === "migration_pending" && data.migration?.action_required) return <Banner tone="warn"><div className="memory-recovery">{t("page.memory.actionRequired")}<RecoveryActions /></div></Banner>
   if (data.state === "migration_pending") return <Banner tone="warn">{t("page.memory.migrationPending")}</Banner>
   if (own) return own
   if (data.ready && workerRetrying(data)) return <Banner tone="warn">{t("page.memory.workerRetrying")}</Banner>

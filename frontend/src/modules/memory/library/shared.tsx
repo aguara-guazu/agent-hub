@@ -43,6 +43,7 @@ export function MemoryGate({ children }: { children: ReactNode }) {
     const total = data.migration?.total ?? 0, copied = data.migration?.copied ?? 0
     return <Empty icon="sync" title={t("gate.migratingTitle")} detail={total ? t("gate.migratingProgress", { percent: Math.floor((copied * 100) / total) }) : t("gate.migratingPreparing")} />
   }
+  if (data.migration?.code === "restore_pending") return <Empty tone="warn" icon="sync" title={t("gate.restartNotice")} />
   if (data.state === "migration_pending" && data.migration?.blocking) {
     return <Empty tone="warn" icon="sync" title={t("gate.waitingTitle")} detail={t("gate.waitingDetail")} />
   }
