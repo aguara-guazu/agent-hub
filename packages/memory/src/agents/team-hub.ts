@@ -1,3 +1,4 @@
+import { cloneWorktreeDependencies, matchesTemplate } from "./worktree-dependencies.js"
 import { residentApproval, residentAgent } from './resident-team.js'
 import { hubLog } from "../report.js"
 import { unavailableActivity, type FleetActivity } from './fleet-activity.js'
@@ -290,8 +291,9 @@ export class HubTeamRuntime implements TeamOrca {
     const child = await this.workspace(path)
     check(child.path === path && child.repo_id === current.repo_id && child.head === base && child.id !== current.id,
       'Git no confirmó el worktree hijo esperado. Conservá los recursos e inspeccioná el resultado.', 502)
+    const template = await cloneWorktreeDependencies(this.directory, current.path, path).catch(() => false)
     const info = await lstat(path, { bigint: true })
-    const owner = { id: child.id, source: current.path, repo: child.repo_id, dev: String(info.dev), ino: String(info.ino) }
+    const owner = { template, id: child.id, source: current.path, repo: child.repo_id, dev: String(info.dev), ino: String(info.ino) }
     await writeFile(join(root, unique + ".owner"), JSON.stringify(owner), { mode: 0o600, flag: "wx", flush: true })
     return child
   }
@@ -322,7 +324,8 @@ export class HubTeamRuntime implements TeamOrca {
     }
     const status = await exec("git", ["-C", path, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
       { env: this.env, timeout: 15000 })
-    if (status.stdout || status.stderr) return "dirty"
+    if (status.stderr || (status.stdout && (status.stdout !== "!! node_modules/\n"
+      || !await matchesTemplate(this.directory, path, owner.template)))) return "dirty"
     if (!await sameTree() || !await closed()) return "changed"
     await this.run("git", ["-C", owner.source, "worktree", "remove", path])
     await rm(marker).catch(() => undefined)
