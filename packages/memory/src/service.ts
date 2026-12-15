@@ -27,7 +27,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, inspectDataFile, migrateLegacyMemory, migrationDue, migrationState, needsMigration, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
+import { databaseFile, inspectDataFile, migrateLegacyMemory, migrationBlockers, migrationDue, migrationState, needsMigration, recoverPublication, recoverSurvivingCopy } from "./legacy-postgres.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
@@ -41,7 +41,7 @@ import './daily-templates.js'
 import { createFleetRecovery } from './agents/fleet-recovery.js'
 import { HubStopCoordinator } from "./hub-stop.js"
 import { SnapshotStore, recoverSnapshotsAtStartup, visibleRestoreWarnings, markRestoreWarningsLogged, acknowledgeRestoreWarnings as ackRestoreWarnings, type SnapshotReceipt } from "./snapshot.js"
-import { acquireDataOpenPermit, openDatabaseWithGate } from "./file-lock.js"
+import { acquireDataOpenPermit, acquireFileLocks, openDatabaseWithGate } from "./file-lock.js"
 import { recoverLegacyImports, closeLegacyImportCleanup } from "./legacy-import.js"
 import { refreshProjectTasks } from "./projects/tasks.js"
 import { backfillLinks } from "./agents/usage-consumption/links.js"
@@ -196,7 +196,7 @@ export class MemoryService {
     try { await recoverPublication(this.directory) } catch (error) {
       // A data file in conflict leaves the memory unavailable with its code; the Hub still listens to report it.
       const code = (error as { code?: string }).code
-      if (code === "legacy_publication_unresolved" || code === "legacy_import_conflict") return null
+      if (code === "legacy_publication_unresolved" || code === "legacy_import_conflict" || code === "memory_aux_present") return null
       throw error
     }
     const permit = acquireDataOpenPermit(file)
@@ -468,8 +468,43 @@ export class MemoryService {
    * never opens the SQLite: it lists and stages files, and the restore is applied by the startup recovery.
    */
   private offlineSnapshots(): SnapshotStore {
-    if (!needsMigration(this.directory, this.vault)) throw new MemoryError(409, "La memoria local está disponible: no hace falta restaurar desde acá.", false, "restore_not_needed")
+    let migrating = false
+    try { migrating = needsMigration(this.directory, this.vault) } catch (error) {
+      // Only auxiliary files, or a name that is not a regular file: a typed conflict, and the files stay.
+      throw new MemoryError(409, error instanceof Error ? error.message : "La carpeta de datos está en conflicto", false, (error as { code?: string }).code ?? "legacy_import_conflict")
+    }
+    if (!migrating) throw new MemoryError(409, "La memoria local está disponible: no hace falta restaurar desde acá.", false, "restore_not_needed")
     return new SnapshotStore(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0", desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+  }
+  /** Every native copy with its verification result, newest first; the interface offers the latest verified one. */
+  async offlineBackups() {
+    const items = await this.offlineSnapshots().list()
+    return items.filter(backup => backup.header_valid).sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map(backup => ({ id: backup.id, created_at: backup.created_at, bytes: backup.bytes, verified: backup.verified }))
+  }
+  /**
+   * Restore, decided under the data exclusive at this moment: still no memory.sqlite and no auxiliary files,
+   * no activity of another importer, and the copy verified. Every refusal is a 409 with its type.
+   */
+  async prepareOfflineRestore(backupId: string) {
+    const snapshots = this.offlineSnapshots()
+    let release: (() => Promise<void>) | null = null
+    try { release = await acquireFileLocks([databaseFile(this.directory)], { timeoutMs: 15_000 }) } catch {
+      throw new MemoryError(409, "La carpeta de datos está en uso; esperá unos segundos y volvé a intentar.", false, "memory_busy")
+    }
+    let path: string
+    try {
+      let state: string
+      try { state = inspectDataFile(this.directory) } catch (error) { throw new MemoryError(409, error instanceof Error ? error.message : "Conflicto en la carpeta de datos", false, (error as { code?: string }).code ?? "legacy_import_conflict") }
+      if (state === "database") throw new MemoryError(409, "La memoria local ya existe: no se restaura encima.", false, "memory_present")
+      if (migrationBlockers(this.directory).length) throw new MemoryError(409, "Hay otra importación en curso o no se pudo comprobar. Cerrá la versión anterior de Agent Hub y esperá unos minutos.", false, "migration_activity")
+      const backup = (await snapshots.list()).find(item => item.id === backupId)
+      if (!backup?.header_valid || !backup.verified) throw new MemoryError(409, "El respaldo no se pudo verificar.", false, "restore_backup_invalid")
+      path = backup.path
+    } finally { await release().catch(() => undefined) }
+    try { return await snapshots.prepareRestore(path) } catch (error) {
+      throw new MemoryError(409, error instanceof Error ? error.message : "No se pudo preparar la restauración", false, "restore_backup_invalid")
+    }
   }
   /** Publishes the surviving sealed copy now. Every refusal is a 409 with its type, never a 500. */
   async recoverSurvivingCopy(): Promise<void> {
@@ -477,15 +512,6 @@ export class MemoryService {
       const code = (error as { code?: string }).code ?? "legacy_copy_conflict"
       throw new MemoryError(409, error instanceof Error ? error.message : "No se pudo recuperar la copia importada", false, code)
     }
-  }
-  async offlineBackups() {
-    return (await this.offlineSnapshots().list()).filter(backup => backup.header_valid).sort((a, b) => b.created_at.localeCompare(a.created_at))
-  }
-  async prepareOfflineRestore(backupId: string) {
-    const snapshots = this.offlineSnapshots()
-    const backup = (await snapshots.list()).find(item => item.id === backupId && item.header_valid)
-    if (!backup) throw new MemoryError(404, "No se encontró ese respaldo", false, "backup_not_found")
-    return snapshots.prepareRestore(backup.path)
   }
   async status() {
     const restoreWarnings = visibleRestoreWarnings(this.directory)

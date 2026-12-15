@@ -87,7 +87,7 @@ export function inspectDataFile(directory: string): DataFileState {
   const info = lstatOrNull(databaseFile(directory))
   if (info && (info.isSymbolicLink() || !info.isFile())) throw conflict("El archivo de la memoria no es un archivo regular", "no_regular")
   if (info && info.size > 0n) return "database"
-  for (const suffix of SIDECARS) if (lstatOrNull(`${databaseFile(directory)}${suffix}`)) throw conflict("Hay archivos auxiliares de SQLite sin su base", suffix)
+  for (const suffix of SIDECARS) if (lstatOrNull(`${databaseFile(directory)}${suffix}`)) throw typedConflict("memory_aux_present", "Hay archivos auxiliares de SQLite sin su base. Se conservan: no se importa ni se restaura sobre ellos.", suffix)
   return info ? "empty" : "absent"
 }
 /** An empty file (opened too early by someone else) does not count as a database. */
@@ -485,6 +485,9 @@ function lstatOrNull(path: string): BigIntStats | null {
 function sameFile(left: BigIntStats, right: BigIntStats): boolean {
   return left.ino !== 0n && left.dev !== 0n && left.ino === right.ino && left.dev === right.dev
 }
+function typedConflict(code: string, message: string, detail?: string): Error {
+  return Object.assign(failure(message, detail), { code })
+}
 function conflict(message: string, detail?: string): Error {
   return Object.assign(failure(message, detail), { code: "legacy_import_conflict" })
 }
@@ -492,7 +495,7 @@ function conflict(message: string, detail?: string): Error {
 /** The public name must be free: no entry at all, and no orphan -wal, -shm or -journal without a base. */
 function assertTargetAbsent(target: string): void {
   // Sidecars first: with a -wal even an empty base may hold pages that only live there.
-  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) throw conflict("Hay archivos auxiliares de SQLite sin su base", suffix)
+  for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) throw typedConflict("memory_aux_present", "Hay archivos auxiliares de SQLite sin su base", suffix)
   const info = lstatOrNull(target)
   if (info) throw conflict("Ya existe un archivo en el destino de la memoria", info.isFile() ? "memory.sqlite" : "no_regular")
 }
@@ -795,6 +798,12 @@ function assertStillOwned(signal?: AbortSignal): void {
   if (channelClosed) throw failure("El proceso padre terminó; la importación no se publica")
 }
 
+/** Activity of another importer, or activity that cannot be read: what stops an immediate action. */
+export function migrationBlockers(directory: string): string[] {
+  const activity = collectActivity(directory)
+  return [...activity.activity, ...activity.indeterminate]
+}
+
 /**
  * The immediate action for a surviving sealed copy. Everything is decided now, in this call: the import
  * mutex, no database or auxiliary file, no activity of another importer, the copy read back verified, and
@@ -899,7 +908,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     } else state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
     // Typed failures keep their code for the interface and for support.
     const failureCode = (error as { code?: string }).code
-    if (typeof failureCode === "string" && failureCode.startsWith("legacy_")) state.code = failureCode
+    if (typeof failureCode === "string" && /^(legacy|memory)_/.test(failureCode)) state.code = failureCode
     touch(state)
     return result()
   } finally {
