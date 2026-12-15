@@ -28,7 +28,7 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration, verifyPublishedMigrationIfPending, type MigrationState } from "./legacy-postgres.js"
+import { assertDataDirectoryIdentity, consumePublishedMigration, databaseFile, hasLegacyMigrationEvidence, migrationState, needsMigration, reconcilePublishedMigration, verifyPublishedMigration, verifyPublishedMigrationIfPending, type MigrationState } from "./legacy-postgres.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -147,7 +147,10 @@ export class MemoryService {
   }
   async get(): Promise<NonNullable<MemoryService["current"]>> {
     if (this.current) return this.current
-    this.initializing ??= this.initialize().finally(() => { this.initializing = null })
+    this.initializing ??= this.initialize().catch(async error => {
+      await this.closeAdmissionDb().catch(() => undefined)
+      throw error
+    }).finally(() => { this.initializing = null })
     return this.initializing
   }
   /** Starts the in-process job loop; the old worker child duplicated MemoryService and its SQLite writer. */
@@ -192,6 +195,9 @@ export class MemoryService {
     await verifyPublishedMigrationIfPending(this.directory)
     const permit = acquireDataOpenPermit(file)
     try {
+      // The shared lock is held across verification and open; a publisher needs
+      // the exclusive and cannot interpose between both steps.
+      verifyPublishedMigration(this.directory)
       const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return undefined
         throw error
@@ -251,6 +257,7 @@ export class MemoryService {
     let db: MemoryDatabase
     try {
       db = await openMemoryDatabase(databaseFile(this.directory), () => verifyPublishedMigration(this.directory))
+      this.admissionDb = db
       this.admittedAt = Date.now()
     } catch (error) {
       const code = (error as { code?: string }).code
@@ -273,7 +280,6 @@ export class MemoryService {
       appVersion: "1.0.0",
       desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR,
     })
-    this.admissionDb = db
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
       { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled)
@@ -465,14 +471,23 @@ export class MemoryService {
       const code = (error as { code?: string }).code
       let migration: MigrationState | null = null
       try { migration = migrationState(this.directory) } catch { /* reported by code below */ }
-      return { ready: false, state: 'unavailable' as const, ...configuration, counts: {}, pending_jobs: 0,
+      return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0,
         ai: defaultAI, ...(code ? { code } : {}), migration,
         detail: code ?? (error instanceof Error ? error.message : "La memoria local no está disponible"),
         warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
     if (needsMigration(this.directory, this.vault)) {
+      try {
+        assertDataDirectoryIdentity(this.directory)
+      } catch (error) {
+        const code = (error as { code?: string }).code
+        return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0,
+          ai: defaultAI, ...(code ? { code } : {}),
+          detail: code ?? (error instanceof Error ? error.message : "La memoria local no está disponible"),
+          warnings: restoreWarnings, restore_warnings: restoreWarnings }
+      }
       const migration = migrationState(this.directory)
-      return { ready: false, state: migration?.state === 'failed' ? 'migration_pending' as const : 'migrating' as const, ...configuration, counts: {}, pending_jobs: 0,
+      return { ready: false, state: migration?.state === "failed" ? "migration_pending" as const : "migrating" as const, ...configuration, counts: {}, pending_jobs: 0,
         ai: defaultAI, migration, detail: migration?.state === "failed" ? migration.error : "La memoria se está migrando a su nuevo formato", warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
     try {
@@ -486,11 +501,11 @@ export class MemoryService {
       const [sources] = await db.query('SELECT count(*) AS count,max(synced_at) AS last_import FROM sources')
       const [pending] = await db.query("SELECT count(*) AS count FROM jobs WHERE state IN ('queued','running','waiting')")
       const defaults = await this.defaults.status()
-      return { ready: true, state: 'ready' as const, ...configuration, counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
+      return { ready: true, state: "ready" as const, ...configuration, counts: Object.fromEntries(counts.map(r => [r.kind, r.count])), sources, pending_jobs: pending?.count ?? 0,
         worker, ai: selectedAI(await this.aiSettings(), defaults), defaults, warnings: restoreWarnings, restore_warnings: restoreWarnings }
     } catch (error) {
       if ((error as { code?: string }).code === "restart_required") throw error
-      return { ready: false, state: 'unavailable' as const, ...configuration, counts: {}, pending_jobs: 0, ai: defaultAI,
+      return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0, ai: defaultAI,
         detail: error instanceof MemoryError ? error.message : "La memoria local no está disponible", warnings: restoreWarnings, restore_warnings: restoreWarnings }
     }
   }
@@ -633,6 +648,12 @@ export class MemoryService {
     const status=member ? await operations.fleet?.status?.(String(member.id)) : undefined
     return !!status && ['starting','busy','idle','waiting_input'].includes(status.state ?? '')
   }
+  private async closeAdmissionDb(): Promise<void> {
+    const db = this.admissionDb
+    this.admissionDb = null
+    if (db) await db.close()
+  }
+
   async close() {
     if (this.maintenanceTimer) { clearTimeout(this.maintenanceTimer); this.maintenanceTimer = null }
     this.jobs?.stop()
@@ -657,6 +678,8 @@ export class MemoryService {
     await step(() => this.defaults.idle())
     await step(() => this.jobs?.stop())
     await step(() => closeLegacyImportCleanup(this.directory))
+    const admission = this.admissionDb
+    this.admissionDb = null
     const current = this.current
     this.current = null
     if (current) {
@@ -665,6 +688,7 @@ export class MemoryService {
       await step(() => current.network.stop())
       await step(() => current.db.close())
     }
+    if (admission && admission !== current?.db) await step(() => admission.close())
     if (fleetErrors.length) throw fleetErrors[0]
     if (failures.length) throw failures[0]
   }

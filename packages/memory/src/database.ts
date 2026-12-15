@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { EngineRequest, EngineResponse, EngineRole } from './database-engine.js'
-import { admissionError, acquireFileLock, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError, suspendDataHandles } from "./file-lock.js"
+import { admissionError, acquireDataOpenPermit, acquireFileLock, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError, suspendDataHandles } from "./file-lock.js"
 import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from "./database-path.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
@@ -665,6 +665,18 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
       throw error
     }
   }
+  // The raw schema probe must not open SQLite before the caller's verification.
+  // Hold the shared data permit across both when a before-open check exists.
+  const probeVersions = () => {
+    if (!beforeOpen) return validateMigrationVersions(readMigrationVersions(file))
+    const releasePermit = acquireDataOpenPermit(file)
+    try {
+      beforeOpen()
+      return validateMigrationVersions(readMigrationVersions(file))
+    } finally {
+      releasePermit()
+    }
+  }
   // Hot admission: validate through one probe connection, then promote it to
   // the writer. No startup mutex and no separate SQLite handle.
   let existing = false
@@ -680,7 +692,7 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
       if (walPending) {
         // A writable probe closing over a pending WAL checkpoints it. Validate
         // with a read-only handle and leave the WAL/SHM files in place.
-        const state = validateMigrationVersions(readMigrationVersions(file))
+        const state = probeVersions()
         if (state === "current") {
           hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
           await hot.queryWriter("SELECT 1")
@@ -713,7 +725,7 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
   let db: MemoryDatabase | null = null
   try {
     // Recheck under the mutex: another opener may have completed the migration.
-    if (validateMigrationVersions(readMigrationVersions(file)) === "current") {
+    if (probeVersions() === "current") {
       return new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
     }
     db = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})

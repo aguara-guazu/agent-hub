@@ -2,12 +2,12 @@
 // The PostgreSQL cluster, its data directory and the `database` credential are never modified;
 // the SQLite file only appears at its final path after every table count and foreign key verifies.
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, constants as fsConstants, copyFileSync, createReadStream, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs"
+import { closeSync, createReadStream, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync, type BigIntStats } from "node:fs"
 import { open, stat } from "node:fs/promises"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import pg from 'pg'
 import { MemoryDatabase, storageConverter } from './database.js'
-import { acquireDataOpenPermit, acquireFileLock, acquireFileLocks, acquireFileLocksSync, acquireSharedLocks } from "./file-lock.js"
+import { acquireDataOpenPermit, acquireFileLock, acquireFileLocks, acquireSharedLocks, dataLockEpochValue, dataLockHeldByCurrentProcess } from "./file-lock.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
 import { fstatFileIdentity, identityFromBigIntStats, lstatFileIdentity, sameDurableIdentity, type DurableFileIdentity } from "./migration-identity.js"
@@ -31,8 +31,9 @@ const introducedIn = (table: string) => table === 'entity_embeddings' ? 2
 
 export interface PendingVerification {
   path: string
-  dev?: string
-  ino?: string
+  attempt_id: string
+  dev: string
+  ino: string
   sha256?: string
   verify_sha?: boolean
   /** Temporary link created before publication; used only to recover an interrupted link. */
@@ -41,8 +42,20 @@ export interface PendingVerification {
   temp_ino?: string
 }
 
+export interface PublicationIntent {
+  attempt_id: string
+  temp_path: string
+  temp_dev: string
+  temp_ino: string
+  /** Copy-route staging file in the destination directory. */
+  staging_path?: string
+  staging_dev?: string
+  staging_ino?: string
+  sha256?: string
+}
+
 export interface MigrationState {
-  state: 'running' | 'failed' | 'completed' | 'verified'
+  state: "running" | "failed" | "completed" | "verified"
   started_at: string; updated_at: string; attempts: number
   table?: string; copied: number; total: number
   tables: Record<string, number>
@@ -56,6 +69,10 @@ export interface MigrationState {
   /** physical identity published for the first-open verification. */
   published_dev?: string
   published_ino?: string
+  /** SHA-256 of the published copy, kept after the first open. */
+  verified_sha256?: string
+  /** Pre-publication state for the copy/link protocol. Never a public identity. */
+  publication_intent?: PublicationIntent
   /** Durable first-open verification; survives the publishing process. */
   pending_verification?: PendingVerification
 }
@@ -158,7 +175,30 @@ export function needsMigration(directory: string, vault: Vault): boolean {
   }
 }
 
-export function migrationState(directory: string): MigrationState | null {
+const TEMP_NAME = /^memory\.sqlite\.migrating-\d+-(.+)$/
+const STAGING_NAME = /^memory\.sqlite\.staging-(.+)$/
+const HEX_SHA256 = /^[0-9a-f]{64}$/
+
+function validAttemptId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9-]+$/.test(value)
+}
+
+function validSha256(value: unknown): value is string {
+  return typeof value === "string" && HEX_SHA256.test(value)
+}
+
+function validateTemporaryName(directory: string, path: string, attemptId: string, kind: "temp" | "staging"): string {
+  if (dirname(resolve(path)) !== resolve(directory)) throw migrationStateUnreadable(`${kind}_path`)
+  const match = (kind === "temp" ? TEMP_NAME : STAGING_NAME).exec(basename(path))
+  if (!match || match[1] !== attemptId) throw migrationStateUnreadable(`${kind}_path`)
+  const destination = databaseFile(directory)
+  if (resolve(path) === resolve(destination) || SIDECAR_SUFFIXES.some(suffix => resolve(path) === resolve(`${destination}${suffix}`))) {
+    throw migrationStateUnreadable(`${kind}_path`)
+  }
+  return path
+}
+
+function readMigrationStateUncached(directory: string): MigrationState | null {
   const path = join(directory, STATE_FILE)
   let raw: string
   try {
@@ -178,62 +218,271 @@ export function migrationState(directory: string): MigrationState | null {
   const state = record.state
   if (state !== "running" && state !== "failed" && state !== "completed" && state !== "verified") throw migrationStateUnreadable("estado")
   const hasOwn = (object: object, key: string): boolean => Object.prototype.hasOwnProperty.call(object, key)
-  const identityField = (value: unknown, field: string): string => {
-    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value)
-    if (typeof value === "string" && /^\d+$/.test(value)) return value
+  const identityField = (value: unknown, field: string, allowZero = false): string => {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && (allowZero || value !== 0)) return String(value)
+    if (typeof value === "string" && /^\d+$/.test(value) && (allowZero || value !== "0")) return value
     throw migrationStateUnreadable(field)
   }
   const normalized: MigrationState = { ...(record as unknown as MigrationState), state }
-  if (hasOwn(record, "published_dev")) normalized.published_dev = identityField(record.published_dev, "published_dev")
-  if (hasOwn(record, "published_ino")) normalized.published_ino = identityField(record.published_ino, "published_ino")
+  if (hasOwn(record, "attempt_id")) {
+    if (!validAttemptId(record.attempt_id)) throw migrationStateUnreadable("attempt_id")
+    normalized.attempt_id = record.attempt_id
+  }
+  const hasPublishedDev = hasOwn(record, "published_dev")
+  const hasPublishedIno = hasOwn(record, "published_ino")
+  if (hasPublishedDev !== hasPublishedIno) throw migrationStateUnreadable("published_identity")
+  if (hasPublishedDev) {
+    normalized.published_dev = identityField(record.published_dev, "published_dev")
+    normalized.published_ino = identityField(record.published_ino, "published_ino")
+  }
+  if (hasOwn(record, "verified_sha256")) {
+    if (!validSha256(record.verified_sha256)) throw migrationStateUnreadable("verified_sha256")
+    normalized.verified_sha256 = record.verified_sha256
+  }
   if (hasOwn(record, "pending_verification")) {
     const raw = record.pending_verification
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw migrationStateUnreadable("pending_verification")
     const pending = raw as Record<string, unknown>
     if (typeof pending.path !== "string" || !pending.path) throw migrationStateUnreadable("pending_verification.path")
-    const normalizedPending: PendingVerification = { ...(pending as unknown as PendingVerification), path: pending.path }
-    if (hasOwn(pending, "dev")) normalizedPending.dev = identityField(pending.dev, "pending_verification.dev")
-    if (hasOwn(pending, "ino")) normalizedPending.ino = identityField(pending.ino, "pending_verification.ino")
-    if (hasOwn(pending, "temp_path")) {
-      if (typeof pending.temp_path !== "string" || !pending.temp_path) throw migrationStateUnreadable("pending_verification.temp_path")
-      normalizedPending.temp_path = pending.temp_path
+    if (!validAttemptId(pending.attempt_id)) throw migrationStateUnreadable("pending_verification.attempt_id")
+    const normalizedPending: PendingVerification = {
+      ...(pending as unknown as PendingVerification),
+      path: pending.path,
+      attempt_id: pending.attempt_id,
+      dev: identityField(pending.dev, "pending_verification.dev"),
+      ino: identityField(pending.ino, "pending_verification.ino"),
     }
-    if (hasOwn(pending, "temp_dev")) normalizedPending.temp_dev = identityField(pending.temp_dev, "pending_verification.temp_dev")
-    if (hasOwn(pending, "temp_ino")) normalizedPending.temp_ino = identityField(pending.temp_ino, "pending_verification.temp_ino")
-    if (hasOwn(pending, "sha256")) {
-      if (typeof pending.sha256 !== "string" || !pending.sha256) throw migrationStateUnreadable("pending_verification.sha256")
-      normalizedPending.sha256 = pending.sha256
+    const hasTempPath = hasOwn(pending, "temp_path")
+    const hasTempDev = hasOwn(pending, "temp_dev")
+    const hasTempIno = hasOwn(pending, "temp_ino")
+    if (hasTempPath !== hasTempDev || hasTempPath !== hasTempIno) {
+      throw migrationStateUnreadable("pending_verification.temp_identity")
+    }
+    if (hasTempPath) {
+      if (typeof pending.temp_path !== "string") throw migrationStateUnreadable("pending_verification.temp_path")
+      normalizedPending.temp_path = validateTemporaryName(directory, pending.temp_path, pending.attempt_id, "temp")
+      normalizedPending.temp_dev = identityField(pending.temp_dev, "pending_verification.temp_dev")
+      normalizedPending.temp_ino = identityField(pending.temp_ino, "pending_verification.temp_ino")
     }
     if (hasOwn(pending, "verify_sha")) {
       if (typeof pending.verify_sha !== "boolean") throw migrationStateUnreadable("pending_verification.verify_sha")
       normalizedPending.verify_sha = pending.verify_sha
     }
+    if (hasOwn(pending, "sha256")) {
+      if (!validSha256(pending.sha256)) throw migrationStateUnreadable("pending_verification.sha256")
+      normalizedPending.sha256 = pending.sha256
+    }
+    if (normalizedPending.verify_sha === true && !normalizedPending.sha256) throw migrationStateUnreadable("pending_verification.sha256")
+    if (normalizedPending.sha256 && normalizedPending.verify_sha !== true) throw migrationStateUnreadable("pending_verification.verify_sha")
     normalized.pending_verification = normalizedPending
   }
+  if (hasOwn(record, "publication_intent")) {
+    const raw = record.publication_intent
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw migrationStateUnreadable("publication_intent")
+    const intent = raw as Record<string, unknown>
+    if (!validAttemptId(intent.attempt_id)) throw migrationStateUnreadable("publication_intent.attempt_id")
+    if (typeof intent.temp_path !== "string") throw migrationStateUnreadable("publication_intent.temp_path")
+    const normalizedIntent: PublicationIntent = {
+      attempt_id: intent.attempt_id,
+      temp_path: validateTemporaryName(directory, intent.temp_path, intent.attempt_id, "temp"),
+      temp_dev: identityField(intent.temp_dev, "publication_intent.temp_dev"),
+      temp_ino: identityField(intent.temp_ino, "publication_intent.temp_ino"),
+    }
+    if (hasOwn(intent, "staging_path")) {
+      if (typeof intent.staging_path !== "string") throw migrationStateUnreadable("publication_intent.staging_path")
+      normalizedIntent.staging_path = validateTemporaryName(directory, intent.staging_path, intent.attempt_id, "staging")
+    }
+    if (hasOwn(intent, "staging_dev")) normalizedIntent.staging_dev = identityField(intent.staging_dev, "publication_intent.staging_dev")
+    if (hasOwn(intent, "staging_ino")) normalizedIntent.staging_ino = identityField(intent.staging_ino, "publication_intent.staging_ino")
+    if (hasOwn(intent, "sha256")) {
+      if (!validSha256(intent.sha256)) throw migrationStateUnreadable("publication_intent.sha256")
+      normalizedIntent.sha256 = intent.sha256
+    }
+    if (normalizedIntent.staging_path && (normalizedIntent.staging_dev === undefined || normalizedIntent.staging_ino === undefined || !normalizedIntent.sha256)) {
+      throw migrationStateUnreadable("publication_intent.staging_identity")
+    }
+    normalized.publication_intent = normalizedIntent
+  }
+  if (state === "verified") {
+    if (!normalized.attempt_id || !normalized.published_dev || !normalized.published_ino) throw migrationStateUnreadable("verified.identity")
+    const pending = normalized.pending_verification
+    if (!pending || pending.attempt_id !== normalized.attempt_id) throw migrationStateUnreadable("verified.pending")
+    if (pending.dev !== normalized.published_dev || pending.ino !== normalized.published_ino) throw migrationStateUnreadable("verified.pending_identity")
+    if (pending.verify_sha) {
+      if (!pending.sha256 || normalized.verified_sha256 !== pending.sha256) throw migrationStateUnreadable("verified.sha256")
+    } else if (normalized.verified_sha256) {
+      throw migrationStateUnreadable("verified.sha256_inesperado")
+    }
+  }
+  if (state === "completed" && !normalized.pending_verification) {
+    if ((normalized.attempt_id || hasPublishedDev || normalized.verified_sha256)
+      && (!normalized.attempt_id || !normalized.published_dev || !normalized.published_ino)) {
+      throw migrationStateUnreadable("completed.identity")
+    }
+  }
+  if (state === "completed" && normalized.pending_verification) {
+    const pending = normalized.pending_verification
+    if (!normalized.attempt_id || pending.attempt_id !== normalized.attempt_id) throw migrationStateUnreadable("completed.pending")
+    if (normalized.published_dev && normalized.published_ino
+      && (pending.dev !== normalized.published_dev || pending.ino !== normalized.published_ino)) {
+      throw migrationStateUnreadable("completed.pending_identity")
+    }
+    if (normalized.verified_sha256 && (!pending.verify_sha || pending.sha256 !== normalized.verified_sha256)) {
+      throw migrationStateUnreadable("completed.sha256")
+    }
+  }
   return normalized
+}
+
+interface MigrationStateSignature { dev: string; ino: string; size: string; mtime_ns: string }
+interface MigrationStateCacheEntry { signature: MigrationStateSignature | null; state: MigrationState | null; locked: boolean; epoch: number }
+
+const migrationStateCache = new Map<string, MigrationStateCacheEntry>()
+
+function migrationStateSignature(path: string): MigrationStateSignature | null {
+  try {
+    const info = statSync(path, { bigint: true })
+    if (!info.isFile()) return null
+    return {
+      dev: info.dev.toString(10),
+      ino: info.ino.toString(10),
+      size: info.size.toString(10),
+      mtime_ns: info.mtimeNs.toString(10),
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+}
+
+function sameMigrationSignature(left: MigrationStateSignature | null, right: MigrationStateSignature | null): boolean {
+  if (!left || !right) return left === right
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtime_ns === right.mtime_ns
+}
+
+function invalidateMigrationStateCache(directory: string): void {
+  migrationStateCache.delete(resolve(directory))
+}
+
+/** Memoized per process, but only without a stat while this process holds the data lock. */
+export function migrationState(directory: string): MigrationState | null {
+  const key = resolve(directory)
+  const locked = dataLockHeldByCurrentProcess(databaseFile(directory))
+  const epoch = dataLockEpochValue()
+  const cached = migrationStateCache.get(key)
+  if (locked && cached?.locked && cached.epoch === epoch) return cached.state
+  const signature = migrationStateSignature(join(directory, STATE_FILE))
+  if (cached && sameMigrationSignature(cached.signature, signature)) {
+    cached.locked = locked
+    cached.epoch = epoch
+    return cached.state
+  }
+  const state = readMigrationStateUncached(directory)
+  migrationStateCache.set(key, { signature, state, locked, epoch })
+  return state
 }
 
 function consumedStateMarker(directory: string): string {
   return join(directory, CONSUMED_STATE_FILE)
 }
 
-/** A consumed publication is cached out-of-band so startup does not read/parse migration.json. */
-function hasConsumedStateMarker(directory: string): boolean {
-  try {
-    const marker = statSync(consumedStateMarker(directory), { bigint: true })
-    if (!marker.isFile()) return false
-    try {
-      const state = statSync(join(directory, STATE_FILE), { bigint: true })
-      return state.mtimeNs <= marker.mtimeNs
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
-      return false
-    }
-  } catch { return false }
+interface ConsumedStateRecord {
+  version: 1
+  state_file: { dev: string; ino: string; size: string; mtime_ns: string; sha256: string } | null
+  database: { dev: string; ino: string; attempt_id: string; sha256?: string } | null
 }
 
-function markConsumedState(directory: string): void {
-  try { writeFileSync(consumedStateMarker(directory), "") } catch { /* the state itself remains authoritative */ }
+function readConsumedState(directory: string): ConsumedStateRecord | null {
+  let raw: string
+  try {
+    raw = readFileSync(consumedStateMarker(directory), "utf8")
+  } catch {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<ConsumedStateRecord>
+    if (parsed?.version !== 1) return null
+    const stateFile = parsed.state_file
+    const database = parsed.database
+    if (stateFile !== null && (!stateFile || typeof stateFile !== "object")) return null
+    if (database !== null && (!database || typeof database !== "object")) return null
+    return { version: 1, state_file: stateFile ?? null, database: database ?? null }
+  } catch {
+    return null
+  }
+}
+
+function stateFileIdentity(directory: string): ConsumedStateRecord["state_file"] {
+  try {
+    const path = join(directory, STATE_FILE)
+    const info = statSync(path, { bigint: true })
+    if (!info.isFile()) return null
+    return {
+      dev: info.dev.toString(10),
+      ino: info.ino.toString(10),
+      size: info.size.toString(10),
+      mtime_ns: info.mtimeNs.toString(10),
+      sha256: sha256File(path),
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+}
+
+function sameStateFileIdentity(
+  left: ConsumedStateRecord["state_file"],
+  right: ConsumedStateRecord["state_file"],
+): boolean {
+  if (!left || !right) return left === right
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+    && left.mtime_ns === right.mtime_ns && left.sha256 === right.sha256
+}
+
+function writeConsumedState(directory: string, state: MigrationState, database: DurableFileIdentity | null): void {
+  const record: ConsumedStateRecord = {
+    version: 1,
+    state_file: stateFileIdentity(directory),
+    database: database && state.attempt_id
+      ? {
+          dev: database.dev,
+          ino: database.ino,
+          attempt_id: state.attempt_id,
+          ...(state.verified_sha256 ? { sha256: state.verified_sha256 } : {}),
+        }
+      : null,
+  }
+  const path = consumedStateMarker(directory)
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  const fd = openSync(temp, "wx", 0o600)
+  try { writeFileSync(fd, JSON.stringify(record)); fsyncSync(fd) } finally { closeSync(fd) }
+  try {
+    renameWithRetrySync(temp, path)
+    fsyncDirectorySync(directory)
+  } catch (error) {
+    rmSync(temp, { force: true })
+    throw error
+  }
+}
+
+/** Validate the small consumption record without parsing migration.json again. */
+function validConsumedState(directory: string, record: ConsumedStateRecord | null = readConsumedState(directory)): ConsumedStateRecord | null {
+  if (!record?.database) return null
+  const stateFile = stateFileIdentity(directory)
+  if (stateFile && !sameStateFileIdentity(stateFile, record.state_file)) return null
+  const file = databaseFile(directory)
+  const info = lstatFileIdentity(file)
+  if (!sameDurableIdentity(info, record.database)) {
+    if (!existsSync(file)) {
+      throw Object.assign(new Error("legacy_migration_published_missing"), {
+        code: "legacy_migration_published_missing", detail: file,
+      })
+    }
+    throw Object.assign(new Error("legacy_import_conflict: la memoria consumida cambió"), {
+      code: "legacy_import_conflict", detail: file,
+    })
+  }
+  return record
 }
 
 function migrationStateUnreadable(detail: string): Error {
@@ -264,6 +513,8 @@ async function readPublishedLegacyMarker(query: SqlQuery): Promise<Record<string
  * the already admitted writer so reconciliation never opens a second database.
  */
 export async function reconcilePublishedMigration(directory: string, db: MemoryDatabase): Promise<MigrationState | null> {
+  const consumed = readConsumedState(directory)
+  if (consumed?.database && validConsumedState(directory, consumed)) return null
   const current = migrationState(directory)
   if ((current?.state === "completed" || current?.state === "verified") && !current.state_sync_pending) return current
   if (!hasDatabase(directory)) return current
@@ -280,8 +531,10 @@ export async function reconcilePublishedMigration(directory: string, db: MemoryD
       copied: latest?.copied ?? 0,
       total: latest?.total ?? 0,
       tables: (marker.tables && typeof marker.tables === "object" ? marker.tables : latest?.tables ?? {}) as Record<string, number>,
+      ...(latest?.attempt_id ? { attempt_id: latest.attempt_id } : {}),
       ...(typeof latest?.published_dev === "string" ? { published_dev: latest.published_dev } : {}),
       ...(typeof latest?.published_ino === "string" ? { published_ino: latest.published_ino } : {}),
+      ...(latest?.verified_sha256 ? { verified_sha256: latest.verified_sha256 } : {}),
       ...(latest?.pending_verification ? { pending_verification: latest.pending_verification } : {}),
     }
     try {
@@ -291,10 +544,6 @@ export async function reconcilePublishedMigration(directory: string, db: MemoryD
       return latest
     }
   })
-}
-
-function hardlinkUnsupported(detail: string): Error {
-  return Object.assign(new Error("database_hardlink_unsupported"), { code: "database_hardlink_unsupported", detail })
 }
 
 function pendingIdentity(pending: PendingVerification, recovered?: DurableFileIdentity | null): DurableFileIdentity | null {
@@ -310,6 +559,30 @@ function stateIdentity(state: MigrationState): DurableFileIdentity | null {
   return { dev: state.published_dev, ino: state.published_ino }
 }
 
+function databaseIdentityUnavailable(detail: string): Error {
+  return Object.assign(new Error("database_identity_unavailable"), { code: "database_identity_unavailable", detail })
+}
+
+function checkDataDirectoryIdentity(directory: string): DurableFileIdentity | null {
+  let info: BigIntStats
+  try {
+    info = statSync(directory, { bigint: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+    throw error
+  }
+  if (!info.isDirectory()) throw databaseIdentityUnavailable(directory)
+  const identity = identityFromBigIntStats(info)
+  if (!identity) throw databaseIdentityUnavailable(directory)
+  return identity
+}
+
+export function assertDataDirectoryIdentity(directory: string): DurableFileIdentity {
+  const identity = checkDataDirectoryIdentity(directory)
+  if (!identity) throw databaseIdentityUnavailable(directory)
+  return identity
+}
+
 /** Remove a temporary only when the path still names the recorded regular file. */
 function unlinkTemporaryWithIdentity(
   directory: string,
@@ -317,6 +590,10 @@ function unlinkTemporaryWithIdentity(
   expected: DurableFileIdentity,
   error: (detail: string) => Error,
 ): void {
+  const destination = databaseFile(directory)
+  if (resolve(path) === resolve(destination) || SIDECAR_SUFFIXES.some(suffix => resolve(path) === resolve(`${destination}${suffix}`))) {
+    throw error(`ruta pública protegida: ${path}`)
+  }
   let info: BigIntStats
   try {
     info = lstatSync(path, { bigint: true })
@@ -330,48 +607,36 @@ function unlinkTemporaryWithIdentity(
   fsyncDirectorySync(directory)
 }
 
-/** Completes an interrupted link publication, but only when the recorded temporary is the second link. */
-function recoverPendingTemporary(directory: string, pending: PendingVerification, file: string): DurableFileIdentity | null {
-  const info = lstatSync(file, { bigint: true })
-  if (!info.isFile() || info.isSymbolicLink()) throw hardlinkUnsupported("el destino no es un archivo regular")
-  if (info.nlink <= 1n) return null
-  const fileIdentity = identityFromBigIntStats(info)
-  const expectedTemporary = pending.temp_dev !== undefined && pending.temp_ino !== undefined && pending.temp_dev !== "0" && pending.temp_ino !== "0"
-    ? { dev: pending.temp_dev, ino: pending.temp_ino }
-    : null
-  if (info.nlink !== 2n || !pending.temp_path || !expectedTemporary || !fileIdentity) {
-    throw hardlinkUnsupported(`nlink=${info.nlink}`)
-  }
-  if (dirname(resolve(pending.temp_path)) !== resolve(directory)) throw hardlinkUnsupported("ruta temporal fuera del directorio")
-  let temporary: BigIntStats
-  try {
-    temporary = lstatSync(pending.temp_path, { bigint: true })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-    const current = lstatSync(file, { bigint: true })
-    if (current.nlink === 1n) return null
-    throw hardlinkUnsupported("falta el temporal registrado")
-  }
-  const temporaryIdentity = temporary.isFile() && !temporary.isSymbolicLink() ? identityFromBigIntStats(temporary) : null
-  if (!sameDurableIdentity(temporaryIdentity, expectedTemporary) || !sameDurableIdentity(temporaryIdentity, fileIdentity)) {
-    throw hardlinkUnsupported("el segundo enlace no coincide con el temporal registrado")
-  }
-  unlinkTemporaryWithIdentity(directory, pending.temp_path, expectedTemporary, hardlinkUnsupported)
-  const current = lstatSync(file, { bigint: true })
-  if (current.nlink !== 1n) throw hardlinkUnsupported(`nlink=${current.nlink}`)
-  return fileIdentity
-}
-
 /**
- * First-open verification from durable state; a missing destination never creates an empty database.
- * Returns the physical identity when one is available. A `verified` state may use sidecars,
- * because this same base created them; before that transition any sidecar is foreign.
+ * First-open verification from durable state. A pending publication is only
+ * admissible before the first open; once `verified`, the sidecars are ours.
  */
 export function verifyPublishedMigration(directory: string, state?: MigrationState | null): DurableFileIdentity | null {
+  const consumed = readConsumedState(directory)
+  if (consumed?.database) {
+    const valid = validConsumedState(directory, consumed)
+    if (valid?.database) return valid.database
+  }
   const current = state === undefined ? migrationState(directory) : state
-  const pending = current?.pending_verification
-  if (!pending) return null
+  if (!current) return null
+  if (current.publication_intent) {
+    throw Object.assign(new Error("legacy_import_conflict: la publicación quedó incompleta"), {
+      code: "legacy_import_conflict", detail: current.publication_intent.temp_path,
+    })
+  }
   const file = databaseFile(directory)
+  const pending = current.pending_verification
+  if (!pending) {
+    const identity = stateIdentity(current)
+    if (!identity) return null
+    const info = lstatFileIdentity(file)
+    if (!sameDurableIdentity(info, identity)) {
+      throw Object.assign(new Error("legacy_import_conflict: la memoria migrada cambió después de consumirse"), {
+        code: "legacy_import_conflict", detail: `dev+ino ${info?.dev ?? "?"}:${info?.ino ?? "?"} != ${identity.dev}:${identity.ino}`,
+      })
+    }
+    return identity
+  }
   if (pending.path !== file) {
     throw Object.assign(new Error("legacy_import_conflict: la ruta de publicación no coincide con el estado pendiente"), {
       code: "legacy_import_conflict", detail: `${pending.path} != ${file}`,
@@ -382,8 +647,7 @@ export function verifyPublishedMigration(directory: string, state?: MigrationSta
       code: "legacy_migration_published_missing", detail: file,
     })
   }
-  const verified = current?.state === "verified"
-  const recovered = verified ? null : recoverPendingTemporary(directory, pending, file)
+  const verified = current.state === "verified"
   if (!verified) {
     const sidecar = SIDECAR_SUFFIXES.find(suffix => existsSync(`${file}${suffix}`))
     if (sidecar) {
@@ -391,18 +655,20 @@ export function verifyPublishedMigration(directory: string, state?: MigrationSta
         code: "legacy_import_conflict", detail: `${file}${sidecar}`,
       })
     }
+    throw Object.assign(new Error("legacy_import_conflict: la publicación no está verificada"), {
+      code: "legacy_import_conflict", detail: current.state,
+    })
   }
-  const expected = pendingIdentity(pending, recovered) ?? (verified ? stateIdentity(current!) : null)
-  if (expected) {
-    const info = lstatFileIdentity(file)
-    if (!sameDurableIdentity(info, expected)) {
-      throw Object.assign(new Error("legacy_import_conflict: la memoria migrada cambió antes de abrirse"), {
-        code: "legacy_import_conflict", detail: `dev+ino ${info?.dev ?? "?"}:${info?.ino ?? "?"} != ${expected.dev}:${expected.ino}`,
-      })
-    }
-  } else if (!pending.verify_sha) {
+  const expected = pendingIdentity(pending)
+  if (!expected) {
     throw Object.assign(new Error("legacy_import_conflict: la publicación quedó sin identidad durable"), {
       code: "legacy_import_conflict", detail: pending.path,
+    })
+  }
+  const info = lstatFileIdentity(file)
+  if (!sameDurableIdentity(info, expected)) {
+    throw Object.assign(new Error("legacy_import_conflict: la memoria migrada cambió antes de abrirse"), {
+      code: "legacy_import_conflict", detail: `dev+ino ${info?.dev ?? "?"}:${info?.ino ?? "?"} != ${expected.dev}:${expected.ino}`,
     })
   }
   if (pending.verify_sha && !verified) {
@@ -421,34 +687,115 @@ export function verifyPublishedMigration(directory: string, state?: MigrationSta
   return expected
 }
 
-/** Persist the first-open verification before SQLite can create its own sidecars. */
-export async function verifyPublishedMigrationIfPending(directory: string): Promise<void> {
-  if (hasConsumedStateMarker(directory)) return
-  const initial = migrationState(directory)
-  if (!initial?.pending_verification) return
-  if (initial.state === "verified") {
-    verifyPublishedMigration(directory, initial)
-    return
+/** Under the data exclusive, retire the temporary and verify the published image. */
+function recoverAndVerifyPending(directory: string, state: MigrationState): DurableFileIdentity {
+  const pending = state.pending_verification
+  if (!pending) throw migrationConflict("falta el pendiente de publicación")
+  const file = databaseFile(directory)
+  if (!existsSync(file)) {
+    throw Object.assign(new Error("legacy_migration_published_missing"), {
+      code: "legacy_migration_published_missing", detail: file,
+    })
   }
-  await withMigrationStateLock(directory, () => {
-    const current = migrationState(directory)
-    if (!current?.pending_verification) return
+  const identity = lstatFileIdentity(file)
+  if (!identity) throw databaseIdentityUnavailable(file)
+  const expected = pendingIdentity(pending)
+  if (!expected || !sameDurableIdentity(identity, expected)) {
+    throw migrationConflict(`la identidad publicada no coincide con el pendiente: ${file}`)
+  }
+  if (state.state !== "verified") {
+    const sidecar = SIDECAR_SUFFIXES.find(suffix => existsSync(`${file}${suffix}`))
+    if (sidecar) {
+      throw Object.assign(new Error("legacy_import_conflict: apareció un archivo lateral antes de abrir la memoria migrada"), {
+        code: "legacy_import_conflict", detail: `${file}${sidecar}`,
+      })
+    }
+    if (pending.verify_sha) {
+      if (!pending.sha256) {
+        throw Object.assign(new Error("legacy_import_conflict: falta el SHA durable de la copia publicada"), {
+          code: "legacy_import_conflict", detail: pending.path,
+        })
+      }
+      const sha256 = sha256File(file)
+      if (sha256 !== pending.sha256) {
+        throw Object.assign(new Error("legacy_import_conflict: la memoria migrada cambió antes de abrirse"), {
+          code: "legacy_import_conflict", detail: `sha256 ${sha256} != ${pending.sha256}`,
+        })
+      }
+    }
+  }
+  if (pending.temp_path) {
+    let tempPresent = true
+    try { lstatSync(pending.temp_path, { bigint: true }) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") tempPresent = false
+      else throw error
+    }
+    if (tempPresent) {
+      const temporaryIdentity = lstatFileIdentity(pending.temp_path)
+      const expectedTemporary = pending.temp_dev !== undefined && pending.temp_ino !== undefined
+        ? { dev: pending.temp_dev, ino: pending.temp_ino }
+        : null
+      if (!temporaryIdentity || !expectedTemporary || !sameDurableIdentity(temporaryIdentity, expectedTemporary)) {
+        throw migrationConflict(`el temporal no coincide con el pendiente: ${pending.temp_path}`)
+      }
+      // The identity is durable before the unlink; a crash can resume from nlink=1.
+      if (state.published_dev !== identity.dev || state.published_ino !== identity.ino) {
+        saveState(directory, { ...state, published_dev: identity.dev, published_ino: identity.ino })
+      }
+      unlinkTemporaryWithIdentity(directory, pending.temp_path, expectedTemporary, migrationConflict)
+    }
+  }
+  const after = lstatSync(file, { bigint: true })
+  if (after.nlink !== 1n) throw migrationConflict(`la publicación conserva enlaces adicionales: ${file}`)
+  return verifyPublishedMigration(directory, { ...state, state: "verified", published_dev: identity.dev, published_ino: identity.ino }) ?? identity
+}
+
+/** Recover a copy-route publication intent. Implemented below the verification path. */
+async function recoverPublicationIntent(directory: string, state: MigrationState): Promise<MigrationState | null> {
+  return recoverPublicationIntentImpl(directory, state)
+}
+
+/** Fast path for a consumed publication plus the locked verification/transition path. */
+export async function verifyPublishedMigrationIfPending(directory: string): Promise<void> {
+  const stateExists = existsSync(join(directory, STATE_FILE))
+  const consumedExists = existsSync(consumedStateMarker(directory))
+  if (!stateExists && !consumedExists) return
+  if (consumedExists) {
+    const consumed = readConsumedState(directory)
+    if (consumed?.database && validConsumedState(directory, consumed)) return
+  }
+  checkDataDirectoryIdentity(directory)
+  if (!stateExists) return
+  await withMigrationStateLock(directory, async () => {
+    let current = migrationState(directory)
+    if (!current) return
+    if (current.publication_intent) {
+      current = await recoverPublicationIntent(directory, current)
+      if (!current) return
+    }
+    if (!current.pending_verification) {
+      if (current.state === "verified") {
+        verifyPublishedMigration(directory, current)
+        return
+      }
+      if (current.state === "completed" && current.published_dev && current.published_ino) {
+        const identity = verifyPublishedMigration(directory, current)
+        if (identity) writeConsumedState(directory, current, identity)
+      }
+      return
+    }
     if (current.state === "verified") {
       verifyPublishedMigration(directory, current)
       return
     }
-    const identity = verifyPublishedMigration(directory, current)
+    const identity = recoverAndVerifyPending(directory, current)
     const next: MigrationState = {
       ...current,
       state: "verified",
-      attempt_id: current.attempt_id ?? randomUUID(),
-    }
-    if (identity) {
-      next.published_dev = identity.dev
-      next.published_ino = identity.ino
-    } else {
-      delete next.published_dev
-      delete next.published_ino
+      attempt_id: current.attempt_id ?? current.pending_verification.attempt_id,
+      published_dev: identity.dev,
+      published_ino: identity.ino,
+      ...(current.pending_verification.verify_sha ? { verified_sha256: current.pending_verification.sha256 } : {}),
     }
     saveState(directory, next)
   })
@@ -456,35 +803,66 @@ export async function verifyPublishedMigrationIfPending(directory: string): Prom
 
 /** Consume the durable first-open proof only after the service opened successfully. */
 export async function consumePublishedMigration(directory: string): Promise<void> {
-  if (hasConsumedStateMarker(directory)) return
-  const initial = migrationState(directory)
-  if (!initial?.pending_verification) return
-  const consume = (): void => {
-    const current = migrationState(directory)
-    if (!current?.pending_verification) return
-    const identity = verifyPublishedMigration(directory, current)
-    const next: MigrationState = { ...current, state: "completed" }
-    if (identity) {
-      next.published_dev = identity.dev
-      next.published_ino = identity.ino
+  const consumed = readConsumedState(directory)
+  if (consumed?.database && validConsumedState(directory, consumed)) return
+  const current = migrationState(directory)
+  if (!current) return
+  if (!current.pending_verification) {
+    if (current.state === "completed" && current.published_dev && current.published_ino) {
+      const identity = verifyPublishedMigration(directory, current)
+      if (identity) writeConsumedState(directory, current, identity)
     }
-    delete next.pending_verification
-    saveState(directory, next)
-  }
-  // Keep the historical synchronous path when no live provider holds the lock.
-  try {
-    const release = acquireFileLocksSync([databaseFile(directory)])
-    try { consume() } finally { release() }
     return
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (message === "snapshot_lock_reentrant") {
-      consume()
-      return
-    }
-    if (message !== "snapshot_lock_handles_open") throw error
   }
-  await withMigrationStateLock(directory, consume)
+  if (current.state !== "verified") {
+    throw Object.assign(new Error("legacy_import_conflict: la publicación no está verificada"), {
+      code: "legacy_import_conflict", detail: current.state,
+    })
+  }
+  await withMigrationStateLock(directory, () => {
+    const latest = migrationState(directory)
+    if (!latest?.pending_verification) return
+    if (latest.state !== "verified") {
+      throw Object.assign(new Error("legacy_import_conflict: la publicación no está verificada"), {
+        code: "legacy_import_conflict", detail: latest.state,
+      })
+    }
+    const file = databaseFile(directory)
+    const fd = openSync(file, "r")
+    try {
+      const identity = fstatFileIdentity(fd)
+      if (!identity) throw databaseIdentityUnavailable(file)
+      if (identity.dev !== latest.published_dev || identity.ino !== latest.published_ino) {
+        throw Object.assign(new Error("legacy_import_conflict: la base abierta no coincide con la publicación verificada"), {
+          code: "legacy_import_conflict", detail: file,
+        })
+      }
+      const expectedSha = latest.verified_sha256 ?? (latest.pending_verification.verify_sha ? latest.pending_verification.sha256 : undefined)
+      if (expectedSha && sha256Fd(fd) !== expectedSha) {
+        throw Object.assign(new Error("legacy_import_conflict: la base abierta no coincide con el SHA verificado"), {
+          code: "legacy_import_conflict", detail: file,
+        })
+      }
+      const next: MigrationState = {
+        ...latest,
+        state: "completed",
+        published_dev: identity.dev,
+        published_ino: identity.ino,
+        ...(expectedSha ? { verified_sha256: expectedSha } : {}),
+      }
+      delete next.pending_verification
+      saveState(directory, next)
+      const byPath = lstatFileIdentity(file)
+      if (!sameDurableIdentity(byPath, identity)) {
+        throw Object.assign(new Error("legacy_import_conflict: la base cambió durante el consumo"), {
+          code: "legacy_import_conflict", detail: file,
+        })
+      }
+      writeConsumedState(directory, next, identity)
+    } finally {
+      closeSync(fd)
+    }
+  })
 }
 
 /**
@@ -506,17 +884,14 @@ export function rebindPublishedMigration(directory: string, expectedSha256?: str
     }
   }
   const identity = lstatFileIdentity(file)
+  if (!identity) throw databaseIdentityUnavailable(file)
   const rebound: PendingVerification = {
     ...pending,
     path: file,
-    ...(identity ? { dev: identity.dev, ino: identity.ino } : {}),
+    dev: identity.dev,
+    ino: identity.ino,
   }
-  if (!identity) {
-    delete rebound.dev
-    delete rebound.ino
-    rebound.verify_sha = true
-    rebound.sha256 = expectedSha256 ?? sha256File(file)
-  } else if (pending.verify_sha) {
+  if (pending.verify_sha) {
     rebound.verify_sha = true
     rebound.sha256 = expectedSha256 ?? sha256File(file)
   }
@@ -526,17 +901,13 @@ export function rebindPublishedMigration(directory: string, expectedSha256?: str
   const next: MigrationState = {
     ...current,
     state: "completed",
-    attempt_id: current.attempt_id ?? randomUUID(),
+    attempt_id: current.attempt_id ?? pending.attempt_id,
+    published_dev: identity.dev,
+    published_ino: identity.ino,
     pending_verification: rebound,
+    ...(rebound.verify_sha && rebound.sha256 ? { verified_sha256: rebound.sha256 } : {}),
   }
   delete next.state_sync_pending
-  if (identity) {
-    next.published_dev = identity.dev
-    next.published_ino = identity.ino
-  } else {
-    delete next.published_dev
-    delete next.published_ino
-  }
   saveState(directory, next)
 }
 
@@ -560,14 +931,13 @@ function sha256File(path: string): string {
 
 function saveState(directory: string, state: MigrationState): void {
   const path = join(directory, STATE_FILE)
-  const consumed = state.state === "completed" && !state.pending_verification && !state.state_sync_pending
-  if (!consumed) {
-    // A stale marker must never hide a new pending publication.
-    rmSync(consumedStateMarker(directory), { force: true })
-  }
+  // Any state change invalidates the consumed fast-path record and the cache.
+  invalidateMigrationStateCache(directory)
+  rmSync(consumedStateMarker(directory), { force: true })
+  const written: MigrationState = { ...state, updated_at: new Date().toISOString() }
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temp, "wx", 0o600)
-  try { writeFileSync(fd, JSON.stringify({ ...state, updated_at: new Date().toISOString() })); fsyncSync(fd) } finally { closeSync(fd) }
+  try { writeFileSync(fd, JSON.stringify(written)); fsyncSync(fd) } finally { closeSync(fd) }
   try {
     renameWithRetrySync(temp, path)
     fsyncDirectorySync(directory)
@@ -575,7 +945,12 @@ function saveState(directory: string, state: MigrationState): void {
     rmSync(temp, { force: true })
     throw error
   }
-  if (consumed) markConsumedState(directory)
+  migrationStateCache.set(resolve(directory), {
+    signature: migrationStateSignature(path),
+    state: written,
+    locked: dataLockHeldByCurrentProcess(databaseFile(directory)),
+    epoch: dataLockEpochValue(),
+  })
 }
 
 /** Runs one state transition under the data exclusive, after reading the current state. */
@@ -593,17 +968,6 @@ function preservePending(next: MigrationState, current: MigrationState | null): 
     return { ...next, pending_verification: current.pending_verification }
   }
   return next
-}
-
-function samePendingIdentity(left: PendingVerification | undefined, right: PendingVerification | undefined): boolean {
-  if (!left || !right) return left === right
-  return left.path === right.path
-    && left.dev === right.dev
-    && left.ino === right.ino
-    && left.temp_path === right.temp_path
-    && left.temp_dev === right.temp_dev
-    && left.temp_ino === right.temp_ino
-    && left.sha256 === right.sha256
 }
 
 /** Lets the next worker iteration retry a failed migration immediately. */
@@ -644,6 +1008,7 @@ export function migrateLegacyMemory(directory: string, vault: Vault, signal?: Ab
   const existing = activeMigrations.get(key)
   if (existing) return existing
   const start = async (): Promise<MigrationState> => {
+    assertDataDirectoryIdentity(directory)
     const current = migrationState(directory)
     if (current?.pending_verification) {
       await verifyPublishedMigrationIfPending(directory)
@@ -689,7 +1054,12 @@ function cleanupAbandonedMigrationTemps(directory: string, current: string): voi
   }
 }
 
-interface PublishedIdentity { dev?: string; ino?: string; sha256?: string; verifySha: boolean }
+interface PublishedIdentity {
+  dev: string
+  ino: string
+  sha256?: string
+  verifySha: boolean
+}
 
 function migrationConflict(detail: string): Error {
   return Object.assign(new Error("legacy_import_conflict: la memoria SQLite de destino apareció o cambió durante la migración; se conservan ambas copias"), {
@@ -697,11 +1067,59 @@ function migrationConflict(detail: string): Error {
   })
 }
 
-/** publish without replacing a destination created by a writer outside the Hub. */
-function publishMigratedFile(temp: string, destination: string): PublishedIdentity {
-  const tempIdentity = lstatFileIdentity(temp)
-  let linked = false
-  if (tempIdentity) {
+function stagingName(attemptId: string): string {
+  return `memory.sqlite.staging-${attemptId}`
+}
+
+/** Copy from an already-open descriptor; the path may be replaced concurrently. */
+function copyFdToStaging(fd: number, staging: string): { identity: DurableFileIdentity; sha256: string } {
+  const out = openSync(staging, "wx", 0o600)
+  const hash = createHash("sha256")
+  const buffer = Buffer.alloc(1024 * 1024)
+  let position = 0
+  try {
+    for (;;) {
+      const bytes = readSync(fd, buffer, 0, buffer.length, position)
+      if (bytes <= 0) break
+      let written = 0
+      while (written < bytes) {
+        const chunk = writeSync(out, buffer, written, bytes - written)
+        if (chunk <= 0) throw new Error("no se pudo escribir el staging")
+        written += chunk
+      }
+      hash.update(buffer.subarray(0, bytes))
+      position += bytes
+    }
+    fsyncSync(out)
+  } finally {
+    closeSync(out)
+  }
+  fsyncDirectorySync(dirname(staging))
+  const identity = lstatFileIdentity(staging)
+  if (!identity) throw databaseIdentityUnavailable(staging)
+  return { identity, sha256: hash.digest("hex") }
+}
+
+/**
+ * Publish without replacing a destination created by a writer outside the Hub.
+ * The copy path is tied to the already-open descriptor of A: replacing A's path
+ * after the fstat cannot make us publish B.
+ */
+function publishMigratedFile(
+  temp: string,
+  destination: string,
+  attemptId: string,
+  expectedTemp: DurableFileIdentity,
+  onStaged: (intent: PublicationIntent) => void,
+): PublishedIdentity {
+  const fd = openSync(temp, "r")
+  try {
+    const tempIdentity = fstatFileIdentity(fd)
+    if (!tempIdentity) throw databaseIdentityUnavailable(temp)
+    if (!sameDurableIdentity(tempIdentity, expectedTemp)) {
+      throw migrationConflict(`el temporal cambió antes de publicar: ${temp}`)
+    }
+    let linked = false
     try {
       linkSync(temp, destination)
       linked = true
@@ -710,74 +1128,248 @@ function publishMigratedFile(temp: string, destination: string): PublishedIdenti
       if (code === "EEXIST") throw migrationConflict("destino existente")
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EXDEV") throw error
     }
-  }
-  let identity: PublishedIdentity
-  if (linked) {
-    const source = lstatFileIdentity(temp)
-    const target = lstatFileIdentity(destination)
-    if (!sameDurableIdentity(source, target) || !target) {
-      // never unlink a destination that may belong to another writer.
-      throw migrationConflict(`identidad de publicación distinta; destino=${destination}`)
+    if (linked) {
+      const target = lstatFileIdentity(destination)
+      if (!sameDurableIdentity(target, tempIdentity)) {
+        throw migrationConflict(`la publicación por enlace no coincide con el temporal: ${destination}`)
+      }
+      return { dev: target!.dev, ino: target!.ino, verifySha: false }
     }
-    identity = { dev: target.dev, ino: target.ino, verifySha: false }
-  } else {
-    // Filesystems without hard links, or without trustworthy identities: exclusive
-    // creation plus content verification. Never assume two zero identities match.
+    const staging = join(dirname(destination), stagingName(attemptId))
+    if (existsSync(staging)) throw migrationConflict(`staging existente: ${staging}`)
+    let staged: { identity: DurableFileIdentity; sha256: string }
+    let persisted = false
     try {
-      copyFileSync(temp, destination, fsConstants.COPYFILE_EXCL)
+      staged = copyFdToStaging(fd, staging)
+      onStaged({
+        attempt_id: attemptId,
+        temp_path: temp,
+        temp_dev: expectedTemp.dev,
+        temp_ino: expectedTemp.ino,
+        staging_path: staging,
+        staging_dev: staged.identity.dev,
+        staging_ino: staged.identity.ino,
+        sha256: staged.sha256,
+      })
+      persisted = true
+      let destinationExists = true
+      try { lstatSync(destination, { bigint: true }) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") destinationExists = false
+        else throw error
+      }
+      if (destinationExists) throw migrationConflict("destino existente")
+      renameWithRetrySync(staging, destination)
+      fsyncDirectorySync(dirname(destination))
+      return { dev: staged.identity.dev, ino: staged.identity.ino, sha256: staged.sha256, verifySha: true }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") throw migrationConflict("destino existente")
+      if (!persisted) rmSync(staging, { force: true })
       throw error
     }
-    const fd = openSync(destination, "r+")
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function revertPublicationIntent(directory: string, state: MigrationState, error: unknown): MigrationState {
+  const code = (error as { code?: unknown })?.code
+  const next: MigrationState = {
+    ...state,
+    state: "failed",
+    error: error instanceof Error ? error.message : String(error),
+    ...(typeof code === "string" ? { error_code: code } : {}),
+    attempts: (state.attempts ?? 0) + 1,
+    next_attempt_at: new Date().toISOString(),
+  }
+  delete next.publication_intent
+  delete next.pending_verification
+  saveState(directory, next)
+  return next
+}
+
+function verifiedStateFromPublication(
+  directory: string,
+  state: MigrationState,
+  intent: PublicationIntent,
+  identity: DurableFileIdentity,
+  sha256?: string,
+): MigrationState {
+  const pending: PendingVerification = {
+    path: databaseFile(directory),
+    attempt_id: intent.attempt_id,
+    dev: identity.dev,
+    ino: identity.ino,
+    ...(sha256 ? { sha256, verify_sha: true } : {}),
+  }
+  const next: MigrationState = {
+    ...state,
+    state: "verified",
+    attempt_id: intent.attempt_id,
+    published_dev: identity.dev,
+    published_ino: identity.ino,
+    pending_verification: pending,
+    ...(sha256 ? { verified_sha256: sha256 } : {}),
+  }
+  delete next.publication_intent
+  delete next.state_sync_pending
+  saveState(directory, next)
+  return next
+}
+
+/** Copy A to a validated staging name, persist its identity, then rename. */
+function publishCopyFromIntent(directory: string, state: MigrationState, intent: PublicationIntent): MigrationState {
+  const destination = databaseFile(directory)
+  const expectedTemp = { dev: intent.temp_dev, ino: intent.temp_ino }
+  const fd = openSync(intent.temp_path, "r")
+  let staging: string
+  try {
+    const tempIdentity = fstatFileIdentity(fd)
+    if (!sameDurableIdentity(tempIdentity, expectedTemp)) throw migrationConflict("el temporal cambió antes de rehacer la copia")
+    staging = join(directory, stagingName(intent.attempt_id))
+    if (existsSync(staging)) rmSync(staging, { force: true })
+    const copied = copyFdToStaging(fd, staging)
+    const stagedIntent: PublicationIntent = {
+      ...intent,
+      staging_path: staging,
+      staging_dev: copied.identity.dev,
+      staging_ino: copied.identity.ino,
+      sha256: copied.sha256,
+    }
+    saveState(directory, { ...state, publication_intent: stagedIntent })
+    intent = stagedIntent
+    let destinationExists = true
+    try { lstatSync(destination, { bigint: true }) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") destinationExists = false
+      else throw error
+    }
+    if (destinationExists) throw migrationConflict("destino existente")
+    renameWithRetrySync(staging, destination)
+    fsyncDirectorySync(directory)
+    return verifiedStateFromPublication(directory, state, intent, copied.identity, copied.sha256)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+async function recoverPublicationIntentImpl(directory: string, state: MigrationState): Promise<MigrationState | null> {
+  const intent = state.publication_intent
+  if (!intent) return state
+  const destination = databaseFile(directory)
+  const expectedTemp = { dev: intent.temp_dev, ino: intent.temp_ino }
+  const statIdentity = (path: string): { exists: boolean; identity: DurableFileIdentity | null; regular: boolean } => {
     try {
-      fsyncSync(fd)
-      const infoIdentity = fstatFileIdentity(fd)
-      const sha256 = sha256Fd(fd)
-      const tempSha256 = sha256File(temp)
-      const byPath = lstatFileIdentity(destination)
-      if (sha256 !== tempSha256 || (infoIdentity && byPath && !sameDurableIdentity(infoIdentity, byPath))) {
-        // the destination and the temporary are both preserved.
-        throw migrationConflict(`la copia publicada no coincide con el temporal; destino=${destination}`)
-      }
-      const destinationIdentity = infoIdentity ?? byPath
-      identity = {
-        ...(destinationIdentity ? { dev: destinationIdentity.dev, ino: destinationIdentity.ino } : {}),
-        sha256,
-        verifySha: true,
-      }
-    } finally {
-      closeSync(fd)
+      const info = lstatSync(path, { bigint: true })
+      return { exists: true, identity: identityFromBigIntStats(info), regular: info.isFile() && !info.isSymbolicLink() }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { exists: false, identity: null, regular: false }
+      throw error
     }
   }
-  const sidecar = SIDECAR_SUFFIXES.find(suffix => existsSync(`${destination}${suffix}`))
-  if (sidecar) {
-    const expected = identity.dev !== undefined && identity.ino !== undefined ? { dev: identity.dev, ino: identity.ino } : null
-    const info = lstatFileIdentity(destination)
-    if (info && expected && sameDurableIdentity(info, expected)) {
-      // retire our publication by rename, never by unlink.
-      const conflictPath = `${destination}.conflict-${Date.now()}`
-      renameWithRetrySync(destination, conflictPath)
-      fsyncDirectorySync(dirname(destination))
-      const renamed = lstatFileIdentity(conflictPath)
-      if (!sameDurableIdentity(renamed, expected)) {
-        throw migrationConflict(`apareció ${destination}${sidecar}; publicación retirada=${conflictPath} con identidad no verificada`)
+  const dest = statIdentity(destination)
+  if (intent.staging_path) {
+    const staging = statIdentity(intent.staging_path)
+    const expectedStaging = intent.staging_dev !== undefined && intent.staging_ino !== undefined
+      ? { dev: intent.staging_dev, ino: intent.staging_ino }
+      : null
+    if (dest.exists) {
+      if (!dest.regular || !dest.identity || !expectedStaging || !sameDurableIdentity(dest.identity, expectedStaging)) {
+        throw migrationConflict(`la ruta pública no coincide con el staging registrado: ${destination}`)
       }
+      if (staging.exists && expectedStaging) {
+        if (staging.identity && sameDurableIdentity(staging.identity, expectedStaging)) {
+          rmSync(intent.staging_path, { force: true })
+          fsyncDirectorySync(directory)
+        }
+      }
+      return verifiedStateFromPublication(directory, state, intent, dest.identity, intent.sha256)
     }
-    throw migrationConflict(`apareció ${destination}${sidecar}`)
+    if (staging.exists && staging.regular && staging.identity && expectedStaging
+      && sameDurableIdentity(staging.identity, expectedStaging) && intent.sha256
+      && sha256File(intent.staging_path) === intent.sha256) {
+      renameWithRetrySync(intent.staging_path, destination)
+      fsyncDirectorySync(directory)
+      return verifiedStateFromPublication(directory, state, intent, staging.identity, intent.sha256)
+    }
+    if (staging.exists) rmSync(intent.staging_path, { force: true })
+    const temp = statIdentity(intent.temp_path)
+    if (!temp.exists || !temp.regular || !temp.identity || !sameDurableIdentity(temp.identity, expectedTemp)) {
+      return revertPublicationIntent(directory, state, migrationConflict("el temporal registrado no está disponible"))
+    }
+    return publishCopyFromIntent(directory, state, intent)
   }
-  return identity
+  if (dest.exists) {
+    if (!dest.regular || !dest.identity || !sameDurableIdentity(dest.identity, expectedTemp)) {
+      throw migrationConflict(`la ruta pública no coincide con el enlace registrado: ${destination}`)
+    }
+    const temp = statIdentity(intent.temp_path)
+    if (temp.exists) {
+      if (!temp.regular || !temp.identity || !sameDurableIdentity(temp.identity, expectedTemp)) {
+        throw migrationConflict(`el temporal no coincide con el enlace registrado: ${intent.temp_path}`)
+      }
+      const pending: PendingVerification = {
+        path: destination,
+        attempt_id: intent.attempt_id,
+        dev: dest.identity.dev,
+        ino: dest.identity.ino,
+        temp_path: intent.temp_path,
+        temp_dev: expectedTemp.dev,
+        temp_ino: expectedTemp.ino,
+      }
+      const next: MigrationState = {
+        ...state,
+        pending_verification: pending,
+        published_dev: dest.identity.dev,
+        published_ino: dest.identity.ino,
+      }
+      delete next.publication_intent
+      saveState(directory, next)
+      unlinkTemporaryWithIdentity(directory, intent.temp_path, expectedTemp, migrationConflict)
+    }
+    return verifiedStateFromPublication(directory, state, intent, dest.identity)
+  }
+  const temp = statIdentity(intent.temp_path)
+  if (!temp.exists || !temp.regular || !temp.identity || !sameDurableIdentity(temp.identity, expectedTemp)) {
+    return revertPublicationIntent(directory, state, migrationConflict("el temporal registrado no está disponible"))
+  }
+  try {
+    linkSync(intent.temp_path, destination)
+  } catch (error) {
+    let destAfter: ReturnType<typeof statIdentity>
+    try { destAfter = statIdentity(destination) } catch { destAfter = { exists: true, identity: null, regular: false } }
+    if (!destAfter.exists) return revertPublicationIntent(directory, state, error)
+    throw error
+  }
+  const pending: PendingVerification = {
+    path: destination,
+    attempt_id: intent.attempt_id,
+    dev: expectedTemp.dev,
+    ino: expectedTemp.ino,
+    temp_path: intent.temp_path,
+    temp_dev: expectedTemp.dev,
+    temp_ino: expectedTemp.ino,
+  }
+  const next: MigrationState = {
+    ...state,
+    pending_verification: pending,
+    published_dev: expectedTemp.dev,
+    published_ino: expectedTemp.ino,
+  }
+  delete next.publication_intent
+  saveState(directory, next)
+  unlinkTemporaryWithIdentity(directory, intent.temp_path, expectedTemp, migrationConflict)
+  return verifiedStateFromPublication(directory, state, intent, expectedTemp)
 }
 
 async function runLegacyMigration(directory: string, vault: Vault, signal?: AbortSignal): Promise<MigrationState> {
-  const temp = join(directory, `${MIGRATING_FILE}-${process.pid}-${randomUUID()}`)
+  assertDataDirectoryIdentity(directory)
+  const attemptId = randomUUID()
+  const temp = join(directory, `${MIGRATING_FILE}-${process.pid}-${attemptId}`)
   let tempCreated = false
   let target: MemoryDatabase | null = null
   let source: pg.Client | null = null
   let published = false
   let publishAttempted = false
   let publishedIdentity: PublishedIdentity | undefined
-  let pendingVerification: PendingVerification | undefined
+  let publicationIntent: PublicationIntent | undefined
   let completedState: MigrationState | null = null
   const started = await withMigrationStateLock(directory, () => {
     const previous = migrationState(directory)
@@ -793,7 +1385,7 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
       copied: 0,
       total: 0,
       tables: {},
-      attempt_id: randomUUID(),
+      attempt_id: attemptId,
     }
     saveState(directory, next)
     return { state: next }
@@ -935,32 +1527,42 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
       }
       const destination = databaseFile(directory)
       const temporaryIdentity = lstatFileIdentity(temp)
-      const intent: PendingVerification = {
-        path: destination,
+      if (!temporaryIdentity) throw databaseIdentityUnavailable(temp)
+      const intent: PublicationIntent = {
+        attempt_id: state.attempt_id!,
         temp_path: temp,
-        ...(temporaryIdentity ? { temp_dev: temporaryIdentity.dev, temp_ino: temporaryIdentity.ino } : {}),
+        temp_dev: temporaryIdentity.dev,
+        temp_ino: temporaryIdentity.ino,
       }
       const currentAtPublish = migrationState(directory)
-      if (currentAtPublish?.pending_verification) {
-        verifyPublishedMigration(directory)
+      if (currentAtPublish?.pending_verification || currentAtPublish?.publication_intent) {
         throw migrationConflict("ya existe una publicación pendiente")
       }
-      saveState(directory, preservePending({ ...state, state: "running", pending_verification: intent }, currentAtPublish))
-      pendingVerification = intent
+      saveState(directory, { ...state, state: "running", publication_intent: intent })
       publishAttempted = true
-      publishedIdentity = publishMigratedFile(temp, destination)
+      publicationIntent = intent
+      let stagedIntent: PublicationIntent | undefined
+      const publishedResult = publishMigratedFile(temp, destination, state.attempt_id!, temporaryIdentity, staged => {
+        stagedIntent = staged
+        publicationIntent = staged
+        saveState(directory, { ...state, state: "running", publication_intent: staged })
+      })
+      publishedIdentity = publishedResult
       published = true
-      pendingVerification = {
-        path: destination,
-        ...(publishedIdentity.dev !== undefined && publishedIdentity.ino !== undefined
-          ? { dev: publishedIdentity.dev, ino: publishedIdentity.ino }
-          : {}),
-        temp_path: temp,
-        ...(temporaryIdentity ? { temp_dev: temporaryIdentity.dev, temp_ino: temporaryIdentity.ino } : {}),
-        ...(publishedIdentity.verifySha && publishedIdentity.sha256 ? { sha256: publishedIdentity.sha256, verify_sha: true } : {}),
-      }
-      saveState(directory, preservePending({ ...state, state: "running", pending_verification: pendingVerification }, migrationState(directory)))
-      if (temporaryIdentity) {
+      if (!publishedResult.verifySha) {
+        const pending: PendingVerification = {
+          path: destination,
+          attempt_id: state.attempt_id!,
+          dev: publishedResult.dev,
+          ino: publishedResult.ino,
+          temp_path: temp,
+          temp_dev: temporaryIdentity.dev,
+          temp_ino: temporaryIdentity.ino,
+        }
+        // The identity is durable before the unlink; a crash resumes from nlink=1.
+        saveState(directory, { ...state, state: "running", published_dev: publishedResult.dev, published_ino: publishedResult.ino, pending_verification: pending })
+        unlinkTemporaryWithIdentity(directory, temp, temporaryIdentity, migrationConflict)
+      } else {
         try {
           unlinkTemporaryWithIdentity(directory, temp, temporaryIdentity, migrationConflict)
         } catch (error) {
@@ -968,82 +1570,83 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
           throw error
         }
       }
-      const info = lstatFileIdentity(destination)
-      if (publishedIdentity.dev !== undefined && publishedIdentity.ino !== undefined
-        && !sameDurableIdentity(info, { dev: publishedIdentity.dev, ino: publishedIdentity.ino })) {
-        published = false
-        throw migrationConflict("la identidad publicada cambió antes de finalizar")
-      }
-      if (pendingVerification.verify_sha && pendingVerification.sha256 && sha256File(destination) !== pendingVerification.sha256) {
-        published = false
-        throw migrationConflict("el SHA publicado cambió antes de finalizar")
-      }
-      const currentBeforeComplete = migrationState(directory)
-      if (currentBeforeComplete?.pending_verification && !samePendingIdentity(currentBeforeComplete.pending_verification, pendingVerification)) {
-        throw migrationConflict("el pendiente cambió durante la finalización")
-      }
-      const completed: MigrationState = {
-        ...state,
-        state: "completed",
-        ...(publishedIdentity.dev !== undefined && publishedIdentity.ino !== undefined
-          ? { published_dev: publishedIdentity.dev, published_ino: publishedIdentity.ino }
-          : {}),
-        pending_verification: pendingVerification,
-      }
-      delete completed.table
-      saveState(directory, preservePending(completed, currentBeforeComplete))
-      completedState = completed
+      const finalIntent: PublicationIntent = stagedIntent ?? intent
+      const verified = verifiedStateFromPublication(directory, { ...state, publication_intent: finalIntent }, finalIntent, publishedResult, publishedResult.sha256)
+      completedState = verified
     } finally {
       await release()
     }
     await stopManagedDatabase(directory).catch(() => undefined)
     return completedState!
   } catch (error) {
-    if (published) {
-      const completed: MigrationState = {
+    const code = (error as { code?: unknown }).code
+    const publishedIdentityValue = publishedIdentity
+    const publicationIntentValue = publicationIntent
+    if (published && publishedIdentityValue && publicationIntentValue) {
+      const fallback: MigrationState = {
         ...state,
-        state: "completed",
-        ...(publishedIdentity?.dev !== undefined && publishedIdentity.ino !== undefined
-          ? { published_dev: publishedIdentity.dev, published_ino: publishedIdentity.ino }
-          : {}),
-        ...(pendingVerification ? { pending_verification: pendingVerification } : {}),
-        state_sync_pending: true,
+        state: "verified",
+        attempt_id: state.attempt_id!,
+        published_dev: publishedIdentityValue.dev,
+        published_ino: publishedIdentityValue.ino,
+        pending_verification: {
+          path: databaseFile(directory),
+          attempt_id: state.attempt_id!,
+          dev: publishedIdentityValue.dev,
+          ino: publishedIdentityValue.ino,
+          ...(publishedIdentityValue.sha256 ? { sha256: publishedIdentityValue.sha256, verify_sha: true } : {}),
+        },
+        ...(publishedIdentityValue.sha256 ? { verified_sha256: publishedIdentityValue.sha256 } : {}),
       }
-      delete completed.table
+      delete fallback.publication_intent
+      delete fallback.table
       try {
         return await withMigrationStateLock(directory, () => {
           const current = migrationState(directory)
-          if (!current) return completed
+          if (!current) return fallback
           if (current.attempt_id !== state.attempt_id) return current
-          if (!current.pending_verification) return current
           if (current.state === "verified" || current.state === "completed") return current
-          if (!pendingVerification || !samePendingIdentity(current.pending_verification, pendingVerification)) return current
-          const file = databaseFile(directory)
-          const expected = pendingIdentity(current.pending_verification)
-          if (expected) {
-            const info = lstatFileIdentity(file)
-            if (!sameDurableIdentity(info, expected)) return current
-          } else if (!current.pending_verification.verify_sha) {
+          if (current.pending_verification) {
+            const pending = current.pending_verification
+            if (pending.attempt_id !== state.attempt_id || pending.dev !== publishedIdentityValue.dev || pending.ino !== publishedIdentityValue.ino) return current
+          } else if (!current.publication_intent) {
             return current
           }
-          if (current.pending_verification.verify_sha) {
-            const expectedSha = current.pending_verification.sha256
-            if (!expectedSha || sha256File(file) !== expectedSha) return current
-          }
-          const next: MigrationState = { ...completed, pending_verification: current.pending_verification }
-          saveState(directory, next)
-          return next
+          return verifiedStateFromPublication(directory, current, publicationIntentValue, publishedIdentityValue, publishedIdentityValue.sha256)
         })
       } catch (error) {
         if ((error as { code?: string }).code === "legacy_migration_state_unreadable") throw error
-        return completed
+        return fallback
       }
     }
-    const failed: MigrationState = { ...state, state: 'failed', error: error instanceof Error ? error.message : String(error),
-      ...((error as { code?: unknown }).code !== undefined ? { error_code: String((error as { code?: unknown }).code) } : {}),
-      next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString() }
-    const pending = pendingVerification ?? (publishAttempted ? { path: databaseFile(directory) } : undefined)
-    if (pending) failed.pending_verification = pending
+    const failed: MigrationState = {
+      ...state,
+      state: 'failed',
+      error: error instanceof Error ? error.message : String(error),
+      ...(typeof code === "string" ? { error_code: code } : {}),
+      next_attempt_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+    }
+    if (publishAttempted && publicationIntent && !publicationIntent.staging_path) {
+      let destinationExists = true
+      try { lstatSync(databaseFile(directory), { bigint: true }) } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === "ENOENT") destinationExists = false
+        else destinationExists = true
+      }
+      if (!destinationExists) {
+        try {
+          return await withMigrationStateLock(directory, () => {
+            const current = migrationState(directory)
+            if (!current) return failed
+            if (current.attempt_id !== state.attempt_id) return current
+            if (current.pending_verification || current.state === "completed" || current.state === "verified") return current
+            return revertPublicationIntent(directory, current, error)
+          })
+        } catch (error) {
+          if ((error as { code?: string }).code === "legacy_migration_state_unreadable") throw error
+        }
+      }
+    }
+    if (publicationIntent) failed.publication_intent = publicationIntent
     const detail = (error as { detail?: string }).detail
     // name the temporary at most once and only while it exists.
     const details = [detail, tempCreated && existsSync(temp) ? `temp=${temp}` : null].filter((value): value is string => Boolean(value))
@@ -1051,7 +1654,7 @@ async function runLegacyMigration(directory: string, vault: Vault, signal?: Abor
     try {
       await withMigrationStateLock(directory, () => {
         const current = migrationState(directory)
-        if (current?.pending_verification || current?.state === "completed") return
+        if (current?.pending_verification || current?.state === "completed" || current?.state === "verified") return
         saveState(directory, preservePending(failed, current))
       })
     } catch (error) {
