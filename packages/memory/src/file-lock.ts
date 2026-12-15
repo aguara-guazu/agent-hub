@@ -28,13 +28,6 @@ interface LockState {
   token: string | null
 }
 
-let dataLockEpoch = 0
-
-/** Changes whenever a data lock is acquired for the first time or finally released. */
-export function dataLockEpochValue(): number {
-  return dataLockEpoch
-}
-
 /** Physical identity of a lock file next to the resolved database it protects. */
 export function dataLockPath(file: string): string {
   return databaseLockPath(file)
@@ -46,14 +39,6 @@ export function memoryDataLockPath(file: string): string {
 
 export function hubDataLockPath(file: string): string {
   return dataLockPath(file)
-}
-
-export function dataLockHeldByCurrentProcess(file: string): boolean {
-  const lockPath = lockDatabasePath(file)
-  const state = states.get(lockPath)
-  if (state && state.mode !== "free") return true
-  const direct = states.get(resolve(file))
-  return Boolean(direct && direct.mode !== "free")
 }
 
 export function dataLockPaths(files: readonly string[]): string[] {
@@ -272,7 +257,6 @@ function sharedRelease(lockPath: string, state: LockState): () => void {
     try { if (db) releaseDatabase(db) } finally {
       state.mode = "free"
       states.delete(lockPath)
-      dataLockEpoch++
     }
   }
 }
@@ -298,7 +282,6 @@ export function acquireSharedLockSync(path: string, options: LockOptions = {}): 
         state.db = db
         state.sharedCount = 1
         state.mode = "shared"
-        dataLockEpoch++
         return sharedRelease(lockPath, state)
       } catch (error) {
         state.mode = "free"
@@ -339,7 +322,6 @@ export async function acquireSharedLock(path: string, options: LockOptions = {})
         state.db = db
         state.sharedCount = 1
         state.mode = "shared"
-        dataLockEpoch++
         const release = sharedRelease(lockPath, state)
         return async () => { release() }
       } catch (error) {
@@ -386,7 +368,6 @@ function acquireExclusiveSync(path: string, options: LockOptions = {}): () => vo
       const token = randomUUID()
       state.token = token
       state.mode = "exclusive"
-      dataLockEpoch++
       const owner: LockOwner = { pid: process.pid, started: selfStart, token }
       writeOwner(ownerPath, owner)
       let released = false
@@ -401,7 +382,6 @@ function acquireExclusiveSync(path: string, options: LockOptions = {}): () => vo
           state.token = null
           state.mode = "free"
           states.delete(lockPath)
-          dataLockEpoch++
         }
       }
     } catch (error) {
@@ -447,7 +427,6 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
       const token = randomUUID()
       state.token = token
       state.mode = "exclusive"
-      dataLockEpoch++
       const owner: LockOwner = { pid: process.pid, started: selfStart, token }
       writeOwner(ownerPath, owner)
       let released = false
@@ -462,7 +441,6 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
           state.token = null
           state.mode = "free"
           states.delete(lockPath)
-          dataLockEpoch++
         }
       }
     } catch (error) {

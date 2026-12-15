@@ -3,7 +3,7 @@
 // The image is built in a private sibling file and describes itself through a provenance row:
 // nothing outside the image tracks whether an import is complete.
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, type BigIntStats } from "node:fs"
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readdirSync, rmSync, unlinkSync, type BigIntStats } from "node:fs"
 import { open } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -69,10 +69,21 @@ export function databaseFile(directory: string): string { return join(directory,
 export function legacyDatabaseUrl(vault: Vault): string | null {
   return process.env.AGENTHUB_MEMORY_DATABASE_URL || vault.read<{ url: string }>("database")?.url || null
 }
-/** An empty file (opened too early by someone else) does not count as a database. */
-function hasDatabase(directory: string): boolean {
-  try { return statSync(databaseFile(directory)).size > 0 } catch { return false }
+export type DataFileState = "absent" | "empty" | "database"
+/**
+ * Strict view of the public name, by lstat: a link, a special file or an I/O error blocks instead of
+ * reading as "nothing there". Absent or empty with an orphan -wal, -shm or -journal blocks too, since
+ * pages that only live there would be lost by creating a new database.
+ */
+export function inspectDataFile(directory: string): DataFileState {
+  const info = lstatOrNull(databaseFile(directory))
+  if (info && (info.isSymbolicLink() || !info.isFile())) throw conflict("El archivo de la memoria no es un archivo regular", "no_regular")
+  if (info && info.size > 0n) return "database"
+  for (const suffix of SIDECARS) if (lstatOrNull(`${databaseFile(directory)}${suffix}`)) throw conflict("Hay archivos auxiliares de SQLite sin su base", suffix)
+  return info ? "empty" : "absent"
 }
+/** An empty file (opened too early by someone else) does not count as a database. */
+function hasDatabase(directory: string): boolean { return inspectDataFile(directory) === "database" }
 export function needsMigration(directory: string, vault: Vault): boolean {
   return !hasDatabase(directory) && Boolean(legacyDatabaseUrl(vault))
 }
@@ -175,7 +186,12 @@ function resolvePendingRestore(directory: string, vault: Vault): void {
 
 /** Under the import mutex no live attempt exists, so any staging name left behind is abandoned. */
 function removeAbandonedStaging(directory: string): void {
-  for (const name of readdirSync(directory)) if (STAGING_NAME.test(name)) rmSync(join(directory, name), { force: true })
+  for (const name of readdirSync(directory)) {
+    if (!STAGING_NAME.test(name)) continue
+    // A staging with a second name is the public file's alias, not debris.
+    const info = lstatOrNull(join(directory, name))
+    if (info && info.nlink === 1n) rmSync(join(directory, name), { force: true })
+  }
 }
 function removeStaging(directory: string, attempt: string): void {
   const file = stagingFile(directory, attempt)
@@ -194,6 +210,41 @@ function sourceFingerprint(url: string): string {
 }
 
 function failure(message: string, detail?: string): Error { return Object.assign(new Error(message), detail ? { detail } : {}) }
+
+/** PostgreSQL types accepted for each declared SQLite type; anything else aborts before a row is copied. */
+const SOURCE_TYPES: Readonly<Record<string, readonly string[]>> = {
+  TEXT: ["text", "uuid"], TIMESTAMP: ["timestamptz"], JSON: ["json", "jsonb", "_uuid"],
+  INTEGER: ["int4", "int8"], BOOLEAN: ["bool"], BLOB: ["vector"],
+}
+/**
+ * Converter that checks type and value before storageConverter runs, so a BOOLEAN that arrives as the
+ * text "false" cannot be stored as 1. Errors name the column and the JavaScript type, never the value.
+ */
+function columnConverter(label: string, declared: string, udt: string): (value: unknown) => unknown {
+  const kind = declared.toUpperCase()
+  if (!SOURCE_TYPES[kind]?.includes(udt)) throw failure(`Tipo incompatible en la columna ${label}`, `SQLite ${declared}, PostgreSQL ${udt}`)
+  const convert = storageConverter(kind)
+  const reject = (value: unknown): never => { throw failure(`Valor inesperado en la columna ${label}`, `${kind} recibió ${value === null ? "null" : typeof value}`) }
+  return value => {
+    if (value === null) return convert(value)
+    switch (kind) {
+      case "TEXT": return typeof value === "string" ? convert(value) : reject(value)
+      case "TIMESTAMP": return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? convert(value) : reject(value)
+      case "JSON": return value === undefined ? reject(value) : convert(value)
+      case "BOOLEAN": return typeof value === "boolean" ? convert(value) : reject(value)
+      case "INTEGER": {
+        const number = typeof value === "string" && /^-?\d{1,18}$/.test(value) ? Number(value) : value
+        return typeof number === "number" && Number.isSafeInteger(number) ? convert(number) : reject(value)
+      }
+      default: {
+        // vector::text arrives as "[1,2,3]"; the parsed array goes to the converter as it is.
+        let parsed: unknown
+        try { parsed = typeof value === "string" ? JSON.parse(value) : value } catch { return reject(value) }
+        return Array.isArray(parsed) && parsed.length > 0 && parsed.every(item => typeof item === "number" && Number.isFinite(item)) ? convert(parsed) : reject(value)
+      }
+    }
+  }
+}
 
 /**
  * Leaves the staging file as one self-contained image: no readers, journal mode DELETE (or a
@@ -277,8 +328,8 @@ async function importToStaging(directory: string, vault: Vault, attempt: string,
     target = new MemoryDatabase(staging, { readers: 1 })
     await target.migrate()
     await target.execute("PRAGMA foreign_keys=OFF")
-    const sourceColumns = await query<{ table_name: string; column_name: string }>(
-      "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='agenthub_memory' AND is_generated='NEVER'")
+    const sourceColumns = await query<{ table_name: string; column_name: string; udt_name: string }>(
+      "SELECT table_name,column_name,udt_name FROM information_schema.columns WHERE table_schema='agenthub_memory' AND is_generated='NEVER'")
     for (const table of tables) {
       signal?.throwIfAborted()
       const expected = (await target.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid'`))
@@ -287,7 +338,8 @@ async function importToStaging(directory: string, vault: Vault, attempt: string,
       const missingColumns = expected.filter(column => !actual.includes(column.name))
       const extraColumns = actual.filter(name => !expected.some(column => column.name === name))
       if (missingColumns.length || extraColumns.length) throw new Error(`Columnas incompatibles en la tabla PostgreSQL ${table}; faltan: ${missingColumns.map(c => c.name).join(", ") || "ninguna"}; desconocidas: ${extraColumns.join(", ") || "ninguna"}`)
-      const names = expected.map(c => c.name), converters = expected.map(c => storageConverter(c.type))
+      const names = expected.map(c => c.name)
+      const converters = expected.map(c => columnConverter(`${table}.${c.name}`, c.type, sourceColumns.find(column => column.table_name === table && column.column_name === c.name)!.udt_name))
       const insert = `INSERT INTO ${table}(${names.map(n => `"${n}"`).join(",")}) VALUES(${names.map((_, i) => `$${i + 1}`).join(",")})`
       const select = `SELECT ${names.map(n => table.endsWith("embeddings") && n === "embedding" ? "embedding::text AS embedding" : `"${n}"`).join(",")} FROM ${table}`
       state.table = table
@@ -316,7 +368,8 @@ async function importToStaging(directory: string, vault: Vault, attempt: string,
     // Last write of the image, after every check that needs the source counts.
     await target.query("INSERT INTO settings(key,value) VALUES($1,$2)", [PROVENANCE_KEY, JSON.stringify(provenance)])
     // Close order: client first (the snapshot is no longer needed), then every SQLite handle.
-    await source.end().catch(() => undefined); source = null
+    // A failed close of the client blocks publication; the finally block still retries it.
+    await source.end(); source = null
     await target.close(); target = null
     sealImage(staging)
     verifyImage(staging, provenance)
@@ -379,12 +432,14 @@ function assertStagingIntact(staging: string, stamp: FileStamp): void {
 /**
  * Publishes `staging` as `target`: link, directory fsync, alias unlink, directory fsync. The
  * name only ever refers to a complete file. Filesystems without hard links get one rename after
- * the caller re-checked absence; a rename that crosses devices aborts and never copies.
+ * the caller re-checked absence and the staging; a rename that crosses devices aborts and never copies.
  */
-function publishFile(directory: string, staging: string, target: string): void {
+function publishFile(directory: string, staging: string, target: string, stamp: FileStamp): void {
   try { linkSync(staging, target) } catch (error) {
     if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
+    retireEmptyTarget(directory, target)
     assertTargetAbsent(target)
+    assertStagingIntact(staging, stamp)
     renameWithRetrySync(staging, target)
     fsyncDirectorySync(directory)
     return
@@ -394,17 +449,18 @@ function publishFile(directory: string, staging: string, target: string): void {
   fsyncDirectorySync(directory)
 }
 
-/** Reads the physical outcome of an interrupted publish. "published" only once the directory fsync repeats cleanly. */
+/**
+ * Reads the physical outcome of an interrupted publish. The alias is retired only behind a directory
+ * fsync that succeeded after the link, so a lost link can never be followed by a lost alias.
+ */
 function settlePublication(directory: string, staging: string, target: string): "absent" | "published" {
   const published = lstatOrNull(target)
   if (!published) return "absent"
   if (!published.isFile()) throw conflict("El destino de la memoria no es un archivo regular")
   const alias = lstatOrNull(staging)
-  if (alias) {
-    if (!sameFile(published, alias)) throw conflict("Otro proceso publicó una memoria durante la importación")
-    unlinkSync(staging)
-  }
+  if (alias && !sameFile(published, alias)) throw conflict("Otro proceso publicó una memoria durante la importación")
   fsyncDirectorySync(directory)
+  if (alias) { unlinkSync(staging); fsyncDirectorySync(directory) }
   return "published"
 }
 
@@ -429,34 +485,58 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
     retireEmptyTarget(directory, target)
     assertTargetAbsent(target)
     assertStagingIntact(staging, stamp)
-    try { publishFile(directory, staging, target) } catch (error) {
+    try { publishFile(directory, staging, target, stamp) } catch (error) {
       // Inspect by name and by file identity before deciding; a published file is never undone.
       if (settlePublication(directory, staging, target) === "absent") throw error
     }
   } finally { await release().catch(() => undefined) }
 }
 
+const ATTEMPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/** The attempt the public image was built by, read from its own provenance row without touching it. */
+function publishedAttempt(target: string): string | null {
+  let db: DatabaseSync | null = null
+  try {
+    db = new DatabaseSync(`${pathToFileURL(target).href}?immutable=1`, { readOnly: true })
+    const row = db.prepare("SELECT value FROM settings WHERE key=?").get(PROVENANCE_KEY) as { value: string } | undefined
+    const attempt = (JSON.parse(row?.value ?? "null") as { attempt?: unknown } | null)?.attempt
+    return typeof attempt === "string" && ATTEMPT_ID.test(attempt) ? attempt : null
+  } catch { return null } finally { try { db?.close() } catch { /* read-only handle */ } }
+}
+
 /**
  * A cut between link and unlink leaves the database with two names. Before anything opens it, the
- * alias is retired only when it is a regular file named like an attempt and is physically the
- * same file as the public one, checked under the exclusive. Without that proof nothing is deleted.
+ * alias is retired only when the file's own provenance names the attempt, the alias carries exactly
+ * `memory.sqlite.legacy-<that attempt>`, and both names are physically the same regular file, checked
+ * under the exclusive and again right before the unlink. Without that proof nothing is deleted.
  */
 export async function recoverPublication(directory: string): Promise<void> {
   const target = databaseFile(directory)
+  // Links, special files and orphan sidecars stop here, before anything opens or creates a database.
+  inspectDataFile(directory)
   const first = lstatOrNull(target)
-  if (!first?.isFile() || first.nlink < 2n) return
+  if (!first || first.nlink < 2n) return
   const releaseMutex = await acquireFileLock(importMutex(directory), { timeoutMs: MUTEX_TIMEOUT_MS })
   try {
     const release = await acquireFileLocks([target], { timeoutMs: EXCLUSIVE_TIMEOUT_MS })
     try {
+      inspectDataFile(directory)
       const published = lstatOrNull(target)
-      if (!published?.isFile() || published.nlink < 2n) return
-      const aliases = readdirSync(directory).filter(name => STAGING_NAME.test(name) && !SIDECARS.some(suffix => name.endsWith(suffix)))
-        .filter(name => { const info = lstatOrNull(join(directory, name)); return Boolean(info?.isFile() && sameFile(published, info)) })
-      if (published.nlink !== 2n || aliases.length !== 1) {
-        throw Object.assign(failure("La memoria tiene más de un nombre y no se pudo comprobar cuál retirar", `nlink=${published.nlink}; alias=${aliases.length}`), { code: "legacy_publication_unresolved" })
+      if (!published || published.nlink < 2n) return
+      const unresolved = (detail: string) => Object.assign(failure("La memoria tiene más de un nombre y no se pudo comprobar cuál retirar", detail), { code: "legacy_publication_unresolved" })
+      const attempt = published.nlink === 2n ? publishedAttempt(target) : null
+      if (!attempt) throw unresolved(`nlink=${published.nlink}; sin procedencia de importación`)
+      const alias = join(directory, `${STAGING_PREFIX}${attempt}`)
+      const proof = () => {
+        const current = lstatOrNull(target), other = lstatOrNull(alias)
+        return Boolean(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, other))
       }
-      unlinkSync(join(directory, aliases[0]!))
+      // Revalidated immediately before the unlink, after the provenance read.
+      if (!proof()) throw unresolved(`nlink=${published.nlink}; no existe el alias exacto del intento`)
+      // The link must be durable before its alias goes away; a failed fsync leaves both names.
+      fsyncDirectorySync(directory)
+      unlinkSync(alias)
       fsyncDirectorySync(directory)
     } finally { await release().catch(() => undefined) }
   } finally { await releaseMutex().catch(() => undefined) }

@@ -665,13 +665,11 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
       throw error
     }
   }
-  // The raw schema probe must not open SQLite before the caller's verification.
-  // Hold the shared data permit across both when a before-open check exists.
+  // The raw schema probe reads the file only under the shared data permit, with or without a before-open check.
   const probeVersions = () => {
-    if (!beforeOpen) return validateMigrationVersions(readMigrationVersions(file))
     const releasePermit = acquireDataOpenPermit(file)
     try {
-      beforeOpen()
+      beforeOpen?.()
       return validateMigrationVersions(readMigrationVersions(file))
     } finally {
       releasePermit()

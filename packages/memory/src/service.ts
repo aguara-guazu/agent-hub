@@ -1,5 +1,4 @@
 import type { ModuleEnabled } from '@agenthub/shared/modules'
-import { stat } from 'node:fs/promises'
 import { hubLog } from "./report.js"
 import { sweepIssueDrafts } from "./diagnostic-report.js"
 import { unavailableActivity, type FleetActivity } from './agents/fleet-activity.js'
@@ -28,7 +27,8 @@ import { JobRunner } from './jobs.js'
 import { MemoryJobLoop } from "./job-worker.js"
 import { AdmissionGate, ADMISSION_SETTING } from "./admission-gate.js"
 import { check, MemoryError, parse } from './contracts.js'
-import { databaseFile, migrationState, needsMigration, recoverPublication } from "./legacy-postgres.js"
+import { databaseFile, inspectDataFile, migrationState, needsMigration, recoverPublication } from "./legacy-postgres.js"
+import { restoreStateBlock } from "./restore-state.js"
 import { reasoningEffortSchema } from './reasoning.js'
 import { ScheduleStore } from './schedules/schedule-store.js'
 import { ScheduleAdmin } from './schedules/schedule-admin.js'
@@ -192,35 +192,34 @@ export class MemoryService {
   /** Before listening, only the persisted update gate matters. Full startup also needs the SQLite writer. */
   async startupUpdateTransaction(): Promise<string | null> {
     const file = databaseFile(this.directory)
+    this.recoverRestoredSnapshots()
     await recoverPublication(this.directory)
+    // Absence proven by a strict lstat, with no sidecar and no pending restore: there is no SQLite stop to
+    // consult. The gate opens and the memory stays unavailable until the import publishes.
+    if (inspectDataFile(this.directory) !== "database" && !restoreStateBlock(file)) return null
     const permit = acquireDataOpenPermit(file)
     try {
-      const metadata = await stat(file).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return undefined
-        throw error
-      })
-      if (!metadata?.size && !needsMigration(this.directory, this.vault)) return null
-      if (metadata?.size) {
-        const gated = openDatabaseWithGate(file, { readOnly: true, timeout: 250 })
-        try {
-          const reader = gated.db
-          if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
-            const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
-            if (!stop) return null
-            if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
-            return stop.apply_transaction_id
-          }
-        } finally {
-          gated.release()
+      const gated = openDatabaseWithGate(file, { readOnly: true, timeout: 250 })
+      try {
+        const reader = gated.db
+        if (reader.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hub_stops'").get()) {
+          const stop = reader.prepare("SELECT apply_transaction_id FROM hub_stops WHERE reason='update' AND state='applied' LIMIT 1").get()
+          if (!stop) return null
+          if (typeof stop.apply_transaction_id !== "string" || !stop.apply_transaction_id) throw new MemoryError(503, "La actualización aplicada no tiene una transacción válida")
+          return stop.apply_transaction_id
         }
+      } finally {
+        gated.release()
       }
-      // Older databases need their normal migrations before the stop evidence can be checked.
-      return (await this.get()).stop.appliedTransaction()
     } finally {
       permit()
     }
+    // Older databases need their normal migrations before the stop evidence can be checked. The shared
+    // permit is already released: the migration child asks for the exclusive and the parent waits for it.
+    return (await this.get()).stop.appliedTransaction()
   }
-  private async initialize(): Promise<NonNullable<MemoryService["current"]>> {
+  /** Completes or rolls back a staged restore. Idempotent; only the orchestration owner reports its outcome. */
+  private recoverRestoredSnapshots(): void {
     if (this.orchestrationOwner) {
       const recovery = recoverSnapshotsAtStartup(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR, consumer: "memory" })
       const toLog: string[] = []
@@ -246,7 +245,13 @@ export class MemoryService {
       if (recovery.action === "rolled_back") hubLog(this.directory).event("backup", "restore_rolled_back", { error: recovery.error ?? null })
       else if (recovery.action === "restored") hubLog(this.directory).event("backup", "restore_applied", {})
     }
-    await recoverPublication(this.directory)
+  }
+  private async initialize(): Promise<NonNullable<MemoryService["current"]>> {
+    this.recoverRestoredSnapshots()
+    try { await recoverPublication(this.directory) } catch (error) {
+      const code = (error as { code?: string }).code
+      throw new MemoryError(503, error instanceof Error ? error.message : "No se pudo comprobar la base de memoria local", false, code)
+    }
     if (needsMigration(this.directory, this.vault)) {
       const migration = migrationState(this.directory)
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
@@ -258,7 +263,7 @@ export class MemoryService {
       this.admittedAt = Date.now()
     } catch (error) {
       const code = (error as { code?: string }).code
-      if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict" || code === "legacy_migration_state_unreadable" || code === "database_hardlink_unsupported") throw error
+      if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "database_hardlink_unsupported") throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
     try { await recoverLegacyImports(db, this.directory) } catch (error) {
@@ -457,7 +462,15 @@ export class MemoryService {
     const restoreWarnings = visibleRestoreWarnings(this.directory)
     const configuration = { database_configured: true, google_client_configured: this.vault.has("google-client"),
       deepseek_configured: this.vault.has("deepseek"), google_redirect_url: this.google.redirectUrl }
-    if (needsMigration(this.directory, this.vault)) {
+    let migrating: boolean
+    try { migrating = needsMigration(this.directory, this.vault) } catch (error) {
+      const code = (error as { code?: string }).code
+      return { ready: false, state: "unavailable" as const, ...configuration, counts: {}, pending_jobs: 0,
+        ai: defaultAI, ...(code ? { code } : {}),
+        detail: error instanceof Error ? error.message : "La memoria local no está disponible",
+        warnings: restoreWarnings, restore_warnings: restoreWarnings }
+    }
+    if (migrating) {
       const migration = migrationState(this.directory)
       return { ready: false, state: migration?.state === "failed" ? "migration_pending" as const : "migrating" as const, ...configuration, counts: {}, pending_jobs: 0,
         ai: defaultAI, migration, detail: migration?.state === "failed" ? migration.error : "La memoria se está migrando a su nuevo formato", warnings: restoreWarnings, restore_warnings: restoreWarnings }
