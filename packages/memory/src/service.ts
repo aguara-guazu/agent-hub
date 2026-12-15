@@ -13,6 +13,7 @@ import { NativeEmbeddingPool } from './native-embeddings.js'
 import { NATIVE_EMBEDDING_MODEL } from './embedding-model.js'
 import { z } from 'zod'
 import { MemoryDatabase, openMemoryDatabase } from "./database.js"
+import { MIGRATION_QUICK_CHECK_SETTING } from "./migration-state.js"
 import { Vault, defaultAI, localUrl, type AIConfig } from './config.js'
 import { MemoryStore } from './store.js'
 import { MemoryOperations } from './operations.js'
@@ -46,6 +47,8 @@ import { backfillLinks } from "./agents/usage-consumption/links.js"
 
 const REPLY_TICK_MS = 60_000
 const ACTION_TICK = 'action_tick', ACTION_TICK_MS = 30_000
+const QUICK_CHECK_DELAY_MS = 120_000
+const QUICK_CHECK_IDLE_RETRY_MS = 5_000
 /**
  * The fleet sweep decides a resume from the restart incidents the clock writes when it starts, so it must run after them: a sweep that came first would
  * skip every member and nothing would trigger it again once the quota was already back.
@@ -118,6 +121,8 @@ export class MemoryService {
   private current: { db: MemoryDatabase; store: MemoryStore; snapshots: SnapshotStore; ai: MemoryAI; operations: MemoryOperations; runner: JobRunner; network: SharedNetwork; hints: UpdateHints; stop: HubStopCoordinator; schedules?: { store: ScheduleStore; admin: ScheduleAdmin; runtime: ScheduleRuntime; attention: () => AttentionReaders } } | null = null
   private initializing: Promise<NonNullable<MemoryService['current']>> | null = null
   private admissionDb: MemoryDatabase | null = null
+  private admittedAt = 0
+  private maintenanceTimer: ReturnType<typeof setTimeout> | null = null
   private jobs: MemoryJobLoop | null = null
   private sharingChanged: (() => void) | undefined
   private revision = 0
@@ -242,9 +247,12 @@ export class MemoryService {
       throw new MemoryError(503, migration?.state === "failed" ? `La migración de la memoria está pendiente: ${migration.error}` : "La memoria se está migrando a su nuevo formato")
     }
     let db: MemoryDatabase
-    try { db = await openMemoryDatabase(databaseFile(this.directory), () => verifyPublishedMigration(this.directory)) } catch (error) {
+    try {
+      db = await openMemoryDatabase(databaseFile(this.directory), () => verifyPublishedMigration(this.directory))
+      this.admittedAt = Date.now()
+    } catch (error) {
       const code = (error as { code?: string }).code
-      if (code === "memory_migration_failed" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict") throw error
+      if (code === "memory_migration_failed" || code === "memory_schema_newer" || code === "legacy_migration_published_missing" || code === "legacy_import_conflict") throw error
       throw new MemoryError(503, "No se pudo abrir la base de memoria local")
     }
     if (hasLegacyMigrationEvidence(this.directory, this.vault)) {
@@ -307,8 +315,66 @@ export class MemoryService {
     await operations.interhub.ready
     this.current = { db, store, snapshots, ai, operations, runner, network, hints, stop }
     if (this.orchestrationOwner) this.current.schedules = this.createSchedules(db, store, ai, operations)
+    void this.scheduleMaintenanceQuickCheck()
     return this.current
   }
+  /** Arms the one-shot post-migration integrity check; it runs only when the marker exists. */
+  private scheduleMaintenanceQuickCheck(): void {
+    this.armMaintenanceQuickCheck(this.admittedAt + QUICK_CHECK_DELAY_MS - Date.now())
+  }
+
+  private armMaintenanceQuickCheck(delayMs: number): void {
+    if (this.maintenanceTimer) clearTimeout(this.maintenanceTimer)
+    const timer = setTimeout(() => {
+      this.maintenanceTimer = null
+      const current = this.current
+      if (current) void this.runMaintenanceQuickCheck(current.db)
+    }, Math.max(0, delayMs))
+    timer.unref()
+    this.maintenanceTimer = timer
+  }
+
+  private maintenanceIdle(): boolean {
+    if (this.admission.isClosed() || !this.current) return false
+    if ((this.jobs?.status().running_jobs ?? 0) > 0) return false
+    const busy = this.current.schedules?.runtime.busy()
+    return !busy || (busy.runs === 0 && busy.periodic === 0)
+  }
+
+  private async runMaintenanceQuickCheck(db: MemoryDatabase): Promise<void> {
+    try {
+      // The marker read is deferred to the maintenance window; hot admission does no extra work.
+      const pending = await db.queryWriter<{ value: unknown }>("SELECT value FROM settings WHERE key=$1", [MIGRATION_QUICK_CHECK_SETTING])
+      if (!pending.length) return
+      if (!this.maintenanceIdle()) {
+        this.armMaintenanceQuickCheck(QUICK_CHECK_IDLE_RETRY_MS)
+        return
+      }
+      // Claim the marker first, so only one service process runs the check.
+      const claimed = await db.query<{ value: unknown }>("DELETE FROM settings WHERE key=$1 RETURNING value", [MIGRATION_QUICK_CHECK_SETTING])
+      if (!claimed.length) return
+      const started = Date.now()
+      let result = ""
+      let failure: string | null = null
+      try {
+        const rows = await db.queryReader<Record<string, unknown>>("PRAGMA quick_check")
+        result = rows.map(row => String(row.quick_check ?? Object.values(row)[0] ?? "")).join("; ")
+        if (rows.length !== 1 || result !== "ok") failure = result || "quick_check_failed"
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error)
+        result = failure
+      }
+      hubLog(this.directory).event("database", "quick_check", {
+        state: failure ? "failed" : "ok",
+        result: result.slice(0, 500),
+        duration_ms: Date.now() - started,
+        ...(failure ? { error_code: "memory_quick_check_failed", reason: "post_migration" } : {}),
+      })
+    } catch {
+      // Maintenance is best effort; the marker remains for the next admission when the claim failed.
+    }
+  }
+
   /** Clock and admission of schedules; they live only where the orchestration owner runs. */
   private createSchedules(db: MemoryDatabase, store: MemoryStore, ai: MemoryAI, operations: MemoryOperations) {
     const schedules = new ScheduleStore(db), automation = this.automation
@@ -546,6 +612,7 @@ export class MemoryService {
     return !!status && ['starting','busy','idle','waiting_input'].includes(status.state ?? '')
   }
   async close() {
+    if (this.maintenanceTimer) { clearTimeout(this.maintenanceTimer); this.maintenanceTimer = null }
     this.jobs?.stop()
     if (this.orchestrationOwner) hubLog(this.directory).event("service", "stop", { pid: process.pid })
     this.defaults.stop()

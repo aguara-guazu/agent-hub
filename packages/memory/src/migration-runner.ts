@@ -7,21 +7,27 @@ export interface ChildMigrationResult {
   dev: number
   ino: number
   versions: number[]
-  quick_check: string
+  applied?: number
 }
 
 /** Every child-side migration failure crosses the same typed boundary. */
 export class MemoryMigrationError extends Error {
-  readonly code = "memory_migration_failed"
-  constructor(readonly detail: string) {
-    super("memory_migration_failed")
+  readonly code: string
+  constructor(readonly detail: string, code = "memory_migration_failed") {
+    super(code)
     this.name = "MemoryMigrationError"
+    this.code = code
   }
 }
 
-function childScript(): string {
+function childCommand(file: string): { command: string; args: string[] } {
   const compiled = new URL("./migration-child.js", import.meta.url)
-  return fileURLToPath(existsSync(fileURLToPath(compiled)) ? compiled : new URL("./migration-child.ts", import.meta.url))
+  if (existsSync(fileURLToPath(compiled))) return { command: process.execPath, args: [fileURLToPath(compiled), file] }
+  // Source checkouts run the TypeScript child through the workspace loader.
+  const source = fileURLToPath(new URL("./migration-child.ts", import.meta.url))
+  let loader = "tsx"
+  try { loader = import.meta.resolve("tsx") } catch { /* resolved by the child's cwd */ }
+  return { command: process.execPath, args: ["--import", loader, source, file] }
 }
 
 /**
@@ -31,10 +37,16 @@ function childScript(): string {
 export function runMigrationChild(file: string, timeoutMs = 600_000): Promise<ChildMigrationResult> {
   return new Promise((resolve, reject) => {
     let child: ReturnType<typeof spawn>
+    const { command, args } = childCommand(file)
     try {
-      child = spawn(process.execPath, [childScript(), file], {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-        stdio: ["ignore", "pipe", "pipe"],
+      child = spawn(command, args, {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: "1",
+          AGENTHUB_MIGRATION_PARENT_PID: String(process.pid),
+          AGENTHUB_MIGRATION_TIMEOUT_MS: String(timeoutMs),
+        },
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
         windowsHide: true,
       })
     } catch (error) {
@@ -61,15 +73,14 @@ export function runMigrationChild(file: string, timeoutMs = 600_000): Promise<Ch
     child.on("error", error => finish(() => reject(new MemoryMigrationError(`spawn: ${error.message}`))))
     child.on("exit", (code, signal) => finish(() => {
       const line = stdout.trim().split("\n").at(-1) ?? ""
-      let result: Partial<ChildMigrationResult> & { error?: string } | null = null
+      let result: (Partial<ChildMigrationResult> & { error?: string; code?: string }) | null = null
       try { result = JSON.parse(line) } catch { /* reported below */ }
       if (code !== 0 || !result?.ok) {
         const detail = result?.error || stderr.trim().slice(-2000) || line.slice(-2000)
-        reject(new MemoryMigrationError(`exit=${code} signal=${signal ?? ""} ${detail}`.trim()))
+        reject(new MemoryMigrationError(`exit=${code} signal=${signal ?? ""} ${detail}`.trim(), result?.code))
         return
       }
-      if (result.quick_check !== "ok" || !Array.isArray(result.versions)
-        || typeof result.dev !== "number" || typeof result.ino !== "number") {
+      if (!Array.isArray(result.versions) || typeof result.dev !== "number" || typeof result.ino !== "number") {
         reject(new MemoryMigrationError("resultado inválido del hijo"))
         return
       }

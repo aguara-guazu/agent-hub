@@ -3,63 +3,137 @@
 import { statSync } from "node:fs"
 import { SqliteEngine } from "./database-engine.js"
 import { acquireFileLocks } from "./file-lock.js"
-import { migrations } from "./migrations.js"
+import { applyMigrations } from "./migration-apply.js"
+import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 
 interface ChildResult {
   ok: boolean
+  code?: string
   dev?: number
   ino?: number
   versions?: number[]
-  quick_check?: string
   applied?: number
   error?: string
 }
 
+let finished = false
+
 function write(result: ChildResult): void {
-  process.stdout.write(`${JSON.stringify(result)}\n`)
+  finished = true
+  const line = `${JSON.stringify(result)}\n`
+  process.stdout.write(line, () => {
+    if (process.connected) {
+      try { process.disconnect() } catch { /* already disconnected */ }
+    }
+  })
+}
+
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown })?.code
+  return code === "memory_schema_newer" ? "memory_schema_newer" : "memory_migration_failed"
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 async function main(): Promise<void> {
   const file = process.argv[2]
+  const parentPid = Number(process.env.AGENTHUB_MIGRATION_PARENT_PID ?? 0)
+  const timeoutMs = Math.max(1, Number(process.env.AGENTHUB_MIGRATION_TIMEOUT_MS ?? 600_000))
+  const deadline = Date.now() + timeoutMs
+  let disconnected = false
+  let release: (() => Promise<void>) | null = null
+  let engine: SqliteEngine | null = null
+  let timer: NodeJS.Timeout | null = null
+  let committed = false
+  if (process.connected) {
+    process.on("disconnect", () => {
+      disconnected = true
+      if (finished) return
+      try { engine?.exec("ROLLBACK") } catch { /* no transaction */ }
+      write({ ok: false, code: "memory_migration_failed", error: "parent_gone" })
+      process.exit(1)
+    })
+  }
+  const parentAlive = (): boolean => {
+    if (disconnected || process.connected === false) return false
+    if (parentPid > 0 && process.ppid !== parentPid) return false
+    if (!parentPid) return true
+    try { process.kill(parentPid, 0); return true } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM"
+    }
+  }
+  const checkpoint = (): void => {
+    if (Date.now() > deadline) throw Object.assign(new Error("timeout"), { code: "memory_migration_failed" })
+    if (!parentAlive()) throw Object.assign(new Error("parent_gone"), { code: "memory_migration_failed" })
+  }
   if (!file) {
-    write({ ok: false, error: "memory_migration_file_missing" })
+    write({ ok: false, code: "memory_migration_failed", error: "memory_migration_file_missing" })
     process.exitCode = 2
     return
   }
-  let release: (() => Promise<void>) | null = null
-  let engine: SqliteEngine | null = null
   try {
+    // Validate before opening a writer: a newer or inconsistent schema stays untouched.
+    const initialVersions = readMigrationVersions(file)
+    const initial = validateMigrationVersions(initialVersions)
+    if (initial === "current") {
+      const info = statSync(file)
+      write({ ok: true, dev: info.dev, ino: info.ino, versions: initialVersions, applied: 0 })
+      process.exitCode = 0
+      return
+    }
+    timer = setTimeout(() => {
+      if (committed) return
+      try { engine?.exec("ROLLBACK") } catch { /* no transaction */ }
+      write({ ok: false, code: "memory_migration_failed", error: "timeout" })
+      process.exit(2)
+    }, timeoutMs)
     // The child takes the data exclusive itself; the parent only waits.
-    release = await acquireFileLocks([file], { timeoutMs: 600_000 })
+    release = await acquireFileLocks([file], { timeoutMs })
+    // Recheck under the exclusive: a concurrent writer may have completed the schema.
+    const versions = readMigrationVersions(file)
+    const state = validateMigrationVersions(versions)
+    if (state === "current") {
+      const info = statSync(file)
+      write({ ok: true, dev: info.dev, ino: info.ino, versions, applied: 0 })
+      process.exitCode = 0
+      return
+    }
     engine = new SqliteEngine(file, "writer")
     let applied = 0
     engine.exec("BEGIN IMMEDIATE")
     try {
       engine.exec("CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
-      const done = new Set(engine.query("SELECT version FROM schema_versions").map(row => Number(row.version)))
-      for (let i = 0; i < migrations.length; i++) {
-        if (done.has(i + 1)) continue
-        engine.exec(migrations[i]!)
-        engine.query("INSERT INTO schema_versions(version) VALUES($1)", [i + 1])
-        applied++
-      }
+      applied = await applyMigrations({
+        exec: sql => { checkpoint(); engine!.exec(sql) },
+        query: <T,>(sql: string, params?: unknown[]) => { checkpoint(); return engine!.query(sql, params) as T[] },
+      }, new Set(versions))
+      // Last liveness check before the irreversible publish.
+      checkpoint()
       engine.exec("COMMIT")
+      committed = true
     } catch (error) {
       try { engine.exec("ROLLBACK") } catch { /* no transaction */ }
       throw error
     }
-    const quick = engine.query("PRAGMA quick_check")[0]?.quick_check
-    if (quick !== "ok") throw new Error(`quick_check:${quick ?? "unknown"}`)
-    const versions = engine.query("SELECT version FROM schema_versions ORDER BY version").map(row => Number(row.version))
+    if (timer) clearTimeout(timer)
     engine.close()
     engine = null
     const info = statSync(file)
-    write({ ok: true, dev: info.dev, ino: info.ino, versions, quick_check: quick, applied })
+    write({
+      ok: true,
+      dev: info.dev,
+      ino: info.ino,
+      versions: Array.from({ length: versions.length + applied }, (_, index) => index + 1),
+      applied,
+    })
     process.exitCode = 0
   } catch (error) {
-    write({ ok: false, error: error instanceof Error ? error.message : String(error) })
+    write({ ok: false, code: errorCode(error), error: errorText(error) })
     process.exitCode = 1
   } finally {
+    if (timer) clearTimeout(timer)
     try { engine?.close() } catch { /* already closed */ }
     try { await release?.() } catch { /* the OS releases the lock on exit */ }
   }

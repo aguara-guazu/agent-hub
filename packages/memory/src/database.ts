@@ -3,12 +3,13 @@ import { closeSync, existsSync, openSync, statSync } from "node:fs"
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { migrations } from './migrations.js'
 import type { EngineRequest, EngineResponse, EngineRole } from './database-engine.js'
-import { admissionError, acquireFileLock, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError } from "./file-lock.js"
+import { admissionError, acquireFileLock, acquireSharedLock, acquireSharedLockSync, dataAdmissionForLockPath, memoryDataLockPath, registerDataHandleProvider, restartRequiredError, suspendDataHandles } from "./file-lock.js"
 import { databaseFileIdentity, verifyDatabaseFileIdentity, type DatabaseFileIdentity } from "./database-path.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
+import { migrateMemorySchema } from "./migration-memory.js"
+import { MIGRATION_QUICK_CHECK_SETTING, migrationCount, readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 
 export interface Sql {
   query<T = Record<string, any>>(sql: string, params?: unknown[]): Promise<T[]>
@@ -25,12 +26,6 @@ export interface TransactionSql extends Sql {
 }
 export class DatabaseError extends Error {
   constructor(message: string, readonly code?: string, readonly errcode?: number) { super(message) }
-}
-
-/** Startup detected pending migrations and must delegate them to the child. */
-export class MemoryMigrationsPending extends Error {
-  readonly code = "memory_migrations_pending"
-  constructor() { super("memory_migrations_pending"); this.name = "MemoryMigrationsPending" }
 }
 
 /** Float32 unit vector as stored in `embeddings`/`entity_embeddings`; `vec_distance` is then 1 - dot product. */
@@ -186,19 +181,19 @@ export class MemoryDatabase implements Sql {
     this.lockPath = file === ":memory:" ? null : memoryDataLockPath(file)
     if (file !== ":memory:") {
       this.openSharedSync()
-      this.unregisterProvider = registerDataHandleProvider({
-        lockPath: this.lockPath!,
-        sync: false,
-        suspend: () => this.suspend(),
-        resume: () => this.resume(),
-        close: () => this.close(),
-        restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
-      })
-    } else {
-      for (const path of [file, join(this.directory, "memory.lock")]) {
-        try { closeSync(openSync(path, "wx", 0o600)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
-      }
+      this.registerProvider()
     }
+  }
+
+  private registerProvider(): void {
+    this.unregisterProvider = registerDataHandleProvider({
+      lockPath: this.lockPath!,
+      sync: false,
+      suspend: () => this.suspend(),
+      resume: () => this.resume(),
+      close: () => this.close(),
+      restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
+    })
   }
 
   private openSharedSync(): void {
@@ -374,6 +369,7 @@ export class MemoryDatabase implements Sql {
     if (this.suspended) throw new DatabaseError("La base de memoria está suspendida", "database_suspended")
     if (this.closed) throw new DatabaseError('La base de memoria se cerró')
     const busy = this.options.busyTimeoutMs ?? 30_000
+    if (role === "probe") return this.writer ??= new Lane(this.identity?.path ?? this.file, "probe", busy, this.identity)
     if (role === "writer") return this.writer ??= new Lane(this.identity?.path ?? this.file, "writer", busy, this.identity)
     if (role === 'lock') return this.lock ??= new Lane(join(this.directory, 'memory.lock'), 'lock', busy)
     // Readers open after the writer so the WAL file and schema already exist.
@@ -392,6 +388,45 @@ export class MemoryDatabase implements Sql {
     if (active) return active.sql.query<T>(sql, params)
     const lane = READ_ONLY.test(sql) && !WRITES.test(sql) ? this.lane('reader') : this.lane('writer')
     return lane.hold(() => lane.send<T[]>({ op: 'query', sql, params }))
+  }
+
+  /** Starts the first reader in the background so the first read does not wait for a worker. */
+  warmReaders(): void {
+    try {
+      if ((this.options.readers ?? 2) > 0) this.lane("reader")
+    } catch {
+      // A later read retries the lane creation.
+    }
+  }
+
+  /** Reads schema_versions on a probe connection before any writer PRAGMA runs. */
+  async probeSchemaVersions(): Promise<number[]> {
+    const lane = this.lane("probe")
+    return lane.hold(async () => {
+      let rows: Array<{ version: number }>
+      try {
+        rows = await lane.send<Array<{ version: number }>>({ op: "query", sql: "SELECT version FROM schema_versions ORDER BY version" })
+      } catch (error) {
+        if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return []
+        throw error
+      }
+      return rows.map(row => Number(row.version))
+    })
+  }
+
+  /** Promotes the probe connection to a writer without reopening the database. */
+  async promoteWriter(): Promise<void> {
+    const lane = this.writer
+    if (!lane) throw new DatabaseError("La base de memoria no tiene una conexión de prueba")
+    await lane.send({ op: "promote" })
+  }
+
+  /** Background maintenance reads use a reader so integrity checks never queue behind the writer. */
+  async queryReader<T = Record<string, any>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    const active = this.current()
+    if (active) return active.sql.query<T>(sql, params)
+    const lane = this.lane("reader")
+    return lane.hold(() => lane.send<T[]>({ op: "query", sql, params }))
   }
 
   /** startup reconciliation reads through the admitted writer, before any reader opens. */
@@ -455,50 +490,80 @@ export class MemoryDatabase implements Sql {
     await Promise.all(lanes.map(lane => lane.send({ op: "exec", sql: "PRAGMA shrink_memory" }).catch(() => undefined)))
   }
 
-  async migrate(options: { child?: boolean } = {}): Promise<void> {
-    let appliedCount = 0
-    let pending = false
+  async migrate(): Promise<boolean> {
+    if (this.file === ":memory:") return this.migrateMemory()
+    if (validateMigrationVersions(readMigrationVersions(this.file)) === "current") return false
+    return this.migrateThroughChild()
+  }
+
+  /** In-memory databases belong to one process, so tests apply the same migration list locally. */
+  private async migrateMemory(): Promise<boolean> {
+    let applied = 0
     await this.transaction(async sql => {
-      await sql.query('CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime(\'%Y-%m-%dT%H:%M:%fZ\',\'now\')))')
-      const applied = new Set((await sql.query<{ version: number }>('SELECT version FROM schema_versions')).map(row => row.version))
-      if (options.child) {
-        pending = migrations.some((_, index) => !applied.has(index + 1))
-        if (pending) return
-        if (applied.size !== migrations.length || migrations.some((_, index) => !applied.has(index + 1))) {
-          throw new MemoryMigrationError(`schema_versions=${[...applied].sort((a, b) => a - b).join(",")}`)
-        }
-        return
-      }
-      for (let i = 0; i < migrations.length; i++) {
-        if (applied.has(i + 1)) continue
-        await this.lane('writer').send({ op: 'exec', sql: migrations[i]! })
-        await sql.query('INSERT INTO schema_versions(version) VALUES($1)', [i + 1])
-        appliedCount++
-      }
+      await sql.query("CREATE TABLE IF NOT EXISTS schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
+      const versions = (await sql.query<{ version: number }>("SELECT version FROM schema_versions")).map(row => Number(row.version))
+      if (validateMigrationVersions(versions) === "current") return
+      applied = await migrateMemorySchema({
+        exec: async statement => { await this.lane("writer").send({ op: "exec", sql: statement }) },
+        query: (statement, params) => sql.query(statement, params),
+      }, versions)
     })
-    if (pending) throw new MemoryMigrationsPending()
-    if (appliedCount) await this.recycleWriter()
+    return applied > 0
+  }
+
+  /** File migrations run in the short-lived child, then the same instance reopens. */
+  private async migrateThroughChild(): Promise<boolean> {
+    await this.close()
+    this.closePromise = null
+    this.laneClose = null
+    let result: Awaited<ReturnType<typeof runMigrationChild>>
+    let resume: (() => Promise<void>) | null = null
+    try {
+      resume = await suspendDataHandles([this.file])
+      result = await runMigrationChild(this.file)
+    } catch (error) {
+      await this.close().catch(() => undefined)
+      throw error
+    } finally {
+      await resume?.().catch(() => undefined)
+    }
+    try {
+      const info = statSync(this.file)
+      if (info.dev !== result.dev || info.ino !== result.ino) {
+        throw new MemoryMigrationError(`identity ${info.dev}:${info.ino} != ${result.dev}:${result.ino}`)
+      }
+      if (result.versions.length !== migrationCount || result.versions.some((version, index) => version !== index + 1)) {
+        throw new MemoryMigrationError(`child_versions=${result.versions.join(",")}`)
+      }
+      this.reopenAfterChild()
+      await this.verifySchemaVersions()
+      return (result.applied ?? 0) > 0
+    } catch (error) {
+      await this.close().catch(() => undefined)
+      throw error
+    }
+  }
+
+  private reopenAfterChild(): void {
+    this.closed = false
+    this.closePromise = null
+    this.laneClose = null
+    try {
+      this.openSharedSync()
+      this.registerProvider()
+    } catch (error) {
+      this.closed = true
+      throw error
+    }
   }
 
   /** The parent revalidates the child's schema sequence under its own lock. */
   async verifySchemaVersions(): Promise<void> {
     const rows = await this.queryWriter<{ version: number }>("SELECT version FROM schema_versions ORDER BY version")
     const versions = rows.map(row => Number(row.version))
-    if (versions.length !== migrations.length || versions.some((version, index) => version !== index + 1)) {
+    if (versions.length !== migrationCount || versions.some((version, index) => version !== index + 1)) {
       throw new MemoryMigrationError(`parent_versions=${versions.join(",")}`)
     }
-  }
-
-  /** Drops the writer's large migration working set before the service opens admission. */
-  private async recycleWriter(): Promise<void> {
-    const writer = this.writer
-    this.writer = null
-    if (!writer) return
-    // a recycled lane stays in the pending close set until its worker
-    // termination is confirmed. If close fails, close()/suspend() retry it.
-    this.pendingLanes.add(writer)
-    await writer.close()
-    this.pendingLanes.delete(writer)
   }
 
   /**
@@ -507,6 +572,7 @@ export class MemoryDatabase implements Sql {
    */
   async withOriginals<T>(fn: () => Promise<T>): Promise<T> {
     if (this.current()) throw new Error('withOriginals no puede usarse dentro de una transacción')
+    if (!this.lockPath) return fn()
     const previous = this.originalsTail
     let releaseTurn!: () => void
     this.originalsTail = new Promise<void>(resolve => { releaseTurn = resolve })
@@ -569,6 +635,41 @@ function migrationLock(file: string): string {
  * every parent from opening the database while another one migrates.
  */
 export async function openMemoryDatabase(file: string, beforeOpen?: () => void): Promise<MemoryDatabase> {
+  if (file === ":memory:") {
+    const memory = new MemoryDatabase(file)
+    try {
+      beforeOpen?.()
+      await memory.migrate()
+      return memory
+    } catch (error) {
+      await memory.close().catch(() => undefined)
+      throw error
+    }
+  }
+  // Hot admission: validate through one probe connection, then promote it to
+  // the writer. No startup mutex and no separate SQLite handle.
+  let existing = false
+  try { existing = statSync(file).size > 0 } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  if (existing) {
+    let hot: MemoryDatabase | null = null
+    try {
+      hot = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
+      const state = validateMigrationVersions(await hot.probeSchemaVersions())
+      if (state === "current") {
+        const promotion = hot.promoteWriter()
+        hot.warmReaders()
+        await promotion
+        return hot
+      }
+      await hot.close()
+      hot = null
+    } catch (error) {
+      await hot?.close().catch(() => undefined)
+      throw error
+    }
+  }
   let release: (() => Promise<void>) | null = null
   try {
     release = await acquireFileLock(migrationLock(file), { timeoutMs: 600_000 })
@@ -576,34 +677,25 @@ export async function openMemoryDatabase(file: string, beforeOpen?: () => void):
     throw new MemoryMigrationError(`lock: ${error instanceof Error ? error.message : String(error)}`)
   }
   let db: MemoryDatabase | null = null
-  let childStarted = false
   try {
+    // Recheck under the mutex: another opener may have completed the migration.
+    if (validateMigrationVersions(readMigrationVersions(file)) === "current") {
+      return new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
+    }
     db = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
-    try {
-      await db.migrate({ child: true })
-    } catch (error) {
-      if (!(error instanceof MemoryMigrationsPending)) throw error
-      childStarted = true
-      await db.close()
-      db = null
-      const result = await runMigrationChild(file)
-      db = new MemoryDatabase(file, beforeOpen ? { beforeOpen } : {})
-      const info = statSync(file)
-      if (info.dev !== result.dev || info.ino !== result.ino) {
-        throw new MemoryMigrationError(`identity ${info.dev}:${info.ino} != ${result.dev}:${result.ino}`)
+    if (await db.migrate()) {
+      try {
+        await db.queryWriter(
+          "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+          [MIGRATION_QUICK_CHECK_SETTING, JSON.stringify({ migrated_at: new Date().toISOString() })],
+        )
+      } catch {
+        // The integrity check is best effort; the migrated database is already admissible.
       }
-      if (result.versions.length !== migrations.length || result.versions.some((version, index) => version !== index + 1)) {
-        throw new MemoryMigrationError(`child_versions=${result.versions.join(",")}`)
-      }
-      await db.verifySchemaVersions()
     }
     return db
   } catch (error) {
     await db?.close().catch(() => undefined)
-    if (error instanceof MemoryMigrationError) throw error
-    const code = (error as { code?: string }).code
-    if (code === "legacy_migration_published_missing" || code === "legacy_import_conflict") throw error
-    if (childStarted) throw new MemoryMigrationError(`parent: ${error instanceof Error ? error.message : String(error)}`)
     throw error
   } finally {
     try { await release?.() } catch { /* the lock is released on process exit */ }

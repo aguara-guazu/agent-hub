@@ -626,6 +626,49 @@ export async function acquireFileLocks(paths: readonly string[], options: LockOp
   }
 }
 
+/**
+ * Suspends every local handle that shares the data lock without taking it.
+ * A child migration needs the exclusive lock, so the parent must not keep any
+ * shared lease of its own while the child runs.
+ */
+export async function suspendDataHandles(paths: readonly string[]): Promise<() => Promise<void>> {
+  const lockPaths = dataLockPaths(paths)
+  const affected = providersFor(lockPaths)
+  setAdmission(lockPaths, "closing")
+  const started: DataHandleProvider[] = []
+  const resume = async (): Promise<void> => {
+    let failure: unknown = null
+    const pending = restorePendingFor(paths)
+    setAdmission(lockPaths, pending ? "closed-pending" : "open")
+    for (const provider of [...started].reverse()) {
+      try {
+        if (pending) provider.restartRequired?.()
+        else await provider.resume()
+      } catch (error) { failure ??= error }
+    }
+    if (failure) throw failure
+  }
+  try {
+    for (const provider of affected) {
+      let began: boolean | void
+      try { began = await provider.suspend() } catch (error) {
+        started.push(provider)
+        throw error
+      }
+      if (began !== false) started.push(provider)
+    }
+    let released = false
+    return async () => {
+      if (released) throw new Error("snapshot_lock_already_released")
+      released = true
+      await resume()
+    }
+  } catch (error) {
+    await resume().catch(() => undefined)
+    throw error
+  }
+}
+
 export interface LockProbeOptions {
   /** When false, the probe only inspects existing state and never creates lock files. */
   create?: boolean
