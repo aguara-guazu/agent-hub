@@ -290,7 +290,11 @@ function sourceFingerprint(url: string): string {
 
 function failure(message: string, detail?: string): Error { return Object.assign(new Error(message), detail ? { detail } : {}) }
 
-/** PostgreSQL types accepted for each declared SQLite type; anything else aborts before a row is copied. */
+/** The PostgreSQL type each source column has in every historical schema (1 to 4: types never changed, columns were only added). */
+const EXPECTED_UDT: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.fromEntries(Object.entries(
+{"links":"created_at:timestamptz data:jsonb from_id:uuid id:uuid to_id:uuid type:text","collection_records":"collection_id:uuid created_at:timestamptz id:uuid idempotency_key:text origin:text schema_version:int4 updated_at:timestamptz values:jsonb","record_evidence":"fragment_id:uuid record_id:uuid","rules":"collection_id:uuid created_at:timestamptz enabled:bool id:uuid instructions:text name:text person_id:uuid project_ids:_uuid revision:int4 updated_at:timestamptz","rule_runs":"completed_at:timestamptz revision:int4 rule_id:uuid version_id:uuid","connectors":"config:jsonb created_at:timestamptz cursor:jsonb enabled:bool id:uuid interval_minutes:int4 last_error:text last_success_at:timestamptz name:text project_ids:_uuid provider:text updated_at:timestamptz","jobs":"attempts:int4 available_at:timestamptz created_at:timestamptz dedupe_key:text error:text id:uuid kind:text lease_owner:text lease_until:timestamptz max_attempts:int4 payload:jsonb progress:jsonb state:text updated_at:timestamptz","settings":"key:text value:jsonb","changes":"action:text actor:text after_value:jsonb before_value:jsonb created_at:timestamptz entity_id:uuid id:int8","entity_embeddings":"content_hash:text created_at:timestamptz dimension:int4 embedding:vector entity_id:uuid model:text","tasks":"assignee:text closed_at:timestamptz code_ref:text created_at:timestamptz created_by:text description:text external_category:text external_key:text external_site:text external_status:text external_updated_at:timestamptz external_url:text id:uuid issue_type:text kind:text origin:text priority:text project_id:uuid source_entity_id:uuid status:text title:text updated_at:timestamptz updated_by:text","task_evidence":"fragment_id:uuid task_id:uuid","task_events":"action:text actor:text created_at:timestamptz detail:jsonb id:int8 status_after:text status_before:text task_id:uuid","agent_sessions":"agent_id:text agent_label:text cli_kind:text cwd:text ended_at:timestamptz id:text last_seen_at:timestamptz project_id:uuid started_at:timestamptz","agent_notes":"agent_id:text agent_label:text cli_kind:text created_at:timestamptz finish_reason:text finished_at:timestamptz id:uuid project_id:uuid session_id:text state:text task_id:uuid text:text updated_at:timestamptz","entities":"created_at:timestamptz data:jsonb id:uuid kind:text title:text updated_at:timestamptz","sources":"account:text connector_id:uuid current_version_id:uuid entity_id:uuid external_id:text id:uuid provider:text status:text synced_at:timestamptz url:text","versions":"content_hash:text created_at:timestamptz id:uuid metadata:jsonb original_path:text source_id:uuid","identities":"account:text display_name:text email:text external_id:text person_id:uuid provider:text verified:bool","fragments":"end_time:timestamptz id:uuid metadata:jsonb offset_ms:int8 ordinal:int4 speaker_id:uuid start_time:timestamptz text:text version_id:uuid","fragment_projects":"fragment_id:uuid project_id:uuid","evidence":"entity_id:uuid fragment_id:uuid","link_evidence":"fragment_id:uuid link_id:uuid","embeddings":"created_at:timestamptz dimension:int4 embedding:vector fragment_id:uuid model:text"}
+).map(([table, columns]) => [table, Object.fromEntries(columns.split(" ").map(pair => pair.split(":") as [string, string]))]))
+/** PostgreSQL types accepted for each declared SQLite type. */
 const SOURCE_TYPES: Readonly<Record<string, readonly string[]>> = {
   TEXT: ["text", "uuid"], TIMESTAMP: ["timestamptz"], JSON: ["jsonb", "_uuid"],
   INTEGER: ["int4", "int8"], BOOLEAN: ["bool"], BLOB: ["vector"],
@@ -301,10 +305,11 @@ const SOURCE_TYPES: Readonly<Record<string, readonly string[]>> = {
  */
 function columnConverter(label: string, declared: string, udt: string): (value: unknown) => unknown {
   const kind = declared.toUpperCase()
-  const column = label.slice(label.indexOf(".") + 1)
-  // Array and vector types belong to specific columns, not to the whole family.
-  const special = (udt === "_uuid" && column !== "project_ids") || (udt === "vector" && column !== "embedding")
-  if (special || !SOURCE_TYPES[kind]?.includes(udt)) throw failure(`Tipo incompatible en la columna ${label}`, `SQLite ${declared}, PostgreSQL ${udt}`)
+  const table = label.slice(0, label.indexOf(".")), column = label.slice(label.indexOf(".") + 1)
+  // Exact type of this column, not of its family; anything else aborts with a code.
+  if (EXPECTED_UDT[table]?.[column] !== udt || !SOURCE_TYPES[kind]?.includes(udt)) {
+    throw Object.assign(failure(`Tipo incompatible en la columna ${label}`, `SQLite ${declared}, PostgreSQL ${udt}, esperado ${EXPECTED_UDT[table]?.[column] ?? "ninguno"}`), { code: "legacy_type_mismatch" })
+  }
   const convert = storageConverter(kind)
   const reject = (value: unknown): never => { throw failure(`Valor inesperado en la columna ${label}`, `${kind} recibió ${value === null ? "null" : typeof value}`) }
   return value => {
@@ -892,6 +897,9 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
       const code = (error as { code?: string }).code
       if (code === "legacy_surviving_copy") state.code = code
     } else state.next_attempt_at = new Date(Date.now() + RETRY_DELAY_MS).toISOString()
+    // Typed failures keep their code for the interface and for support.
+    const failureCode = (error as { code?: string }).code
+    if (typeof failureCode === "string" && failureCode.startsWith("legacy_")) state.code = failureCode
     touch(state)
     return result()
   } finally {
