@@ -185,7 +185,7 @@ function walkEvidence(root: string, prefix: string, found: Map<string, string>, 
  * evidence too. Content only goes into the stamp, so that any change is a different set.
  * A false positive costs a click; a false negative costs data.
  */
-function collectEvidence(directory: string, ownAttempt?: string): Map<string, string> {
+function collectEvidence(directory: string, ownAttempt?: string, linked = false): Map<string, string> {
   const found = new Map<string, string>()
   let names: string[] = []
   try { names = readdirSync(directory) } catch (error) { found.set("directorio de datos ilegible", `error:${(error as NodeJS.ErrnoException).code ?? "?"}`); return found }
@@ -195,6 +195,7 @@ function collectEvidence(directory: string, ownAttempt?: string): Map<string, st
       walkEvidence(path, "backups", found, { left: EVIDENCE_LIMIT })
     } else if (name.startsWith(DATABASE_FILE)) {
       if (name === DATABASE_FILE) {
+        if (linked) continue
         let empty = false
         try { const info = lstatSync(path); empty = info.isFile() && info.size === 0 } catch { /* kept as evidence */ }
         if (empty) continue
@@ -378,9 +379,18 @@ async function importToStaging(directory: string, url: string, attempt: string, 
   let transaction = false
   let sealStarted = false
   try {
+    const beforeConnect = () => {
+      revalidateEvidence(directory, evidenceDigest(new Map()), attempt)
+      assertReservation(directory, attempt, original)
+      if (restoreStateBlock(databaseFile(directory)) || hasDatabase(directory)) throw conflict("El destino cambió antes de la importación")
+      assertStagingIntact(staging, stampOf(original))
+      assertStillOwned(signal)
+    }
+    beforeConnect()
     try { await startManagedDatabase(directory, true) } catch { /* the connection attempt below reports the reason */ }
     source = new pg.Client({ connectionString: url, connectionTimeoutMillis: 5000, options: "-c search_path=agenthub_memory,public", application_name: "agenthub-memory-migration" })
     source.on("error", () => undefined)
+    beforeConnect()
     try { await source.connect() } catch (error) {
       const fatal = await postgresFailure(directory)
       throw failure("No se pudo iniciar o conectar el PostgreSQL anterior", fatal ?? (error instanceof Error ? error.message : String(error)))
@@ -414,7 +424,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
     const sourceColumns = await query<{ table_name: string; column_name: string; udt_name: string }>(
       "SELECT table_name,column_name,udt_name FROM information_schema.columns WHERE table_schema='agenthub_memory' AND is_generated='NEVER'")
     for (const table of tables) {
-      signal?.throwIfAborted()
+      assertStillOwned(signal)
       const expected = (await target.query<{ name: string; type: string }>(`SELECT name,type FROM pragma_table_info('${table}') WHERE name<>'rid'`))
         .filter(column => !(table === "tasks" && column.name === "external_site" && schemaVersion < 4) && !SQLITE_ONLY_COLUMNS[table]?.includes(column.name))
       const actual = sourceColumns.filter(column => column.table_name === table).map(column => column.column_name)
@@ -428,7 +438,7 @@ async function importToStaging(directory: string, url: string, attempt: string, 
       state.table = table
       await query(`DECLARE migration_rows NO SCROLL CURSOR FOR ${select}`)
       for (;;) {
-        signal?.throwIfAborted()
+        assertStillOwned(signal)
         const rows = await query(`FETCH ${BATCH} FROM migration_rows`)
         if (!rows.length) break
         const values = rows.map(row => names.map((name, i) => converters[i]!(row[name])))
@@ -503,7 +513,7 @@ function assertTargetAbsent(target: string): void {
  * reservation's mark and moved inside the reservation, where it stays until a verified publication. There
  * is no reversal: after a cut it is still inside the reservation.
  */
-function moveEmptyIntoTomb(directory: string, target: string, attempt: string): { path: string; dev: bigint; ino: bigint } | null {
+function moveEmptyIntoTomb(directory: string, target: string, attempt: string, check: () => void): { path: string; dev: bigint; ino: bigint } | null {
   const info = lstatOrNull(target)
   if (!info?.isFile() || info.size !== 0n) return null
   for (const suffix of SIDECARS) if (lstatOrNull(`${target}${suffix}`)) return null
@@ -511,7 +521,14 @@ function moveEmptyIntoTomb(directory: string, target: string, attempt: string): 
   const tomb = readTomb(directory)
   if (tomb.kind !== "own" || tomb.attempt !== attempt) throw conflict("No está la reserva de este intento para guardar el archivo vacío")
   writeMark(tombPath, { version: 1, kind: TOMB_KIND, attempt, staging: tomb.staging, empty: { name, dev: String(info.dev), ino: String(info.ino) } })
-  renameWithRetrySync(target, join(tombPath, name))
+  const validateEmpty = () => {
+    check()
+    const current = lstatOrNull(target)
+    if (!current?.isFile() || current.nlink !== 1n || current.size || !sameFile(current, info) ||
+      lstatOrNull(join(tombPath, name)) || SIDECARS.some(suffix => lstatOrNull(target + suffix))) throw conflict("El archivo vacío cambió")
+  }
+  validateEmpty()
+  renameWithRetrySync(target, join(tombPath, name), validateEmpty)
   fsyncDirectorySync(tombPath)
   fsyncDirectorySync(directory)
   return { path: join(tombPath, name), dev: info.dev, ino: info.ino }
@@ -527,10 +544,10 @@ function dropMovedEmpty(directory: string, moved: { path: string; dev: bigint; i
 }
 
 /** Right before the link the evidence must be exactly what the attempt started with: anything new, changed or gone aborts. */
-function revalidateEvidence(directory: string, startDigest: string, attempt: string): void {
+function revalidateEvidence(directory: string, startDigest: string, attempt: string, linked = false): void {
   const activity = collectActivity(directory)
   if (activity.activity.length || activity.indeterminate.length) throw conflict("Otra importación está en curso sobre estos datos", [...activity.activity, ...activity.indeterminate].join("; "))
-  if (evidenceDigest(collectEvidence(directory, attempt)) !== startDigest) throw conflict("La evidencia sobre estos datos cambió antes de publicar")
+  if (evidenceDigest(collectEvidence(directory, attempt, linked)) !== startDigest) throw conflict("La evidencia sobre estos datos cambió antes de publicar")
 }
 
 function assertStagingIntact(staging: string, stamp: FileStamp): void {
@@ -541,29 +558,30 @@ function assertStagingIntact(staging: string, stamp: FileStamp): void {
   for (const suffix of SIDECARS) if (lstatOrNull(`${staging}${suffix}`)) throw conflict("El staging verificado tiene archivos auxiliares", suffix)
 }
 
-function assertPublishable(directory: string, staging: string, target: string, stamp: FileStamp, attempt: string): void {
-  // The exact reservation (the mark's attempt), the staging's identity, an absent target and no auxiliary file anywhere.
+function assertReservation(directory: string, attempt: string, stamp: Pick<FileStamp, "dev" | "ino">): void {
   const tomb = readTomb(directory)
-  if (tomb.kind !== "own" || tomb.attempt !== attempt) throw conflict("La reserva de este intento ya no es la vigente")
-  assertTargetAbsent(target)
-  assertStagingIntact(staging, stamp)
+  if (tomb.kind !== "own" || tomb.attempt !== attempt || !stamp.dev || !stamp.ino ||
+    (tomb.staging && (tomb.staging.dev !== String(stamp.dev) || tomb.staging.ino !== String(stamp.ino)))) {
+    throw conflict("La reserva de esta copia cambió")
+  }
 }
 
 /** Two names, one regular file with nlink=2, and no auxiliary file on either name: the only state in which the alias may go. */
 function aliasIsSafe(staging: string, target: string, stamp: FileStamp): boolean {
   const current = lstatOrNull(target), alias = lstatOrNull(staging)
   if (!(current?.isFile() && alias?.isFile() && current.nlink === 2n && alias.nlink === 2n && sameFile(current, alias))) return false
-  if (current.dev !== stamp.dev || current.ino !== stamp.ino || stamp.ino === 0n || stamp.dev === 0n) return false
+  if (current.size !== stamp.size || current.mtimeNs !== stamp.mtimeNs || current.dev !== stamp.dev || current.ino !== stamp.ino || stamp.ino === 0n || stamp.dev === 0n) return false
   return ![target, staging].some(name => SIDECARS.some(suffix => lstatOrNull(`${name}${suffix}`)))
 }
 
-function publishFile(directory: string, staging: string, target: string, stamp: FileStamp): void {
+function publishFile(directory: string, staging: string, target: string, stamp: FileStamp, checkAlias: () => void): void {
   try { linkSync(staging, target) } catch (error) {
     if (!LINK_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw error
     throw needsAction("El disco no admite enlaces físicos. Se conservó la copia importada. Pedí ayuda para recuperarla en un disco compatible.", "link", { code: "legacy_link_unsupported" })
   }
   fsyncDirectorySync(directory)
   // After the fsync and before the alias goes: same inode, nlink 2 and no auxiliary file.
+  checkAlias()
   if (!aliasIsSafe(staging, target, stamp)) throw unresolved("los dos nombres ya no son el staging verificado sin auxiliares")
   unlinkSync(staging)
   fsyncDirectorySync(directory)
@@ -579,7 +597,7 @@ function unresolved(detail: string): Error {
  * regular file with nlink=2, and it is the file whose identity was captured when the staging was sealed.
  * Any doubt leaves both names in place.
  */
-function settlePublication(directory: string, staging: string, target: string, stamp: FileStamp): "absent" | "published" {
+function settlePublication(directory: string, staging: string, target: string, stamp: FileStamp, checkAlias: () => void): "absent" | "published" {
   const published = lstatOrNull(target)
   if (!published) return "absent"
   if (!published.isFile()) throw conflict("El destino de la memoria no es un archivo regular")
@@ -590,6 +608,7 @@ function settlePublication(directory: string, staging: string, target: string, s
     return "published"
   }
   fsyncDirectorySync(directory)
+  checkAlias()
   const proof = () => aliasIsSafe(staging, target, stamp)
   if (!proof()) throw unresolved("el destino no es el staging verificado con dos nombres")
   unlinkSync(staging)
@@ -629,15 +648,23 @@ async function publishStaging(directory: string, attempt: string, stamp: FileSta
   try {
     const blocked = restoreStateBlock(target)
     if (blocked) throw failure("Hay una restauración pendiente; la importación espera", blocked)
-    moved = moveEmptyIntoTomb(directory, target, attempt)
-    assertPublishable(directory, staging, target, stamp, attempt)
-    // Immediately before the link: a 0.15.12 importer must have its .migrating to reach its own rename.
-    revalidateEvidence(directory, startDigest, attempt)
+    const check = (linked: boolean) => {
+      revalidateEvidence(directory, startDigest, attempt, linked)
+      if (restoreStateBlock(target)) throw conflict("Hay una restauración pendiente")
+      assertReservation(directory, attempt, stamp)
+      assertStillOwned(signal)
+    }
+    check(false)
+    moved = moveEmptyIntoTomb(directory, target, attempt, () => check(false))
+    const checkAlias = () => check(true)
+    check(false)
+    assertStagingIntact(staging, stamp)
+    assertTargetAbsent(target)
     assertStillOwned(signal)
-    try { publishFile(directory, staging, target, stamp) } catch (error) {
+    try { publishFile(directory, staging, target, stamp, checkAlias) } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "legacy_link_unsupported") throw error
       // Inspect by name and by file identity before deciding; a published file is never undone.
-      if (settlePublication(directory, staging, target, stamp) === "absent") throw error
+      if (settlePublication(directory, staging, target, stamp, checkAlias) === "absent") throw error
     }
     if (moved) dropMovedEmpty(directory, moved)
   } finally { await release().catch(() => undefined) }
@@ -683,9 +710,14 @@ export async function recoverPublication(directory: string): Promise<void> {
       // The link must be durable before its alias goes away; a failed fsync leaves both names.
       fsyncDirectorySync(directory)
       // Proof after the fsync and right before the unlink, bound to the inode read at the start.
+      try {
+        assertReservation(directory, attempt, published)
+        if (restoreStateBlock(target) || migrationBlockers(directory).length) throw conflict("Hay otra recuperación en curso")
+        assertStillOwned()
+      } catch { throw unresolved("no se pudo confirmar la reserva del alias") }
       const current = lstatOrNull(target), other = lstatOrNull(alias)
       const auxiliary = [target, alias].some(name => SIDECARS.some(suffix => lstatOrNull(`${name}${suffix}`)))
-      if (auxiliary || !(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, published) && sameFile(current, other))) {
+      if (auxiliary || !aliasIsSafe(alias, target, stampOf(published)) || !(current?.isFile() && other?.isFile() && current.nlink === 2n && sameFile(current, published) && sameFile(current, other))) {
         throw unresolved(`nlink=${published.nlink}; no existe el alias exacto del intento`)
       }
       unlinkSync(alias)
@@ -727,12 +759,13 @@ function writeMark(tombDirectory: string, value: Record<string, unknown>): void 
   fsyncDirectorySync(tombDirectory)
 }
 
-function reserveTomb(directory: string, attempt: string): "created" | "reused" {
+function reserveTomb(directory: string, attempt: string, previous: ReturnType<typeof readTomb>): "created" | "reused" {
   const path = join(directory, OLD_WORKER_TEMP)
   let created = true
   try { mkdirSync(path, { mode: 0o700 }) } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-    if (readTomb(directory).kind !== "own") throw needsAction("Hay algo que no es de esta versión en el lugar de la reserva de la importación. No se borra ni se adopta: revisalo y cerrá cualquier versión anterior de Agent Hub.", OLD_WORKER_TEMP)
+    const current = readTomb(directory)
+    if (previous.kind !== "own" || current.kind !== "own" || current.attempt !== previous.attempt || !mineTombs.has(current.attempt)) throw needsAction("Hay algo que no es de esta versión en el lugar de la reserva de la importación. No se borra ni se adopta: revisalo y cerrá cualquier versión anterior de Agent Hub.", OLD_WORKER_TEMP)
     created = false
   }
   fsyncDirectorySync(directory)
@@ -853,6 +886,7 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     }
     // Stagings proven incomplete go; sealed or doubtful ones stay as surviving copies.
     const surviving = settleStaging(directory)
+    const previousTomb = readTomb(directory)
     const evidence = collectEvidence(directory)
     const activity = collectActivity(directory)
     const blocked = [...activity.activity, ...activity.indeterminate]
@@ -871,7 +905,11 @@ async function runMigration(directory: string, vault: Vault, signal?: AbortSigna
     if (!url) throw new Error("No hay una base PostgreSQL configurada para migrar")
     progress.set(key, state)
     const attempt = randomUUID()
-    reserveTomb(directory, attempt)
+    assertStillOwned(signal)
+    reserveTomb(directory, attempt, previousTomb)
+    revalidateEvidence(directory, evidenceDigest(evidence), attempt)
+    if (restoreStateBlock(databaseFile(directory)) || hasDatabase(directory)) throw conflict("El destino cambió al reservar la importación")
+    assertStillOwned(signal)
     const stamp = await importToStaging(directory, url, attempt, state, signal)
     delete state.table
     await publishStaging(directory, attempt, stamp, evidenceDigest(evidence), signal)
