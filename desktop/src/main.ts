@@ -30,7 +30,7 @@ import { AutostartOffer } from './autostart-offer.js'
 import type { Notice } from './modules/schedules/schedule-feed.js'
 import { AutoUpdater, bundlePathFrom, fetchLatestRelease, fsyncPath, newTransactionId, realBundlePath, resolveFeed, revalidateArtifact, type UpdateStatus } from "./updater.js"
 import { UpdateStateCorruptError, UpdateStore } from './update-state.js'
-import { advancePhase, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
+import { advancePhase, healthyFile, removeDurable, validateLayout, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
 import { prepareWatchdog } from './update-watchdog.js'
 import { recoverTransaction } from './update-recovery.js'
 import { parseTrustSet } from './update-trust.js'
@@ -1450,6 +1450,66 @@ function registerIpc(): void {
   })
 }
 /** Plazo medido en tiempo (cuánto tarda una conexión rechazada depende del sistema); corta antes si el core ya no se reinicia. */
+function previousInstallation(): UpdateTransaction | null {
+  const current = readTransaction(updateStore.dir)
+  if (current.kind !== "ok") return null
+  const { tx } = current
+  if (!/^0\.15\./.test(tx.from.version) || tx.to.version !== app.getVersion() ||
+    tx.paths.installed !== realBundlePath(process.execPath) || tx.phase !== "launched") return null
+  try { validateLayout(tx, stateDir) } catch { return null }
+  return inspectSides(tx) === "swapped" ? tx : null
+}
+
+async function returnToPrevious(id: string): Promise<void> {
+  const tx = previousInstallation()
+  if (!tx || tx.transaction_id !== id) throw new Error("No se pudo verificar la instalación anterior.")
+  const marker = healthyFile(updateStore.dir, id)
+  if (tx.watchdog) {
+    const probe = await probeProcessStart(tx.watchdog.pid)
+    if (probe.kind === "unknown") throw new Error("No se pudo comprobar el estado del actualizador.")
+    if (probe.kind === "alive" && probe.start === tx.watchdog.start) {
+      if (existsSync(marker)) throw new Error("El actualizador todavía se está cerrando. Volvé a intentarlo.")
+      // The original watchdog owns the exchange and observes our exit.
+      forceQuit = true
+      await quit()
+      return
+    }
+  }
+  const start = await processStartTime(process.pid)
+  if (!start) throw new Error("No se pudo verificar el proceso de Agent Hub.")
+  const current = advancePhase(updateStore.dir, id, "launched", { new_app: { pid: process.pid, start } })
+  removeDurable(marker)
+  await replaceRecoveryWatchdog(current)
+  forceQuit = true
+  await quit()
+}
+
+async function upgradeFailure(message: string) {
+  const tx = previousInstallation()
+  const { response } = await dialog.showMessageBox({
+    type: "error", title: "Agent Hub", message: "No se completó la actualización",
+    detail: message + "\n\nTus datos anteriores siguen intactos." + (tx ? "" :
+      " Para volver a la versión anterior, descargá e instalá Agent Hub 0.15.12 sin borrar tu carpeta de datos."),
+    buttons: ["Reintentar", tx ? "Volver a la versión anterior" : "Descargar 0.15.12", "Cerrar"],
+    defaultId: 0, cancelId: 2, noLink: true,
+  })
+  if (response === 0) {
+    const result = await fetch(CORE_BASE_URL + "/api/internal/upgrade-retry", {
+      method: "POST", headers: { Authorization: "Bearer " + desktopBootstrap }, signal: AbortSignal.timeout(3000),
+    })
+    if (!result.ok) throw new Error("No se pudo reintentar")
+  } else if (response === 1 && tx) {
+    try { await returnToPrevious(tx.transaction_id) } catch {
+      dialog.showErrorBox("Agent Hub", "No se pudo confirmar la vuelta a la versión anterior. Volvé a intentarlo.")
+    }
+  } else if (response === 1) {
+    await shell.openExternal("https://github.com/aguara-guazu/agent-hub/releases/tag/v0.15.12")
+  } else {
+    forceQuit = true
+    await quit()
+  }
+}
+
 async function waitForSession(): Promise<string> {
   const view = new UpgradeWindow()
   const watchdog = migrationWatchdog({
@@ -1462,7 +1522,8 @@ async function waitForSession(): Promise<string> {
       async state => {
         if (state.pid !== coreSupervisor.pid) return
         await view.show(state)
-        if (!state.error) watchdog(state.pid, state.revision)
+        if (state.error) await upgradeFailure(state.error)
+        else watchdog(state.pid, state.revision)
       })
   } finally { view.close() }
 }

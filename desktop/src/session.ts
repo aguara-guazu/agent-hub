@@ -27,6 +27,7 @@ export async function waitForDesktopSession(baseUrl: string, bootstrap: string, 
         }
         lastError = state.error ?? "La actualización dejó de avanzar"
         await onUpgrade?.(state)
+        if (state.error) deadline = Date.now() + timeoutMs
         await sleep(750)
         continue
       }

@@ -1,14 +1,14 @@
 import { promisify } from "node:util"
 import { execFile, spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import type { Vault } from "./config.js"
 import { SqliteEngine } from "./database-engine.js"
 import { MEMORY_FILE, PREVIOUS_MEMORY_FILE } from "./database-path.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
-import { acquireFileLock, acquireFileLocks } from "./file-lock.js"
+import { acquireFileLock, acquireFileLocks, probeLockState } from "./file-lock.js"
 import { migrationBlockers } from "./legacy-postgres.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
@@ -95,10 +95,45 @@ function readReceipt(file: string): Receipt | undefined {
   return data
 }
 
+// Under .upgrade.lock. Unmarked copies from older builds and sealed work
+// referenced by an unfinished publication are never disposable by name.
+function stageIdentity(work: string) {
+  const info = stat(work)
+  if (info?.isDirectory() && info.dev && info.ino && info.birthtimeNs) {
+    return [info.dev, info.ino, info.birthtimeNs].join("/")
+  }
+}
+
+function sweepStages(directory: string, finished?: string) {
+  const receipt = readReceipt(join(directory, ".upgrade-v1.json"))
+  for (const name of readdirSync(directory)) {
+    const id = /^\.upgrade-([a-f0-9-]{36})$/.exec(name)?.[1]
+    if (!id || (receipt?.attempt === id && !receipt.published)) continue
+    const work = join(directory, name)
+    try {
+      const identity = stageIdentity(work)
+      if (!identity) continue
+      const marker = join(work, ".owner.json")
+      const info = stat(marker)
+      if (!info?.isFile() || info.nlink !== 1n || info.size > 1024n) continue
+      const owner = JSON.parse(readFileSync(marker, "utf8"))
+      if (owner.attempt !== id || owner.identity !== identity || !Number.isSafeInteger(owner.pid) || owner.pid < 1) continue
+      if (!(id === finished && owner.pid === process.pid)) {
+        try { process.kill(owner.pid, 0); continue } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue
+        }
+      }
+      const lock = join(work, ".agenthub.lock")
+      if (stat(lock + ".sqlite") && probeLockState(lock, { create: false }) !== "free") continue
+      if (stageIdentity(work) === identity) rmSync(work, { recursive: true })
+    } catch { /* Preserve ambiguous ownership, busy children and unreadable paths. */ }
+  }
+}
+
 type Progress = (phase: string, percent: number, work?: string) => void
 
-async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress): Promise<Receipt> {
-  const attempt = randomUUID(), work = join(directory, ".upgrade-" + attempt)
+async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string): Promise<Receipt> {
+  const work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
   let last = 0
@@ -116,6 +151,9 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   await requireBackupSpace(directory, [source, hubDb, decisionsDb],
     [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, size + 1024n ** 3n)
   mkdirSync(work, { mode: 0o700 })
+  writeFileSync(join(work, ".owner.json"), JSON.stringify({ attempt, pid: process.pid, identity: stageIdentity(work) }),
+    { flag: "wx", mode: 0o600, flush: true })
+  fsyncDirectorySync(work)
   for (const suffix of ["", "-wal"]) {
     if (suffix && !stat(source + suffix)?.size) continue
     if (process.platform === "darwin") {
@@ -168,7 +206,9 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
     return
   }
   const release = await acquireFileLock(join(directory, ".upgrade.lock"), { timeoutMs: 1_800_000 })
+  const attempt = randomUUID()
   try {
+    sweepStages(directory)
     const saved = readReceipt(receipt)
     const fingerprint = origin(source)
     if (saved && saved.source !== fingerprint) fail("upgrade_source_changed")
@@ -180,7 +220,7 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
     if (current && !saved) fail("upgrade_ambiguous_destination")
     if (!stat(source)?.size || restoreStateBlock(source) || restoreStateBlock(target)) fail("upgrade_not_admitted")
     requireOffline(directory, source)
-    const item = saved ?? await prepare(directory, source, vault, fingerprint, report)
+    const item = saved ?? await prepare(directory, source, vault, fingerprint, report, attempt)
     const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
     if (saved) {
       const snapshot = await new SnapshotStore(directory, vault).verify(join(directory, "backups", item.backup + ".ahb"))
@@ -213,7 +253,10 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
       fsyncDirectorySync(work)
       persistReceipt(directory, receipt, { ...item, published: true })
     } finally { await unlock() }
-  } finally { await release() }
+  } finally {
+    try { sweepStages(directory, attempt) } catch { /* Preserve unverified stages. */ }
+    await release()
+  }
 }
 
 const pending = new Map<string, Promise<void>>()

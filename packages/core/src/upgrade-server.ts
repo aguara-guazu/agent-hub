@@ -15,10 +15,19 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
   const started = Date.now()
   const state: UpgradeStatus = { phase: "Preparando el respaldo", progress: 1, revision: 1, elapsed: 0,
     remaining: null, error: null, status: 503, pid: process.pid }
+  let retry: (() => void) | undefined
   const server = createServer((request, response) => {
     response.setHeader("content-type", "application/json")
     response.setHeader("cache-control", "no-store")
     response.setHeader("connection", "close")
+    if (request.method === "POST" && request.url === "/api/internal/upgrade-retry" && retry &&
+        settings.desktopBootstrapToken && request.headers.authorization === "Bearer " + settings.desktopBootstrapToken) {
+      const resume = retry
+      retry = undefined
+      resume()
+      response.writeHead(202).end()
+      return
+    }
     if (request.method === "GET" && request.url === "/health") {
       state.elapsed = Math.floor((Date.now() - started) / 1000)
       state.remaining = state.progress < 5 || state.error ? null : Math.ceil(state.elapsed * (100 - state.progress) / state.progress)
@@ -33,25 +42,27 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
     server.once("error", reject)
     server.listen(port, host, resolve)
   })
-  await new Promise<void>(resolve => {
+  const attempt = () => new Promise<boolean>(resolve => {
     const worker = new Worker(new URL("./upgrade-worker.js", import.meta.url), {
       workerData: { directory, databasePath: settings.databasePath },
     })
-    let work = "", last = "", done = false
+    let work = "", last = "", done = false, error = "", retryable = false
     // Long SQLite statements execute in native code. Count changes to the
     // private database and its journals, never the passage of time.
     const timer = setInterval(() => {
       if (!work) return
       const stamp = ["", "-wal", "-journal"].map(suffix => {
-        const info = statSync(work + suffix, { throwIfNoEntry: false })
-        return info && [info.size, info.mtimeMs]
+        try {
+          const info = statSync(work + suffix, { throwIfNoEntry: false })
+          return info && [info.size, info.mtimeMs]
+        } catch { return null }
       })
       const value = JSON.stringify(stamp)
       if (value !== last) { last = value; state.revision++ }
     }, 1000)
     worker.on("message", event => {
       if (event.done) done = true
-      else if (event.error) { state.error = event.error; state.status = event.status }
+      else if (event.error) { error = event.error; state.status = event.status; retryable = event.retryable }
       else {
         state.phase = event.phase
         state.progress = event.progress
@@ -62,9 +73,25 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
     worker.on("error", () => { done = false })
     worker.once("exit", code => {
       clearInterval(timer)
-      if (done && !code) resolve()
-      else state.error ??= "Se interrumpió la actualización. Volvé a intentarlo."
+      if (done && !code) return resolve(true)
+      if (retryable && failures < 2) {
+        state.phase = "Esperando para volver a intentar"
+        setTimeout(() => resolve(false), 2000 * 2 ** failures++)
+      } else {
+        state.error = error || "Se interrumpió la actualización. Volvé a intentarlo."
+        state.phase = "No se completó la actualización"
+        state.revision++
+        retry = () => { failures = 0; resolve(false) }
+      }
     })
   })
+  let failures = 0
+  while (!await attempt()) {
+    state.revision++
+    state.error = null
+    state.status = 503
+    state.progress = 1
+    state.phase = "Preparando el respaldo"
+  }
   await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })
 }

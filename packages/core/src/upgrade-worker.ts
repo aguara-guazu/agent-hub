@@ -17,5 +17,7 @@ try {
     ["upgrade_legacy_busy", "upgrade_runtime_unconfirmed"].includes(code) ?
       "Cerrá la versión anterior de Agent Hub y volvé a intentarlo." :
       `No se pudieron actualizar tus datos (${code}). La base anterior se conserva.`
-  parentPort!.postMessage({ error: message, status: space ? 507 : 503 })
+  const retryable = ["upgrade_runtime_unconfirmed", "upgrade_legacy_busy", "snapshot_cut_timeout",
+    "snapshot_lock_timeout", "desktop_recordings_pause_unconfirmed"].includes(code)
+  parentPort!.postMessage({ error: message, retryable, status: space ? 507 : 503 })
 }
