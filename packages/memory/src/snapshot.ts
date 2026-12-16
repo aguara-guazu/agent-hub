@@ -202,6 +202,8 @@ export interface SnapshotOptions {
   onInspectCopy?: (path: string) => void
   onBackupCopy?: (path: string) => void
   onArchiveProgress?: (rawBytes: number) => void
+  onSpaceEntry?: () => void
+  onTransfer?: (operation: "write" | "verify" | "extract", bytes: number) => void
   hubDatabase?: string | undefined
   appVersion?: string | undefined
   retentionBytes?: number | undefined
@@ -646,7 +648,7 @@ export class SnapshotStore {
       await mkdir(this.backups, { recursive: true, mode: 0o700 })
       const { originals, recordings, desktopRecordings } = this.targets
       await requireBackupSpace(this.backups, dataLockFiles(this.targets),
-        [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])])
+        [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, 0n, this.options.onSpaceEntry)
       const id = randomUUID(), generation = randomUUID(), createdAt = now()
       const finalPath = join(this.backups, `${id}.ahb`)
       const journalState: SnapshotJournal = { generation, backup_id: id, state: "preparing", snapshot: finalPath, ...(opts.reason ? { reason: opts.reason } : {}), updated_at: createdAt }
@@ -904,7 +906,12 @@ export class SnapshotStore {
     try {
       await writeAll(out, header)
       await writeAll(out, body)
-      for await (const chunk of createReadStream(join(temp, "payload.bin"))) await writeAll(out, chunk as Buffer)
+      let written = 0
+      for await (const chunk of createReadStream(join(temp, "payload.bin"))) {
+        await writeAll(out, chunk as Buffer)
+        written += (chunk as Buffer).length
+        this.options.onTransfer?.("write", written)
+      }
       await out.sync()
     } finally { await out.close() }
   }
@@ -931,6 +938,7 @@ export class SnapshotStore {
         if (entry.length > 0) {
           for await (const chunk of createReadStream(path, { start: dataStart + entry.offset, end: dataStart + entry.offset + entry.length - 1 })) {
             hash.update(chunk); length += (chunk as Buffer).length
+            this.options.onTransfer?.("verify", offset + length)
           }
         }
         if (length !== entry.length || hash.digest("hex") !== entry.sha256) throw new Error("snapshot_entry_hash_mismatch")
@@ -1082,6 +1090,7 @@ export class SnapshotStore {
           if (bytes > entry.raw_bytes || bytes > MAX_ENTRY_BYTES) throw new Error("snapshot_entry_too_large")
           raw.update(chunk)
           await writeAll(out, chunk as Buffer)
+          this.options.onTransfer?.("extract", bytes)
         }
       }
       await out.sync()

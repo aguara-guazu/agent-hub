@@ -1,8 +1,9 @@
 import { promisify } from "node:util"
 import { execFile, spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { constants, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
+import { pipeline } from "node:stream/promises"
 import { join, resolve } from "node:path"
 import type { Vault } from "./config.js"
 import { SqliteEngine } from "./database-engine.js"
@@ -217,35 +218,68 @@ function sweepStages(directory: string, finished?: string) {
 
 type Progress = (phase: string, percent: number, work?: string) => void
 
+// Call only after real work. A blocked read or write must not extend the session deadline.
+function meter(report: Progress) {
+  let last = -Infinity
+  return (phase: string, percent: number, bytes?: number, work?: string) => {
+    if (performance.now() - last < 1000) return
+    last = performance.now()
+    report(bytes === undefined ? phase : phase + " · " + Math.floor(bytes / 2 ** 20) + " MiB", percent, work)
+  }
+}
+
+async function copyForUpgrade(source: string, destination: string, progress: (bytes: number) => void) {
+  if (process.platform === "darwin") {
+    await promisify(execFile)("/bin/cp", ["-cn", source, destination])
+    return
+  }
+  if (process.platform === "linux") {
+    try {
+      await copyFile(source, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE)
+      return
+    } catch (error) {
+      if (!["ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS", "EINVAL", "ENOTTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
+    }
+  }
+  const output = createWriteStream(destination, { flags: "wx", mode: 0o600 })
+  output.on("drain", () => progress(output.bytesWritten))
+  await pipeline(createReadStream(source, { highWaterMark: 1024 ** 2 }), output)
+  progress(output.bytesWritten)
+}
+
 async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string): Promise<Receipt> {
   const work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
-  let last = 0
+  const tick = meter(report)
+  let verifying = false
   const backups = new SnapshotStore(directory, vault, {
     cutTimeoutMs: 5 * 60_000,
+    onSpaceEntry: () => tick("Calculando el espacio para el respaldo", 8),
+    onTransfer: (operation, bytes) => {
+      if (operation === "write") tick("Escribiendo el respaldo", 46, bytes)
+      else tick("Verificando el respaldo", verifying ? 48 : 47, bytes, operation === "extract" ? stage : undefined)
+    },
     onVerifyArchive: () => report("Verificando el contenido del respaldo", 47, stage),
     onInspectCopy: path => report("Verificando la integridad de la copia", 10, path),
     onBackupCopy: path => report("Copiando la base para el respaldo", 9, path),
-    onArchiveProgress: bytes => {
-      if (Date.now() - last < 1000) return
-      last = Date.now()
-      report("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), stage)
-    },
+    onArchiveProgress: bytes => tick("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), bytes, stage),
     hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
     desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   const { hubDb, decisionsDb, originals, recordings, desktopRecordings } = backups.targets
+  report("Calculando el espacio necesario", 1)
   await requireBackupSpace(directory, [source, hubDb, decisionsDb],
-    [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, size + 1024n ** 3n)
+    [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, size + 1024n ** 3n,
+    () => tick("Calculando el espacio necesario", 1))
   mkdirSync(work, { mode: 0o700 })
   writeFileSync(join(work, ".owner.json"), JSON.stringify({ attempt, pid: process.pid, identity: stageIdentity(work) }),
     { flag: "wx", mode: 0o600, flush: true })
   fsyncDirectorySync(work)
   for (const suffix of ["", "-wal"]) {
     if (suffix && !stat(source + suffix)?.size) continue
-    if (process.platform === "darwin") {
-      await promisify(execFile)("/bin/cp", ["-cn", source + suffix, stage + suffix])
-    } else await copyFile(source + suffix, stage + suffix, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+    const phase = suffix ? "Copiando los últimos cambios" : "Copiando la base de datos"
+    report(phase, suffix ? 4 : 2, stage)
+    await copyForUpgrade(source + suffix, stage + suffix, bytes => tick(phase, suffix ? 4 : 2, bytes))
   }
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
   report("Comprobando la copia", 5, stage)
@@ -258,6 +292,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   backups.targets.memoryDb = stage
   report("Guardando el respaldo", 8, stage)
   const capture = await backups.create({ reason: "upgrade-v1" })
+  verifying = true
   report("Verificando el respaldo", 48, stage)
   const manifest = await backups.verify(capture.path)
   for (const [name, count] of before) if (manifest.counts[name] !== count) fail("upgrade_snapshot_count")
@@ -310,7 +345,11 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
     const item = saved ?? await prepare(directory, source, vault, fingerprint, report, attempt)
     const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
     if (saved) {
-      const snapshot = await new SnapshotStore(directory, vault).verify(join(directory, "backups", item.backup + ".ahb"))
+      const tick = meter(report)
+      report("Verificando el respaldo anterior", 97)
+      const snapshot = await new SnapshotStore(directory, vault, {
+        onTransfer: (_, bytes) => tick("Verificando el respaldo anterior", 97, bytes),
+      }).verify(join(directory, "backups", item.backup + ".ahb"))
       if (snapshot.id !== item.backup) fail("upgrade_backup_changed")
     }
     report("Publicando tus datos", 98, stage)
