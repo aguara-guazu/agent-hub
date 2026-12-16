@@ -783,10 +783,12 @@ export class SnapshotStore {
     return expected.size === 0
   }
 
-  async reusableUpgrade(work: string, fingerprint: () => Promise<string>): Promise<SnapshotManifest | undefined> {
+  async reusableUpgrade(work: string, fingerprint: () => Promise<string>, preferredId?: string): Promise<SnapshotManifest | undefined> {
     return withSnapshotLock(this.directory, async () => {
       let source: string | undefined
-      const candidates = readJournals(this.directory).sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
+      const candidates = readJournals(this.directory).sort((a, b) =>
+        Number(b.state.backup_id === preferredId) - Number(a.state.backup_id === preferredId) ||
+        b.state.updated_at.localeCompare(a.state.updated_at))
       for (const { state } of candidates) {
         if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state) || !state.manifest?.upgrade) continue
         source ??= await fingerprint()

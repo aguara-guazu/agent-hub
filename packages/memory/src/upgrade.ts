@@ -117,13 +117,18 @@ function inspect(file: string, compact: boolean, report?: Progress) {
 }
 
 type Receipt = { attempt: string; source: string; sealed: string; backup: string; backupSource?: string; published?: true }
-function persistReceipt(directory: string, receipt: string, data: Receipt) {
+function checkReceipt(receipt: string, expected: Receipt | undefined) {
+  const current = readReceipt(receipt)
+  if (!expected && current) fail("upgrade_receipt_exists")
+  if (JSON.stringify(current) !== JSON.stringify(expected)) fail("upgrade_receipt_changed")
+}
+
+function persistReceipt(directory: string, receipt: string, data: Receipt, expected: Receipt | undefined) {
   const temp = join(directory, ".upgrade-receipt-" + randomUUID())
   writeFileSync(temp, JSON.stringify(data), { flag: "wx", mode: 0o600, flush: true })
-  if (data.published) {
-    if (readReceipt(receipt)?.attempt !== data.attempt) fail("upgrade_receipt_changed")
-  } else if (stat(receipt)) fail("upgrade_receipt_exists")
-  renameWithRetrySync(temp, receipt)
+  const revalidate = () => checkReceipt(receipt, expected)
+  revalidate()
+  renameWithRetrySync(temp, receipt, revalidate)
   fsyncDirectorySync(directory)
 }
 function readReceipt(file: string): Receipt | undefined {
@@ -265,7 +270,7 @@ async function backupFingerprint(stage: string, report: Progress, checkingSource
   return hash.digest("hex")
 }
 
-async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string): Promise<Receipt> {
+async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string, pending?: Receipt): Promise<Receipt> {
   const work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
@@ -293,9 +298,14 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     { flag: "wx", mode: 0o600, flush: true })
   fsyncDirectorySync(work)
   report("Buscando un respaldo de estos datos", 1)
-  let manifest = await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true))
+  let manifest = await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true), pending?.backup)
   looking = false
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
+  // Si la memoria no cambió, la copia sellada ya pasó la migración y VACUUM.
+  // El resto de los datos debe coincidir con el respaldo que vaya a publicarse.
+  if (pending?.backupSource && manifest?.upgrade?.source === pending.backupSource) {
+    return { ...pending, backup: manifest.id }
+  }
   report("Calculando el espacio necesario", 1)
   if (manifest) {
     // Las verificaciones ya liberaron sus temporales. Solo quedan la copia y VACUUM.
@@ -333,6 +343,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     if (manifest.id !== capture.id || manifest.upgrade?.source !== backupSource) fail("upgrade_backup_changed")
   }
   for (const [name, count] of before) if (manifest.counts[name] !== count) fail("upgrade_snapshot_count")
+  if (pending?.backupSource === backupSource) return { ...pending, backup: manifest.id }
   report("Actualizando la memoria", 55, stage)
   await runMigrationChild(stage, 30 * 60_000)
   if (validateMigrationVersions(readMigrationVersions(stage)) !== "current") fail("upgrade_incomplete")
@@ -379,9 +390,12 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
     if (current && !saved) fail("upgrade_ambiguous_destination")
     if (!stat(source)?.size || restoreStateBlock(source) || restoreStateBlock(target)) fail("upgrade_not_admitted")
     requireOffline(directory, source)
-    const item = saved ?? await prepare(directory, source, vault, fingerprint, report, attempt)
+    // El enlace es el punto de publicación. Antes se puede renovar el respaldo,
+    // después solo se completa la publicación de los mismos archivos.
+    const linked = current ? saved : undefined
+    const item = linked ?? await prepare(directory, source, vault, fingerprint, report, attempt, saved)
     const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
-    if (saved) {
+    if (linked) {
       const tick = meter(report)
       report("Verificando el respaldo anterior", 97)
       const snapshot = await new SnapshotStore(directory, vault, {
@@ -396,25 +410,30 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
       if (origin(source) !== item.source || restoreStateBlock(source) || restoreStateBlock(target)
         || !stat(work)?.isDirectory()
         || auxiliaries.some(suffix => stat(stage + suffix) || stat(target + suffix))) fail("upgrade_cut_changed")
-      if (saved && !stat(stage) && stamp(target) === item.sealed && stat(target)?.nlink === 1n) {
+      if (linked && !stat(stage) && stamp(target) === item.sealed && stat(target)?.nlink === 1n) {
         fsyncDirectorySync(work)
-        persistReceipt(directory, receipt, { ...item, published: true })
+        persistReceipt(directory, receipt, { ...item, published: true }, item)
         return
       }
       if (stamp(stage) !== item.sealed) fail("upgrade_stage_changed")
-      if (!saved) {
+      if (linked) {
+        checkReceipt(receipt, linked)
+      } else {
         if (stat(target) || stat(stage)?.nlink !== 1n) fail("upgrade_destination_conflict")
-        persistReceipt(directory, receipt, item)
-      }
-      if (!stat(target)) {
-        if (stat(stage)?.nlink !== 1n) fail("upgrade_stage_alias")
+        if (!saved || saved.backup !== item.backup || saved.attempt !== item.attempt) {
+          persistReceipt(directory, receipt, item, saved)
+        } else {
+          checkReceipt(receipt, saved)
+          // Un corte previo pudo ocurrir entre el rename del recibo y su fsync.
+          fsyncDirectorySync(directory)
+        }
         linkSync(stage, target)
       }
       fsyncDirectorySync(directory)
       if (stat(target)?.nlink !== 2n || stamp(target) !== item.sealed || stamp(stage) !== item.sealed) fail("upgrade_alias_unproven")
       unlinkSync(stage)
       fsyncDirectorySync(work)
-      persistReceipt(directory, receipt, { ...item, published: true })
+      persistReceipt(directory, receipt, { ...item, published: true }, item)
     } finally { await unlock() }
   } finally {
     try { sweepStages(directory, attempt) } catch { /* Preserve unverified stages. */ }
