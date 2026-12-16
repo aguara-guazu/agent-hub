@@ -47,11 +47,15 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
       workerData: { directory, databasePath: settings.databasePath },
     })
     let work = "", last = "", done = false, error = "", retryable = false
-    // During quick_check and the read phase of VACUUM, SQLite may spend
-    // minutes scanning without touching the file. Sample only this worker's
-    // CPU, with a hard limit since the last observable I/O or phase change.
-    const measured = worker as Worker & { cpuUsage?: () => Promise<NodeJS.CpuUsage> }
-    let cpu = 0, lastChange = Date.now(), sampling = false
+    // Worker.cpuUsage() waits for the worker event loop, which a synchronous
+    // SQLite scan cannot service. Until Fastify starts this process only runs
+    // the upgrade and this HTTP listener. Exclude the listener's own CPU.
+    const backgroundCPU = () => {
+      const total = process.cpuUsage()
+      const local = (process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage }).threadCpuUsage?.()
+      return total.user + total.system - (local ? local.user + local.system : 0)
+    }
+    let cpu = backgroundCPU(), lastChange = Date.now()
     const timer = setInterval(() => {
       if (!work) return
       const stamp = ["", "-wal", "-journal"].map(suffix => {
@@ -66,13 +70,9 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
         lastChange = Date.now()
         state.revision++
       }
-      if (!sampling && measured.cpuUsage && Date.now() - lastChange < 10 * 60_000) {
-        sampling = true
-        void measured.cpuUsage().then(usage => {
-          const total = usage.user + usage.system
-          if (total - cpu >= 500_000) { cpu = total; state.revision++ }
-        }).catch(() => {}).finally(() => { sampling = false })
-      }
+      const next = backgroundCPU()
+      if (next - cpu >= 50_000 && Date.now() - lastChange < 10 * 60_000) state.revision++
+      cpu = next
     }, 1000)
     worker.on("message", event => {
       if (event.done) done = true
