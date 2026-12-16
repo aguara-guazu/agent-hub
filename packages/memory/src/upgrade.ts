@@ -140,6 +140,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   let last = 0
   const backups = new SnapshotStore(directory, vault, {
     cutTimeoutMs: 5 * 60_000,
+    onVerifyArchive: () => report("Verificando el contenido del respaldo", 47, stage),
     onInspectCopy: path => report("Verificando la integridad de la copia", 10, path),
     onBackupCopy: path => report("Copiando la base para el respaldo", 9, path),
     onArchiveProgress: bytes => {

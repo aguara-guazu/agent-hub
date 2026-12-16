@@ -197,6 +197,7 @@ export interface SnapshotRestorePlan {
 
 export interface SnapshotOptions {
   cutTimeoutMs?: number
+  onVerifyArchive?: () => void
   onInspectCopy?: (path: string) => void
   onBackupCopy?: (path: string) => void
   onArchiveProgress?: (rawBytes: number) => void
@@ -654,17 +655,26 @@ export class SnapshotStore {
         const manifest = await this.capture(temp, id, generation, createdAt, opts.barrier ?? this.options.barrier)
         const tempArchive = join(temp, `${id}.ahb.tmp`)
         await this.writeArchive(temp, tempArchive, manifest)
-        await this.verify(tempArchive)
+        if (opts.reason === "upgrade-v1") {
+          this.options.onVerifyArchive?.()
+          await this.verifyGood(tempArchive)
+        } else await this.verify(tempArchive)
         await renameWithRetryAsync(tempArchive, finalPath)
         await fsyncDirectory(this.backups)
         await journal(this.directory, { ...journalState, state: "published", snapshot: finalPath, manifest, updated_at: now() })
         let retention: RetentionReport
         try {
           if (opts.reason === "upgrade-v1") {
-            const archives = await this.list()
-            const bytes = archives.reduce((sum, entry) => sum + entry.bytes, 0)
+            // Upgrade preserves all older archives. Retention needs only sizes,
+            // not a second extraction and integrity scan of every old database.
+            let kept = 0, bytes = 0
+            for (const name of await readdir(this.backups)) {
+              if (!name.endsWith(".ahb")) continue
+              const info = await lstat(join(this.backups, name))
+              if (info.isFile()) { kept++; bytes += info.size }
+            }
             const cap = this.options.retentionBytes ?? DEFAULT_CAP
-            retention = { kept: archives.length, bytes, cap, excess: Math.max(0, bytes - cap), removed: [], errors: [], quarantined: [] }
+            retention = { kept, bytes, cap, excess: Math.max(0, bytes - cap), removed: [], errors: [], quarantined: [] }
           } else retention = await this.rotateLocked()
         }
         catch (error) { retention = { kept: 1, removed: [], bytes: 0, cap: this.options.retentionBytes ?? DEFAULT_CAP, excess: 0, errors: [error instanceof Error ? error.message : String(error)], quarantined: [] } }
