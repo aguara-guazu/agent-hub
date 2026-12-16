@@ -77,6 +77,7 @@ export interface SnapshotManifest {
   excluded_recordings?: string[]
   absent_databases?: string[]
   signing_key?: { source: "vault" | "env" | "keychain"; id: string }
+  upgrade?: { source: string; attempt: string }
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
@@ -197,6 +198,7 @@ export interface SnapshotRestorePlan {
 }
 
 export interface SnapshotOptions {
+  upgrade?: SnapshotManifest["upgrade"]
   cutTimeoutMs?: number
   onVerifyArchive?: () => void
   onInspectCopy?: (path: string) => void
@@ -456,13 +458,32 @@ async function withExclusiveDataLocks<T>(targets: SnapshotTargets, action: () =>
 }
 const confirmedUpdateFile = "confirmed-update.json"
 
-function protectedSnapshots(directory: string, memoryDatabase?: string): Set<string> {
-  const updates = readJournals(directory)
+function protectedSnapshots(directory: string, memoryDatabase: string, verified: Map<string, SnapshotManifest>): Set<string> {
+  const journals = readJournals(directory)
+  const updates = journals
     .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
   const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
-  for (const { state } of readJournals(directory)) {
-    if (state.reason === "upgrade-v1" && state.state === "published" && state.snapshot) protectedPaths.add(state.snapshot)
+  let active: SnapshotManifest | undefined
+  try {
+    const file = join(directory, ".upgrade-v1.json")
+    const info = lstatSync(file)
+    if (info.isFile() && info.nlink === 1 && info.size <= 4096) {
+      const receipt = JSON.parse(readFileSync(file, "utf8"))
+      const entry = verified.get(receipt.backup)
+      if (receipt.published === true && entry?.upgrade && entry.upgrade.source === receipt.backupSource &&
+          journals.some(({ state }) => state.state === "published" && state.reason === "upgrade-v1" &&
+            state.backup_id === entry.id && state.generation === entry.generation)) active = entry
+    }
+  } catch { /* Preserve all upgrade archives if the publication cannot be proven. */ }
+  for (const { state } of journals) {
+    if (state.reason !== "upgrade-v1" && !verified.has(state.backup_id)) continue
+    const other = verified.get(state.backup_id)
+    if (state.reason === "upgrade-v1" && state.state === "published" && active?.upgrade && other?.upgrade &&
+        other.id !== active.id && other.generation === state.generation &&
+        other.upgrade.source === active.upgrade.source && /^[a-f0-9]{64}$/.test(active.upgrade.source) &&
+        sameSnapshotContents(active, other)) continue
+    protectedPaths.add(join(directory, "backups", state.backup_id + ".ahb"))
   }
   let confirmed: string | undefined
   try {
@@ -488,6 +509,11 @@ function protectedSnapshots(directory: string, memoryDatabase?: string): Set<str
     } finally { gated.release() }
   }
   return protectedPaths
+}
+
+function sameSnapshotContents(a: SnapshotManifest, b: SnapshotManifest) {
+  const files = (manifest: SnapshotManifest) => manifest.entries.map(entry => entry.name + ":" + entry.raw_sha256).sort()
+  return canonical(files(a)) === canonical(files(b)) && canonical(a.excluded_recordings ?? []) === canonical(b.excluded_recordings ?? [])
 }
 function targets(directory: string, hubDatabase?: string, desktopRecordings?: string): SnapshotTargets {
   return {
@@ -642,6 +668,30 @@ export class SnapshotStore {
   }
   private get backups(): string { return join(this.directory, "backups") }
 
+  async reusableUpgrade(source: string): Promise<SnapshotManifest | undefined> {
+    return withSnapshotLock(this.directory, async () => {
+      for (const { state } of readJournals(this.directory)) {
+        if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state) || state.manifest?.upgrade?.source !== source) continue
+        const path = join(this.backups, state.backup_id + ".ahb")
+        const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error
+          return null
+        })
+        if (!info) continue
+        if (!info.isFile() || info.nlink !== 1) throw new Error("upgrade_backup_changed")
+        const manifest = await this.verifyGood(path)
+        if (manifest.id !== state.backup_id || manifest.generation !== state.generation || manifest.upgrade?.source !== source)
+          throw new Error("upgrade_backup_changed")
+        if (state.state === "preparing") {
+          await fsyncDirectory(this.backups)
+          await journal(this.directory, { ...state, state: "published", updated_at: now() })
+        }
+        return manifest
+      }
+      return undefined
+    })
+  }
+
   async create(opts: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; reason?: string } = {}): Promise<SnapshotReceipt> {
     return withSnapshotLock<SnapshotReceipt>(this.directory, () => withSharedDataLocks(this.targets, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
@@ -666,6 +716,9 @@ export class SnapshotStore {
         if (opts.reason === "upgrade-v1") {
           this.options.onVerifyArchive?.()
           await this.verifyGood(tempArchive)
+          // Record the verified generation before the rename, including its signed origin.
+          journalState.manifest = manifest
+          await journal(this.directory, journalState)
         } else await this.verify(tempArchive)
         await renameWithRetryAsync(tempArchive, finalPath)
         await fsyncDirectory(this.backups)
@@ -688,6 +741,8 @@ export class SnapshotStore {
         catch (error) { retention = { kept: 1, removed: [], bytes: 0, cap: this.options.retentionBytes ?? DEFAULT_CAP, excess: 0, errors: [error instanceof Error ? error.message : String(error)], quarantined: [] } }
         return { id, snapshot_id: id, generation, path: finalPath, download_url: `/api/memory/backups/${id}/download`, bytes: (await stat(finalPath)).size, created_at: createdAt, exported_at: createdAt, includes_credentials: false, compression: manifest.compression, databases: manifest.databases, counts: manifest.counts, retention }
       } catch (error) {
+        // Si el archivo ya se publicó, conservar el journal para recuperarlo al reiniciar.
+        if (journalState.manifest?.upgrade && existsSync(finalPath)) throw error
         await journal(this.directory, { ...journalState, state: "failed", error: error instanceof Error ? error.message : String(error), updated_at: now() }).catch(() => undefined)
         throw error
       } finally {
@@ -880,6 +935,7 @@ export class SnapshotStore {
       }
       const auth = authKey(this.vault, true)
       if (!auth) throw new Error("snapshot_auth_key_unavailable")
+      if (this.options.upgrade) unsigned.upgrade = this.options.upgrade
       unsigned.signing_key = { source: signingSource(auth.generation), id: auth.generation }
       const manifest: SnapshotManifest = { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
       const memorySource = result.databases.find(db => db.name === "memory.sqlite")
@@ -969,6 +1025,10 @@ export class SnapshotStore {
   }
 
   async list(): Promise<Array<{ id: string; path: string; bytes: number; created_at: string; header_valid: boolean; verified: boolean }>> {
+    return this.listVerified()
+  }
+
+  private async listVerified(upgrades?: Map<string, SnapshotManifest>) {
     let files: string[]
     try { files = await readdir(this.backups) } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
@@ -987,7 +1047,8 @@ export class SnapshotStore {
         headerValid = true
         id = manifest.id
         createdAt = manifest.created_at
-        await this.verifyGood(path)
+        const checked = await this.verifyGood(path)
+        if (checked.upgrade && checked.id === id && name === id + ".ahb" && info.nlink === 1) upgrades?.set(id, checked)
         verified = true
       } catch { /* header/body/auth/integrity not all valid */ }
       result.push({ id, path, bytes, created_at: createdAt, header_valid: headerValid, verified })
@@ -1022,9 +1083,10 @@ export class SnapshotStore {
 
   private async rotateLocked(): Promise<RetentionReport> {
     const cap = this.options.retentionBytes ?? DEFAULT_CAP
-    const listed = await this.list()
+    const upgrades = new Map<string, SnapshotManifest>()
+    const listed = await this.listVerified(upgrades)
     const errors: string[] = [], removed: string[] = []
-    const protectedIds = protectedSnapshots(this.directory, this.targets.memoryDb)
+    const protectedIds = protectedSnapshots(this.directory, this.targets.memoryDb, upgrades)
     const verified = listed.filter(item => item.verified)
     const keep = new Set(verified.slice(0, KEEP).map(item => item.path))
     for (const path of protectedIds) keep.add(path)
@@ -2066,6 +2128,13 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     if (state.state === "preparing") {
       const plannedSnapshot = plannedCaptureSnapshot(directory, state)
       if (existsSync(temp)) { quarantineMoveSync(directory, temp); changed = true }
+      if (state.reason === "upgrade-v1" && state.manifest?.upgrade && state.manifest.id === state.backup_id &&
+          state.manifest.generation === state.generation && plannedSnapshot && existsSync(plannedSnapshot)) {
+        // A retry must authenticate and inspect the archive again before using it.
+        journalSync(directory, { ...state, state: "published", updated_at: now() })
+        changed = true
+        continue
+      }
       if (plannedSnapshot && existsSync(plannedSnapshot)) { quarantineMoveSync(directory, plannedSnapshot); changed = true }
       journalSync(directory, { ...state, state: "failed", error: "capture_interrupted", updated_at: now() })
     } else if (state.state === "published") {

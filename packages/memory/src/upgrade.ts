@@ -1,6 +1,6 @@
 import { promisify } from "node:util"
 import { execFile, spawnSync } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { constants, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { pipeline } from "node:stream/promises"
@@ -116,7 +116,7 @@ function inspect(file: string, compact: boolean, report?: Progress) {
   } finally { engine.close() }
 }
 
-type Receipt = { attempt: string; source: string; sealed: string; backup: string; published?: true }
+type Receipt = { attempt: string; source: string; sealed: string; backup: string; backupSource?: string; published?: true }
 function persistReceipt(directory: string, receipt: string, data: Receipt) {
   const temp = join(directory, ".upgrade-receipt-" + randomUUID())
   writeFileSync(temp, JSON.stringify(data), { flag: "wx", mode: 0o600, flush: true })
@@ -247,6 +247,24 @@ async function copyForUpgrade(source: string, destination: string, progress: (by
   progress(output.bytesWritten)
 }
 
+// Hash the private image before SQLite opens it and can checkpoint its WAL.
+async function backupFingerprint(stage: string, report: Progress) {
+  const hash = createHash("sha256")
+  const tick = meter(report)
+  let bytes = 0
+  for (const suffix of ["", "-wal"]) {
+    const size = stat(stage + suffix)?.size ?? 0n
+    hash.update(String(size) + ":")
+    if (!size) continue
+    for await (const chunk of createReadStream(stage + suffix, { highWaterMark: 1024 ** 2 })) {
+      hash.update(chunk)
+      bytes += (chunk as Buffer).length
+      tick("Comprobando la copia", 5, bytes)
+    }
+  }
+  return hash.digest("hex")
+}
+
 async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string): Promise<Receipt> {
   const work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
@@ -283,6 +301,8 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   }
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
   report("Comprobando la copia", 5, stage)
+  const backupSource = await backupFingerprint(stage, report)
+  report("Comprobando la estructura de la base", 6, stage)
   const versions = readMigrationVersions(stage)
   if (!versions.length) fail("upgrade_unknown_schema")
   validateMigrationVersions(versions)
@@ -290,11 +310,17 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   if (!before.has("entities") || !before.has("fragments")) fail("upgrade_unknown_schema")
   // F1 takes its SQLite writer barrier on the private copy. Never checkpoint the rollback image.
   backups.targets.memoryDb = stage
-  report("Guardando el respaldo", 8, stage)
-  const capture = await backups.create({ reason: "upgrade-v1" })
-  verifying = true
-  report("Verificando el respaldo", 48, stage)
-  const manifest = await backups.verify(capture.path)
+  report("Buscando un respaldo de estos datos", 8, stage)
+  let manifest = await backups.reusableUpgrade(backupSource)
+  if (!manifest) {
+    report("Guardando el respaldo", 8, stage)
+    backups.options.upgrade = { source: backupSource, attempt }
+    const capture = await backups.create({ reason: "upgrade-v1" })
+    verifying = true
+    report("Verificando el respaldo", 48, stage)
+    manifest = await backups.verify(capture.path)
+    if (manifest.id !== capture.id || manifest.upgrade?.source !== backupSource) fail("upgrade_backup_changed")
+  }
   for (const [name, count] of before) if (manifest.counts[name] !== count) fail("upgrade_snapshot_count")
   report("Actualizando la memoria", 55, stage)
   await runMigrationChild(stage, 30 * 60_000)
@@ -305,7 +331,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   const sealed = stamp(stage)
   if (!sealed) return fail("upgrade_missing_stage")
   fsyncDirectorySync(work)
-  return { attempt, source: fingerprint, sealed, backup: capture.id }
+  return { attempt, source: fingerprint, sealed, backup: manifest.id, backupSource }
 }
 
 export function needsStartupUpgrade(directory: string): boolean {
