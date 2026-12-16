@@ -56,11 +56,12 @@ function requireOffline(directory: string, file: string) {
   }
 }
 
-function inspect(file: string, compact: boolean) {
+function inspect(file: string, compact: boolean, report?: Progress) {
   const engine = new SqliteEngine(file, compact ? "writer" : "maintenance")
   try {
     if (compact) {
       engine.exec("PRAGMA temp_store=FILE; PRAGMA mmap_size=0; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA page_size=4096; VACUUM")
+      report?.("Verificando la base compactada", 93, file)
       if (engine.query("PRAGMA page_size")[0]?.page_size !== 4096) fail("upgrade_page_size")
       if (engine.query("PRAGMA quick_check(1)")[0]?.quick_check !== "ok" ||
         engine.query("SELECT 1 FROM pragma_foreign_key_check LIMIT 1").length) fail("upgrade_integrity")
@@ -139,6 +140,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   let last = 0
   const backups = new SnapshotStore(directory, vault, {
     cutTimeoutMs: 5 * 60_000,
+    onInspectCopy: path => report("Verificando la integridad de la copia", 10, path),
     onBackupCopy: path => report("Copiando la base para el respaldo", 9, path),
     onArchiveProgress: bytes => {
       if (Date.now() - last < 1000) return
@@ -177,8 +179,8 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   report("Actualizando la memoria", 55, stage)
   await runMigrationChild(stage, 30 * 60_000)
   if (validateMigrationVersions(readMigrationVersions(stage)) !== "current") fail("upgrade_incomplete")
-  report("Compactando y verificando la base", 85, stage)
-  const after = inspect(stage, true)
+  report("Compactando la base", 85, stage)
+  const after = inspect(stage, true, report)
   for (const [name, count] of before) if (after.get(name) !== count) fail("upgrade_count")
   const sealed = stamp(stage)
   if (!sealed) return fail("upgrade_missing_stage")

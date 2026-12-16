@@ -197,6 +197,7 @@ export interface SnapshotRestorePlan {
 
 export interface SnapshotOptions {
   cutTimeoutMs?: number
+  onInspectCopy?: (path: string) => void
   onBackupCopy?: (path: string) => void
   onArchiveProgress?: (rawBytes: number) => void
   hubDatabase?: string | undefined
@@ -837,6 +838,7 @@ export class SnapshotStore {
       const result = await done
       for (const db of result.databases) {
         sanitizeDatabase(db.path)
+        if (db.name === "memory.sqlite") this.options.onInspectCopy?.(db.path)
         const info = inspectDatabase(db.path)
         const entry = await addFile(payload, `databases/${db.name}`, db.path, "database", compression)
         entries.push(entry)

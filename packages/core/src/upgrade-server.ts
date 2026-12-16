@@ -55,7 +55,10 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
       const local = (process as NodeJS.Process & { threadCpuUsage?: () => NodeJS.CpuUsage }).threadCpuUsage?.()
       return total.user + total.system - (local ? local.user + local.system : 0)
     }
-    let cpu = backgroundCPU(), lastChange = Date.now()
+    // CPU may extend the desktop's one-minute idle deadline for at most
+    // nine minutes per phase. File changes do not reset this allowance.
+    const cpuWindow = 9 * 60_000
+    let cpu = backgroundCPU(), cpuUntil = performance.now() + cpuWindow
     const timer = setInterval(() => {
       if (!work) return
       const stamp = ["", "-wal", "-journal"].map(suffix => {
@@ -67,18 +70,17 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
       const value = JSON.stringify(stamp)
       if (value !== last) {
         last = value
-        lastChange = Date.now()
         state.revision++
       }
       const next = backgroundCPU()
-      if (next - cpu >= 50_000 && Date.now() - lastChange < 10 * 60_000) state.revision++
+      if (next - cpu >= 50_000 && performance.now() < cpuUntil) state.revision++
       cpu = next
     }, 1000)
     worker.on("message", event => {
       if (event.done) done = true
       else if (event.error) { error = event.error; state.status = event.status; retryable = event.retryable }
       else {
-        lastChange = Date.now()
+        if (state.phase !== event.phase) cpuUntil = performance.now() + cpuWindow
         state.phase = event.phase
         state.progress = event.progress
         work = event.work
