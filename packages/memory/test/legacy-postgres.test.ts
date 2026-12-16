@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -40,8 +40,12 @@ describe.skipIf(!url)('migración de PostgreSQL real a SQLite', () => {
     const result = await migrateLegacyMemory(target, vault)
     expect(result.state).toBe('failed'); expect(result.error).toMatch(pattern)
     expect(existsSync(databaseFile(target))).toBe(false)
-    expect(existsSync(databaseFile(target) + '.migrating')).toBe(false)
+    const reservation = join(target, 'memory.sqlite.migrating')
+    expect((await lstat(reservation)).isDirectory()).toBe(true)
+    const marker = JSON.parse(await readFile(join(reservation, 'reserva.json'), 'utf8'))
+    expect(marker).toMatchObject({ version: 1, kind: 'agenthub-legacy-import-reservation', attempt: expect.stringMatching(/^[0-9a-f-]{36}$/) })
     expect(needsMigration(target, vault)).toBe(true)
+    return marker
   }
 
   it('rechaza una base sin esquema en lugar de activar una copia de cero filas', async () => {
@@ -61,9 +65,23 @@ describe.skipIf(!url)('migración de PostgreSQL real a SQLite', () => {
   })
   it('rechaza versiones desconocidas y un historial con huecos', async () => {
     await schema(); await source.query('INSERT INTO schema_versions VALUES(5)')
-    await expectFailure(/versión del esquema/)
-    // A prior attempt takes precedence over source validation. Keep its evidence intact.
+    const marker = await expectFailure(/versión del esquema/)
+    // Validation stopped before SQLite initialization. The reserved file must survive the retry.
+    const name = `memory.sqlite.legacy-${marker.attempt}`
+    const staging = join(directory, name)
+    const info = await lstat(staging, { bigint: true })
+    expect(info.isFile()).toBe(true)
+    expect(info.size).toBe(0n)
+    expect(marker.staging).toEqual({ dev: String(info.dev), ino: String(info.ino) })
     await source.query('DELETE FROM schema_versions WHERE version IN (2,5)')
+    const retry = await migrateLegacyMemory(directory, vault)
+    expect(retry).toMatchObject({ state: 'failed', action_required: true })
+    expect(retry.error).toMatch(/indicios de una importación anterior/)
+    expect(existsSync(databaseFile(directory))).toBe(false)
+    expect((await readdir(directory)).filter(file => file.startsWith('memory.sqlite.legacy-'))).toEqual([name])
+    expect(await lstat(staging, { bigint: true })).toMatchObject({ dev: info.dev, ino: info.ino, size: 0n })
+    expect(JSON.parse(await readFile(join(directory, 'memory.sqlite.migrating', 'reserva.json'), 'utf8'))).toEqual(marker)
+    // A fresh destination reaches source validation even while the original evidence is preserved.
     await expectFailure(/historial está incompleto/, await mkdtemp(join(directory, 'gap-')))
   })
   it.each([1, 2, 3, 4])('importa el esquema %i preservando datos, vectores, relaciones y originales', async version => {
