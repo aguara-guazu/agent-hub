@@ -161,7 +161,7 @@ async function fsyncTree(root: string): Promise<void> {
 }
 
 /** `true` si la copia es un bundle completo de la versión esperada: ejecutable, entry.js, versión del Info.plist y firma estricta. */
-async function runtimeCopyValid(appPath: string, executable: string, version: string, run: RunFn, verifySignature: boolean): Promise<boolean> {
+export async function runtimeCopyValid(appPath: string, executable: string, version: string, run: RunFn = defaultRun, verifySignature = true): Promise<boolean> {
   try {
     const plist = join(appPath, "Contents", "Info.plist")
     for (const required of [join(appPath, "Contents", "MacOS", executable), plist, join(appPath, "Contents", "Resources", "app", "desktop", "dist", "entry.js")]) {

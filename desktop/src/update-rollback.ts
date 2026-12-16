@@ -142,21 +142,21 @@ export async function closeLegacyRollback(options: {
   installed: string | null
   version: string
   expectedId: string | undefined
-  runtimeReady: () => boolean
-}): Promise<void> {
+  runtimeReady: (installed: string) => Promise<boolean>
+}): Promise<boolean> {
   const { updateDir, installed, version, expectedId } = options
   const failure = new Error("No se pudo confirmar la instalación de Agent Hub antes de actualizar la memoria.")
   const initial = readTransaction(updateDir)
   if (initial.kind !== "ok") {
     if (expectedId || initial.kind === "corrupt" || (installed && hasIncomingRemnants(installed))) throw failure
-    return
+    return false
   }
   const { transaction_id: id, watchdog } = initial.tx
   if (expectedId && expectedId !== id) throw failure
-  if (!crossesMemoryUpgrade(initial.tx)) return
+  if (!crossesMemoryUpgrade(initial.tx)) return false
   if (initial.tx.to.version !== version || initial.tx.paths.installed !== installed) throw failure
   validateLayout(initial.tx, options.stateDir)
-  if (["healthy", "done"].includes(initial.tx.phase)) return
+  if (["healthy", "done"].includes(initial.tx.phase)) return false
   if (!watchdog) throw failure
 
   const current = () => {
@@ -183,14 +183,19 @@ export async function closeLegacyRollback(options: {
   while (["swap_intent", "swapped"].includes(current().phase) && await watchdogAlive()) await pause()
   const tx = current()
   if (!["swap_intent", "swapped", "launched", "admitting", "admitted"].includes(tx.phase)) throw failure
-  if (settled(updateDir, id) !== "healthy" && await watchdogAlive()) {
+  const confirmed = settled(updateDir, id) === "healthy"
+  if (!confirmed && await watchdogAlive()) {
     if (tx.phase !== "launched" || tx.new_app?.pid !== process.pid ||
         tx.new_app.start !== await processStartTime(process.pid)) throw failure
   }
-  if (!options.runtimeReady() || inspectSides(current()) !== "swapped") throw failure
-  if (tx.phase === "swap_intent") advancePhase(updateDir, id, "swapped")
-  writeJsonDurable(healthyFile(updateDir, id), { transaction_id: id, version, at: new Date().toISOString() })
+  if (!await options.runtimeReady(tx.paths.installed) || inspectSides(current()) !== "swapped") throw failure
+  // Un relanzamiento por cambio de puerto conserva el marcador del primer proceso.
+  if (!confirmed) {
+    if (tx.phase === "swap_intent") advancePhase(updateDir, id, "swapped")
+    writeJsonDurable(healthyFile(updateDir, id), { transaction_id: id, version, at: new Date().toISOString() })
+  }
   // Si el vigía ya había tomado su última decisión, el marcador solo no basta.
   while (await watchdogAlive()) await pause()
-  if (inspectSides(current()) !== "swapped" || settled(updateDir, id) !== "healthy" || !options.runtimeReady()) throw failure
+  if (inspectSides(current()) !== "swapped" || settled(updateDir, id) !== "healthy") throw failure
+  return true
 }

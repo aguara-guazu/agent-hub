@@ -34,7 +34,7 @@ import { advancePhase, crossesMemoryUpgrade, inspectSides, readJson, readTransac
 import { prepareWatchdog } from './update-watchdog.js'
 import { recoverTransaction, settled } from "./update-recovery.js"
 import { parseTrustSet } from './update-trust.js'
-import { collectRuntimes, ensureGatewayRuntime, runtimeBundlePath, runtimePaths, swapHelperPath } from './gateway-runtime.js'
+import { collectRuntimes, ensureGatewayRuntime, runtimeCopyValid, runtimeBundlePath, runtimePaths, swapHelperPath } from './gateway-runtime.js'
 import { DRAIN_SECRET_HEADER, DrainClient, type DrainLease } from './update-lease.js'
 import { formatCountdown, HubStopClient, HubStopRun, guardedQuitStop, quitPhaseOf, reconcileQuitStop, runQuitFlow, stopReasons, stopReportOf, type HubStopReason, type HubStopView } from './hub-stop.js'
 import { clearIntentIfSame, cooldownAfter, cooldownUntilMs, intentFromActiveStop, intentOpensCore, nsisBeforeCommit, sameAttempt, startupTransactionFor, type StopIntent, type StopStrategy } from './stop-intent.js'
@@ -120,8 +120,9 @@ const paths = resolvePaths(pathContext())
 const stateDir = app.getPath('userData')
 /** Salida del core, del daemon y del worker de memoria; el diálogo de arranque y los reportes de trabajos leen su final. */
 const logsDir = join(stateDir, 'logs')
-const coreLog = new LogFile(join(logsDir, 'core.log'))
-const daemonLog = new LogFile(join(logsDir, 'daemon.log'))
+let coreLog: Pick<LogFile, 'write'> = consoleLog()
+let daemonLog: Pick<LogFile, 'write'> = consoleLog()
+function consoleLog() { return { write: (line: string) => console.error(line) } }
 const SESSION_TIMEOUT_MS = 60_000
 /** Puerto elegido en un arranque anterior porque el habitual no se podía usar; queda fijo porque las URLs de OAuth lo incluyen. */
 const portFile = join(stateDir, 'hub-port')
@@ -137,7 +138,6 @@ function persistentSecret(path: string): string {
   return value
 }
 
-const jwtSecret = persistentSecret(join(stateDir, 'jwt.secret'))
 const desktopBootstrap = randomBytes(32).toString('base64url')
 /** Sólo el escritorio presenta este secreto para pedir el drenaje de una actualización; vive en memoria y va únicamente al entorno de core. */
 const updateDrainSecret = randomBytes(32).toString('base64url')
@@ -155,7 +155,6 @@ const coreEnv: NodeJS.ProcessEnv = {
     AGENTHUB_LOCAL_MODE: "1",
     AGENTHUB_DATABASE_PATH: join(stateDir, 'hub.db'),
     AGENTHUB_RECORDINGS_DIR: join(stateDir, "recordings"),
-    AGENTHUB_JWT_SECRET: jwtSecret,
     AGENTHUB_UPDATE_DRAIN_SECRET: updateDrainSecret,
     AGENTHUB_CONSOLE_DIST: dirname(paths.rendererIndex),
     // Credenciales OAuth de los MCP servers: mismo directorio que lee el gateway.
@@ -1734,6 +1733,27 @@ else {
     // Electron resuelve las señales del sistema como salida de la app; los manejadores de Node se registran al estar listo.
     process.once("SIGTERM", () => { forceQuit = true; void quit() })
     process.once("SIGINT", () => { forceQuit = true; void quit() })
+    // Verificar el runtime instalado en modo de lectura. La copia versionada,
+    // los archivos de configuración y cualquier relanzamiento quedan para después.
+    let legacyUpgrade = false
+    if (app.isPackaged && process.platform === "darwin") {
+      try {
+        legacyUpgrade = await closeLegacyRollback({
+          updateDir: updateStore.dir, stateDir, installed: realBundlePath(process.execPath),
+          version: app.getVersion(), expectedId: inheritedTransaction,
+          runtimeReady: async installed => await runtimeCopyValid(installed, basename(process.execPath), app.getVersion()) && !quitting,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        console.error("[updater] " + message)
+        if (!process.argv.includes("--updated")) dialog.showErrorBox("Agent Hub", message)
+        app.exit(1)
+        return
+      }
+    }
+    if (quitting) return
+    coreLog = new LogFile(join(logsDir, "core.log"))
+    daemonLog = new LogFile(join(logsDir, "daemon.log"))
     applyLanguagePreference()
     onLanguageChange(refreshTray)
     coreSupervisor.on('state', broadcastCoreState)
@@ -1750,21 +1770,10 @@ else {
     const hidden = hiddenUpdateLaunch(process.argv)
     migrateWindowsLoginItem()
     await ensureCorePort()
+    coreEnv.AGENTHUB_JWT_SECRET = persistentSecret(join(stateDir, "jwt.secret"))
     await prepareGatewayRuntime()
-    if (app.isPackaged && process.platform === "darwin") {
-      try {
-        await closeLegacyRollback({
-          updateDir: updateStore.dir, stateDir, installed: realBundlePath(process.execPath),
-          version: app.getVersion(), expectedId: inheritedTransaction,
-          runtimeReady: () => !quitting && Boolean(coreEnv.AGENTHUB_GATEWAY_RUNTIME) && runtimeCurrentMatches(app.getVersion()),
-        })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        coreLog.write("[updater] " + message)
-        if (!process.argv.includes("--updated")) dialog.showErrorBox("Agent Hub", message)
-        app.exit(1)
-        return
-      }
+    if (legacyUpgrade && (!coreEnv.AGENTHUB_GATEWAY_RUNTIME || !runtimeCurrentMatches(app.getVersion()))) {
+      throw new Error("No se pudo preparar la copia de Agent Hub. Volvé a abrir la aplicación.")
     }
     syncDaemonUrl()
     try {
