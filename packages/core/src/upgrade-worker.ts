@@ -14,8 +14,14 @@ try {
   const code = /^[a-z_]{1,80}$/.test(reason) ? reason : "upgrade_failed"
   const message = space ? failure.code === "snapshot_insufficient_space" ? failure.message :
     "No hay espacio suficiente. Liberá espacio y volvé a intentarlo." :
-    ["upgrade_legacy_busy", "upgrade_runtime_unconfirmed"].includes(code) ?
-      "Cerrá la versión anterior de Agent Hub y volvé a intentarlo." :
+    code === "upgrade_proc_unavailable" ?
+      "No se pudo comprobar si tus datos están en uso. Revisá el acceso a /proc. Para identificar archivos abiertos, instalá lsof (paquete lsof)." :
+    code === "upgrade_runtime_unconfirmed" ?
+      "No se pudo comprobar el acceso exclusivo a tus datos. Revisá los permisos y volvé a intentarlo." :
+    code === "upgrade_legacy_busy" ?
+      "Tus datos están en uso. Cerrá el proceso que los está usando y volvé a intentarlo." :
+    process.platform === "linux" && code === "backup_local_key_unavailable" ?
+      "No se pudo guardar la clave del respaldo. Revisá los permisos de tu carpeta de datos o instalá secret-tool (paquete libsecret-tools) y habilitá el servicio de secretos." :
       `No se pudieron actualizar tus datos (${code}). La base anterior se conserva.`
   const retryable = ["upgrade_runtime_unconfirmed", "upgrade_legacy_busy", "snapshot_cut_timeout",
     "snapshot_lock_timeout", "desktop_recordings_pause_unconfirmed"].includes(code)

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
+import { lstatSync, mkdirSync } from "node:fs"
 import { join } from "node:path"
 import type { Vault } from "./config.js"
 import { acquireFileLockSync } from "./file-lock.js"
@@ -260,10 +261,42 @@ function backupAuthKeyLocked(vault: Vault, create: boolean): BackupAuthKey | nul
   return created
 }
 
+const LOCAL_KEY = "backup-auth-linux"
+
+// Called under .backup-auth.lock. Never export a keychain key into the profile.
+// The local generation is sticky, even if a later session unlocks Secret Service.
+function linuxKey(vault: Vault, create: boolean): BackupAuthKey | null {
+  const directory = join(vault.directory, "secrets")
+  const file = join(directory, LOCAL_KEY + ".json")
+  try {
+    if (create) mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const entry = lstatSync(file, { throwIfNoEntry: false })
+    if (!entry && !create) return null
+    const parent = lstatSync(directory)
+    if (!parent.isDirectory() || parent.uid !== process.geteuid?.() || (parent.mode & 0o077)) throw new Error()
+    if (!entry) {
+      const generated = { generation: "local_" + randomUUID(), key: randomBytes(32) }
+      vault.save(LOCAL_KEY, encodeEnvelope(generated))
+    } else if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== parent.uid || (entry.mode & 0o077)) throw new Error()
+    const value = vault.read<string>(LOCAL_KEY)
+    const local = typeof value === "string" && decodeEnvelope(value)
+    if (!local || !local.generation.startsWith("local_")) throw new Error()
+    return local
+  } catch { throw new Error("backup_local_key_unavailable") }
+}
+
 export function backupAuthKey(vault: Vault, create: boolean): BackupAuthKey | null {
   const env = envKey()
   if (env) return env
-  return withKeychainLock(vault, () => backupAuthKeyLocked(vault, create))
+  return withKeychainLock(vault, () => {
+    if (process.platform !== "linux") return backupAuthKeyLocked(vault, create)
+    const local = linuxKey(vault, false)
+    if (local) return local
+    try { return backupAuthKeyLocked(vault, create) } catch (error) {
+      if (!(error instanceof Error) || !["backup_auth_key_unavailable", "backup_keychain_write_failed"].includes(error.message)) throw error
+      return linuxKey(vault, create)
+    }
+  })
 }
 
 /** Every key that can verify an existing snapshot, newest first. */
@@ -277,10 +310,24 @@ function backupAuthKeysLocked(vault: Vault): BackupAuthKey[] {
   return uniqueKeys(keys)
 }
 
-export function backupAuthKeys(vault: Vault): BackupAuthKey[] {
-  const env = envKey()
-  if (env) return [env]
-  return withKeychainLock(vault, () => backupAuthKeysLocked(vault))
+export function backupAuthKeys(vault: Vault, generation?: string): BackupAuthKey[] {
+  if (generation === "env" || !generation) {
+    const env = envKey()
+    if (env) return [env]
+    if (generation === "env") return []
+  }
+  return withKeychainLock(vault, () => {
+    if (generation?.startsWith("local_")) {
+      const local = linuxKey(vault, false)
+      return local ? [local] : []
+    }
+    const local = !generation && process.platform === "linux" ? linuxKey(vault, false) : null
+    if (!local) return backupAuthKeysLocked(vault)
+    try { return [local, ...backupAuthKeysLocked(vault)] } catch (error) {
+      if (error instanceof Error && error.message === "backup_auth_key_unavailable") return [local]
+      throw error
+    }
+  })
 }
 
 /** Rotates the signing key while keeping prior generations available for verification. */

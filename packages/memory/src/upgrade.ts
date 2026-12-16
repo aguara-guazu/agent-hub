@@ -1,7 +1,7 @@
 import { promisify } from "node:util"
 import { execFile, spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import type { Vault } from "./config.js"
@@ -41,6 +41,35 @@ function origin(file: string) {
   return JSON.stringify([stamp(file), stamp(file + "-wal")])
 }
 
+// The profile is local to this user. Ignore only processes and descriptors
+// which vanished during enumeration. A permission error is not proof of idleness.
+function linuxFileUse(file: string): "busy" | "free" | "unknown" {
+  try {
+    const uid = process.geteuid?.()
+    const path = realpathSync(file)
+    const paths = new Set([path, ...auxiliaries.map(suffix => path + suffix)])
+    const pids = readdirSync("/proc").filter(name => /^\d+$/.test(name))
+    if (uid === undefined || !pids.includes(String(process.pid))) return "unknown"
+    for (const pid of pids) {
+      const root = join("/proc", pid)
+      try {
+        if (lstatSync(root).uid !== uid) continue
+        const fds = join(root, "fd")
+        for (const fd of readdirSync(fds)) {
+          try {
+            if (paths.has(readlinkSync(join(fds, fd)))) return "busy"
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+          }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || pid === String(process.pid)) throw error
+      }
+    }
+    return "free"
+  } catch { return "unknown" }
+}
+
 // The old SQLite runtime predates admission locks. A busy or inconclusive OS probe blocks the cut.
 function requireOffline(directory: string, file: string) {
   if (migrationBlockers(directory).length) fail("upgrade_legacy_busy")
@@ -49,6 +78,16 @@ function requireOffline(directory: string, file: string) {
       "$ErrorActionPreference='Stop'; $f=[IO.File]::Open($env:AH_UPGRADE_FILE,'Open','Read','None'); $f.Dispose()"],
     { env: { ...process.env, AH_UPGRADE_FILE: file }, windowsHide: true, timeout: 5000 })
     if (probe.error || probe.status !== 0) fail("upgrade_runtime_unconfirmed")
+  } else if (process.platform === "linux") {
+    const usage = linuxFileUse(file)
+    if (usage === "busy") fail("upgrade_legacy_busy")
+    if (usage === "unknown") {
+      // lsof also relies on procfs. An empty result cannot clear an incomplete scan.
+      const probe = spawnSync("lsof", ["-nP", "-Fp", "--", file, ...auxiliaries.map(suffix => file + suffix).filter(path => stat(path))],
+        { timeout: 5000, encoding: "utf8" })
+      if (/^p\d+$/m.test(probe.stdout ?? "")) fail("upgrade_legacy_busy")
+      fail("upgrade_proc_unavailable")
+    }
   } else {
     const probe = spawnSync(process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof", ["-nP", "-Fp", "--", file],
       { timeout: 5000, encoding: "utf8" })

@@ -76,6 +76,7 @@ export interface SnapshotManifest {
   total_uncompressed: number
   excluded_recordings?: string[]
   absent_databases?: string[]
+  signing_key?: { source: "vault" | "env" | "keychain"; id: string }
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
@@ -274,12 +275,17 @@ async function secureDirectory(root: string, parts: string[]): Promise<string> {
   return current
 }
 function authKey(vault: Vault, create = false): BackupAuthKey | null { return backupAuthKey(vault, create) }
+function signingSource(id: string) {
+  return id.startsWith("local_") ? "vault" : id === "env" ? "env" : "keychain"
+}
 function signedPayload(manifest: Omit<SnapshotManifest, "auth">): string { return canonical(manifest) }
 function authenticate(manifest: Omit<SnapshotManifest, "auth">, key: Buffer): string {
   return createHmac("sha256", key).update(signedPayload(manifest)).digest("hex")
 }
 function verifyAuth(manifest: SnapshotManifest, key: Buffer | null): boolean {
   if (!key || manifest.auth?.algorithm !== "hmac-sha256" || !manifest.auth.value) return false
+  if (manifest.signing_key && (!manifest.auth.key_id || manifest.signing_key.id !== manifest.auth.key_id ||
+      manifest.signing_key.source !== signingSource(manifest.auth.key_id))) return false
   const { auth: _auth, ...unsigned } = manifest
   const expected = authenticate(unsigned, key)
   const left = Buffer.from(expected), right = Buffer.from(manifest.auth.value)
@@ -872,6 +878,7 @@ export class SnapshotStore {
       }
       const auth = authKey(this.vault, true)
       if (!auth) throw new Error("snapshot_auth_key_unavailable")
+      unsigned.signing_key = { source: signingSource(auth.generation), id: auth.generation }
       const manifest: SnapshotManifest = { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
       const memorySource = result.databases.find(db => db.name === "memory.sqlite")
       if (!memorySource) throw new Error("snapshot_manifest_invalid")
@@ -910,7 +917,7 @@ export class SnapshotStore {
       const named = await stat(path)
       if (info.dev !== named.dev || info.ino !== named.ino) throw new Error("snapshot_path_changed")
       const { manifest, dataStart } = await readHeader(path, handle)
-      const keys = backupAuthKeys(this.vault)
+      const keys = backupAuthKeys(this.vault, manifest.auth?.key_id)
       const candidates = manifest.auth?.key_id ? keys.filter(item => item.generation === manifest.auth!.key_id) : keys
       const authenticated = candidates.some(item => verifyAuth(manifest, item.key))
       if (requireAuth && !authenticated) throw new Error("snapshot_auth_invalid")
@@ -2109,7 +2116,7 @@ function recoverSnapshotsAtStartupLocked(directory: string, vault: Vault, option
     }
     if (pending.authenticated !== false) {
       const manifest = pending.manifest
-      const keys = backupAuthKeys(vault)
+      const keys = backupAuthKeys(vault, manifest.auth?.key_id)
       const candidates = manifest.auth?.key_id ? keys.filter(item => item.generation === manifest.auth!.key_id) : keys
       if (!candidates.some(item => verifyAuth(manifest, item.key))) throw new Error("snapshot_auth_invalid")
     }
