@@ -35,7 +35,7 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
       response.end(JSON.stringify({ service: "agenthub-control-plane", status: "upgrading", upgrade: state, proof }))
       return
     }
-    response.writeHead(state.status, { "retry-after": "5", "x-agenthub-draining": "1" })
+    response.writeHead(state.status, { "retry-after": "5", "x-agenthub-draining": "1", "x-agenthub-upgrading": "1" })
     response.end(JSON.stringify({ detail: state.error ?? "Agent Hub está actualizando tus datos. Volvé a intentarlo en unos minutos." }))
   })
   await new Promise<void>((resolve, reject) => {
@@ -47,8 +47,11 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
       workerData: { directory, databasePath: settings.databasePath },
     })
     let work = "", last = "", done = false, error = "", retryable = false
-    // Long SQLite statements execute in native code. Count changes to the
-    // private database and its journals, never the passage of time.
+    // During quick_check and the read phase of VACUUM, SQLite may spend
+    // minutes scanning without touching the file. Sample only this worker's
+    // CPU, with a hard limit since the last observable I/O or phase change.
+    const measured = worker as Worker & { cpuUsage?: () => Promise<NodeJS.CpuUsage> }
+    let cpu = 0, lastChange = Date.now(), sampling = false
     const timer = setInterval(() => {
       if (!work) return
       const stamp = ["", "-wal", "-journal"].map(suffix => {
@@ -58,12 +61,24 @@ export async function serveUpgrade(host: string, port: number, settings: Setting
         } catch { return null }
       })
       const value = JSON.stringify(stamp)
-      if (value !== last) { last = value; state.revision++ }
+      if (value !== last) {
+        last = value
+        lastChange = Date.now()
+        state.revision++
+      }
+      if (!sampling && measured.cpuUsage && Date.now() - lastChange < 10 * 60_000) {
+        sampling = true
+        void measured.cpuUsage().then(usage => {
+          const total = usage.user + usage.system
+          if (total - cpu >= 500_000) { cpu = total; state.revision++ }
+        }).catch(() => {}).finally(() => { sampling = false })
+      }
     }, 1000)
     worker.on("message", event => {
       if (event.done) done = true
       else if (event.error) { error = event.error; state.status = event.status; retryable = event.retryable }
       else {
+        lastChange = Date.now()
         state.phase = event.phase
         state.progress = event.progress
         work = event.work

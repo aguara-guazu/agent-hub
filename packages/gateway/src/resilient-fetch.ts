@@ -147,6 +147,12 @@ export function createResilientLoopbackFetch(options: ResilientFetchOptions = {}
       if (signal?.aborted) throw abortError(signal)
       const attempt = await attemptOnce(url, method, headers, body, signal)
       if (attempt.response) {
+        if ([503, 507].includes(attempt.response.statusCode ?? 0) && attempt.response.headers["x-agenthub-upgrading"] === "1") {
+          attempt.response.resume()
+          throw new CoreUnavailableError(attempt.response.statusCode === 507
+            ? "Agent Hub necesita espacio para actualizar tus datos. Liberá espacio y reintentá desde la app."
+            : "Agent Hub está actualizando tus datos. Volvé a intentarlo en unos minutos.")
+        }
         const draining = attempt.response.statusCode === 503 && attempt.response.headers[DRAIN_HEADER] === "1"
         if (!draining) return toResponse(attempt.response)
         attempt.response.resume()
