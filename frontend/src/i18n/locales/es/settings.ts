@@ -735,6 +735,13 @@ const settings = {
   },
   system: {
     previous: {
+      cleanup: "Limpieza del respaldo pendiente",
+      cleanupRetry: "Vamos a reintentarla cuando abras Agent Hub.",
+      pending: "Pendiente",
+      paused: "Borrado automático en pausa",
+      keepPending: "La copia pendiente se conserva.",
+      failedLoss: "Se borrarán los datos de 0.15, incluidos los cambios que no se pudieron importar, los respaldos de la actualización y las bases anteriores de 1.x. Ya no vas a poder volver a 0.15 con esos datos.",
+      partialDelete: "Se conservará la copia pendiente de limpieza.",
       unverified: "No se pudo comprobar la versión anterior",
       onHold: "Conservamos el respaldo hasta poder comprobarla.",
       unverifiedLoss: "También se borrarán los datos de 0.15 que no se pudieron comprobar, los respaldos de la actualización y las bases anteriores de 1.x. Ya no vas a poder volver a 0.15 con esos datos.",

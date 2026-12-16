@@ -123,6 +123,7 @@ function inspect(file: string, compact: boolean, report?: Progress) {
 
 const components = ["", "-wal", "-shm"]
 type Archive = { name: string; stamps: (string | null)[] }
+type DeferredBackup = ProvisionalBackup & { parent: string }
 type Receipt = {
   attempt: string; source: string; sealed: string; backup: string; backupSource?: string
   published?: true; published_at?: string; source_sha256?: string
@@ -130,6 +131,7 @@ type Receipt = {
   retired?: true; notice_shown_at?: string
   cleanup?: Record<string, string>; cleanup_done?: true
   abandoned?: Archive[]; replacing?: true; provisional?: ProvisionalBackup
+  deferred_backups?: DeferredBackup[]
 }
 function checkReceipt(receipt: string, expected: Receipt | undefined) {
   const current = readReceipt(receipt)
@@ -152,6 +154,9 @@ function readReceipt(file: string): Receipt | undefined {
   const data = JSON.parse(readFileSync(file, "utf8"))
   if (![data.attempt, data.backup].every(value => typeof value === "string" && /^[0-9a-f-]{36}$/.test(value))
     || typeof data.source !== "string" || typeof data.sealed !== "string") return fail("upgrade_receipt_invalid")
+  if (data.deferred_backups !== undefined && (!Array.isArray(data.deferred_backups) || data.deferred_backups.some((entry: DeferredBackup) =>
+    ![entry?.parent, entry?.id, entry?.generation].every(id => typeof id === "string" && /^[0-9a-f-]{36}$/.test(id)) ||
+    typeof entry.identity !== "string"))) return fail("upgrade_receipt_invalid")
   if (data.abandoned !== undefined && (!Array.isArray(data.abandoned) || data.abandoned.some((entry: Archive) =>
     !/^memory-abandoned-[0-9TZ.-]+-[a-f0-9-]{36}\.sqlite$/.test(entry?.name) ||
     !Array.isArray(entry.stamps) || entry.stamps.length !== components.length || !entry.stamps[0]))) return fail("upgrade_receipt_invalid")
@@ -287,7 +292,7 @@ async function backupFingerprint(stage: string, report: Progress, checkingSource
   return hash.digest("hex")
 }
 
-async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string, pending?: Receipt, parent?: string): Promise<Receipt> {
+async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string, pending?: Receipt, previous?: Receipt): Promise<Receipt> {
   const work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
@@ -315,7 +320,10 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     { flag: "wx", mode: 0o600, flush: true })
   fsyncDirectorySync(work)
   report("Buscando un respaldo de estos datos", 1)
-  let manifest = await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true), pending?.backup, parent)
+  const parent = previous?.attempt
+  // Una captura que no pudimos retirar tampoco es candidata para reutilizar.
+  let manifest = previous && pendingBackups(previous).length ? undefined
+    : await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true), pending?.backup, parent)
   looking = false
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
   // Si la memoria no cambió, la copia sellada ya pasó la migración y VACUUM.
@@ -437,7 +445,7 @@ export function needsStartupUpgrade(directory: string): boolean {
     const saved = readReceipt(join(directory, ".upgrade-v1.json"))
     const source = join(directory, PREVIOUS_MEMORY_FILE)
     if (!saved) return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)))
-    if (saved.provisional || saved.replacing || !saved.published) return true
+    if (pendingBackups(saved).length || saved.replacing || !saved.published) return true
     const current = stat(join(directory, MEMORY_FILE))
     if (!current?.isFile() || current.nlink !== 1n || !current.size) return true
     return needsOriginCheck(directory, saved)
@@ -551,8 +559,13 @@ async function publishReplacement(directory: string, item: Receipt, previous?: R
         requireOffline(directory, source)
         if (origin(source) !== item.source || restoreStateBlock(source) || stamp(stage) !== item.sealed)
           fail("upgrade_cut_changed")
+        const deferred = pendingBackups(previous)
+        if (deferred.length) {
+          if (!samePublishedFile(target, previous)) fail("upgrade_published_changed")
+          item.deferred_backups = deferred
+        }
         if (provisional) {
-          rollback = { ...previous, provisional }
+          rollback = { ...previous, provisional, ...(deferred.length ? { deferred_backups: deferred } : {}) }
           persistReceipt(directory, receipt, rollback, previous)
         }
       }
@@ -574,12 +587,38 @@ async function publishReplacement(directory: string, item: Receipt, previous?: R
   })
 }
 
+// El provisional en curso pertenece al intento actual. Los pendientes de
+// intentos anteriores conservan su propio padre para comprobar el journal.
+function pendingBackups(saved: Receipt): DeferredBackup[] {
+  const pending = saved.deferred_backups ?? []
+  return saved.provisional ? [...pending, { ...saved.provisional, parent: saved.attempt }] : pending
+}
+
+function samePublishedFile(target: string, saved: Receipt) {
+  const info = stat(target)
+  // Los cambios normales de 1.x pueden modificar el tamaño y la fecha.
+  return saved.published && !saved.replacing && info?.isFile() && info.nlink === 1n && info.size > 0n &&
+    saved.sealed.startsWith([info.dev, info.ino, ""].join("/"))
+}
+
 async function clearProvisional(directory: string, saved: Receipt) {
-  const { provisional, ...previous } = saved
-  if (!provisional || !saved.published || saved.backup === provisional.id) return saved
-  await discardProvisionalBackup(directory, provisional, saved.attempt)
-  persistReceipt(directory, join(directory, ".upgrade-v1.json"), previous, saved)
-  return previous
+  const pending = pendingBackups(saved)
+  if (!pending.length || !samePublishedFile(join(directory, MEMORY_FILE), saved)) return saved
+  const deferred: DeferredBackup[] = []
+  for (const backup of pending) {
+    try {
+      if (backup.id === saved.backup) fail("upgrade_backup_changed")
+      await discardProvisionalBackup(directory, backup, backup.parent)
+    } catch {
+      deferred.push(backup)
+      logUpgrade(directory, "provisional_cleanup_deferred")
+    }
+  }
+  if (deferred.length === pending.length) return saved
+  const { provisional: _provisional, deferred_backups: _deferred, ...published } = saved
+  const next = deferred.length ? { ...published, deferred_backups: deferred } : published
+  persistReceipt(directory, join(directory, ".upgrade-v1.json"), next, saved)
+  return next
 }
 
 async function migrateAgain(directory: string, vault: Vault, saved: Receipt, report: Progress, attempt: string) {
@@ -590,7 +629,7 @@ async function migrateAgain(directory: string, vault: Vault, saved: Receipt, rep
   try {
     requireOffline(directory, source)
     if (restoreStateBlock(source) || restoreStateBlock(join(directory, MEMORY_FILE))) fail("upgrade_not_admitted")
-    const item = await prepare(directory, source, vault, changed.identity, report, attempt, undefined, saved.attempt)
+    const item = await prepare(directory, source, vault, changed.identity, report, attempt, undefined, saved)
     if (item.source_sha256 !== changed.hash) fail("upgrade_source_changed")
     report("Publicando tus datos", 98, join(directory, ".upgrade-" + attempt, MEMORY_FILE))
     await publishReplacement(directory, item, saved)
@@ -646,16 +685,20 @@ async function runUpgrade(directory: string, vault: Vault, report: Progress, sta
       if (needsOriginCheck(directory, saved)) logUpgrade(directory, "previous_deferred_until_restart")
       return
     }
-    if (saved?.provisional && saved.published) {
-      try { saved = await clearProvisional(directory, saved) } catch {
-        logUpgrade(directory, "provisional_cleanup_deferred")
-        return
-      }
-    }
     if (saved?.replacing) {
       await verifyReceiptBackup(directory, vault, saved, report)
       report("Publicando tus datos", 98)
       saved = await publishReplacement(directory, saved)
+    }
+    if (saved?.published && pendingBackups(saved).length) {
+      if (!samePublishedFile(target, saved)) {
+        logUpgrade(directory, "provisional_active_identity_changed")
+        return
+      }
+      try { saved = await clearProvisional(directory, saved) } catch {
+        logUpgrade(directory, "provisional_cleanup_deferred")
+        saved = readReceipt(receipt)
+      }
     }
     const current = stat(target)
     if (saved?.retired) {
@@ -792,10 +835,18 @@ export async function previousData(directory: string, action: RetirementAction) 
     const saved = readReceipt(receipt)
     if ("attempt" in action && (action.attempt !== saved?.attempt || !saved.published || saved.cleanup_done))
       fail("upgrade_attempt_changed")
-    if (!saved?.published || saved.cleanup_done || saved.provisional) return null
+    if (!saved?.published) return null
+    const excluded = new Set(pendingBackups(saved).map(backup => backup.id))
+    const cleanup_pending = excluded.size > 0
+    const migration_failed = !!saved.failed_sha256 && !saved.retired
+    if (cleanup_pending && action.kind === "status" && saved.cleanup_done)
+      return { cleanup_pending, migration_failed, can_retire: false as const }
+    if (saved.cleanup_done) return null
+    // Un borrado manual ya confirmado se completa incluso tras un corte.
+    if (cleanup_pending && !saved.cleanup && (action.kind === "automatic" || action.kind === "notice")) return null
     // Si la validación falló, se conserva la identidad anterior. Esa misma
     // diferencia vuelve a activar la comprobación en el siguiente arranque.
-    const unverified = needsOriginCheck(directory, saved)
+    const unverified = needsOriginCheck(directory, saved) || (cleanup_pending && migration_failed)
     if (unverified && (action.kind === "automatic" || action.kind === "notice")) return null
     if (!unverified && saved.failed_sha256 && !saved.retired) {
       if (action.kind === "retire") return fail("upgrade_source_changed")
@@ -803,7 +854,7 @@ export async function previousData(directory: string, action: RetirementAction) 
     }
     const now = Date.now()
     const expires = (saved.published_at ? Date.parse(saved.published_at) : now) + 30 * day
-    const warn = !unverified && now >= expires - 3 * day
+    const warn = !cleanup_pending && !unverified && now >= expires - 3 * day
     const shown = saved.notice_shown_at ? Date.parse(saved.notice_shown_at) : undefined
     const deadline = Math.max(expires, (shown ?? now) + 3 * day)
     if (!Number.isFinite(deadline)) return fail("upgrade_receipt_invalid")
@@ -813,13 +864,13 @@ export async function previousData(directory: string, action: RetirementAction) 
         persistReceipt(directory, receipt, { ...saved, notice_shown_at: new Date(now).toISOString() }, saved)
       return null
     }
-    return await withUpgradeBackups(directory, backups => {
+    return await withUpgradeBackups(directory, excluded, backups => {
       const source = join(directory, PREVIOUS_MEMORY_FILE)
       const files = retirementFiles(directory, saved, backups)
       if (action.kind === "status") {
-        if (!files.length) return null
-        return { attempt: saved.attempt, bytes: files.reduce((sum, file) => sum + file.bytes, 0),
-          delete_at: unverified ? null : new Date(deadline).toISOString(), warn, acknowledged: shown !== undefined,
+        if (!files.length && !cleanup_pending) return null
+        return { cleanup_pending, migration_failed, can_retire: files.length > 0, attempt: saved.attempt, bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+          delete_at: unverified || cleanup_pending ? null : new Date(deadline).toISOString(), warn, acknowledged: shown !== undefined,
           retiring: !!saved.cleanup, unverified, ...(unverified ? { confirmation: unverifiedConfirmation(source, saved.attempt) } : {}) }
       }
       if (migrationBlockers(directory).length || restoreStateBlock(join(directory, MEMORY_FILE)) || restoreStateBlock(source))

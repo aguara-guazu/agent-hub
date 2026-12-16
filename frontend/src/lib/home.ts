@@ -127,7 +127,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
     },
     agents: { decisions, unreadOther },
     memory: {
-      ...(ready && modules?.memory && previous.data && !previous.data.migration_failed && previous.data.warn && !previous.data.retiring ? { previous: previous.data } : {}),
+      ...(ready && modules?.memory && previous.data && "attempt" in previous.data && previous.data.warn && !previous.data.retiring ? { previous: previous.data } : {}),
       duplicates: ready && full ? duplicates.data?.items ?? [] : [],
       identities: ready && full ? identities.data?.items ?? [] : [],
       suggestions: ready && full ? suggestions.data?.items ?? [] : [],

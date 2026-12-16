@@ -554,13 +554,13 @@ export async function withReplacementBackup<T>(directory: string, work: string, 
   })
 }
 
-export async function withUpgradeBackups<T>(directory: string, action: (names: string[]) => T) {
+export async function withUpgradeBackups<T>(directory: string, excluded: ReadonlySet<string>, action: (names: string[]) => T) {
   return withSnapshotLock(directory, async () => {
     const backups = join(directory, "backups")
     if (!(await lstat(backups)).isDirectory() || pendingRestore(directory)) throw new Error("upgrade_retirement_blocked")
     const names: string[] = []
     for (const { state } of readJournals(directory)) {
-      if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state)) continue
+      if (excluded.has(state.backup_id) || state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state)) continue
       const name = state.backup_id + ".ahb"
       const path = join(backups, name)
       const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {

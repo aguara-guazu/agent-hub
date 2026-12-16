@@ -79,9 +79,9 @@ export function PreviousBackupSetting({ ready }: { ready: boolean }) {
   }
   const remove = useMutation({
     mutationFn: ({ attempt, confirmation }: PreviousBackup) => api.post(previousPath + "/retire", { attempt, confirmation }),
-    onSuccess: () => {
-      cache.setQueryData(previousKey, null)
-      toast.success(t("system.previous.deleted"))
+    onSuccess: (_, backup) => {
+      cache.setQueryData(previousKey, backup.cleanup_pending ? { cleanup_pending: true, migration_failed: false, can_retire: false } : null)
+      toast.success(t(backup.cleanup_pending ? "system.previous.partialDelete" : "system.previous.deleted"))
     },
     onError: error => toast.error(t("system.previous.failed"), detail(error)),
     onSettled: () => { setConfirm(null); void cache.invalidateQueries({ queryKey: previousKey }) },
@@ -93,19 +93,30 @@ export function PreviousBackupSetting({ ready }: { ready: boolean }) {
   </SettingRow>
   const backup = query.data
   if (!backup) return null
-  if (backup.migration_failed) return <SettingRow label={t("system.previous.importFailed")} hint={t("system.previous.preserved")}>
+  const failed = backup.migration_failed && <SettingRow label={t("system.previous.importFailed")} hint={t("system.previous.preserved")}>
     <Chip tone="warn">{t("system.previous.notImported")}</Chip>
   </SettingRow>
+  const pending = backup.cleanup_pending && <SettingRow label={t("system.previous.cleanup")} hint={t("system.previous.cleanupRetry")}>
+    <Chip tone="warn">{t("system.previous.pending")}</Chip>
+  </SettingRow>
+  if (!("attempt" in backup) || backup.can_retire === false) return <>{failed}{pending}</>
   const confirmation = backup.confirmation ?? backup.attempt
   const large = backup.bytes >= 1024 ** 3
   const size = format.number(backup.bytes / (large ? 1024 ** 3 : 1024 ** 2), { maximumFractionDigits: 2 }) + (large ? " GiB" : " MiB")
+  const unchecked = backup.unverified && !backup.migration_failed
+  const hint = backup.retiring ? t("system.previous.retiring")
+    : unchecked ? t("system.previous.onHold")
+    : backup.cleanup_pending ? t("system.previous.paused") : <Deadline backup={backup} />
+  const loss = t(backup.migration_failed ? "system.previous.failedLoss" : unchecked ? "system.previous.unverifiedLoss" : "system.previous.loss")
   return <>
-    <SettingRow label={t(backup.unverified ? "system.previous.unverified" : "system.previous.label")}
-      hint={<>{size} · {backup.unverified ? t("system.previous.onHold") : backup.retiring ? t("system.previous.retiring") : <Deadline backup={backup} />}</>}>
+    {failed}
+    {pending}
+    <SettingRow label={t(unchecked ? "system.previous.unverified" : "system.previous.label")} hint={<>{size} · {hint}</>}>
       {backup.warn && !backup.retiring && <Chip tone="warn">{t("system.previous.soon")}</Chip>}
       <Button small disabled={remove.isPending} onClick={() => setConfirm(confirmation)}>{t("system.previous.remove")}</Button>
     </SettingRow>
-    <ConfirmDialog open={confirm === confirmation} title={t("system.previous.confirm")} message={t(backup.unverified ? "system.previous.unverifiedLoss" : "system.previous.loss")}
+    <ConfirmDialog open={confirm === confirmation} title={t("system.previous.confirm")}
+      message={backup.cleanup_pending ? loss + " " + t("system.previous.keepPending") : loss}
       confirmLabel={t("system.previous.remove")} busy={remove.isPending} onClose={() => setConfirm(null)}
       onConfirm={() => remove.mutate(backup)} />
   </>

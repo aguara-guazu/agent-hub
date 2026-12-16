@@ -737,6 +737,13 @@ const settings = {
   },
   system: {
     previous: {
+      cleanup: "Backup cleanup pending",
+      cleanupRetry: "We’ll try again the next time you open Agent Hub.",
+      pending: "Pending",
+      paused: "Automatic deletion paused",
+      keepPending: "The pending copy will be kept.",
+      failedLoss: "This deletes the 0.15 data, including changes that could not be imported, the upgrade backups and previous 1.x databases. You will no longer be able to return to 0.15 with this data.",
+      partialDelete: "The copy awaiting cleanup will be kept.",
       unverified: "Could not verify the previous version",
       onHold: "The backup will be kept until verification succeeds.",
       unverifiedLoss: "This also deletes the unverified 0.15 data, upgrade backups and previous 1.x databases. You will no longer be able to return to 0.15 with this data.",
