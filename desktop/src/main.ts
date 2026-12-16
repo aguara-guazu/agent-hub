@@ -189,9 +189,12 @@ const coreSupervisor = new CoreSupervisor({
   env: coreEnv,
 })
 /** Entorno del daemon; vivo por la misma razón que el de core. */
+const desktopStarted = performance.timeOrigin
 const daemonEnv: NodeJS.ProcessEnv = {
     ...sharedEnv,
     AGENTHUBD_LOCAL: '1',
+    AGENTHUBD_DESKTOP_PID: String(process.pid),
+    AGENTHUBD_DESKTOP_STARTED: String(desktopStarted),
     AGENTHUBD_URL: CORE_BASE_URL,
     AGENTHUBD_STATE_DIR: stateDir,
     AGENTHUBD_REQUEST_TIMEOUT: '3',
@@ -1359,8 +1362,12 @@ function consoleUrl(token: string): string {
   url.searchParams.set('sso_token', token)
   return url.toString()
 }
+function recordDesktopVisibility(visible: boolean) {
+  const state = { pid: process.pid, started: desktopStarted, visible, at: Date.now() }
+  try { writeFileSync(join(stateDir, "desktop-visibility.json"), JSON.stringify(state), { mode: 0o600 }) } catch { /* best effort */ }
+}
 function publishDesktopVisibility(visible: boolean) {
-  try { writeFileSync(join(stateDir, "desktop-visibility.json"), JSON.stringify({ visible, at: Date.now() }), { mode: 0o600 }) } catch { /* best effort */ }
+  recordDesktopVisibility(visible)
   const win = liveWindow()
   if (!win) return
   try { win.webContents.send(IPC.windowVisibilityChanged, visible) } catch { /* renderer no disponible */ }
@@ -1779,6 +1786,10 @@ else {
     registerIpc()
     createTray()
     createWindow(token, hidden)
+    setInterval(() => {
+      const win = liveWindow()
+      recordDesktopVisibility(Boolean(win?.isVisible() && !win.isMinimized()))
+    }, 15_000).unref()
     registerShowWindowShortcut()
     app.on('activate', showWindow)
     // Recover any interrupted transaction and finish cleanup before a new download can create a directory it might remove.

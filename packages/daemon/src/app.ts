@@ -460,9 +460,10 @@ export class DaemonApp {
   }
 
   /** Observa la biblioteca para adelantar el reescaneo. Devuelve cómo dejar de observar. */
-  watchExternalSkills(): () => void {
+  watchExternalSkills(onChange?: () => void): () => void {
     return watchExternalSkills(this.home, () => {
       this.externalDirty = true
+      onChange?.()
     })
   }
 
