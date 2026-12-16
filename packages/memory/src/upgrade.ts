@@ -625,7 +625,18 @@ async function runUpgrade(directory: string, vault: Vault, report: Progress, sta
     if (auxiliaries.some(suffix => stat(source + suffix))) fail("upgrade_orphan_auxiliary")
     return
   }
-  const release = await acquireFileLock(join(directory, ".upgrade.lock"), { timeoutMs: 1_800_000 })
+  let nextReport = 0
+  const release = await acquireFileLock(join(directory, ".upgrade.lock"), {
+    timeoutMs: 10 * 60_000,
+    onWait: elapsed => {
+      if (elapsed < nextReport) return
+      nextReport = elapsed + 4_000
+      report("Esperando que otro proceso libere los datos", 1)
+    },
+  }).catch(error => {
+    if (error instanceof Error && error.message === "snapshot_lock_timeout") return fail("upgrade_lock_timeout")
+    throw error
+  })
   const attempt = randomUUID()
   try {
     sweepStages(directory)

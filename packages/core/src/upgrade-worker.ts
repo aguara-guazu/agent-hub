@@ -14,6 +14,8 @@ try {
   const code = /^[a-z_]{1,80}$/.test(reason) ? reason : "upgrade_failed"
   const message = space ? failure.code === "snapshot_insufficient_space" ? failure.message :
     "No hay espacio suficiente. Liberá espacio y volvé a intentarlo." :
+    code === "upgrade_lock_timeout" ?
+      "Otro proceso no liberó los datos en 10 minutos. Cerrá ese proceso y elegí Reintentar." :
     code === "upgrade_proc_unavailable" ?
       "No se pudo comprobar si tus datos están en uso. Revisá el acceso a /proc. Para identificar archivos abiertos, instalá lsof (paquete lsof)." :
     code === "upgrade_runtime_unconfirmed" ?

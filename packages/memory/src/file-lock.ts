@@ -16,6 +16,8 @@ export interface LockOptions {
   timeoutMs?: number
   staleMs?: number
   retryMs?: number
+  /** Solo para la espera asíncrona de acceso exclusivo. */
+  onWait?: (elapsedMs: number) => void
 }
 
 export type LockProbe = "free" | "held" | "unknown"
@@ -149,15 +151,12 @@ function beginExclusiveSync(db: DatabaseSync, timeoutMs: number, retryMs: number
   }
 }
 
-async function beginExclusive(db: DatabaseSync, timeoutMs: number, retryMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs
+async function beginExclusive(db: DatabaseSync, wait: () => Promise<void>): Promise<void> {
   for (;;) {
     try { db.exec("BEGIN EXCLUSIVE"); return } catch (error) {
       try { db.exec("ROLLBACK") } catch { /* no transaction */ }
       if (!busy(error)) throw error
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) throw new Error("snapshot_lock_timeout")
-      await new Promise(resolve => setTimeout(resolve, Math.min(retryMs, remaining)))
+      await wait()
     }
   }
 }
@@ -403,18 +402,20 @@ function acquireExclusiveSync(path: string, options: LockOptions = {}): () => vo
 async function acquireExclusive(path: string, options: LockOptions = {}): Promise<() => Promise<void>> {
   const timeout = options.timeoutMs ?? 30_000, retry = Math.max(5, options.retryMs ?? 10)
   const lockPath = lockDatabasePath(path), ownerPath = resolve(path)
-  const deadline = Date.now() + timeout
+  const started = Date.now()
+  // Tanto la apertura como BEGIN EXCLUSIVE pueden encontrar SQLITE_BUSY.
+  // Las dos esperas comparten el límite y el mismo informe de progreso.
+  const wait = async () => {
+    const elapsed = Date.now() - started
+    if (elapsed >= timeout) throw new Error("snapshot_lock_timeout")
+    options.onWait?.(elapsed)
+    await new Promise(resolve => setTimeout(resolve, Math.min(retry, timeout - elapsed)))
+  }
   for (;;) {
     const state = stateFor(lockPath)
     if (state.mode === "exclusive" || state.mode === "acquiring-exclusive") throw new Error("snapshot_lock_reentrant")
-    if (state.mode === "shared" && state.sharedCount > 0) {
-      if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
-      await new Promise(resolve => setTimeout(resolve, Math.min(retry, Math.max(1, deadline - Date.now()))))
-      continue
-    }
     if (state.mode === "shared" || state.mode === "acquiring-shared" || state.mode === "releasing") {
-      if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
-      await new Promise(resolve => setTimeout(resolve, Math.min(retry, Math.max(1, deadline - Date.now()))))
+      await wait()
       continue
     }
     state.mode = "acquiring-exclusive"
@@ -422,7 +423,7 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
     try {
       if (!db) db = openLockDatabase(lockPath)
       try { db.exec("COMMIT") } catch { /* no transaction */ }
-      await beginExclusive(db, Math.max(0, deadline - Date.now()), retry)
+      await beginExclusive(db, wait)
       state.db = db
       const token = randomUUID()
       state.token = token
@@ -450,8 +451,7 @@ async function acquireExclusive(path: string, options: LockOptions = {}): Promis
       state.mode = "free"
       states.delete(lockPath)
       if (busy(error)) {
-        if (Date.now() >= deadline) throw new Error("snapshot_lock_timeout")
-        await new Promise(resolve => setTimeout(resolve, Math.min(retry, Math.max(1, deadline - Date.now()))))
+        await wait()
         continue
       }
       throw error
