@@ -19,7 +19,7 @@ function Deadline({ backup, compact = false }: { backup: PreviousBackup; compact
   const { attempt, warn, acknowledged, retiring, delete_at } = backup
   useLayoutEffect(() => {
     const element = ref.current
-    if (!element || !visible || !warn || acknowledged || retiring || typeof IntersectionObserver === "undefined") return
+    if (!delete_at || !element || !visible || !warn || acknowledged || retiring || typeof IntersectionObserver === "undefined") return
     const controller = new AbortController()
     const { signal } = controller
     let revision = 0
@@ -42,6 +42,7 @@ function Deadline({ backup, compact = false }: { backup: PreviousBackup; compact
     observer.observe(element)
     return () => { controller.abort(); observer.disconnect() }
   }, [visible, warn, acknowledged, retiring, attempt, cache, delete_at])
+  if (!delete_at) return null
   const date = format.date(delete_at)
   return <span ref={ref} title={date}>{t("system.previous.deadline", { when: compact ? format.relative(delete_at) : date })}</span>
 }
@@ -77,7 +78,7 @@ export function PreviousBackupSetting({ ready }: { ready: boolean }) {
     }
   }
   const remove = useMutation({
-    mutationFn: (attempt: string) => api.post(previousPath + "/retire", { attempt }),
+    mutationFn: ({ attempt, confirmation }: PreviousBackup) => api.post(previousPath + "/retire", { attempt, confirmation }),
     onSuccess: () => {
       cache.setQueryData(previousKey, null)
       toast.success(t("system.previous.deleted"))
@@ -95,15 +96,17 @@ export function PreviousBackupSetting({ ready }: { ready: boolean }) {
   if (backup.migration_failed) return <SettingRow label={t("system.previous.importFailed")} hint={t("system.previous.preserved")}>
     <Chip tone="warn">{t("system.previous.notImported")}</Chip>
   </SettingRow>
+  const confirmation = backup.confirmation ?? backup.attempt
   const large = backup.bytes >= 1024 ** 3
   const size = format.number(backup.bytes / (large ? 1024 ** 3 : 1024 ** 2), { maximumFractionDigits: 2 }) + (large ? " GiB" : " MiB")
   return <>
-    <SettingRow label={t("system.previous.label")} hint={<>{size} · {backup.retiring ? t("system.previous.retiring") : <Deadline backup={backup} />}</>}>
+    <SettingRow label={t(backup.unverified ? "system.previous.unverified" : "system.previous.label")}
+      hint={<>{size} · {backup.unverified ? t("system.previous.onHold") : backup.retiring ? t("system.previous.retiring") : <Deadline backup={backup} />}</>}>
       {backup.warn && !backup.retiring && <Chip tone="warn">{t("system.previous.soon")}</Chip>}
-      <Button small disabled={remove.isPending} onClick={() => setConfirm(backup.attempt)}>{t("system.previous.remove")}</Button>
+      <Button small disabled={remove.isPending} onClick={() => setConfirm(confirmation)}>{t("system.previous.remove")}</Button>
     </SettingRow>
-    <ConfirmDialog open={confirm === backup.attempt} title={t("system.previous.confirm")} message={t("system.previous.loss")}
+    <ConfirmDialog open={confirm === confirmation} title={t("system.previous.confirm")} message={t(backup.unverified ? "system.previous.unverifiedLoss" : "system.previous.loss")}
       confirmLabel={t("system.previous.remove")} busy={remove.isPending} onClose={() => setConfirm(null)}
-      onConfirm={() => remove.mutate(backup.attempt)} />
+      onConfirm={() => remove.mutate(backup)} />
   </>
 }

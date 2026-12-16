@@ -735,6 +735,9 @@ const settings = {
   },
   system: {
     previous: {
+      unverified: "No se pudo comprobar la versión anterior",
+      onHold: "Conservamos el respaldo hasta poder comprobarla.",
+      unverifiedLoss: "También se borrarán los datos de 0.15 que no se pudieron comprobar, los respaldos de la actualización y las bases anteriores de 1.x. Ya no vas a poder volver a 0.15 con esos datos.",
       importFailed: "No se pudieron traer los cambios de 0.15",
       preserved: "Seguís con los datos de 1.x. Conservamos el respaldo.",
       notImported: "Sin importar",

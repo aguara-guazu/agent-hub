@@ -727,7 +727,15 @@ export function pendingUpgrade(directory: string, vault: Vault) {
 }
 
 const day = 86_400_000
-type RetirementAction = { kind: "status" | "automatic" } | { kind: "notice" | "retire"; attempt: string }
+type RetirementAction = { kind: "status" | "automatic" } | { kind: "notice" | "retire"; attempt: string; confirmation?: string }
+
+// Una confirmación de borrado normal no autoriza descartar cambios que se
+// detectaron después. Solo vinculamos el diálogo a las identidades en disco,
+// sin sellar como válido el contenido de un WAL dudoso.
+function unverifiedConfirmation(source: string, attempt: string) {
+  const files = ["", "-wal", "-journal"].map(suffix => stamp(source + suffix))
+  return createHash("sha256").update(JSON.stringify([attempt, files])).digest("hex")
+}
 
 function retirementFile(directory: string, name: string) {
   const info = stat(join(directory, name))
@@ -773,14 +781,18 @@ export async function previousData(directory: string, action: RetirementAction) 
     const saved = readReceipt(receipt)
     if ("attempt" in action && (action.attempt !== saved?.attempt || !saved.published || saved.cleanup_done))
       fail("upgrade_attempt_changed")
-    if (!saved?.published || !saved.published_at || saved.cleanup_done || saved.provisional) return null
-    if (saved.failed_sha256 && !saved.retired) {
+    if (!saved?.published || saved.cleanup_done || saved.provisional) return null
+    // Si la validación falló, se conserva la identidad anterior. Esa misma
+    // diferencia vuelve a activar la comprobación en el siguiente arranque.
+    const unverified = needsOriginCheck(directory, saved)
+    if (unverified && (action.kind === "automatic" || action.kind === "notice")) return null
+    if (!unverified && saved.failed_sha256 && !saved.retired) {
       if (action.kind === "retire") return fail("upgrade_source_changed")
       return { migration_failed: true as const }
     }
     const now = Date.now()
-    const expires = Date.parse(saved.published_at) + 30 * day
-    const warn = now >= expires - 3 * day
+    const expires = (saved.published_at ? Date.parse(saved.published_at) : now) + 30 * day
+    const warn = !unverified && now >= expires - 3 * day
     const shown = saved.notice_shown_at ? Date.parse(saved.notice_shown_at) : undefined
     const deadline = Math.max(expires, (shown ?? now) + 3 * day)
     if (!Number.isFinite(deadline)) return fail("upgrade_receipt_invalid")
@@ -791,20 +803,25 @@ export async function previousData(directory: string, action: RetirementAction) 
       return null
     }
     return await withUpgradeBackups(directory, backups => {
+      const source = join(directory, PREVIOUS_MEMORY_FILE)
       const files = retirementFiles(directory, saved, backups)
       if (action.kind === "status") {
         if (!files.length) return null
         return { attempt: saved.attempt, bytes: files.reduce((sum, file) => sum + file.bytes, 0),
-          delete_at: new Date(deadline).toISOString(), warn, acknowledged: shown !== undefined, retiring: !!saved.cleanup }
+          delete_at: unverified ? null : new Date(deadline).toISOString(), warn, acknowledged: shown !== undefined,
+          retiring: !!saved.cleanup, unverified, ...(unverified ? { confirmation: unverifiedConfirmation(source, saved.attempt) } : {}) }
       }
-      const source = join(directory, PREVIOUS_MEMORY_FILE)
       if (migrationBlockers(directory).length || restoreStateBlock(join(directory, MEMORY_FILE)) || restoreStateBlock(source))
         return fail("upgrade_retirement_blocked")
       if (!saved.retired && !files.some(file => file.name === PREVIOUS_MEMORY_FILE))
         return fail("upgrade_source_changed")
       if (files.some(file => file.name === PREVIOUS_MEMORY_FILE)) {
         requireOffline(directory, source)
-        if (!saved.retired && origin(source) !== saved.source) return fail("upgrade_source_changed")
+        if (unverified) {
+          if (action.kind !== "retire" || action.confirmation !== unverifiedConfirmation(source, saved.attempt))
+            return fail("upgrade_attempt_changed")
+        } else if (action.kind === "retire" && action.confirmation) return fail("upgrade_attempt_changed")
+        else if (!saved.retired && origin(source) !== saved.source) return fail("upgrade_source_changed")
       }
       let plan = saved
       if (!saved.cleanup) {

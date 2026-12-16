@@ -737,6 +737,9 @@ const settings = {
   },
   system: {
     previous: {
+      unverified: "Could not verify the previous version",
+      onHold: "The backup will be kept until verification succeeds.",
+      unverifiedLoss: "This also deletes the unverified 0.15 data, upgrade backups and previous 1.x databases. You will no longer be able to return to 0.15 with this data.",
       importFailed: "Could not import changes from 0.15",
       preserved: "You’re still using your 1.x data. The backup has been kept.",
       notImported: "Not imported",

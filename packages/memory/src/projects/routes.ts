@@ -110,8 +110,10 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
   app.get("/api/memory/backups/previous", { preHandler: auth }, () => previous({ kind: "status" }))
   for (const kind of ["notice", "retire"] as const) {
     app.post("/api/memory/backups/previous/" + kind, { preHandler: auth }, request => {
-      const { attempt } = parse(z.object({ attempt: z.uuid() }).strict(), request.body)
-      return previous({ kind, attempt })
+      const { attempt, confirmation } = parse(z.object({
+        attempt: z.uuid(), confirmation: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      }).strict(), request.body)
+      return previous({ kind, attempt, ...(confirmation ? { confirmation } : {}) })
     })
   }
   app.get("/api/memory/backups", { preHandler: auth }, async () => (await service.get()).snapshots.list())

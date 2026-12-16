@@ -5,7 +5,9 @@ export interface PreviousBackup {
   migration_failed?: false
   attempt: string
   bytes: number
-  delete_at: string
+  delete_at: string | null
+  unverified: boolean
+  confirmation?: string
   warn: boolean
   acknowledged: boolean
   retiring: boolean
