@@ -701,6 +701,8 @@ const settings = {
     creating: "Creando…",
     created: "Respaldo descargado",
     createFailed: "No se creó el respaldo",
+    pickerUnavailable: "Este entorno no permite elegir dónde guardar el respaldo",
+    pickerFailed: "No se pudo elegir dónde guardar el respaldo",
     downloadFailed: "El respaldo se creó, pero no se pudo descargar",
     restore: {
       label: "Restaurar un respaldo",

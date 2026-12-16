@@ -41,7 +41,14 @@ export default function Respaldos() {
     void pickSaveFile("agenthub-snapshot.ahb").then(target => {
       saveTarget.current = target
       backup.mutate({})
-    }).catch(error => toast.error(t("backups.downloadFailed"), detail(error)))
+    }).catch(error => {
+      if (error?.name === "AbortError") return
+      if (error instanceof ApiError && error.code === "save_picker_unavailable") {
+        toast.error(t("backups.pickerUnavailable"))
+        return
+      }
+      toast.error(t("backups.pickerFailed"), detail(error))
+    })
   }
   const restore = useMutation({
     mutationFn: ({ path, allowUnauthenticated }: { path: string; allowUnauthenticated?: boolean }) => api.post("/memory/restore", { path, allow_unauthenticated: allowUnauthenticated === true }),

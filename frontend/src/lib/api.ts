@@ -44,7 +44,7 @@ type SaveFilePicker = (options?: SaveFilePickerOptions) => Promise<SaveFileHandl
 
 async function savePicker(): Promise<SaveFilePicker> {
   const picker = (window as unknown as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker
-  if (!picker) throw new ApiError(0, "Este entorno no permite guardar la descarga sin cargarla en memoria")
+  if (typeof picker !== "function") throw new ApiError(0, "Este entorno no permite guardar la descarga sin cargarla en memoria", "save_picker_unavailable")
   return picker
 }
 

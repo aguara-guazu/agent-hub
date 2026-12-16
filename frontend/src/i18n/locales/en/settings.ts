@@ -703,6 +703,8 @@ const settings = {
     creating: "Creating…",
     created: "Backup downloaded",
     createFailed: "The backup wasn't created",
+    pickerUnavailable: "This environment doesn’t support choosing where to save the backup",
+    pickerFailed: "Couldn’t select a destination for the backup",
     downloadFailed: "The backup was created but couldn't be downloaded",
     restore: {
       label: "Restore a backup",
