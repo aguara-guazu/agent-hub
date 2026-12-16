@@ -619,7 +619,9 @@ async function applyThroughHubStop(update: Extract<UpdateStatus, { state: 'downl
     try { updateStore.writeStopIntent({ ...(updateStore.readStopIntent() ?? intent), ...(view ? { stop_id: view.stopId } : {}), cooldown_until: cooldown }) }
     catch (error) { updaterLog(`[updater] no se pudo guardar el enfriamiento: ${error instanceof Error ? error.message : String(error)}`) }
     updaterLog(`[updater] v${update.version}: parada coordinada ${outcome.kind}${outcome.kind === 'failed' ? ` (${outcome.code})` : ''}; sin nueva parada hasta ${cooldown}`)
-    return postpone(update.version, [{ code: outcome.kind === 'failed' ? outcome.code : `stop_${outcome.kind}` }])
+    const code = outcome.kind === 'failed' ? outcome.code
+      : view?.error?.code === 'backup_failed' ? 'backup_failed' : `stop_${outcome.kind}`
+    return postpone(update.version, [{ code }])
   }
   lastPostponed = ''
   setUpdateReport({ phase: 'applying', version: update.version, ...(update.trust ? { trust: update.trust } : {}) })

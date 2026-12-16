@@ -332,7 +332,24 @@ export class MemoryService {
     const stop: HubStopCoordinator = new HubStopCoordinator({ db, chat: operations.chat,
       ...(operations.fleet instanceof HubTeamRuntime ? { fleet: operations.fleet } : {}), admission: this.admission,
       confirmUpdate: id => snapshots.confirmUpdate(id),
-      backup: (reason?: string) => this.createSnapshot({ requireFleetIdle: false, ...(reason ? { reason } : {}) }), log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
+      backup: async (reason, signal) => {
+        if (!reason) {
+          // A new profile already has schema, housekeeping settings and this stop's own rows.
+          const [content] = await db.queryWriter(`SELECT 1 WHERE
+            EXISTS(SELECT 1 FROM entities) OR EXISTS(SELECT 1 FROM connectors) OR EXISTS(SELECT 1 FROM rules)
+            OR EXISTS(SELECT 1 FROM tasks) OR EXISTS(SELECT 1 FROM agent_notes) OR EXISTS(SELECT 1 FROM chat_messages)
+            OR EXISTS(SELECT 1 FROM schedules) OR EXISTS(SELECT 1 FROM recordings) OR EXISTS(SELECT 1 FROM changes)
+            OR EXISTS(SELECT 1 FROM assistant_overview_messages) OR EXISTS(SELECT 1 FROM chat_team_plans)`)
+          if (!content) return null
+        }
+        signal?.throwIfAborted()
+        return snapshots.create({ ...(reason ? { reason } : {}), barrier: () => {
+          // A timed-out backup may still have been waiting for the snapshot lock.
+          signal?.throwIfAborted()
+          return this.snapshotBarrier(false)
+        } })
+      },
+      log: hubLog(this.directory), ...(this.startupTransaction ? { startupTransaction: this.startupTransaction } : {}),
       ...(this.legacyGateways ? { legacyGateways: this.legacyGateways } : {}) })
     if (this.orchestrationOwner) {
       operations.hubStop = stop

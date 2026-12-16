@@ -57,7 +57,7 @@ public static class AgentHubBackupCredential {
     CREDENTIAL c = new CREDENTIAL();
     c.Type = 1; c.TargetName = target; c.UserName = user; c.Persist = 2;
     c.CredentialBlob = Marshal.StringToCoTaskMemUni(secret);
-    c.CredentialBlobSize = (uint)System.Text.Encoding.Unicode.GetByteCount(secret);
+    c.CredentialBlobSize = System.Text.Encoding.Unicode.GetByteCount(secret);
     try { return CredWriteW(ref c, 0); } finally { Marshal.ZeroFreeCoTaskMemUnicode(c.CredentialBlob); }
   }
 }
