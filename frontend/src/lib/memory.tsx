@@ -34,9 +34,11 @@ export function useMemoryRevision() {
   const visible = useDocumentVisible()
   useEffect(() => {
     if (!visible) return
-    let stopped = false
+    const controller = new AbortController()
+    const { signal } = controller
     let revision: number | undefined
-    const pause = () => new Promise(resolve => setTimeout(resolve, 2_000))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const pause = () => new Promise<void>(resolve => { timer = setTimeout(resolve, 2_000) })
     const invalidate = (resources?: string[]) => {
       const targets = resources?.length ? new Set(resources) : null
       if (!targets || targets.has("memory")) void cache.invalidateQueries({ queryKey: ["memory"] })
@@ -47,10 +49,15 @@ export function useMemoryRevision() {
       if (!targets || targets.has("automations")) void cache.invalidateQueries({ queryKey: ["automations"] })
     }
     const loop = async () => {
-      while (!stopped) {
+      while (!signal.aborted) {
         try {
-          const result = await api.get<{ revision: number; resources?: string[] }>(`/memory/revision?since=${revision ?? 0}`)
-          if (stopped) break
+          const result = await api.get<{ revision: number; resources?: string[] }>(`/memory/revision?since=${revision ?? 0}`, signal)
+          if (signal.aborted) break
+          // An incompatible response must back off even before the first valid revision.
+          if (!Number.isSafeInteger(result?.revision) || result.revision < 0) {
+            await pause()
+            continue
+          }
           const unchanged = result.revision === (revision ?? 0)
           if (result.revision !== revision) {
             // The first response is the baseline: queries may have read before it arrived.
@@ -59,13 +66,13 @@ export function useMemoryRevision() {
           }
           if (unchanged) await pause()
         } catch {
-          if (stopped) break
+          if (signal.aborted) break
           await pause()
         }
       }
     }
     void loop()
-    return () => { stopped = true }
+    return () => { controller.abort(); clearTimeout(timer) }
   }, [cache, visible])
 }
 export function entityPath(entity: { id: string; kind: string }, project?: string) {
