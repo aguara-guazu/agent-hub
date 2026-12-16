@@ -36,12 +36,12 @@ describe.skipIf(!url)('migración de PostgreSQL real a SQLite', () => {
       await source.query(postgresMigrations[i]!); await source.query('INSERT INTO schema_versions VALUES($1)', [i + 1])
     }
   }
-  async function expectFailure(pattern: RegExp) {
-    const result = await migrateLegacyMemory(directory, vault)
+  async function expectFailure(pattern: RegExp, target = directory) {
+    const result = await migrateLegacyMemory(target, vault)
     expect(result.state).toBe('failed'); expect(result.error).toMatch(pattern)
-    expect(existsSync(databaseFile(directory))).toBe(false)
-    expect(existsSync(databaseFile(directory) + '.migrating')).toBe(false)
-    expect(needsMigration(directory, vault)).toBe(true)
+    expect(existsSync(databaseFile(target))).toBe(false)
+    expect(existsSync(databaseFile(target) + '.migrating')).toBe(false)
+    expect(needsMigration(target, vault)).toBe(true)
   }
 
   it('rechaza una base sin esquema en lugar de activar una copia de cero filas', async () => {
@@ -62,8 +62,9 @@ describe.skipIf(!url)('migración de PostgreSQL real a SQLite', () => {
   it('rechaza versiones desconocidas y un historial con huecos', async () => {
     await schema(); await source.query('INSERT INTO schema_versions VALUES(5)')
     await expectFailure(/versión del esquema/)
+    // A prior attempt takes precedence over source validation. Keep its evidence intact.
     await source.query('DELETE FROM schema_versions WHERE version IN (2,5)')
-    await expectFailure(/historial está incompleto/)
+    await expectFailure(/historial está incompleto/, await mkdtemp(join(directory, 'gap-')))
   })
   it.each([1, 2, 3, 4])('importa el esquema %i preservando datos, vectores, relaciones y originales', async version => {
     await schema(version)
