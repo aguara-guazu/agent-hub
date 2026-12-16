@@ -4,7 +4,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import { createReadStream, existsSync } from "node:fs"
 import { lstat, mkdir, open, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises"
 import { dirname, join, relative, resolve, sep, basename } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import { DatabaseSync, backup as sqliteBackup } from "node:sqlite"
 import { Transform } from "node:stream"
 import { Worker } from "node:worker_threads"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -77,7 +77,7 @@ export interface SnapshotManifest {
   excluded_recordings?: string[]
   absent_databases?: string[]
   signing_key?: { source: "vault" | "env" | "keychain"; id: string }
-  upgrade?: { source: string; attempt: string }
+  upgrade?: { source: string; attempt: string; auxiliary?: Record<string, string> }
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
@@ -205,6 +205,7 @@ export interface SnapshotOptions {
   onBackupCopy?: (bytes: number) => void
   onArchiveProgress?: (rawBytes: number) => void
   onSpaceEntry?: () => void
+  onSourceCheck?: (bytes: number) => void
   onTransfer?: (operation: "write" | "verify" | "extract", bytes: number) => void
   hubDatabase?: string | undefined
   appVersion?: string | undefined
@@ -513,7 +514,11 @@ function protectedSnapshots(directory: string, memoryDatabase: string, verified:
 
 function sameSnapshotContents(a: SnapshotManifest, b: SnapshotManifest) {
   const files = (manifest: SnapshotManifest) => manifest.entries.map(entry => entry.name + ":" + entry.raw_sha256).sort()
-  return canonical(files(a)) === canonical(files(b)) && canonical(a.excluded_recordings ?? []) === canonical(b.excluded_recordings ?? [])
+  return !!a.upgrade?.auxiliary && !!b.upgrade?.auxiliary &&
+    canonical(a.upgrade.auxiliary) === canonical(b.upgrade.auxiliary) &&
+    canonical(a.directories) === canonical(b.directories) &&
+    canonical(a.absent_databases ?? []) === canonical(b.absent_databases ?? []) &&
+    canonical(files(a)) === canonical(files(b)) && canonical(a.excluded_recordings ?? []) === canonical(b.excluded_recordings ?? [])
 }
 function targets(directory: string, hubDatabase?: string, desktopRecordings?: string): SnapshotTargets {
   return {
@@ -525,10 +530,11 @@ function targets(directory: string, hubDatabase?: string, desktopRecordings?: st
     ...(desktopRecordings ? { desktopRecordings } : {}),
   }
 }
-async function listFiles(root: string): Promise<string[]> {
+async function listFiles(root: string, visited?: () => void): Promise<string[]> {
   const files: string[] = []
   const walk = async (dir: string) => {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
+      visited?.()
       if (isReservedRecordingsLockName(entry.name)) continue
       const path = join(dir, entry.name)
       if (entry.isSymbolicLink()) throw new Error("snapshot_symlink_unsupported")
@@ -699,10 +705,92 @@ export class SnapshotStore {
   }
   private get backups(): string { return join(this.directory, "backups") }
 
-  async reusableUpgrade(source: string): Promise<SnapshotManifest | undefined> {
+  private async sourceHash(path: string): Promise<string> {
+    const hash = createHash("sha256")
+    let bytes = 0
+    for await (const chunk of createReadStream(path, { highWaterMark: 1024 ** 2 })) {
+      hash.update(chunk)
+      bytes += (chunk as Buffer).length
+      this.options.onSourceCheck?.(bytes)
+    }
+    return hash.digest("hex")
+  }
+
+  // SQLite incorpora el WAL en la imagen. Comparar antes de sanear credenciales,
+  // porque el saneamiento puede cambiar las fechas aunque el origen sea idéntico.
+  private async sameAuxiliaryDatabases(manifest: SnapshotManifest, work: string): Promise<boolean> {
+    const expected = manifest.upgrade?.auxiliary
+    if (!expected) return false
+    const paths = { "hub.db": this.targets.hubDb, "decisions.sqlite": this.targets.decisionsDb }
+    for (const [name, path] of Object.entries(paths)) {
+      if (!existsSync(path)) {
+        if (!manifest.absent_databases?.includes(name)) return false
+        continue
+      }
+      const entry = manifest.entries.find(item => item.name === "databases/" + name)
+      if (!entry || !expected[name]) return false
+      const temp = join(work, "compare-" + name)
+      const gated = openDatabaseWithGate(path, { readOnly: true })
+      try {
+        const { db } = gated
+        db.exec("BEGIN")
+        const page = Number(db.prepare("PRAGMA page_size").get()!.page_size)
+        const count = Number(db.prepare("PRAGMA page_count").get()!.page_count)
+        await requireBackupSpace(this.directory, [], [], false, BigInt(page) * BigInt(count))
+        await sqliteBackup(db, temp, {
+          progress: ({ totalPages, remainingPages }) => this.options.onSourceCheck?.((totalPages - remainingPages) * page),
+        })
+        if (await this.sourceHash(temp) !== expected[name]) return false
+      } finally {
+        gated.release()
+        await rm(temp, { force: true })
+      }
+    }
+    return true
+  }
+
+  private async sameSourceFiles(manifest: SnapshotManifest): Promise<boolean> {
+    const expected = new Map(manifest.entries.filter(entry => entry.kind !== "database").map(entry => [entry.name, entry]))
+    const directories = new Set<string>(manifest.directories)
+    const { originals, recordings, desktopRecordings } = this.targets
+    for (const [prefix, root] of [["originals", originals], ["recordings", recordings], ["desktop-recordings", desktopRecordings]] as const) {
+      if (!root || !existsSync(root)) {
+        if (directories.has(prefix)) return false
+        continue
+      }
+      if (!directories.has(prefix) || !(await lstat(root)).isDirectory()) return false
+      const pause = prefix === "desktop-recordings" ? await this.pauseDesktopRecordings(randomUUID()) : undefined
+      try {
+        if (pause) {
+          const included = new Set(pause.finalized)
+          const excluded = (await readdir(root, { withFileTypes: true }))
+            .filter(item => item.isDirectory() && RECORDING_ID.test(item.name) && !included.has(item.name))
+            .map(item => item.name).sort()
+          if (canonical(excluded) !== canonical(manifest.excluded_recordings ?? [])) return false
+        }
+        const roots = pause ? pause.finalized.map(id => join(root, id)) : [root]
+        for (const folder of roots) {
+          for (const path of await listFiles(folder, this.options.onSpaceEntry)) {
+            const name = prefix + "/" + relative(root, path).split(sep).join("/")
+            const entry = expected.get(name)
+            if (!entry || (await lstat(path)).size !== entry.raw_bytes || await this.sourceHash(path) !== entry.raw_sha256) return false
+            expected.delete(name)
+            this.options.onSpaceEntry?.()
+          }
+        }
+      } finally { await pause?.release() }
+    }
+    return expected.size === 0
+  }
+
+  async reusableUpgrade(work: string, fingerprint: () => Promise<string>): Promise<SnapshotManifest | undefined> {
     return withSnapshotLock(this.directory, async () => {
-      for (const { state } of readJournals(this.directory)) {
-        if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state) || state.manifest?.upgrade?.source !== source) continue
+      let source: string | undefined
+      const candidates = readJournals(this.directory).sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
+      for (const { state } of candidates) {
+        if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state) || !state.manifest?.upgrade) continue
+        source ??= await fingerprint()
+        if (state.manifest.upgrade.source !== source) continue
         const path = join(this.backups, state.backup_id + ".ahb")
         const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "ENOENT") throw error
@@ -710,9 +798,10 @@ export class SnapshotStore {
         })
         if (!info) continue
         if (!info.isFile() || info.nlink !== 1) throw new Error("upgrade_backup_changed")
-        const manifest = await this.verifyGood(path)
+        const manifest = await this.verifyGood(path, true)
         if (manifest.id !== state.backup_id || manifest.generation !== state.generation || manifest.upgrade?.source !== source)
           throw new Error("upgrade_backup_changed")
+        if (!await this.sameAuxiliaryDatabases(manifest, work) || !await this.sameSourceFiles(manifest)) continue
         if (state.state === "preparing") {
           await fsyncDirectory(this.backups)
           await journal(this.directory, { ...state, state: "published", updated_at: now() })
@@ -942,7 +1031,9 @@ export class SnapshotStore {
       await releaseRecordings()
       releaseRecordings = async () => {}
       const result = await done
+      const auxiliary: Record<string, string> = {}
       for (const db of result.databases) {
+        if (this.options.upgrade && db.name !== "memory.sqlite") auxiliary[db.name] = await this.sourceHash(db.path)
         sanitizeDatabase(db.path)
         if (db.name === "memory.sqlite") this.options.onInspectCopy?.(db.path)
         const info = inspectDatabase(db.path)
@@ -968,7 +1059,7 @@ export class SnapshotStore {
       }
       const auth = authKey(this.vault, true)
       if (!auth) throw new Error("snapshot_auth_key_unavailable")
-      if (this.options.upgrade) unsigned.upgrade = this.options.upgrade
+      if (this.options.upgrade) unsigned.upgrade = { ...this.options.upgrade, auxiliary }
       unsigned.signing_key = { source: signingSource(auth.generation), id: auth.generation }
       const manifest: SnapshotManifest = { ...unsigned, auth: { algorithm: "hmac-sha256", value: authenticate(unsigned, auth.key), key_id: auth.generation } }
       const memorySource = result.databases.find(db => db.name === "memory.sqlite")
@@ -1038,11 +1129,12 @@ export class SnapshotStore {
     } finally { await handle.close() }
   }
 
-  private async verifyGood(path: string): Promise<SnapshotManifest> {
+  private async verifyGood(path: string, checkSpace = false): Promise<SnapshotManifest> {
     const manifest = await this.verify(path, true)
     for (const db of manifest.databases) {
       const entry = manifest.entries.find(item => item.name === db.entry)
       if (!entry) throw new Error("snapshot_manifest_invalid")
+      if (checkSpace) await requireBackupSpace(this.directory, [], [], false, BigInt(entry.raw_bytes))
       const name = ".verify-" + randomUUID()
       const work = join(this.backups, name)
       await mkdir(work, { mode: 0o700 })
@@ -1053,6 +1145,7 @@ export class SnapshotStore {
         await writeFile(join(work, ".owner.json"), JSON.stringify(owner), { flag: "wx", mode: 0o600, flush: true })
         await fsyncDirectory(work)
         await this.extractEntry(path, manifest, entry, temp)
+        if (checkSpace) this.options.onInspectCopy?.(temp)
         const info = inspectDatabase(temp)
         if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("snapshot_restore_integrity_failed")
         if (db.name === "memory.sqlite") {

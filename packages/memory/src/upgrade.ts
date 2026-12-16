@@ -248,7 +248,7 @@ async function copyForUpgrade(source: string, destination: string, progress: (by
 }
 
 // Hash the private image before SQLite opens it and can checkpoint its WAL.
-async function backupFingerprint(stage: string, report: Progress) {
+async function backupFingerprint(stage: string, report: Progress, checkingSource = false) {
   const hash = createHash("sha256")
   const tick = meter(report)
   let bytes = 0
@@ -259,7 +259,7 @@ async function backupFingerprint(stage: string, report: Progress) {
     for await (const chunk of createReadStream(stage + suffix, { highWaterMark: 1024 ** 2 })) {
       hash.update(chunk)
       bytes += (chunk as Buffer).length
-      tick("Comprobando la copia", 5, bytes)
+      tick(checkingSource ? "Comprobando los datos previos" : "Comprobando la copia", checkingSource ? 1 : 5, bytes)
     }
   }
   return hash.digest("hex")
@@ -270,30 +270,41 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   const stage = join(work, MEMORY_FILE)
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
   const tick = meter(report)
-  let verifying = false
+  let verifying = false, looking = true
   const backups = new SnapshotStore(directory, vault, {
     cutTimeoutMs: 5 * 60_000,
-    onSpaceEntry: () => tick("Calculando el espacio para el respaldo", 8),
+    onSpaceEntry: () => tick(looking ? "Comprobando los archivos del respaldo" : "Calculando el espacio para el respaldo", looking ? 1 : 8),
+    onSourceCheck: bytes => tick("Comprobando los datos del respaldo", looking ? 1 : 9, bytes),
     onTransfer: (operation, bytes) => {
-      if (operation === "write") tick("Escribiendo el respaldo", 46, bytes)
+      if (looking) tick("Verificando el respaldo anterior", 1, bytes)
+      else if (operation === "write") tick("Escribiendo el respaldo", 46, bytes)
       else tick("Verificando el respaldo", verifying ? 48 : 47, bytes, operation === "extract" ? stage : undefined)
     },
     onVerifyArchive: () => report("Verificando el contenido del respaldo", 47, stage),
-    onInspectCopy: path => report("Verificando la integridad de la copia", 10, path),
+    onInspectCopy: path => report("Verificando la integridad de la copia", looking ? 1 : 10, path),
     // Sin ruta observada, el servidor solo renueva el plazo si se copiaron bytes.
     onBackupCopy: bytes => report("Copiando los datos para el respaldo · " + Math.floor(bytes / 2 ** 20) + " MiB", 9),
     onArchiveProgress: bytes => tick("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), bytes, stage),
     hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
     desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   const { hubDb, decisionsDb, originals, recordings, desktopRecordings } = backups.targets
-  report("Calculando el espacio necesario", 1)
-  await requireBackupSpace(directory, [source, hubDb, decisionsDb],
-    [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, size + 1024n ** 3n,
-    () => tick("Calculando el espacio necesario", 1))
   mkdirSync(work, { mode: 0o700 })
   writeFileSync(join(work, ".owner.json"), JSON.stringify({ attempt, pid: process.pid, identity: stageIdentity(work) }),
     { flag: "wx", mode: 0o600, flush: true })
   fsyncDirectorySync(work)
+  report("Buscando un respaldo de estos datos", 1)
+  let manifest = await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true))
+  looking = false
+  if (origin(source) !== fingerprint) fail("upgrade_source_changed")
+  report("Calculando el espacio necesario", 1)
+  if (manifest) {
+    // Las verificaciones ya liberaron sus temporales. Solo quedan la copia y VACUUM.
+    await requireBackupSpace(directory, [], [], false, size * 2n + 1024n ** 3n)
+  } else {
+    await requireBackupSpace(directory, [source, hubDb, decisionsDb],
+      [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, size + 1024n ** 3n,
+      () => tick("Calculando el espacio necesario", 1))
+  }
   for (const suffix of ["", "-wal"]) {
     if (suffix && !stat(source + suffix)?.size) continue
     const phase = suffix ? "Copiando los últimos cambios" : "Copiando la base de datos"
@@ -311,8 +322,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   if (!before.has("entities") || !before.has("fragments")) fail("upgrade_unknown_schema")
   // F1 takes its SQLite writer barrier on the private copy. Never checkpoint the rollback image.
   backups.targets.memoryDb = stage
-  report("Buscando un respaldo de estos datos", 8, stage)
-  let manifest = await backups.reusableUpgrade(backupSource)
+  if (manifest && manifest.upgrade?.source !== backupSource) fail("upgrade_source_changed")
   if (!manifest) {
     report("Guardando el respaldo", 8, stage)
     backups.options.upgrade = { source: backupSource, attempt }
