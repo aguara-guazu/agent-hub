@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { launchFleet } from './fleet-launcher.js'
 import { FleetProcessManager, type FleetEvent, type FleetStart, type FleetProcessOptions } from './fleet-process.js'
 
 const managers: FleetProcessManager[] = []
@@ -33,7 +34,7 @@ const forking=args.includes('--fork-session');
 if(forking&&args.includes('--session-id'))process.exit(19);
 let n=0,session=forking?(mode==='forkSame'?args[args.indexOf('--resume')+1]:'11111111-2222-4333-8444-555555555555'):(args[args.indexOf('--session-id')+1]||args[args.indexOf('--resume')+1]);
 let active,descendant;
-if(mode==='descendant') { descendant=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:'ignore'});require('node:fs').writeFileSync(__dirname+'/descendant.pid',String(descendant.pid)); }
+if(mode==='descendant') { descendant=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setTimeout(()=>process.exit(1),30000)"],{stdio:'ignore'});require('node:fs').writeFileSync(__dirname+'/descendant.pid',String(descendant.pid)); }
 createInterface({input:process.stdin}).on('line',line=>{
  const p=JSON.parse(line);
  if(mode==='invalid') { process.stdout.write('NOT_JSON\n');return; }
@@ -195,7 +196,11 @@ async function setup(mode = 'normal', extra: FleetProcessOptions = {}) {
     requestTimeoutMs: 1500, shutdownTimeoutMs: 50,
     launcher: (command, args, options) => {
       launches.push({ command, args, env: options.env })
-      return spawn(process.execPath, [file, command, JSON.stringify(args)], { ...options, env: { ...options.env, FIXTURE_MODE: mode }, stdio: 'pipe' })
+      const argv = [file, command, JSON.stringify(args)]
+      const env = { ...options.env, FIXTURE_MODE: mode }
+      // Only launchFleet owns a group. Resolve the CLI exclusively inside the fixture.
+      if (mode === 'descendant') return launchFleet(command, argv, { ...options, env: { ...env, PATH: dir } })
+      return spawn(process.execPath, argv, { ...options, env, stdio: 'pipe' })
     },
     onEvent: e => { events.push(e) }, ...extra,
   })
@@ -323,12 +328,16 @@ describe('FleetProcessManager', () => {
   it.each([
     ['extension', 'idle', undefined],
     ['clientRequest', 'failed', 'fleet_unexpected_server_request'],
-    ['failed', 'failed', 'fleet_turn_failed'],
+    ['failed', 'idle', undefined],
   ] as const)('handles Kiro %s without granting anything', async (mode, state, error) => {
     const { manager, input } = await setup(mode)
     await manager.start({ ...input, cli: 'kiro' })
     await until(() => manager.status('one')?.state === state)
     expect(manager.status('one')?.error_code).toBe(error)
+    if (mode === 'failed') {
+      expect(manager.status('one')?.stop_reason).toBe('refusal')
+      expect(manager.status('one')?.turn_id).toBeUndefined()
+    }
   })
   it('marks a Codex failure as quota exhaustion only for the usage-limit protocol error', async () => {
     for (const [mode, cause] of [['usageLimit', 'quota_exhausted'], ['rateLimit', undefined], ['failed', undefined]] as const) {
@@ -601,26 +610,30 @@ describe('FleetProcessManager', () => {
   })
   it.skipIf(process.platform === 'win32')('kills only the owned process group, including descendants', async () => {
     const { manager, input, dir } = await setup('descendant')
-    await manager.start(input)
+    await symlink(process.execPath, join(dir, 'codex'))
+    expect((await manager.start(input)).state).toBe('busy')
     const pid = Number(await readFile(join(dir, 'descendant.pid'), 'utf8'))
     expect(pid).toBeGreaterThan(0)
     process.kill(pid, 0)
-    await manager.stop('one')
+    expect(await manager.stop('one')).toMatchObject({ state: 'stopped', cleanup_state: 'complete' })
     await until(() => { try { process.kill(pid, 0); return false } catch { return true } })
   })
-  it('serializes asynchronous metadata delivery and fails if persistence rejects', async () => {
-    const delivered: string[] = []
+  it('serializes asynchronous metadata and records a rejected write without replaying the turn', async () => {
+    const delivered: FleetEvent[] = []
     const { manager, input } = await setup('hold', {
       onEvent: async event => {
         await new Promise(resolve => setTimeout(resolve, event.state === 'starting' ? 30 : 0))
-        delivered.push(event.state)
+        delivered.push(event)
         if (event.state === 'busy') throw new Error('PRIVATE database failure')
       },
     })
-    expect((await manager.start(input)).state).toBe('failed')
-    await until(() => delivered.includes('failed'))
-    expect(delivered.slice(0, 2)).toEqual(['starting', 'busy'])
-    expect(manager.status('one')?.error_code).toBe('fleet_event_delivery_failed')
+    const started = await manager.start(input)
+    // turn/started and the RPC response both describe the same turn.
+    expect(delivered.map(e => [e.state, e.turn_id])).toEqual([
+      ['starting', undefined], ['busy', 'turn-1'], ['busy', 'turn-1'],
+    ])
+    expect(started).toMatchObject({ state: 'busy', persistence_failed: true, turn_id: 'turn-1' })
+    expect(manager.status('one')?.error_code).toBeUndefined()
   })
   it('prevents simultaneous starts and a start racing manager close', async () => {
     const { manager, input } = await setup('silent', { shutdownTimeoutMs: 500 })
@@ -644,6 +657,9 @@ describe('FleetProcessManager', () => {
       launcher: (_command, _args, options) => spawn('/no/such/fleet-test-executable', [], { ...options, stdio: 'pipe' }),
     })
     expect((await manager.start(input)).state).toBe('failed')
-    expect(events.map(e => e.state)).toEqual(['starting', 'failed'])
+    expect(events.map(e => e.state)).toEqual(['starting', 'failed', 'failed'])
+    expect(events[1]).toMatchObject({ error_code: 'fleet_spawn_failed' })
+    expect(events[1]?.exit_at).toBeUndefined()
+    expect(events[2]).toMatchObject({ error_code: 'fleet_spawn_failed', exit_at: expect.any(String), exit_code: null, exit_signal: null })
   })
 })

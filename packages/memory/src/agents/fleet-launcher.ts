@@ -43,7 +43,7 @@ export function launchFleet(command: string, args: string[], options: FleetLaunc
     ? spawn((process.env.SystemRoot ?? "C:\\Windows") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
       ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(job, "utf16le").toString("base64")],
       { cwd: options.cwd, windowsHide: true, env: { ...env, AGENTHUB_FLEET_LAUNCH: JSON.stringify({ command, args }) } })
-    : spawn(process.execPath, [fileURLToPath(new URL("./fleet-host.js", import.meta.url)), command, ...args],
+    : spawn(process.execPath, [fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./fleet-host.ts" : "./fleet-host.js", import.meta.url)), command, ...args],
       { cwd: options.cwd, detached: true, stdio: ["pipe", "pipe", "pipe", "ipc"],
         env: { ...env, ELECTRON_RUN_AS_NODE: "1", AGENTHUB_FLEET_HOST: "1" } })) as ChildProcessWithoutNullStreams
   owned.add(child)
