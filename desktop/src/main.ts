@@ -32,7 +32,7 @@ import { AutoUpdater, bundlePathFrom, fetchLatestRelease, fsyncPath, newTransact
 import { UpdateStateCorruptError, UpdateStore } from './update-state.js'
 import { advancePhase, healthyFile, removeDurable, validateLayout, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
 import { prepareWatchdog } from './update-watchdog.js'
-import { recoverTransaction } from './update-recovery.js'
+import { recoverTransaction, settled } from "./update-recovery.js"
 import { parseTrustSet } from './update-trust.js'
 import { collectRuntimes, ensureGatewayRuntime, runtimeBundlePath, runtimePaths, swapHelperPath } from './gateway-runtime.js'
 import { DRAIN_SECRET_HEADER, DrainClient, type DrainLease } from './update-lease.js'
@@ -927,7 +927,7 @@ async function startUpdateBookkeeping(): Promise<void> {
     // Un state.json ilegible no se reescribe: se conserva como evidencia y la actualización queda en pausa.
     updaterLog(`[updater] ${error instanceof UpdateStateCorruptError ? 'state.json dañado: no se sobrescribe' : error instanceof Error ? error.message : String(error)}`)
   }
-  // Salud = procesos arriba, sesión del escritorio y un `tools/list` real contra el MCP de memoria con la credencial de los gateways.
+  // Los servicios opcionales solo intervienen cuando Ajustes confirma que están activos.
   // Una versión recién aplicada también debe estar apuntada por `runtime/current`: si no, los gateways nuevos arrancarían de otra.
   let expectRuntime = false
   let startupTransaction: string | null = null
@@ -980,8 +980,15 @@ async function startUpdateBookkeeping(): Promise<void> {
   }
   const healthy = async (): Promise<boolean> => {
     if (observeRollback()) return false
-    if (!stateOk || coreSupervisor.state !== "running" || daemonSupervisor.state !== "running" || !sessionToken) return false
+    if (!stateOk || coreSupervisor.state !== "running" || !sessionToken) return false
     if (expectRuntime && !runtimeCurrentMatches(app.getVersion())) return false
+    const response = await fetch(CORE_BASE_URL + "/api/modules", {
+      headers: { Authorization: "Bearer " + sessionToken }, signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
+    })
+    if (!response.ok) return false
+    const modules = await response.json() as { agents?: boolean; mcp?: boolean }
+    if (typeof modules.agents !== "boolean" || typeof modules.mcp !== "boolean") return false
+    if (modules.agents && daemonSupervisor.state !== "running") return false
     // Windows y Linux: no hay journal de intercambio; el core nuevo nació cerrado y lo abre la intención de la parada.
     // Si falta o está dañada, el core sigue cerrado (el backend recupera la actualización aplicada): se reconstruye desde la parada activa.
     const pendingStop = await recoverStopIntent()
@@ -1002,7 +1009,7 @@ async function startUpdateBookkeeping(): Promise<void> {
       if (current.tx.phase === "admitting") advancePhase(updateStore.dir, startupTransaction, "admitted")
       if (updateStore.readStopIntent()?.transaction_id === startupTransaction) updateStore.clearStopIntent()
     }
-    return probeMemoryMcp({ baseUrl: CORE_BASE_URL, credentialPath: memoryCredentialPath(stateDir), timeoutMs: HEALTH_PROBE_TIMEOUT_MS })
+    return !modules.mcp || probeMemoryMcp({ baseUrl: CORE_BASE_URL, credentialPath: memoryCredentialPath(stateDir), timeoutMs: HEALTH_PROBE_TIMEOUT_MS })
   }
   // Una versión con claves que se mantiene sana fija la firma como obligatoria para siempre. Lanza si no se pudo persistir.
   const ratchetStrict = (): void => {
@@ -1025,7 +1032,9 @@ async function startUpdateBookkeeping(): Promise<void> {
   const cleanupPending = outcome === 'cleanup_pending' && recovered.kind === 'ok' && ['healthy', 'done'].includes(recovered.tx.phase)
     && recovered.tx.to.version === app.getVersion() && recovered.tx.paths.installed === bundle
   let transaction = recovered.kind === 'ok' && (monitor || cleanupPending) ? recovered.tx : null
-  if (transaction && outcome === 'monitor_without_watchdog') {
+  // A replacement would immediately exit on the durable marker. Continue
+  // normal admission and the stability window with the backup still in place.
+  if (transaction && outcome === "monitor_without_watchdog" && settled(updateStore.dir, transaction.transaction_id) !== "healthy") {
     try { transaction = await replaceRecoveryWatchdog(transaction) }
     catch (error) { updaterLog(`[updater] no se pudo reemplazar el vigía: ${error instanceof Error ? error.message : String(error)}`); return }
   }
@@ -1449,7 +1458,6 @@ function registerIpc(): void {
     return safeAutostart()
   })
 }
-/** Plazo medido en tiempo (cuánto tarda una conexión rechazada depende del sistema); corta antes si el core ya no se reinicia. */
 function previousInstallation(): UpdateTransaction | null {
   const current = readTransaction(updateStore.dir)
   if (current.kind !== "ok") return null
