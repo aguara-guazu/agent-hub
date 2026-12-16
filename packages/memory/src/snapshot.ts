@@ -1272,8 +1272,10 @@ export class SnapshotStore {
       try {
         try { manifest = await this.verify(source.path) }
         catch (error) {
-          if (!options.allowUnauthenticated || backupAuthKeys(this.vault).length > 0) throw error
+          if (!(error instanceof Error) || error.message !== "snapshot_auth_invalid" ||
+              options.expectedId !== undefined || backupAuthKeys(this.vault).length > 0) throw error
           manifest = await this.verify(source.path, false)
+          if (!options.allowUnauthenticated) throw new Error("snapshot_auth_confirmation_required")
           authenticated = false
         }
         if (options.expectedId !== undefined && (!authenticated || manifest.id !== options.expectedId)) throw new Error("snapshot_identity_changed")

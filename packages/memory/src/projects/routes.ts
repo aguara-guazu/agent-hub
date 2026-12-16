@@ -10,6 +10,7 @@ import { reasoningEffortSchema } from '../reasoning.js'
 import { check, id, MemoryError, parse, localPath } from "../contracts.js"
 import { streamBackup } from "../backup.js"
 import { importLegacyJson } from "../legacy-import.js"
+import { restoreError } from "./restore-error.js"
 import { setProjectArchive } from './archive.js'
 import { globalSearch } from './global-search.js'
 import type { OwnerGuard } from '../http.js'
@@ -91,6 +92,7 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
     const input = parse(z.object({ path: z.string().min(1).max(4000), allow_unauthenticated: z.boolean().optional() }).strict(), request.body)
     const path = localPath(input.path, "La ruta del respaldo debe ser absoluta")
     return (await service.get()).snapshots.prepareRestore(path, { allowUnauthenticated: input.allow_unauthenticated === true })
+      .catch(error => { throw restoreError(error) })
   }))
   app.post("/api/memory/restore/legacy", { preHandler: auth }, async request => service.admission.track("backup", async () => {
     const input = parse(z.object({ path: z.string().min(1).max(4000) }).strict(), request.body)

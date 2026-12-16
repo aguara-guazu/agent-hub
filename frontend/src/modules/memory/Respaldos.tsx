@@ -2,7 +2,7 @@ import { useRef, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button, ConfirmDialog, Input, List, SkeletonRows, useToast } from "../../components/ui"
 import { useT } from "../../i18n"
-import { api, pickSaveFile, type SaveFileHandle } from "../../lib/api"
+import { api, ApiError, pickSaveFile, type SaveFileHandle } from "../../lib/api"
 import { useMemoryStatus } from "../../lib/memory"
 import { SettingRow, SettingsSection, useErrorDetail } from "../../pages/settings/SettingRow"
 import { useMemoryAction } from "../../pages/settings/memory"
@@ -47,7 +47,7 @@ export default function Respaldos() {
     mutationFn: ({ path, allowUnauthenticated }: { path: string; allowUnauthenticated?: boolean }) => api.post("/memory/restore", { path, allow_unauthenticated: allowUnauthenticated === true }),
     onSuccess: () => { setPending(null); setAuthPending(null); void cache.invalidateQueries(); toast.success(t("backups.restorePrepared")) },
     onError: (error, input) => {
-      if (error instanceof Error && error.message.includes("snapshot_auth_invalid")) {
+      if (!input.allowUnauthenticated && error instanceof ApiError && error.code === "snapshot_auth_confirmation_required") {
         setPending(null)
         setAuthPending(input.path)
         return
