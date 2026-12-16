@@ -1,5 +1,7 @@
 # Agent Hub 1.0.0
 
+**Mac con procesador Intel.** Aunque Ajustes muestre una nueva versión, la última compatible con Intel es [Agent Hub 0.15.12 para Mac Intel](https://github.com/aguara-guazu/agent-hub/releases/download/v0.15.12/AgentHub-x64.dmg). En macOS, 1.0.0 solo está disponible para Apple Silicon.
+
 Agent Hub reorganiza la memoria local para que la búsqueda consulte índices en lugar de recorrer toda la base. También reduce las consultas en segundo plano cuando no hay trabajo pendiente. En Ajustes, los respaldos `.ahb` reúnen las bases de datos, los archivos originales y las grabaciones finalizadas. Se pueden restaurar desde un archivo local.
 
 ## Primer arranque después de actualizar
@@ -13,5 +15,5 @@ Si ya hay una base de memoria de 0.15, aparece **Actualizando tus datos…** con
 
 ## Límites conocidos
 
-- El respaldo admite hasta 8 GiB por archivo y 64 GiB en total antes de la compresión.
+- La restauración de un respaldo admite hasta 8 GiB por archivo y 64 GiB en total antes de la compresión.
 - Agent Hub 1.x no ofrece una vuelta automática a 0.15. Para volver hay que desinstalar la aplicación sin borrar la carpeta de datos y reinstalar manualmente [Agent Hub 0.15.12](https://github.com/aguara-guazu/agent-hub/releases/tag/v0.15.12). Esa versión abre directamente la base anterior. Los cambios hechos en 1.x no aparecen en ella.

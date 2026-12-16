@@ -2,10 +2,12 @@
 
 Cada versión publica instaladores para macOS, Windows y Linux en la [página de releases](https://github.com/aguara-guazu/agent-hub/releases/latest). La app no está firmada con certificados de distribuidor, así que cada sistema avisa la primera vez; abajo está el paso extra de cada uno.
 
-**macOS** (Apple Silicon o Intel), en una terminal:
+**macOS**. Desde 1.0.0, Agent Hub requiere Apple Silicon. Si tu Mac tiene procesador Intel, descargá [Agent Hub 0.15.12 para Intel](https://github.com/aguara-guazu/agent-hub/releases/download/v0.15.12/AgentHub-x64.dmg), la última versión compatible.
+
+En Apple Silicon, ejecutá este comando en una terminal.
 
 ```bash
-curl -fL "https://github.com/aguara-guazu/agent-hub/releases/latest/download/AgentHub-$(uname -m | sed s/x86_64/x64/).dmg" -o /tmp/AgentHub.dmg && open /tmp/AgentHub.dmg
+curl -fL "https://github.com/aguara-guazu/agent-hub/releases/latest/download/AgentHub-arm64.dmg" -o /tmp/AgentHub.dmg && open /tmp/AgentHub.dmg
 ```
 
 Arrastrá **Agent Hub** a Aplicaciones. Al abrirla por primera vez macOS la bloquea por no estar notarizada: en **Ajustes del Sistema → Privacidad y seguridad**, bajá hasta el aviso y elegí **Abrir de todos modos** ([instrucciones de Apple](https://support.apple.com/es-es/102445)). La app vive en la barra de menú, no en el Dock.
