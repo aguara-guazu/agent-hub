@@ -468,6 +468,41 @@ function replaceActive(directory: string, target: string, stage: string, item: R
   if (stamp(target) !== item.sealed || stamp(previous) !== archive.stamps[0]) fail("upgrade_archive_changed")
 }
 
+async function verifyReceiptBackup(directory: string, vault: Vault, item: Receipt, report: Progress) {
+  const tick = meter(report)
+  report("Verificando el respaldo anterior", 97)
+  const file = join(directory, "backups", item.backup + ".ahb")
+  const info = stat(file)
+  if (!info?.isFile() || info.nlink !== 1n) fail("upgrade_backup_changed")
+  const snapshot = await new SnapshotStore(directory, vault, {
+    onTransfer: (_, bytes) => tick("Verificando el respaldo anterior", 97, bytes),
+  }).verify(file)
+  if (snapshot.id !== item.backup || (item.backupSource && snapshot.upgrade?.source !== item.backupSource))
+    fail("upgrade_backup_changed")
+}
+
+// Con replacing el corte ya está sellado. Ninguna escritura posterior de
+// 0.15 participa en la decisión de cómo completar esta publicación.
+async function reconcileReplacement(directory: string, vault: Vault, item: Receipt, report: Progress) {
+  const target = join(directory, MEMORY_FILE)
+  const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
+  const receipt = join(directory, ".upgrade-v1.json")
+  await verifyReceiptBackup(directory, vault, item, report)
+  report("Publicando tus datos", 98, stage)
+  const unlock = await acquireFileLocks([target], { timeoutMs: 60_000 })
+  try {
+    checkReceipt(receipt, item)
+    requireOffline(directory, target)
+    if (restoreStateBlock(target) || !stat(work)?.isDirectory() || auxiliaries.some(suffix => stat(stage + suffix)))
+      fail("upgrade_cut_changed")
+    fsyncDirectorySync(directory)
+    replaceActive(directory, target, stage, item)
+    const result = published(item)
+    persistReceipt(directory, receipt, result, item)
+    return result
+  } finally { await unlock() }
+}
+
 export async function upgradeMemory(directory: string, vault: Vault, report: Progress = () => {}) {
   const source = join(directory, PREVIOUS_MEMORY_FILE), target = join(directory, MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
@@ -479,7 +514,8 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
   const attempt = randomUUID()
   try {
     sweepStages(directory)
-    const saved = readReceipt(receipt)
+    let saved = readReceipt(receipt)
+    if (saved?.replacing) saved = await reconcileReplacement(directory, vault, saved, report)
     const current = stat(target)
     if (saved?.retired) {
       if (readdirSync(directory).includes(PREVIOUS_MEMORY_FILE)) logUpgrade(directory, "previous_ignored_after_retirement")
@@ -498,28 +534,19 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
     const item = linked ?? await prepare(directory, source, vault, fingerprint, report, attempt,
       saved?.published ? undefined : saved, saved?.published ? saved.attempt : undefined)
     const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
-    if (linked) {
-      const tick = meter(report)
-      report("Verificando el respaldo anterior", 97)
-      const snapshot = await new SnapshotStore(directory, vault, {
-        onTransfer: (_, bytes) => tick("Verificando el respaldo anterior", 97, bytes),
-      }).verify(join(directory, "backups", item.backup + ".ahb"))
-      if (snapshot.id !== item.backup) fail("upgrade_backup_changed")
-    }
+    if (linked) await verifyReceiptBackup(directory, vault, item, report)
     report("Publicando tus datos", 98, stage)
     const unlock = await acquireFileLocks([target], { timeoutMs: 60_000 })
     try {
       requireOffline(directory, source)
       if (origin(source) !== item.source || restoreStateBlock(source) || restoreStateBlock(target)
         || !stat(work)?.isDirectory() || auxiliaries.some(suffix => stat(stage + suffix))) fail("upgrade_cut_changed")
-      if (saved?.published || item.replacing) {
+      if (saved?.published) {
         requireOffline(directory, target)
-        if (saved?.published) {
-          if (!current || !stat(target) || stamp(stage) !== item.sealed) fail("upgrade_stage_changed")
-          item.abandoned = [...(saved.abandoned ?? []), planArchive(target)]
-          item.replacing = true
-          persistReceipt(directory, receipt, item, saved)
-        }
+        if (!current || !stat(target) || stamp(stage) !== item.sealed) fail("upgrade_stage_changed")
+        item.abandoned = [...(saved.abandoned ?? []), planArchive(target)]
+        item.replacing = true
+        persistReceipt(directory, receipt, item, saved)
         replaceActive(directory, target, stage, item)
         persistReceipt(directory, receipt, published(item), item)
         return
