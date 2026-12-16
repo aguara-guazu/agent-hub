@@ -72,7 +72,11 @@ export function logicalDigest(path: string, progress?: (bytes: number) => void) 
   try {
     const base = fstatSync(db).size
     if (existsSync(path + "-wal")) wal = openSync(path + "-wal", "r")
-    const image = wal === undefined ? undefined : frames(wal, base, progress)
+    let scanned = 0
+    const image = wal === undefined ? undefined : frames(wal, base, bytes => {
+      scanned = bytes
+      progress?.(scanned)
+    })
     const size = image ? image.pages * image.pageSize : base
     const hash = createHash("sha256")
     const buffer = Buffer.alloc(4 * 1024 ** 2)
@@ -88,7 +92,7 @@ export function logicalDigest(path: string, progress?: (bytes: number) => void) 
         }
       }
       hash.update(chunk)
-      progress?.(pos + chunk.length)
+      progress?.(scanned + pos + chunk.length)
     }
     return hash.digest("hex")
   } finally {

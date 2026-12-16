@@ -9,7 +9,7 @@ import type { Vault } from "./config.js"
 import { SqliteEngine } from "./database-engine.js"
 import { MEMORY_FILE, PREVIOUS_MEMORY_FILE } from "./database-path.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
-import { acquireFileLock, acquireFileLockSync, acquireFileLocks, probeLockState } from "./file-lock.js"
+import { acquireFileLock, acquireFileLocks, probeLockState } from "./file-lock.js"
 import { migrationBlockers } from "./legacy-postgres.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
@@ -382,7 +382,7 @@ function published(item: Receipt): Receipt {
 
 // Con una base publicada, un origen ilegible o en uso nunca impide abrir 1.x.
 // Solo un cambio de contenido comprobado inicia una segunda migración.
-function changedAfterPublication(directory: string, saved: Receipt): { hash: string; identity: string } | undefined {
+function changedAfterPublication(directory: string, saved: Receipt, report: Progress): { hash: string; identity: string } | undefined {
   if (saved.retired) return
   const source = join(directory, PREVIOUS_MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
@@ -395,7 +395,11 @@ function changedAfterPublication(directory: string, saved: Receipt): { hash: str
     }
     const identity = origin(source)
     if (saved.failed_source === identity || (saved.source_sha256 && saved.source === identity && saved.published_at && !saved.failed_sha256)) return
-    const hash = saved.source_sha256 && saved.source === identity ? saved.source_sha256 : logicalDigest(source)
+    const tick = meter(report)
+    const phase = "Comprobando los datos de la versión anterior"
+    report(phase, 1)
+    const hash = saved.source_sha256 && saved.source === identity ? saved.source_sha256
+      : logicalDigest(source, bytes => tick(phase, 1, bytes))
     if (origin(source) !== identity) return
     if (saved.source_sha256 && hash !== saved.source_sha256) {
       if (saved.failed_sha256 === hash) {
@@ -412,24 +416,39 @@ function changedAfterPublication(directory: string, saved: Receipt): { hash: str
   }
 }
 
-export function needsStartupUpgrade(directory: string): boolean {
-  const source = join(directory, PREVIOUS_MEMORY_FILE)
-  const receipt = join(directory, ".upgrade-v1.json")
-  let saved: Receipt | undefined
-  try { saved = readReceipt(receipt) } catch { return true }
-  if (!saved) return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)))
-  if (!saved.published) return true
+function needsOriginCheck(directory: string, saved: Receipt) {
   if (saved.retired) return false
-  const current = stat(join(directory, MEMORY_FILE))
-  if (!current?.isFile() || current.nlink !== 1n || !current.size) return true
+  if (!saved.published_at || !saved.source_sha256) return true
   try {
-    if (saved.published_at && saved.source_sha256 && saved.source === origin(source)) return false
-    const release = acquireFileLockSync(join(directory, ".upgrade.lock"), { timeoutMs: 0 })
-    try {
-      const latest = readReceipt(receipt)
-      return !latest?.published || !!changedAfterPublication(directory, latest)
-    } finally { release() }
-  } catch { return false }
+    const identity = origin(join(directory, PREVIOUS_MEMORY_FILE))
+    return identity !== (saved.failed_sha256 ? saved.failed_source : saved.source)
+  } catch { return true }
+}
+
+// El proceso que aún no escucha HTTP solo comprueba identidades y locks.
+// El worker del servidor de actualización es el único que compara contenidos.
+export function needsStartupUpgrade(directory: string): boolean {
+  try {
+    const lock = join(directory, ".upgrade.lock")
+    if (stat(lock + ".sqlite") && probeLockState(lock, { create: false }) !== "free") return true
+    const saved = readReceipt(join(directory, ".upgrade-v1.json"))
+    const source = join(directory, PREVIOUS_MEMORY_FILE)
+    if (!saved) return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)))
+    if (saved.replacing || !saved.published) return true
+    const current = stat(join(directory, MEMORY_FILE))
+    if (!current?.isFile() || current.nlink !== 1n || !current.size) return true
+    return needsOriginCheck(directory, saved)
+  } catch { return true }
+}
+
+// Fastify no puede sustituir una base ya publicada. Una nueva diferencia
+// pertenece al siguiente arranque, incluso si aparece entre ambos controles.
+export function publicationPending(directory: string) {
+  const saved = readReceipt(join(directory, ".upgrade-v1.json"))
+  if (saved?.replacing) return true
+  if (!saved?.published) return needsStartupUpgrade(directory)
+  if (needsOriginCheck(directory, saved)) logUpgrade(directory, "previous_deferred_until_restart")
+  return false
 }
 
 function planArchive(target: string): Archive {
@@ -547,7 +566,7 @@ async function publishReplacement(directory: string, item: Receipt, previous?: R
 async function migrateAgain(directory: string, vault: Vault, saved: Receipt, report: Progress, attempt: string) {
   const source = join(directory, PREVIOUS_MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
-  const changed = changedAfterPublication(directory, saved)
+  const changed = changedAfterPublication(directory, saved, report)
   if (!changed) return
   try {
     requireOffline(directory, source)
@@ -574,7 +593,11 @@ async function migrateAgain(directory: string, vault: Vault, saved: Receipt, rep
   }
 }
 
-export async function upgradeMemory(directory: string, vault: Vault, report: Progress = () => {}) {
+export function upgradeMemory(directory: string, vault: Vault, report: Progress = () => {}) {
+  return runUpgrade(directory, vault, report, true)
+}
+
+async function runUpgrade(directory: string, vault: Vault, report: Progress, startup: boolean) {
   const source = join(directory, PREVIOUS_MEMORY_FILE), target = join(directory, MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
   if (!stat(receipt) && !stat(source)?.size) {
@@ -586,6 +609,11 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
   try {
     sweepStages(directory)
     let saved = readReceipt(receipt)
+    if (!startup && saved?.replacing) fail("upgrade_replacement_pending")
+    if (!startup && saved?.published) {
+      if (needsOriginCheck(directory, saved)) logUpgrade(directory, "previous_deferred_until_restart")
+      return
+    }
     if (saved?.replacing) {
       await verifyReceiptBackup(directory, vault, saved, report)
       report("Publicando tus datos", 98)
@@ -659,11 +687,14 @@ export function pendingUpgrade(directory: string, vault: Vault) {
   }
   if (!names.some(name => name === ".upgrade-v1.json" || name === PREVIOUS_MEMORY_FILE ||
     auxiliaries.some(suffix => name === PREVIOUS_MEMORY_FILE + suffix))) return
-  if (names.includes(".upgrade-v1.json") && readReceipt(join(key, ".upgrade-v1.json"))?.retired) {
-    if (names.includes(PREVIOUS_MEMORY_FILE)) logUpgrade(key, "previous_ignored_after_retirement")
+  const saved = readReceipt(join(key, ".upgrade-v1.json"))
+  if (saved?.replacing) fail("upgrade_replacement_pending")
+  if (saved?.published) {
+    if (saved.retired && names.includes(PREVIOUS_MEMORY_FILE)) logUpgrade(key, "previous_ignored_after_retirement")
+    if (needsOriginCheck(key, saved)) logUpgrade(key, "previous_deferred_until_restart")
     return
   }
-  const operation = upgradeMemory(key, vault).finally(() => { pending.delete(key) })
+  const operation = runUpgrade(key, vault, () => {}, false).finally(() => { pending.delete(key) })
   pending.set(key, operation)
   return operation
 }
