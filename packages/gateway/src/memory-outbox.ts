@@ -19,14 +19,13 @@ interface Entry extends MemoryDelivery {
   id: string
   attempts: number
   available_at: number
-  /** Policy snapshot that made this entry undeliverable; a changed snapshot retries before the backstop. */
+  /** Missing for transport retries. An empty hash means the blocking policy had no known identity. */
   blocked_hash?: string | undefined
 }
 export const integrationDirectory = (stateDir: string, agentId: string) => join(stateDir, "memory-delivery", createHash("sha256").update(agentId).digest("hex"))
 
 const BLOCKED_BACKSTOP_MS = 5 * 60_000
 const LOCK_BACKOFF_MAX_MS = 30_000
-const EMPTY_SNAPSHOT = "<empty>"
 
 function validEntry(value: unknown): value is Entry {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
@@ -169,7 +168,7 @@ export class MemoryOutbox {
   }
 
   private async defer(entry: Entry, snapshotHash: string) {
-    entry.blocked_hash = snapshotHash || EMPTY_SNAPSHOT
+    entry.blocked_hash = snapshotHash
     entry.available_at = Date.now() + BLOCKED_BACKSTOP_MS
     await this.save(entry).catch(() => undefined)
   }
@@ -205,7 +204,8 @@ export class MemoryOutbox {
         if (!validNamedEntry(name, parsed)) throw new Error("invalid_entry")
         entry = parsed
         const current = view()
-        if (entry.available_at > Date.now() && (!entry.blocked_hash || entry.blocked_hash === (current.snapshotHash || EMPTY_SNAPSHOT))) continue
+        const samePolicy = current.snapshotHash !== "" && entry.blocked_hash === current.snapshotHash
+        if (entry.available_at > Date.now() && (entry.blocked_hash === undefined || samePolicy)) continue
         const memory = current.upstreams().find(isMemorySpec)
         if (!memory || !current.tools.some(t => t.serverSlug === memory.slug && t.toolName === entry!.operation)) {
           await this.defer(entry, current.snapshotHash)
