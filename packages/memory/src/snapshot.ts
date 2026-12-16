@@ -202,7 +202,7 @@ export interface SnapshotOptions {
   cutTimeoutMs?: number
   onVerifyArchive?: () => void
   onInspectCopy?: (path: string) => void
-  onBackupCopy?: (path: string) => void
+  onBackupCopy?: (bytes: number) => void
   onArchiveProgress?: (rawBytes: number) => void
   onSpaceEntry?: () => void
   onTransfer?: (operation: "write" | "verify" | "extract", bytes: number) => void
@@ -884,10 +884,10 @@ export class SnapshotStore {
       releaseBarrier = barrier ? await barrier() : async () => {}
       const workerDatabases = snapshotWorkerSources(this.targets)
       const cutTimeout = this.options.cutTimeoutMs ?? CUT_TIMEOUT_MS
-      this.options.onBackupCopy?.(join(temp, "databases", "memory.sqlite"))
+      this.options.onBackupCopy?.(0)
       const startWorker = async () => {
         worker = new Worker(fileURLToPath(new URL("./snapshot-worker.js", import.meta.url)), {
-          workerData: { targets: this.targets, databases: workerDatabases, temp, deadline: Date.now() + cutTimeout, desktopRecordingIds: pause.finalized } satisfies SnapshotWorkerInput,
+          workerData: { reportCopy: Boolean(this.options.onBackupCopy), targets: this.targets, databases: workerDatabases, temp, deadline: Date.now() + cutTimeout, desktopRecordingIds: pause.finalized } satisfies SnapshotWorkerInput,
         })
         timeout = setTimeout(() => {
           if (settled) return
@@ -902,7 +902,9 @@ export class SnapshotStore {
           void worker?.terminate()
         }, cutTimeout)
         worker.on("message", message => {
-          if (message.type === "cut-complete") {
+          if (message.type === "copy") {
+            this.options.onBackupCopy?.(message.bytes)
+          } else if (message.type === "cut-complete") {
             cutSettled = true
             if (cutTimer) clearTimeout(cutTimer)
             cutResolve()

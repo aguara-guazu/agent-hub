@@ -1,6 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads"
-import { createReadStream, createWriteStream, existsSync, readdirSync, rmSync } from "node:fs"
-import { mkdir, readdir, rm } from "node:fs/promises"
+import { createReadStream, createWriteStream, existsSync, lstatSync, readdirSync, rmSync } from "node:fs"
+import { lstat, mkdir, readdir, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { execFile } from "node:child_process"
 import { performance } from "node:perf_hooks"
@@ -22,6 +22,7 @@ export interface SnapshotWorkerSource {
   identity: DatabaseFileIdentity | null
 }
 export interface SnapshotWorkerInput {
+  reportCopy?: boolean
   targets: SnapshotTargets
   /** Physical identities captured by the parent while it held the shared data locks. */
   databases?: SnapshotWorkerSource[]
@@ -40,7 +41,7 @@ export interface SnapshotWorkerDone {
   absent_databases: string[]
 }
 
-type Message = { type: "cut-complete" } | { type: "done"; result: SnapshotWorkerDone } | { type: "error"; error: string }
+type Message = { type: "copy"; bytes: number } | { type: "cut-complete" } | { type: "done"; result: SnapshotWorkerDone } | { type: "error"; error: string }
 
 const post = (message: Message) => parentPort!.postMessage(message)
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -63,13 +64,55 @@ function check(deadline: Deadline): void {
   if (deadline.expired()) throw new Error("snapshot_cut_timeout")
 }
 
+// Un solo corte por worker. Sumar archivos chicos y enviar solo bytes nuevos.
+const reportCopy = (workerData as SnapshotWorkerInput).reportCopy
+let copied = 0, sent = 0, lastReport = -Infinity
+function progress(bytes: number, complete = false) {
+  const total = copied + bytes
+  if (complete) copied = total
+  if (!reportCopy || total <= sent || performance.now() - lastReport < 500) return
+  post({ type: "copy", bytes: total })
+  sent = total
+  lastReport = performance.now()
+}
+
+// cp puede clonar el árbol o copiarlo lentamente. Medir solo archivos ya
+// escritos en el destino, sin seguir enlaces y sin superponer recorridos.
+async function destinationBytes(root: string, active: () => boolean): Promise<number> {
+  let size = 0
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!active()) break
+    if (isReservedRecordingsLockName(entry.name)) continue
+    const path = join(root, entry.name)
+    if (entry.isDirectory()) size += await destinationBytes(path, active)
+    else if (entry.isFile()) size += (await lstat(path)).size
+  }
+  return size
+}
+
+function observeCopy(destination: string) {
+  let active = true
+  const sample = async () => {
+    try {
+      const bytes = await destinationBytes(destination, () => active)
+      if (active) progress(bytes)
+    } catch { /* cp todavía puede estar reemplazando una entrada */ }
+    if (active) timer = setTimeout(sample, 1000)
+  }
+  let timer = setTimeout(sample, 1000)
+  return () => { active = false; clearTimeout(timer) }
+}
+
 /** A plain copy that aborts at the monotonic cut deadline instead of overrunning it. */
 async function copyFileGuarded(from: string, to: string, deadline: Deadline): Promise<void> {
   check(deadline)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), Math.max(1, deadline.remaining()))
   try {
-    await pipeline(createReadStream(from), createWriteStream(to, { flags: "wx", mode: 0o600 }), { signal: controller.signal })
+    const output = createWriteStream(to, { flags: "wx", mode: 0o600 })
+    if (reportCopy) output.on("drain", () => progress(output.bytesWritten))
+    await pipeline(createReadStream(from), output, { signal: controller.signal })
+    progress(output.bytesWritten, true)
   } catch (error) {
     if (controller.signal.aborted || deadline.expired()) throw new Error("snapshot_cut_timeout")
     throw error
@@ -85,6 +128,8 @@ function pruneReservedCoordinationFiles(root: string): void {
       rmSync(path, { recursive: true, force: true })
     } else if (entry.isDirectory() && !entry.isSymbolicLink()) {
       pruneReservedCoordinationFiles(path)
+    } else if (reportCopy && entry.isFile()) {
+      progress(lstatSync(path).size, true)
     }
   }
 }
@@ -114,7 +159,10 @@ async function cloneTree(source: string, destination: string, deadline: Deadline
       ? ["-cRP", `${source}/.`, `${destination}/.`]
       : ["-RP", "--reflink=auto", `${source}/.`, `${destination}/.`]
     try {
-      await execFileAsync("cp", args, { timeout: Math.max(1, Math.floor(deadline.remaining())), killSignal: "SIGKILL" })
+      const stop = reportCopy ? observeCopy(destination) : undefined
+      try {
+        await execFileAsync("cp", args, { timeout: Math.max(1, Math.floor(deadline.remaining())), killSignal: "SIGKILL" })
+      } finally { stop?.() }
       check(deadline)
       pruneReservedCoordinationFiles(destination)
       return
@@ -123,6 +171,8 @@ async function cloneTree(source: string, destination: string, deadline: Deadline
       if ((error as { killed?: boolean }).killed || deadline.expired()) throw new Error("snapshot_cut_timeout")
       const code = (error as NodeJS.ErrnoException).code
       if (code === "ERR_OUT_OF_RANGE" || code === "ERR_INVALID_ARG_TYPE" || code === "ERR_INVALID_ARG_VALUE") throw error
+      // El intento parcial de cp se descarta. Contar desde el último árbol completo.
+      sent = copied
       await rm(destination, { recursive: true, force: true })
       await mkdir(destination, { recursive: true, mode: 0o700 })
     }
@@ -249,12 +299,19 @@ async function main() {
       const destination = join(temp, "databases", reader.name)
       await mkdir(dirname(destination), { recursive: true, mode: 0o700 })
       await rm(destination, { force: true })
-      await sqliteBackup(reader.db, destination)
+      if (reportCopy) {
+        const page = Number(reader.db.prepare("PRAGMA page_size").get()!.page_size)
+        await sqliteBackup(reader.db, destination, {
+          progress: ({ totalPages, remainingPages }) => progress((totalPages - remainingPages) * page),
+        })
+        progress((await lstat(destination)).size, true)
+      } else await sqliteBackup(reader.db, destination)
       databases.push({ name: reader.name, path: destination, journal_mode: reader.journal_mode })
       await pop()
     }
     readers.length = 0
     databases.reverse()
+    if (reportCopy && copied > sent) post({ type: "copy", bytes: copied })
     post({ type: "done", result: { databases, clones, excluded_recordings: excluded, absent_databases: absent } })
   } catch (error) {
     post({ type: "error", error: errorText(error) })

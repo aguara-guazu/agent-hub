@@ -280,7 +280,8 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     },
     onVerifyArchive: () => report("Verificando el contenido del respaldo", 47, stage),
     onInspectCopy: path => report("Verificando la integridad de la copia", 10, path),
-    onBackupCopy: path => report("Copiando la base para el respaldo", 9, path),
+    // Sin ruta observada, el servidor solo renueva el plazo si se copiaron bytes.
+    onBackupCopy: bytes => report("Copiando los datos para el respaldo · " + Math.floor(bytes / 2 ** 20) + " MiB", 9),
     onArchiveProgress: bytes => tick("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), bytes, stage),
     hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
     desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
