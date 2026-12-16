@@ -1786,6 +1786,18 @@ else {
     await ensureCorePort()
     syncDaemonUrl()
     await prepareGatewayRuntime()
+    try {
+      const directory = join(stateDir, "memory")
+      if (existsSync(join(directory, "backups")) && (!process.env.AGENTHUB_MEMORY_DIR ||
+          realpathSync(process.env.AGENTHUB_MEMORY_DIR) === realpathSync(directory))) {
+        const { cleanLegacyBackupTemps } = await import("@agenthub/memory/upgrade")
+        const bytes = await cleanLegacyBackupTemps(directory, join(stateDir, "hub.db"), {
+          ownsInstance: () => app.hasSingleInstanceLock() && !quitting && !coreSupervisor.pid,
+          corePortFree: async () => await bindProblem(CORE_PORT) === null,
+        })
+        if (bytes) coreLog.write(`[updater] temporales de respaldo de 0.15 eliminados, ${bytes} bytes`)
+      }
+    } catch { coreLog.write("[updater] se omitió la limpieza de temporales de respaldo de 0.15") }
     coreSupervisor.start()
     const token = await waitForSession()
     sessionToken = token

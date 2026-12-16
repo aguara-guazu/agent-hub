@@ -105,6 +105,51 @@ function stageIdentity(work: string) {
   }
 }
 
+// 0.15 wrote a randomUUID().json.tmp and renamed it to .json only after
+// fsync. The desktop runs this before spawning a core, never from a worker.
+const legacyTemporary = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.json\.tmp$/
+export async function cleanLegacyBackupTemps(directory: string, hub: string, desktop: {
+  ownsInstance: () => boolean
+  corePortFree: () => Promise<boolean>
+}): Promise<bigint> {
+  const source = join(directory, PREVIOUS_MEMORY_FILE), target = join(directory, MEMORY_FILE)
+  const backups = join(directory, "backups")
+  if (!desktop.ownsInstance() || !stat(directory)?.isDirectory() || !stat(source)?.isFile()) return 0n
+  const parent = stageIdentity(backups)
+  if (!parent) return 0n
+  const names = readdirSync(backups).filter(name => legacyTemporary.test(name))
+  if (!names.length) return 0n
+  const files = [source, target, hub]
+  const release = await acquireFileLocks(files, { timeoutMs: 250 })
+  let removed = 0n
+  try {
+    if (!desktop.ownsInstance() || !await desktop.corePortFree()) return 0n
+    for (const path of files) {
+      const info = stat(path)
+      if (!info && path === target) continue
+      if (!info?.isFile() || info.nlink !== 1n) return 0n
+      requireOffline(directory, path)
+    }
+    for (const name of names) {
+      if (stageIdentity(backups) !== parent || !desktop.ownsInstance()) break
+      const path = join(backups, name)
+      try {
+        const info = stat(path)
+        if (!info?.isFile() || info.nlink !== 1n || !info.dev || !info.ino) continue
+        requireOffline(directory, path)
+        const current = stat(path)
+        if (!current?.isFile() || current.nlink !== 1n || info.dev !== current.dev || info.ino !== current.ino ||
+            info.ctimeNs !== current.ctimeNs || info.size !== current.size || stageIdentity(backups) !== parent ||
+            !desktop.ownsInstance()) continue
+        unlinkSync(path)
+        removed += info.size
+      } catch { /* Keep open, replaced and unprovable entries. */ }
+    }
+    if (removed) fsyncDirectorySync(backups)
+    return removed
+  } finally { await release() }
+}
+
 function sweepStages(directory: string, finished?: string) {
   const receipt = readReceipt(join(directory, ".upgrade-v1.json"))
   for (const name of readdirSync(directory)) {

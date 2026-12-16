@@ -6,6 +6,7 @@
   "exports": {
     ".": "./dist/index.js",
     "./file-lock": "./dist/file-lock.js",
+    "./upgrade": "./dist/upgrade.js",
     "./speaker-window": "./dist/transcriptions/speaker-window.js",
     "./report": "./dist/report.js"
   },
