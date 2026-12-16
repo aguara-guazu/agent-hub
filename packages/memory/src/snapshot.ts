@@ -645,8 +645,11 @@ function sanitizeDatabase(path: string): void {
 
 // Called under the snapshot lock, after capture has stopped or the owner is known dead.
 function ownedCapture(path: string, state: SnapshotJournal, finished = false): boolean {
-  const owner = state.capture_owner
-  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || basename(path) !== ".tmp-" + state.generation) return false
+  return basename(path) === ".tmp-" + state.generation && ownedDirectory(path, state.capture_owner, finished)
+}
+
+function ownedDirectory(path: string, owner: SnapshotJournal["capture_owner"], finished: boolean) {
+  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false
   if (finished) {
     if (owner.pid !== process.pid) return false
   } else {
@@ -658,6 +661,34 @@ function ownedCapture(path: string, state: SnapshotJournal, finished = false): b
     const info = lstatSync(path, { bigint: true })
     return info.isDirectory() && !!info.dev && !!info.ino && !!info.birthtimeNs &&
       owner.dev === String(info.dev) && owner.ino === String(info.ino) && owner.birth === String(info.birthtimeNs)
+  } catch { return false }
+}
+
+function verificationName(name: string) {
+  return name.startsWith(".verify-") && SNAPSHOT_ID.test(name.slice(".verify-".length))
+}
+
+// list() también verifica fuera del candado. Nunca retirar el trabajo de un proceso vivo.
+function removeVerification(path: string, finishedOwner?: SnapshotJournal["capture_owner"]): boolean {
+  try {
+    if (!verificationName(basename(path)) || !lstatSync(path).isDirectory()) return false
+    let owner = finishedOwner
+    if (!owner) {
+      const marker = join(path, ".owner.json")
+      const info = lstatSync(marker)
+      if (!info.isFile() || info.nlink !== 1 || info.size > 1024) return false
+      const record = JSON.parse(readFileSync(marker, "utf8"))
+      if (record.name !== basename(path)) return false
+      owner = record
+    }
+    if (!ownedDirectory(path, owner, Boolean(finishedOwner))) return false
+    for (const name of readdirSync(path)) {
+      if (name !== ".owner.json" && name !== "database") return false
+      const info = lstatSync(join(path, name))
+      if (!info.isFile() || info.nlink !== 1) return false
+    }
+    removeDurableSync(path, true)
+    return true
   } catch { return false }
 }
 
@@ -1010,16 +1041,22 @@ export class SnapshotStore {
     for (const db of manifest.databases) {
       const entry = manifest.entries.find(item => item.name === db.entry)
       if (!entry) throw new Error("snapshot_manifest_invalid")
-      const temp = join(this.backups, `.verify-${manifest.generation}-${randomUUID()}-${db.name}`)
-      await rm(temp, { force: true })
-      await this.extractEntry(path, manifest, entry, temp)
+      const name = ".verify-" + randomUUID()
+      const work = join(this.backups, name)
+      await mkdir(work, { mode: 0o700 })
+      const identity = await lstat(work, { bigint: true })
+      const owner = { name, pid: process.pid, dev: String(identity.dev), ino: String(identity.ino), birth: String(identity.birthtimeNs) }
+      const temp = join(work, "database")
       try {
+        await writeFile(join(work, ".owner.json"), JSON.stringify(owner), { flag: "wx", mode: 0o600, flush: true })
+        await fsyncDirectory(work)
+        await this.extractEntry(path, manifest, entry, temp)
         const info = inspectDatabase(temp)
         if (info.quick_check !== "ok" || info.foreign_key_check !== 0 || !compareCounts(db.counts, info.counts)) throw new Error("snapshot_restore_integrity_failed")
         if (db.name === "memory.sqlite") {
           verifyDatabaseVersionReferences(temp, new Set(manifest.entries.filter(entry => entry.kind === "original").map(entry => entry.name)))
         }
-      } finally { await rm(temp, { force: true }).catch(() => undefined) }
+      } finally { removeVerification(work, owner) }
     }
     return manifest
   }
@@ -1123,6 +1160,7 @@ export class SnapshotStore {
     for (const name of await readdir(this.backups)) {
       if (!(name.endsWith(".tmp") || name.startsWith(".tmp-") || name.startsWith(".verify-") || name.startsWith(".restore-") || name.startsWith(".rollback-")) || name === ".lock") continue
       if (protectedNames.has(name) || name.endsWith(".json.tmp")) continue
+      if (verificationName(name)) { removeVerification(join(this.backups, name)); continue }
       const path = join(this.backups, name)
       const info = await lstat(path).catch(() => null)
       if (!info || info.isSymbolicLink()) continue
@@ -1950,7 +1988,7 @@ function recoveryNeeded(directory: string, options: SnapshotOptions, recoveryFil
     if (state.state === "published" && existsSync(join(backups, `.tmp-${generation}`))) return true
     if ((state.state === "failed" || state.state === "rolled_back") && (existsSync(join(backups, `.restore-${generation}`)) || existsSync(join(backups, `.rollback-${generation}`)))) return true
   }
-  if (names.some(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
+  if (names.some(name => verificationName(name) || /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
   if (staleRestoreTemp(backups, JOURNAL_TEMP_PATTERN)) return true
   const lockTargets = targets(directory, options.hubDatabase, options.desktopRecordings)
   const lockFiles = recoveryFiles ?? dataLockFiles(lockTargets)
@@ -2021,7 +2059,7 @@ export function snapshotRecoveryPending(directory: string, options: SnapshotOpti
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
   }
   if (names.some(name => name === "journal.json" || /^journal-[0-9a-f-]+\.json$/.test(name))) return true
-  if (names.some(name => /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
+  if (names.some(name => verificationName(name) || /^\.(tmp|restore|rollback|final)-/.test(name) || name.startsWith(".restore-source-"))) return true
   if (names.includes("restore-diagnostics.json")) return true
   if (staleRestoreTemp(backups, JOURNAL_TEMP_PATTERN)) return true
   if (staleRestoreTemp(backups, DIAGNOSTICS_TEMP_PATTERN)) return true
@@ -2454,6 +2492,7 @@ function sweepOrphanRestoreArtifacts(directory: string, entries: Array<{ state: 
   let moved = false
   for (const name of readdirSync(backups)) {
     const path = join(backups, name)
+    if (verificationName(name)) { if (removeVerification(path)) moved = true; continue }
     let orphan = false
     const restore = /^\.restore-(.+)$/.exec(name)
     const rollback = /^\.rollback-(.+)$/.exec(name)
