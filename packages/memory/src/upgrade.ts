@@ -572,7 +572,11 @@ async function publishReplacement(directory: string, item: Receipt, previous?: R
       publishBackup()
       if (previous) {
         if (origin(source) !== item.source || stamp(stage) !== item.sealed) fail("upgrade_cut_changed")
-        item.abandoned = [...(previous.abandoned ?? []), planArchive(target)]
+        // Un restaurador externo pudo reemplazar la activa durante la publicación
+        // del F1. Validar la misma identidad que replaceActive va a exigir.
+        const archive = planArchive(target)
+        if (!matchesPublication(archive.stamps[0], previous)) fail("upgrade_published_changed")
+        item.abandoned = [...(previous.abandoned ?? []), archive]
         item.replacing = true
         persistReceipt(directory, receipt, item, rollback)
       } else fsyncDirectorySync(directory)
@@ -594,16 +598,24 @@ function pendingBackups(saved: Receipt): DeferredBackup[] {
   return saved.provisional ? [...pending, { ...saved.provisional, parent: saved.attempt }] : pending
 }
 
+function matchesPublication(identity: string | null | undefined, saved: Receipt) {
+  if (!identity || !saved.published || saved.replacing) return false
+  // Los cambios normales de 1.x pueden modificar el tamaño y la fecha.
+  const [dev, ino] = identity.split("/")
+  return saved.sealed.startsWith(dev + "/" + ino + "/")
+}
+
 function samePublishedFile(target: string, saved: Receipt) {
   const info = stat(target)
-  // Los cambios normales de 1.x pueden modificar el tamaño y la fecha.
-  return saved.published && !saved.replacing && info?.isFile() && info.nlink === 1n && info.size > 0n &&
-    saved.sealed.startsWith([info.dev, info.ino, ""].join("/"))
+  return info?.isFile() && info.nlink === 1n && info.size > 0n &&
+    matchesPublication([info.dev, info.ino].join("/"), saved)
 }
 
 async function clearProvisional(directory: string, saved: Receipt) {
   const pending = pendingBackups(saved)
-  if (!pending.length || !samePublishedFile(join(directory, MEMORY_FILE), saved)) return saved
+  // Si cambió la activa antes del intercambio, el recibo aún señala la
+  // publicación anterior. Solo se descartan provisionales con identidad propia.
+  if (!pending.length || !saved.published || saved.replacing) return saved
   const deferred: DeferredBackup[] = []
   for (const backup of pending) {
     try {
@@ -691,13 +703,13 @@ async function runUpgrade(directory: string, vault: Vault, report: Progress, sta
       saved = await publishReplacement(directory, saved)
     }
     if (saved?.published && pendingBackups(saved).length) {
-      if (!samePublishedFile(target, saved)) {
-        logUpgrade(directory, "provisional_active_identity_changed")
-        return
-      }
       try { saved = await clearProvisional(directory, saved) } catch {
         logUpgrade(directory, "provisional_cleanup_deferred")
         saved = readReceipt(receipt)
+      }
+      if (!saved || !samePublishedFile(target, saved)) {
+        logUpgrade(directory, "provisional_active_identity_changed")
+        return
       }
     }
     const current = stat(target)
