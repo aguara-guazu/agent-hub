@@ -9,13 +9,15 @@ import type { Vault } from "./config.js"
 import { SqliteEngine } from "./database-engine.js"
 import { MEMORY_FILE, PREVIOUS_MEMORY_FILE } from "./database-path.js"
 import { fsyncDirectorySync, renameWithRetrySync } from "./durable-fs.js"
-import { acquireFileLock, acquireFileLocks, probeLockState } from "./file-lock.js"
+import { acquireFileLock, acquireFileLockSync, acquireFileLocks, probeLockState } from "./file-lock.js"
 import { migrationBlockers } from "./legacy-postgres.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { requireBackupSpace } from "./projects/backup-space.js"
 import { SnapshotStore } from "./snapshot.js"
+import { logicalDigest } from "./upgrade-origin.js"
+import { hubLog } from "./report.js"
 
 const auxiliaries = ["-wal", "-shm", "-journal"]
 const counted = ["entities", "sources", "versions", "fragments", "embeddings", "entity_embeddings",
@@ -116,7 +118,14 @@ function inspect(file: string, compact: boolean, report?: Progress) {
   } finally { engine.close() }
 }
 
-type Receipt = { attempt: string; source: string; sealed: string; backup: string; backupSource?: string; published?: true }
+const components = ["", "-wal", "-shm"]
+type Archive = { name: string; stamps: (string | null)[] }
+type Receipt = {
+  attempt: string; source: string; sealed: string; backup: string; backupSource?: string
+  published?: true; published_at?: string; source_sha256?: string
+  retired?: true; notice_shown_at?: string
+  abandoned?: Archive[]; replacing?: true
+}
 function checkReceipt(receipt: string, expected: Receipt | undefined) {
   const current = readReceipt(receipt)
   if (!expected && current) fail("upgrade_receipt_exists")
@@ -134,10 +143,13 @@ function persistReceipt(directory: string, receipt: string, data: Receipt, expec
 function readReceipt(file: string): Receipt | undefined {
   const info = stat(file)
   if (!info) return
-  if (!info.isFile() || info.nlink !== 1n || info.size > 4096n) return fail("upgrade_receipt_invalid")
+  if (!info.isFile() || info.nlink !== 1n || info.size > 1024n ** 2n) return fail("upgrade_receipt_invalid")
   const data = JSON.parse(readFileSync(file, "utf8"))
   if (![data.attempt, data.backup].every(value => typeof value === "string" && /^[0-9a-f-]{36}$/.test(value))
     || typeof data.source !== "string" || typeof data.sealed !== "string") return fail("upgrade_receipt_invalid")
+  if (data.abandoned !== undefined && (!Array.isArray(data.abandoned) || data.abandoned.some((entry: Archive) =>
+    !/^memory-abandoned-[0-9TZ.-]+-[a-f0-9-]{36}\.sqlite$/.test(entry?.name) ||
+    !Array.isArray(entry.stamps) || entry.stamps.length !== components.length || !entry.stamps[0]))) return fail("upgrade_receipt_invalid")
   return data
 }
 
@@ -270,7 +282,7 @@ async function backupFingerprint(stage: string, report: Progress, checkingSource
   return hash.digest("hex")
 }
 
-async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string, pending?: Receipt): Promise<Receipt> {
+async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress, attempt: string, pending?: Receipt, parent?: string): Promise<Receipt> {
   const work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
@@ -298,12 +310,12 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     { flag: "wx", mode: 0o600, flush: true })
   fsyncDirectorySync(work)
   report("Buscando un respaldo de estos datos", 1)
-  let manifest = await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true), pending?.backup)
+  let manifest = await backups.reusableUpgrade(work, () => backupFingerprint(source, report, true), pending?.backup, parent)
   looking = false
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
   // Si la memoria no cambió, la copia sellada ya pasó la migración y VACUUM.
   // El resto de los datos debe coincidir con el respaldo que vaya a publicarse.
-  if (pending?.backupSource && manifest?.upgrade?.source === pending.backupSource) {
+  if (pending?.source_sha256 && pending.backupSource && manifest?.upgrade?.source === pending.backupSource) {
     return { ...pending, backup: manifest.id }
   }
   report("Calculando el espacio necesario", 1)
@@ -324,6 +336,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
   report("Comprobando la copia", 5, stage)
   const backupSource = await backupFingerprint(stage, report)
+  const source_sha256 = logicalDigest(stage, bytes => tick("Comprobando la copia", 5, bytes))
   report("Comprobando la estructura de la base", 6, stage)
   const versions = readMigrationVersions(stage)
   if (!versions.length) fail("upgrade_unknown_schema")
@@ -335,7 +348,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   if (manifest && manifest.upgrade?.source !== backupSource) fail("upgrade_source_changed")
   if (!manifest) {
     report("Guardando el respaldo", 8, stage)
-    backups.options.upgrade = { source: backupSource, attempt }
+    backups.options.upgrade = { source: backupSource, attempt, ...(parent ? { parent } : {}) }
     const capture = await backups.create({ reason: "upgrade-v1" })
     verifying = true
     report("Verificando el respaldo", 48, stage)
@@ -343,7 +356,7 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     if (manifest.id !== capture.id || manifest.upgrade?.source !== backupSource) fail("upgrade_backup_changed")
   }
   for (const [name, count] of before) if (manifest.counts[name] !== count) fail("upgrade_snapshot_count")
-  if (pending?.backupSource === backupSource) return { ...pending, backup: manifest.id }
+  if (pending?.backupSource === backupSource) return { ...pending, backup: manifest.id, source_sha256 }
   report("Actualizando la memoria", 55, stage)
   await runMigrationChild(stage, 30 * 60_000)
   if (validateMigrationVersions(readMigrationVersions(stage)) !== "current") fail("upgrade_incomplete")
@@ -353,25 +366,111 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   const sealed = stamp(stage)
   if (!sealed) return fail("upgrade_missing_stage")
   fsyncDirectorySync(work)
-  return { attempt, source: fingerprint, sealed, backup: manifest.id, backupSource }
+  return { attempt, source: fingerprint, sealed, backup: manifest.id, backupSource, source_sha256 }
+}
+
+function logUpgrade(directory: string, event: string) {
+  try { hubLog(directory).event("upgrade", event) } catch { /* El diagnóstico no bloquea el arranque. */ }
+}
+
+function published(item: Receipt): Receipt {
+  const { replacing: _replacing, ...rest } = item
+  return { ...rest, published: true, published_at: new Date().toISOString() }
+}
+
+// Con una base publicada, un origen ilegible o en uso nunca impide abrir 1.x.
+// Solo un cambio de contenido comprobado inicia una segunda migración.
+function changedAfterPublication(directory: string, saved: Receipt): boolean {
+  if (saved.retired) return false
+  const source = join(directory, PREVIOUS_MEMORY_FILE)
+  const receipt = join(directory, ".upgrade-v1.json")
+  try {
+    const published_at = saved.published_at ?? new Date().toISOString()
+    if (!stat(source)) {
+      persistReceipt(directory, receipt, { ...saved, published_at, retired: true }, saved)
+      logUpgrade(directory, "previous_missing")
+      return false
+    }
+    const identity = origin(source)
+    if (saved.source_sha256 && saved.source === identity && saved.published_at) return false
+    const hash = saved.source_sha256 && saved.source === identity ? saved.source_sha256 : logicalDigest(source)
+    if (origin(source) !== identity) return false
+    if (saved.source_sha256 && hash !== saved.source_sha256) {
+      requireOffline(directory, source)
+      return true
+    }
+    persistReceipt(directory, receipt, { ...saved, source: identity, source_sha256: hash, published_at }, saved)
+    logUpgrade(directory, saved.source_sha256 ? "previous_identity_updated" : "previous_source_sealed")
+  } catch { logUpgrade(directory, "previous_check_deferred") }
+  return false
 }
 
 export function needsStartupUpgrade(directory: string): boolean {
   const source = join(directory, PREVIOUS_MEMORY_FILE)
+  const receipt = join(directory, ".upgrade-v1.json")
+  let saved: Receipt | undefined
+  try { saved = readReceipt(receipt) } catch { return true }
+  if (!saved) return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)))
+  if (!saved.published) return true
+  if (saved.retired) return false
+  const current = stat(join(directory, MEMORY_FILE))
+  if (!current?.isFile() || current.nlink !== 1n || !current.size) return true
   try {
-    const saved = readReceipt(join(directory, ".upgrade-v1.json"))
-    if (saved?.published && saved.source === origin(source)) {
-      const current = stat(join(directory, MEMORY_FILE))
-      if (current?.isFile() && current.nlink === 1n && current.size) return false
+    if (saved.published_at && saved.source_sha256 && saved.source === origin(source)) return false
+    const release = acquireFileLockSync(join(directory, ".upgrade.lock"), { timeoutMs: 0 })
+    try {
+      const latest = readReceipt(receipt)
+      return !latest?.published || changedAfterPublication(directory, latest)
+    } finally { release() }
+  } catch { return false }
+}
+
+function planArchive(target: string): Archive {
+  origin(target)
+  return {
+    name: "memory-abandoned-" + new Date().toISOString().replaceAll(":", "-") + "-" + randomUUID() + ".sqlite",
+    stamps: components.map(suffix => stamp(target + suffix)),
+  }
+}
+
+// Primero se asegura otro nombre durable para la base activa. Después se
+// trasladan sus auxiliares y un rename atómico reemplaza el nombre activo.
+// El recibo ya identifica ambos lados, incluso tras un corte entre pasos.
+function replaceActive(directory: string, target: string, stage: string, item: Receipt) {
+  const archive = item.abandoned?.at(-1)
+  if (!archive || stat(target + "-journal")) return fail("upgrade_archive_changed")
+  const previous = join(directory, archive.name)
+  const done = stamp(target) === item.sealed
+  if (done) {
+    if (stat(stage) || stat(target)?.nlink !== 1n) fail("upgrade_stage_changed")
+  } else {
+    if (stamp(stage) !== item.sealed || stat(stage)?.nlink !== 1n || stamp(target) !== archive.stamps[0]) fail("upgrade_stage_changed")
+    if (!stat(previous)) {
+      if (stat(target)?.nlink !== 1n) fail("upgrade_archive_changed")
+      linkSync(target, previous)
     }
-  } catch { return true }
-  return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)) || stat(join(directory, ".upgrade-v1.json")))
+    fsyncDirectorySync(directory)
+  }
+  if (stamp(previous) !== archive.stamps[0] || stat(previous)?.nlink !== (done ? 1n : 2n)) fail("upgrade_archive_changed")
+  for (const [i, suffix] of components.entries()) {
+    if (!suffix) continue
+    const from = target + suffix, to = previous + suffix
+    const expected = archive.stamps[i]
+    if (!stat(from) && stamp(to) === expected) continue
+    if (done || !expected || stat(to) || stamp(from) !== expected || stat(from)?.nlink !== 1n) fail("upgrade_archive_changed")
+    renameWithRetrySync(from, to)
+    fsyncDirectorySync(directory)
+  }
+  if (!done) renameWithRetrySync(stage, target)
+  fsyncDirectorySync(directory)
+  fsyncDirectorySync(join(directory, ".upgrade-" + item.attempt))
+  if (stamp(target) !== item.sealed || stamp(previous) !== archive.stamps[0]) fail("upgrade_archive_changed")
 }
 
 export async function upgradeMemory(directory: string, vault: Vault, report: Progress = () => {}) {
   const source = join(directory, PREVIOUS_MEMORY_FILE), target = join(directory, MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
-  if (!stat(source)?.size && !stat(receipt)) {
+  if (!stat(receipt) && !stat(source)?.size) {
     if (auxiliaries.some(suffix => stat(source + suffix))) fail("upgrade_orphan_auxiliary")
     return
   }
@@ -380,20 +479,23 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
   try {
     sweepStages(directory)
     const saved = readReceipt(receipt)
-    const fingerprint = origin(source)
-    if (saved && saved.source !== fingerprint) fail("upgrade_source_changed")
     const current = stat(target)
-    if (saved?.published === true) {
-      if (!current?.isFile() || current.nlink !== 1n || !current.size) fail("upgrade_published_missing")
+    if (saved?.retired) {
+      if (readdirSync(directory).includes(PREVIOUS_MEMORY_FILE)) logUpgrade(directory, "previous_ignored_after_retirement")
       return
     }
+    if (saved?.published) {
+      if (!current?.isFile() || current.nlink !== 1n || !current.size) fail("upgrade_published_missing")
+      if (!changedAfterPublication(directory, saved)) return
+    }
+    const fingerprint = origin(source)
+    if (saved && !saved.published && saved.source !== fingerprint) fail("upgrade_source_changed")
     if (current && !saved) fail("upgrade_ambiguous_destination")
     if (!stat(source)?.size || restoreStateBlock(source) || restoreStateBlock(target)) fail("upgrade_not_admitted")
     requireOffline(directory, source)
-    // El enlace es el punto de publicación. Antes se puede renovar el respaldo,
-    // después solo se completa la publicación de los mismos archivos.
-    const linked = current ? saved : undefined
-    const item = linked ?? await prepare(directory, source, vault, fingerprint, report, attempt, saved)
+    const linked = current && !saved?.published ? saved : undefined
+    const item = linked ?? await prepare(directory, source, vault, fingerprint, report, attempt,
+      saved?.published ? undefined : saved, saved?.published ? saved.attempt : undefined)
     const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
     if (linked) {
       const tick = meter(report)
@@ -408,11 +510,23 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
     try {
       requireOffline(directory, source)
       if (origin(source) !== item.source || restoreStateBlock(source) || restoreStateBlock(target)
-        || !stat(work)?.isDirectory()
-        || auxiliaries.some(suffix => stat(stage + suffix) || stat(target + suffix))) fail("upgrade_cut_changed")
+        || !stat(work)?.isDirectory() || auxiliaries.some(suffix => stat(stage + suffix))) fail("upgrade_cut_changed")
+      if (saved?.published || item.replacing) {
+        requireOffline(directory, target)
+        if (saved?.published) {
+          if (!current || !stat(target) || stamp(stage) !== item.sealed) fail("upgrade_stage_changed")
+          item.abandoned = [...(saved.abandoned ?? []), planArchive(target)]
+          item.replacing = true
+          persistReceipt(directory, receipt, item, saved)
+        }
+        replaceActive(directory, target, stage, item)
+        persistReceipt(directory, receipt, published(item), item)
+        return
+      }
+      if (auxiliaries.some(suffix => stat(target + suffix))) fail("upgrade_cut_changed")
       if (linked && !stat(stage) && stamp(target) === item.sealed && stat(target)?.nlink === 1n) {
         fsyncDirectorySync(work)
-        persistReceipt(directory, receipt, { ...item, published: true }, item)
+        persistReceipt(directory, receipt, published(item), item)
         return
       }
       if (stamp(stage) !== item.sealed) fail("upgrade_stage_changed")
@@ -433,7 +547,7 @@ export async function upgradeMemory(directory: string, vault: Vault, report: Pro
       if (stat(target)?.nlink !== 2n || stamp(target) !== item.sealed || stamp(stage) !== item.sealed) fail("upgrade_alias_unproven")
       unlinkSync(stage)
       fsyncDirectorySync(work)
-      persistReceipt(directory, receipt, { ...item, published: true }, item)
+      persistReceipt(directory, receipt, published(item), item)
     } finally { await unlock() }
   } finally {
     try { sweepStages(directory, attempt) } catch { /* Preserve unverified stages. */ }
@@ -453,6 +567,10 @@ export function pendingUpgrade(directory: string, vault: Vault) {
   }
   if (!names.some(name => name === ".upgrade-v1.json" || name === PREVIOUS_MEMORY_FILE ||
     auxiliaries.some(suffix => name === PREVIOUS_MEMORY_FILE + suffix))) return
+  if (names.includes(".upgrade-v1.json") && readReceipt(join(key, ".upgrade-v1.json"))?.retired) {
+    if (names.includes(PREVIOUS_MEMORY_FILE)) logUpgrade(key, "previous_ignored_after_retirement")
+    return
+  }
   const operation = upgradeMemory(key, vault).finally(() => { pending.delete(key) })
   pending.set(key, operation)
   return operation

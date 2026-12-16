@@ -77,7 +77,7 @@ export interface SnapshotManifest {
   excluded_recordings?: string[]
   absent_databases?: string[]
   signing_key?: { source: "vault" | "env" | "keychain"; id: string }
-  upgrade?: { source: string; attempt: string; auxiliary?: Record<string, string> }
+  upgrade?: { source: string; attempt: string; parent?: string; auxiliary?: Record<string, string> }
   auth?: { algorithm: "hmac-sha256"; value: string; key_id?: string }
 }
 
@@ -783,7 +783,7 @@ export class SnapshotStore {
     return expected.size === 0
   }
 
-  async reusableUpgrade(work: string, fingerprint: () => Promise<string>, preferredId?: string): Promise<SnapshotManifest | undefined> {
+  async reusableUpgrade(work: string, fingerprint: () => Promise<string>, preferredId?: string, parent?: string): Promise<SnapshotManifest | undefined> {
     return withSnapshotLock(this.directory, async () => {
       let source: string | undefined
       const candidates = readJournals(this.directory).sort((a, b) =>
@@ -791,6 +791,7 @@ export class SnapshotStore {
         b.state.updated_at.localeCompare(a.state.updated_at))
       for (const { state } of candidates) {
         if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state) || !state.manifest?.upgrade) continue
+        if (parent && state.manifest.upgrade.parent !== parent) continue
         source ??= await fingerprint()
         if (state.manifest.upgrade.source !== source) continue
         const path = join(this.backups, state.backup_id + ".ahb")
