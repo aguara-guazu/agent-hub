@@ -1,0 +1,24 @@
+import { useQuery } from "@tanstack/react-query"
+import { api } from "../../lib/api"
+
+export interface PreviousBackup {
+  attempt: string
+  bytes: number
+  delete_at: string
+  warn: boolean
+  acknowledged: boolean
+  retiring: boolean
+}
+
+export const previousPath = "/memory/backups/previous"
+export const previousKey = ["memory", "previous-backup"] as const
+
+export function usePreviousData(enabled: boolean) {
+  return useQuery({
+    queryKey: previousKey,
+    queryFn: async ({ signal }) => (await api.get<{ backup: PreviousBackup | null }>(previousPath, signal)).backup,
+    enabled,
+    staleTime: 60_000,
+    refetchInterval: query => query.state.data ? 3_600_000 : false,
+  })
+}

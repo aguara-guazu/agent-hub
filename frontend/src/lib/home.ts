@@ -1,3 +1,4 @@
+import { usePreviousData, type PreviousBackup } from "../modules/memory/previousData"
 import { useModules } from '../modules/state'
 import type { RecordingStatusView } from "../electron"
 import { usePendingVoices, useRecordingStatus, type PendingVoice } from "../modules/transcriptions/recording"
@@ -49,6 +50,7 @@ export interface PendingInbox {
     unreadOther: number
   }
   memory: {
+    previous?: PreviousBackup
     duplicates: MemoryEntity[]
     identities: MemoryEntity[]
     suggestions: ProjectSuggestion[]
@@ -92,6 +94,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
   const unread = useRuns({ unread: "true", limit: String(PENDING_PAGE) }, schedulesOn)
   const memoryStatus = useMemoryStatus()
   const ready = modules?.memory !== false && memoryStatus.data?.ready === true
+  const previous = usePreviousData(ready && modules?.memory === true)
   const summary = useMemory<PendingSummary>("pending_summary", {}, summaryOnly && ready)
   const connectors = useMemory<Connector[]>("list_connectors", {}, full && memoryStatus.data?.ready === true)
   const duplicates = useMemory<Page<MemoryEntity>>("list_duplicate_proposals", { state: "pending", limit: PENDING_PAGE, offset: 0 }, full && ready)
@@ -124,6 +127,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
     },
     agents: { decisions, unreadOther },
     memory: {
+      ...(ready && modules?.memory && previous.data?.warn && !previous.data.retiring ? { previous: previous.data } : {}),
       duplicates: ready && full ? duplicates.data?.items ?? [] : [],
       identities: ready && full ? identities.data?.items ?? [] : [],
       suggestions: ready && full ? suggestions.data?.items ?? [] : [],
@@ -146,7 +150,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
 function pendingRows({ connections: c, agents: a, memory: m }: Omit<PendingInbox, "count" | "refetch">): number {
   return (c.oauthServers.length > 0 ? 1 : 0) + c.restartClients.length + (c.gmailScopeMissing ? 1 : 0) + c.failingConnectors.length
     + a.decisions.length + (a.unreadOther > 0 ? 1 : 0)
-    + m.duplicates.length + m.identities.length + m.suggestions.length + m.facts.length
+    + (m.previous ? 1 : 0) + m.duplicates.length + m.identities.length + m.suggestions.length + m.facts.length
     + (m.unresolvedPeople > 0 ? 1 : 0) + (m.unassignedSources > 0 ? 1 : 0)
     + (m.recording && m.recording.phase !== "idle" ? 1 : 0) + (m.recording?.calendar ? 1 : 0) + (m.recording?.offers.length ?? 0) + m.voices.length
 }

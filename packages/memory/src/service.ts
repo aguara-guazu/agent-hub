@@ -1,4 +1,4 @@
-import { needsStartupUpgrade, pendingUpgrade } from "./upgrade.js"
+import { needsStartupUpgrade, pendingUpgrade, previousData } from "./upgrade.js"
 import { resumeSequences } from "./sharing/sequences.js"
 import { cleanOrphanExports } from "./projects/export-lease.js"
 import { randomUUID } from "node:crypto"
@@ -362,11 +362,19 @@ export class MemoryService {
     if (this.orchestrationOwner) current.schedules = this.createSchedules(db, store, ai, operations)
     this.current = current
     if (this.orchestrationOwner) {
+      const retire = () => {
+        if (this.current !== current || !this.moduleEnabled("memory")) return
+        void this.admission.track("backup", () => previousData(this.directory, { kind: "automatic" }))
+          .catch(() => hubLog(this.directory).event("upgrade", "retirement_deferred"))
+      }
+      retire()
+      this.retirementTimer = setInterval(retire, 3_600_000).unref()
       this.startupMaintenance = setTimeout(() => this.afterFirstMcp(), 30_000).unref()
     }
     void this.scheduleMaintenanceQuickCheck()
     return current
   }
+  private retirementTimer?: NodeJS.Timeout
   private startupMaintenance: NodeJS.Timeout | null = null
   afterFirstMcp() {
     if (!this.startupMaintenance || !this.current) return
@@ -814,6 +822,7 @@ export class MemoryService {
     if (this.orchestrationOwner) hubLog(this.directory).event("service", "stop", { pid: process.pid })
     this.defaults.stop()
     await this.initializing?.catch(() => {})
+    clearInterval(this.retirementTimer)
     if (this.startupMaintenance) clearTimeout(this.startupMaintenance)
     this.startupMaintenance = null
     const failures: unknown[] = []

@@ -736,6 +736,19 @@ const settings = {
     },
   },
   system: {
+    previous: {
+      label: "0.15 backup",
+      deadline: "Scheduled for deletion {{when}}",
+      soon: "Expiring soon",
+      review: "Review backup",
+      remove: "Delete now",
+      confirm: "Delete the 0.15 backup?",
+      loss: "This deletes the 0.15 database, upgrade backups and previous 1.x databases. You will no longer be able to return to 0.15 with this data.",
+      deleted: "Backup deleted",
+      failed: "Could not access the 0.15 backup",
+      retry: "Close the previous version and try again.",
+      retiring: "Deletion pending",
+    },
     service: {
       label: "Local service",
       browserHint: "Managed from the desktop app",

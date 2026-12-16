@@ -8,6 +8,7 @@ import { MemoryService } from '../service.js'
 import { extractionClis, validCliModel } from '../cli-extraction.js'
 import { reasoningEffortSchema } from '../reasoning.js'
 import { check, id, MemoryError, parse, localPath } from "../contracts.js"
+import { previousData } from "../upgrade.js"
 import { streamBackup } from "../backup.js"
 import { importLegacyJson } from "../legacy-import.js"
 import { restoreError } from "./restore-error.js"
@@ -72,6 +73,19 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
       if (!enabled('memory')) throw new MemoryError(409, 'Módulo desactivado en Ajustes', false, 'module_disabled')
       service.vault.save(key, parse(z.object({ api_key: schema }).strict(), request.body))
       return { configured: true }
+    })
+  }
+  const previous = (action: Parameters<typeof previousData>[1]) => service.admission.track("backup", async () => {
+    if (!enabled("memory")) throw new MemoryError(409, "Módulo desactivado en Ajustes", false, "module_disabled")
+    await service.get()
+    try { return { backup: await previousData(service.directory, action) } }
+    catch { throw new MemoryError(409, "No se pudo comprobar el respaldo anterior. Cerrá la versión anterior y volvé a intentarlo.", false, "upgrade_backup_unavailable") }
+  })
+  app.get("/api/memory/backups/previous", { preHandler: auth }, () => previous({ kind: "status" }))
+  for (const kind of ["notice", "retire"] as const) {
+    app.post("/api/memory/backups/previous/" + kind, { preHandler: auth }, request => {
+      const { attempt } = parse(z.object({ attempt: z.uuid() }).strict(), request.body)
+      return previous({ kind, attempt })
     })
   }
   app.get("/api/memory/backups", { preHandler: auth }, async () => (await service.get()).snapshots.list())

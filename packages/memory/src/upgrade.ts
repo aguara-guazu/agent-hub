@@ -15,7 +15,7 @@ import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { requireBackupSpace } from "./projects/backup-space.js"
-import { SnapshotStore } from "./snapshot.js"
+import { SnapshotStore, withUpgradeBackups } from "./snapshot.js"
 import { logicalDigest } from "./upgrade-origin.js"
 import { hubLog } from "./report.js"
 
@@ -124,6 +124,7 @@ type Receipt = {
   attempt: string; source: string; sealed: string; backup: string; backupSource?: string
   published?: true; published_at?: string; source_sha256?: string
   retired?: true; notice_shown_at?: string
+  cleanup?: Record<string, string>; cleanup_done?: true
   abandoned?: Archive[]; replacing?: true
 }
 function checkReceipt(receipt: string, expected: Receipt | undefined) {
@@ -574,4 +575,98 @@ export function pendingUpgrade(directory: string, vault: Vault) {
   const operation = upgradeMemory(key, vault).finally(() => { pending.delete(key) })
   pending.set(key, operation)
   return operation
+}
+
+const day = 86_400_000
+type RetirementAction = { kind: "status" | "automatic" } | { kind: "notice" | "retire"; attempt: string }
+
+function retirementFile(directory: string, name: string) {
+  const info = stat(join(directory, name))
+  if (!info) return
+  if (!info.isFile() || info.nlink !== 1n) return fail("upgrade_cleanup_ambiguous")
+  return {
+    name, bytes: Number(info.size),
+    identity: [info.dev, info.ino, info.size, info.mtimeNs, info.birthtimeNs].join("/"),
+  }
+}
+
+// Nunca se toman rutas del plan. Se reconstruyen desde el catálogo de F1 y
+// los nombres validados del recibo. El origen se elimina al final, con sus
+// auxiliares primero, para reconocer una reinstalación incluso tras un corte.
+function retirementFiles(directory: string, saved: Receipt, backups: string[]) {
+  const names = [...backups]
+  for (const archive of saved.abandoned ?? []) {
+    for (const suffix of [...auxiliaries, ""]) names.push(archive.name + suffix)
+  }
+  const source = PREVIOUS_MEMORY_FILE
+  const originNames = [...auxiliaries, ""].map(suffix => source + suffix)
+  const plan = saved.cleanup
+  // Una nueva escritura en WAL también reemplaza el conjunto, aunque el
+  // archivo principal siga teniendo la misma identidad.
+  if (!saved.retired || (plan?.[source] && originNames.every(name => {
+    const file = retirementFile(directory, name)
+    return file ? plan[name] === file.identity : name !== source
+  }))) names.push(...originNames)
+  return names.flatMap(name => {
+    const file = retirementFile(directory, name)
+    return file && (!saved.cleanup || saved.cleanup[name] === file.identity) ? [file] : []
+  })
+}
+
+export async function previousData(directory: string, action: RetirementAction) {
+  const receipt = join(directory, ".upgrade-v1.json")
+  if (!stat(receipt)) return null
+  const release = await acquireFileLock(join(directory, ".upgrade.lock"))
+  try {
+    const saved = readReceipt(receipt)
+    if (!saved?.published || !saved.published_at || saved.cleanup_done) return null
+    if ("attempt" in action && action.attempt !== saved.attempt) fail("upgrade_attempt_changed")
+    const now = Date.now()
+    const expires = Date.parse(saved.published_at) + 30 * day
+    const warn = now >= expires - 3 * day
+    const shown = saved.notice_shown_at ? Date.parse(saved.notice_shown_at) : undefined
+    const deadline = Math.max(expires, (shown ?? now) + 3 * day)
+    if (!Number.isFinite(deadline)) return fail("upgrade_receipt_invalid")
+    if (action.kind === "automatic" && !saved.cleanup && (shown === undefined || now < deadline)) return null
+    if (action.kind === "notice") {
+      if (warn && shown === undefined && !saved.cleanup)
+        persistReceipt(directory, receipt, { ...saved, notice_shown_at: new Date(now).toISOString() }, saved)
+      return null
+    }
+    return await withUpgradeBackups(directory, backups => {
+      const files = retirementFiles(directory, saved, backups)
+      if (action.kind === "status") {
+        if (!files.length) return null
+        return { attempt: saved.attempt, bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+          delete_at: new Date(deadline).toISOString(), warn, acknowledged: shown !== undefined, retiring: !!saved.cleanup }
+      }
+      const source = join(directory, PREVIOUS_MEMORY_FILE)
+      if (migrationBlockers(directory).length || restoreStateBlock(join(directory, MEMORY_FILE)) || restoreStateBlock(source))
+        return fail("upgrade_retirement_blocked")
+      if (!saved.retired && !files.some(file => file.name === PREVIOUS_MEMORY_FILE))
+        return fail("upgrade_source_changed")
+      if (files.some(file => file.name === PREVIOUS_MEMORY_FILE)) {
+        requireOffline(directory, source)
+        if (!saved.retired && origin(source) !== saved.source) return fail("upgrade_source_changed")
+      }
+      let plan = saved
+      if (!saved.cleanup) {
+        plan = { ...saved, retired: true, cleanup: Object.fromEntries(files.map(file => [file.name, file.identity])) }
+        persistReceipt(directory, receipt, plan, saved)
+      } else {
+        // El corte pudo ocurrir después del rename y antes del fsync.
+        fsyncDirectorySync(directory)
+      }
+      for (const file of files) {
+        if (retirementFile(directory, file.name)?.identity !== file.identity) return fail("upgrade_cleanup_changed")
+        unlinkSync(join(directory, file.name))
+      }
+      fsyncDirectorySync(join(directory, "backups"))
+      fsyncDirectorySync(directory)
+      const { cleanup: _cleanup, ...done } = plan
+      persistReceipt(directory, receipt, { ...done, cleanup_done: true }, plan)
+      logUpgrade(directory, "previous_retired")
+      return null
+    })
+  } finally { await release() }
 }

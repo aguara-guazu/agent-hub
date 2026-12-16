@@ -465,25 +465,10 @@ function protectedSnapshots(directory: string, memoryDatabase: string, verified:
     .filter(({ state }) => state.reason === "update" && state.state === "published" && state.snapshot)
     .sort((a, b) => b.state.updated_at.localeCompare(a.state.updated_at))
   const protectedPaths = new Set(updates[0]?.state.snapshot ? [updates[0].state.snapshot] : [])
-  let active: SnapshotManifest | undefined
-  try {
-    const file = join(directory, ".upgrade-v1.json")
-    const info = lstatSync(file)
-    if (info.isFile() && info.nlink === 1 && info.size <= 4096) {
-      const receipt = JSON.parse(readFileSync(file, "utf8"))
-      const entry = verified.get(receipt.backup)
-      if (receipt.published === true && entry?.upgrade && entry.upgrade.source === receipt.backupSource &&
-          journals.some(({ state }) => state.state === "published" && state.reason === "upgrade-v1" &&
-            state.backup_id === entry.id && state.generation === entry.generation)) active = entry
-    }
-  } catch { /* Preserve all upgrade archives if the publication cannot be proven. */ }
+  // Los respaldos de la migración comparten un único vencimiento, incluso
+  // cuando hay dos capturas equivalentes. Solo el retiro puede eliminarlos.
   for (const { state } of journals) {
     if (state.reason !== "upgrade-v1" && !verified.has(state.backup_id)) continue
-    const other = verified.get(state.backup_id)
-    if (state.reason === "upgrade-v1" && state.state === "published" && active?.upgrade && other?.upgrade &&
-        other.id !== active.id && other.generation === state.generation &&
-        other.upgrade.source === active.upgrade.source && /^[a-f0-9]{64}$/.test(active.upgrade.source) &&
-        sameSnapshotContents(active, other)) continue
     protectedPaths.add(join(directory, "backups", state.backup_id + ".ahb"))
   }
   let confirmed: string | undefined
@@ -512,14 +497,31 @@ function protectedSnapshots(directory: string, memoryDatabase: string, verified:
   return protectedPaths
 }
 
-function sameSnapshotContents(a: SnapshotManifest, b: SnapshotManifest) {
-  const files = (manifest: SnapshotManifest) => manifest.entries.map(entry => entry.name + ":" + entry.raw_sha256).sort()
-  return !!a.upgrade?.auxiliary && !!b.upgrade?.auxiliary &&
-    canonical(a.upgrade.auxiliary) === canonical(b.upgrade.auxiliary) &&
-    canonical(a.directories) === canonical(b.directories) &&
-    canonical(a.absent_databases ?? []) === canonical(b.absent_databases ?? []) &&
-    canonical(files(a)) === canonical(files(b)) && canonical(a.excluded_recordings ?? []) === canonical(b.excluded_recordings ?? [])
+export async function withUpgradeBackups<T>(directory: string, action: (names: string[]) => T) {
+  return withSnapshotLock(directory, async () => {
+    const backups = join(directory, "backups")
+    if (!(await lstat(backups)).isDirectory() || pendingRestore(directory)) throw new Error("upgrade_retirement_blocked")
+    const names: string[] = []
+    for (const { state } of readJournals(directory)) {
+      if (state.reason !== "upgrade-v1" || !["published", "preparing"].includes(state.state)) continue
+      const name = state.backup_id + ".ahb"
+      const path = join(backups, name)
+      const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error
+        return null
+      })
+      if (!info) continue
+      if (!info.isFile() || info.nlink !== 1) throw new Error("upgrade_backup_changed")
+      const { manifest } = await readHeader(path)
+      // Los primeros respaldos de 1.x solo registraban el motivo en el journal.
+      if (manifest.id !== state.backup_id || manifest.generation !== state.generation)
+        throw new Error("upgrade_backup_changed")
+      names.push(join("backups", name))
+    }
+    return action(names)
+  })
 }
+
 function targets(directory: string, hubDatabase?: string, desktopRecordings?: string): SnapshotTargets {
   return {
     memoryDb: join(directory, MEMORY_FILE),

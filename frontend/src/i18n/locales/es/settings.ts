@@ -734,6 +734,19 @@ const settings = {
     },
   },
   system: {
+    previous: {
+      label: "Respaldo de 0.15",
+      deadline: "Se borra {{when}}",
+      soon: "Por vencer",
+      review: "Revisar respaldo",
+      remove: "Borrar ahora",
+      confirm: "¿Borrar el respaldo de 0.15?",
+      loss: "Se borrarán la base de 0.15, los respaldos de la actualización y las bases anteriores de 1.x. Ya no vas a poder volver a 0.15 con esos datos.",
+      deleted: "Respaldo eliminado",
+      failed: "No se pudo acceder al respaldo de 0.15",
+      retry: "Cerrá la versión anterior y volvé a intentarlo.",
+      retiring: "Borrado pendiente",
+    },
     service: {
       label: "Servicio local",
       browserHint: "Se administra desde la app de escritorio",

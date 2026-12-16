@@ -1,3 +1,4 @@
+import { PreviousBackupSetting } from "../../../modules/memory/PreviousBackup"
 import { useEffect } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Button, Chip, List, useToast } from "../../../components/ui"
@@ -30,8 +31,7 @@ function address(url: string): string {
 
 /**
  * Sistema: servicio local y sincronizador de clientes (puente de escritorio), memoria local y esta computadora.
- * «Reiniciar servicio» se ejecuta sin confirmación: no borra datos y el estado vuelve solo (Ajustes solo confirma
- * «Restaurar»). La versión en ejecución y el último release publicado llegan por el puente de escritorio (solo lectura:
+ * «Reiniciar servicio» se ejecuta sin confirmación: no borra datos y el estado vuelve solo. La versión en ejecución y el último release publicado llegan por el puente de escritorio (solo lectura:
  * no descarga ni instala); las rutas de datos no están expuestas por la API ni por el puente.
  */
 export default function Sistema() {
@@ -97,6 +97,7 @@ export default function Sistema() {
               ? <Chip tone="danger">{t("system.memory.state.unavailable")}</Chip>
               : memoryState && MEMORY_TONES[memoryState] && <Chip tone={MEMORY_TONES[memoryState]}>{t(`system.memory.state.${memoryState}`)}</Chip>}
           </SettingRow>
+          <PreviousBackupSetting ready={memory.data?.ready === true} />
           <SettingRow label={t("system.computer.label")} hint={computer || undefined} />
         </List>
       </SettingsSection>
