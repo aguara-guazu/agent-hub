@@ -230,3 +230,14 @@ export * from "./interhub.js"
 export * from "./interhub-chat.js"
 export * from "./interhub-transport.js"
 export * from './usage-consumption.js'
+
+export interface UpgradeStatus {
+  phase: string
+  progress: number
+  revision: number
+  elapsed: number
+  remaining: number | null
+  error: string | null
+  status: number
+  pid: number
+}

@@ -1,4 +1,4 @@
-import { pendingUpgrade } from "./upgrade.js"
+import { needsStartupUpgrade, pendingUpgrade } from "./upgrade.js"
 import { resumeSequences } from "./sharing/sequences.js"
 import { cleanOrphanExports } from "./projects/export-lease.js"
 import { randomUUID } from "node:crypto"
@@ -208,8 +208,7 @@ export class MemoryService {
     if (this.initializing) await this.initializing.catch(() => undefined)
     try {
       if (!this.current) {
-        const upgrade = pendingUpgrade(this.directory, this.vault)
-        if (upgrade) await upgrade
+        if (needsStartupUpgrade(this.directory)) throw new MemoryError(503, "La actualización de tus datos está pendiente")
         if (!singleDatabase(this.directory)) await recoverPublication(this.directory)
       }
     } catch (error) {

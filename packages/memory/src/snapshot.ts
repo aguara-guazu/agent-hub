@@ -196,6 +196,7 @@ export interface SnapshotRestorePlan {
 }
 
 export interface SnapshotOptions {
+  onArchiveProgress?: (rawBytes: number) => void
   hubDatabase?: string | undefined
   appVersion?: string | undefined
   retentionBytes?: number | undefined
@@ -236,7 +237,7 @@ export interface RetentionReport {
   quarantined: string[]
 }
 
-interface PayloadState { handle: Awaited<ReturnType<typeof open>>; offset: number }
+interface PayloadState { report: SnapshotOptions["onArchiveProgress"]; bytes: number; handle: Awaited<ReturnType<typeof open>>; offset: number }
 
 function now(): string { return new Date().toISOString() }
 function compressionAvailable(): SnapshotCompression { return typeof createZstdCompress === "function" ? "zstd" : "gzip" }
@@ -571,7 +572,7 @@ async function addFile(payload: PayloadState, name: string, source: string, kind
   const raw = createHash("sha256"), compressed = createHash("sha256")
   let rawBytes = 0, length = 0
   const start = payload.offset
-  const meter = new Transform({ transform(chunk: Buffer, _encoding, callback) { raw.update(chunk); rawBytes += chunk.length; callback(null, chunk) } })
+  const meter = new Transform({ transform(chunk: Buffer, _encoding, callback) { raw.update(chunk); rawBytes += chunk.length; payload.bytes += chunk.length; payload.report?.(payload.bytes); callback(null, chunk) } })
   const counter = new Transform({ transform(chunk: Buffer, _encoding, callback) { compressed.update(chunk); length += chunk.length; callback(null, chunk) } })
   const input = createReadStream(source)
   for await (const chunk of input.pipe(meter).pipe(compressor(method)).pipe(counter)) await writeAll(payload.handle, chunk as Buffer)
@@ -731,7 +732,7 @@ export class SnapshotStore {
     const compression = compressionAvailable()
     const payloadPath = join(temp, "payload.bin")
     const payloadHandle = await open(payloadPath, "w", 0o600)
-    const payload: PayloadState = { handle: payloadHandle, offset: 0 }
+    const payload: PayloadState = { report: this.options.onArchiveProgress, bytes: 0, handle: payloadHandle, offset: 0 }
     const entries: SnapshotEntry[] = []
     const databases: SnapshotDatabase[] = []
     let worker: Worker | undefined

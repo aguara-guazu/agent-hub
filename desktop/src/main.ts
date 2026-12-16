@@ -15,6 +15,8 @@ import {
 } from 'electron'
 import { buildReport, LogFile, tailLog } from '@agenthub/memory/report'
 
+import { UpgradeWindow } from "./upgrade-window.js"
+import { migrationWatchdog } from "./update-rollback.js"
 import { waitForDesktopSession } from './session.js'
 import { CoreSupervisor } from './supervisor.js'
 import { resolvePaths, type PathContext } from './paths.js'
@@ -1448,8 +1450,21 @@ function registerIpc(): void {
   })
 }
 /** Plazo medido en tiempo (cuánto tarda una conexión rechazada depende del sistema); corta antes si el core ya no se reinicia. */
-function waitForSession(): Promise<string> {
-  return waitForDesktopSession(CORE_BASE_URL, desktopBootstrap, () => coreSupervisor.state === 'failed', SESSION_TIMEOUT_MS)
+async function waitForSession(): Promise<string> {
+  const view = new UpgradeWindow()
+  const watchdog = migrationWatchdog({
+    updateDir: updateStore.dir, stateDir, installed: realBundlePath(process.execPath) ?? "",
+    version: app.getVersion(), transaction: startupTransactionId(),
+    runtimeReady: () => !quitting && runtimeCurrentMatches(app.getVersion()),
+  })
+  try {
+    return await waitForDesktopSession(CORE_BASE_URL, desktopBootstrap, () => coreSupervisor.state === "failed", SESSION_TIMEOUT_MS,
+      async state => {
+        if (state.pid !== coreSupervisor.pid) return
+        await view.show(state)
+        if (!state.error) watchdog(state.pid, state.revision)
+      })
+  } finally { view.close() }
 }
 function environment(): Record<string, string> {
   return { Versión: app.getVersion(), Sistema: `${process.platform} ${release()} (${process.arch})`,

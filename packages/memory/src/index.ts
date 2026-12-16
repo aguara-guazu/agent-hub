@@ -50,3 +50,5 @@ export type { DecisionReview, DecisionView, DecisionMutation, DecisionItemView }
 export type { ConsumeResult } from './decisions/index.js'
 
 export { briefEmailReminders } from './assistants/notifications.js'
+
+export { needsStartupUpgrade, upgradeMemory } from "./upgrade.js"

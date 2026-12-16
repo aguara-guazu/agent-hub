@@ -94,7 +94,9 @@ function readReceipt(file: string): Receipt | undefined {
   return data
 }
 
-async function prepare(directory: string, source: string, vault: Vault, fingerprint: string): Promise<Receipt> {
+type Progress = (phase: string, percent: number, work?: string) => void
+
+async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress): Promise<Receipt> {
   const attempt = randomUUID(), work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
   const disk = statfsSync(directory, { bigint: true })
@@ -108,20 +110,32 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
     } else await copyFile(source + suffix, stage + suffix, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
   }
   if (origin(source) !== fingerprint) fail("upgrade_source_changed")
+  report("Comprobando la copia", 5, stage)
   const versions = readMigrationVersions(stage)
   if (!versions.length) fail("upgrade_unknown_schema")
   validateMigrationVersions(versions)
   const before = inspect(stage, false)
   if (!before.has("entities") || !before.has("fragments")) fail("upgrade_unknown_schema")
-  const backups = new SnapshotStore(directory, vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
+  let last = 0
+  const backups = new SnapshotStore(directory, vault, {
+    onArchiveProgress: bytes => {
+      if (Date.now() - last < 1000) return
+      last = Date.now()
+      report("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), stage)
+    },
+    hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
     desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   // F1 takes its SQLite writer barrier on the private copy. Never checkpoint the rollback image.
   backups.targets.memoryDb = stage
+  report("Guardando el respaldo", 10, stage)
   const capture = await backups.create({ reason: "upgrade-v1" })
+  report("Verificando el respaldo", 48, stage)
   const manifest = await backups.verify(capture.path)
   for (const [name, count] of before) if (manifest.counts[name] !== count) fail("upgrade_snapshot_count")
+  report("Actualizando la memoria", 55, stage)
   await runMigrationChild(stage, 30 * 60_000)
   if (validateMigrationVersions(readMigrationVersions(stage)) !== "current") fail("upgrade_incomplete")
+  report("Compactando y verificando la base", 85, stage)
   const after = inspect(stage, true)
   for (const [name, count] of before) if (after.get(name) !== count) fail("upgrade_count")
   const sealed = stamp(stage)
@@ -130,7 +144,19 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   return { attempt, source: fingerprint, sealed, backup: capture.id }
 }
 
-export async function upgradeMemory(directory: string, vault: Vault) {
+export function needsStartupUpgrade(directory: string): boolean {
+  const source = join(directory, PREVIOUS_MEMORY_FILE)
+  try {
+    const saved = readReceipt(join(directory, ".upgrade-v1.json"))
+    if (saved?.published && saved.source === origin(source)) {
+      const current = stat(join(directory, MEMORY_FILE))
+      if (current?.isFile() && current.nlink === 1n && current.size) return false
+    }
+  } catch { return true }
+  return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)) || stat(join(directory, ".upgrade-v1.json")))
+}
+
+export async function upgradeMemory(directory: string, vault: Vault, report: Progress = () => {}) {
   const source = join(directory, PREVIOUS_MEMORY_FILE), target = join(directory, MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
   if (!stat(source)?.size && !stat(receipt)) {
@@ -150,12 +176,13 @@ export async function upgradeMemory(directory: string, vault: Vault) {
     if (current && !saved) fail("upgrade_ambiguous_destination")
     if (!stat(source)?.size || restoreStateBlock(source) || restoreStateBlock(target)) fail("upgrade_not_admitted")
     requireOffline(directory, source)
-    const item = saved ?? await prepare(directory, source, vault, fingerprint)
+    const item = saved ?? await prepare(directory, source, vault, fingerprint, report)
     const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
     if (saved) {
       const snapshot = await new SnapshotStore(directory, vault).verify(join(directory, "backups", item.backup + ".ahb"))
       if (snapshot.id !== item.backup) fail("upgrade_backup_changed")
     }
+    report("Publicando tus datos", 98, stage)
     const unlock = await acquireFileLocks([target], { timeoutMs: 60_000 })
     try {
       requireOffline(directory, source)
