@@ -16,7 +16,7 @@ import {
 import { buildReport, LogFile, tailLog } from '@agenthub/memory/report'
 
 import { UpgradeWindow } from "./upgrade-window.js"
-import { migrationWatchdog } from "./update-rollback.js"
+import { closeLegacyRollback } from "./update-rollback.js"
 import { waitForDesktopSession } from './session.js'
 import { CoreSupervisor } from './supervisor.js'
 import { resolvePaths, type PathContext } from './paths.js'
@@ -30,7 +30,7 @@ import { AutostartOffer } from './autostart-offer.js'
 import type { Notice } from './modules/schedules/schedule-feed.js'
 import { AutoUpdater, bundlePathFrom, fetchLatestRelease, fsyncPath, newTransactionId, realBundlePath, resolveFeed, revalidateArtifact, type UpdateStatus } from "./updater.js"
 import { UpdateStateCorruptError, UpdateStore } from './update-state.js'
-import { advancePhase, healthyFile, removeDurable, validateLayout, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
+import { advancePhase, crossesMemoryUpgrade, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
 import { prepareWatchdog } from './update-watchdog.js'
 import { recoverTransaction, settled } from "./update-recovery.js"
 import { parseTrustSet } from './update-trust.js'
@@ -178,6 +178,7 @@ function startupTransactionId(): string {
   return startupTransactionFor(intent?.reason === "quit" && intent.source_id === coreEnv.AGENTHUB_PREVIOUS_STOP_SOURCE
     ? null : intent, journal, app.getVersion())
 }
+const inheritedTransaction = process.env.AGENTHUB_UPDATE_TX
 delete process.env.AGENTHUB_UPDATE_TX
 Object.defineProperty(coreEnv, 'AGENTHUB_UPDATE_TX', { enumerable: true, configurable: true, get: startupTransactionId })
 const coreSupervisor = new CoreSupervisor({
@@ -982,6 +983,7 @@ async function startUpdateBookkeeping(): Promise<void> {
       return false
     }
     activeTransaction = current.tx
+    if (crossesMemoryUpgrade(current.tx)) return false
     const request = readJson(rollbackRequestFile(updateStore.dir, current.tx.transaction_id))
     const value = request.ok ? request.value as { transaction_id?: unknown; version?: unknown } : null
     if (value?.transaction_id !== current.tx.transaction_id || value.version !== current.tx.to.version) return false
@@ -1046,7 +1048,7 @@ async function startUpdateBookkeeping(): Promise<void> {
   let transaction = recovered.kind === 'ok' && (monitor || cleanupPending) ? recovered.tx : null
   // A replacement would immediately exit on the durable marker. Continue
   // normal admission and the stability window with the backup still in place.
-  if (transaction && outcome === "monitor_without_watchdog" && settled(updateStore.dir, transaction.transaction_id) !== "healthy") {
+  if (transaction && !crossesMemoryUpgrade(transaction) && outcome === "monitor_without_watchdog" && settled(updateStore.dir, transaction.transaction_id) !== "healthy") {
     try { transaction = await replaceRecoveryWatchdog(transaction) }
     catch (error) { updaterLog(`[updater] no se pudo reemplazar el vigía: ${error instanceof Error ? error.message : String(error)}`); return }
   }
@@ -1470,60 +1472,18 @@ function registerIpc(): void {
     return safeAutostart()
   })
 }
-function previousInstallation(): UpdateTransaction | null {
-  const current = readTransaction(updateStore.dir)
-  if (current.kind !== "ok") return null
-  const { tx } = current
-  if (!/^0\.15\./.test(tx.from.version) || tx.to.version !== app.getVersion() ||
-    tx.paths.installed !== realBundlePath(process.execPath) || tx.phase !== "launched") return null
-  try { validateLayout(tx, stateDir) } catch { return null }
-  return inspectSides(tx) === "swapped" ? tx : null
-}
-
-async function returnToPrevious(id: string): Promise<void> {
-  const tx = previousInstallation()
-  if (!tx || tx.transaction_id !== id) throw new Error("No se pudo verificar la instalación anterior.")
-  const marker = healthyFile(updateStore.dir, id)
-  if (tx.watchdog) {
-    const probe = await probeProcessStart(tx.watchdog.pid)
-    if (probe.kind === "unknown") throw new Error("No se pudo comprobar el estado del actualizador.")
-    if (probe.kind === "alive" && probe.start === tx.watchdog.start) {
-      if (existsSync(marker)) throw new Error("El actualizador todavía se está cerrando. Volvé a intentarlo.")
-      // The original watchdog owns the exchange and observes our exit.
-      forceQuit = true
-      await quit()
-      return
-    }
-  }
-  const start = await processStartTime(process.pid)
-  if (!start) throw new Error("No se pudo verificar el proceso de Agent Hub.")
-  const current = advancePhase(updateStore.dir, id, "launched", { new_app: { pid: process.pid, start } })
-  removeDurable(marker)
-  await replaceRecoveryWatchdog(current)
-  forceQuit = true
-  await quit()
-}
-
 async function upgradeFailure(message: string) {
-  const tx = previousInstallation()
   const { response } = await dialog.showMessageBox({
     type: "error", title: "Agent Hub", message: "No se completó la actualización",
-    detail: message + "\n\nTus datos anteriores siguen intactos." + (tx ? "" :
-      " Para volver a la versión anterior, descargá e instalá Agent Hub 0.15.12 sin borrar tu carpeta de datos."),
-    buttons: ["Reintentar", tx ? "Volver a la versión anterior" : "Descargar 0.15.12", "Cerrar"],
-    defaultId: 0, cancelId: 2, noLink: true,
+    detail: message + "\n\nTus datos previos están guardados. En las notas de la versión podés consultar cómo reinstalar manualmente la versión anterior.",
+    buttons: ["Reintentar", "Cerrar"],
+    defaultId: 0, cancelId: 1, noLink: true,
   })
   if (response === 0) {
     const result = await fetch(CORE_BASE_URL + "/api/internal/upgrade-retry", {
       method: "POST", headers: { Authorization: "Bearer " + desktopBootstrap }, signal: AbortSignal.timeout(3000),
     })
     if (!result.ok) throw new Error("No se pudo reintentar")
-  } else if (response === 1 && tx) {
-    try { await returnToPrevious(tx.transaction_id) } catch {
-      dialog.showErrorBox("Agent Hub", "No se pudo confirmar la vuelta a la versión anterior. Volvé a intentarlo.")
-    }
-  } else if (response === 1) {
-    await shell.openExternal("https://github.com/aguara-guazu/agent-hub/releases/tag/v0.15.12")
   } else {
     forceQuit = true
     await quit()
@@ -1532,18 +1492,12 @@ async function upgradeFailure(message: string) {
 
 async function waitForSession(): Promise<string> {
   const view = new UpgradeWindow()
-  const watchdog = migrationWatchdog({
-    updateDir: updateStore.dir, stateDir, installed: realBundlePath(process.execPath) ?? "",
-    version: app.getVersion(), transaction: startupTransactionId(),
-    runtimeReady: () => !quitting && runtimeCurrentMatches(app.getVersion()),
-  })
   try {
     return await waitForDesktopSession(CORE_BASE_URL, desktopBootstrap, () => coreSupervisor.state === "failed", SESSION_TIMEOUT_MS,
       async state => {
         if (state.pid !== coreSupervisor.pid) return
         await view.show(state)
         if (state.error) await upgradeFailure(state.error)
-        else watchdog(state.pid, state.revision)
       })
   } finally { view.close() }
 }
@@ -1789,8 +1743,23 @@ else {
     const hidden = hiddenUpdateLaunch(process.argv)
     migrateWindowsLoginItem()
     await ensureCorePort()
-    syncDaemonUrl()
     await prepareGatewayRuntime()
+    if (app.isPackaged && process.platform === "darwin") {
+      try {
+        await closeLegacyRollback({
+          updateDir: updateStore.dir, stateDir, installed: realBundlePath(process.execPath),
+          version: app.getVersion(), expectedId: inheritedTransaction,
+          runtimeReady: () => !quitting && Boolean(coreEnv.AGENTHUB_GATEWAY_RUNTIME) && runtimeCurrentMatches(app.getVersion()),
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        coreLog.write("[updater] " + message)
+        if (!process.argv.includes("--updated")) dialog.showErrorBox("Agent Hub", message)
+        app.exit(1)
+        return
+      }
+    }
+    syncDaemonUrl()
     try {
       const directory = join(stateDir, "memory")
       if (existsSync(join(directory, "backups")) && (!process.env.AGENTHUB_MEMORY_DIR ||

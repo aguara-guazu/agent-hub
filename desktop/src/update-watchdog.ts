@@ -10,7 +10,7 @@ import { execFileSync, spawn } from "node:child_process"
 import { appendFileSync, copyFileSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, sep } from "node:path"
 import {
-  acquireSwapBackLock, addToBlacklist, advancePhase, bundleVersion, clearTransactionFiles, fsyncPathSync, hasIncomingRemnants, healthyFile, inspectSides,
+  acquireSwapBackLock, addToBlacklist, advancePhase, bundleVersion, crossesMemoryUpgrade, clearTransactionFiles, fsyncPathSync, hasIncomingRemnants, healthyFile, inspectSides,
   parseHealthyMarker, parseStartedMarker, phaseRank, readJson, readTransaction, readyFile, removeDurable, rollbackReadyFile, rollbackRequestFile, sha256File, startedFile, validateLayout, watchdogDir, writeJsonDurable,
   type Identity, type Sides, type SwapLock, type UpdateTransaction as Transaction,
 } from "./update-transaction.js"
@@ -380,6 +380,11 @@ export async function runWatchdog(args: WatchdogArgs): Promise<WatchdogResult> {
     await sleep(1000)
   }
   if (settled(args.updateDir, args.tx) === "healthy") return "healthy"
+
+  if (crossesMemoryUpgrade(tx)) {
+    log("La actualización de la memoria requiere reintentar con la versión nueva. Se conserva la transacción.")
+    return "aborted"
+  }
 
   // 4. Rollback. Solo con el journal válido, en swapped/launched y con las dos versiones exactamente donde se espera.
   log(`v${tx.to.version} ${reason}; se restaura v${tx.from.version}`)
