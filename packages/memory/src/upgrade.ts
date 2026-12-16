@@ -1,7 +1,7 @@
 import { promisify } from "node:util"
 import { execFile, spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, statfsSync, unlinkSync, writeFileSync } from "node:fs"
+import { constants, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import type { Vault } from "./config.js"
@@ -13,6 +13,7 @@ import { migrationBlockers } from "./legacy-postgres.js"
 import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 import { restoreStateBlock } from "./restore-state.js"
+import { requireBackupSpace } from "./projects/backup-space.js"
 import { SnapshotStore } from "./snapshot.js"
 
 const auxiliaries = ["-wal", "-shm", "-journal"]
@@ -59,7 +60,7 @@ function inspect(file: string, compact: boolean) {
   const engine = new SqliteEngine(file, compact ? "writer" : "maintenance")
   try {
     if (compact) {
-      engine.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA page_size=4096; VACUUM")
+      engine.exec("PRAGMA temp_store=FILE; PRAGMA mmap_size=0; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA page_size=4096; VACUUM")
       if (engine.query("PRAGMA page_size")[0]?.page_size !== 4096) fail("upgrade_page_size")
       if (engine.query("PRAGMA quick_check(1)")[0]?.quick_check !== "ok" ||
         engine.query("SELECT 1 FROM pragma_foreign_key_check LIMIT 1").length) fail("upgrade_integrity")
@@ -99,9 +100,21 @@ type Progress = (phase: string, percent: number, work?: string) => void
 async function prepare(directory: string, source: string, vault: Vault, fingerprint: string, report: Progress): Promise<Receipt> {
   const attempt = randomUUID(), work = join(directory, ".upgrade-" + attempt)
   const stage = join(work, MEMORY_FILE)
-  const disk = statfsSync(directory, { bigint: true })
   const size = stat(source)!.size + (stat(source + "-wal")?.size ?? 0n)
-  if (disk.bavail * disk.bsize < 4n * size + 1024n ** 3n) return fail("upgrade_space")
+  let last = 0
+  const backups = new SnapshotStore(directory, vault, {
+    cutTimeoutMs: 5 * 60_000,
+    onBackupCopy: path => report("Copiando la base para el respaldo", 9, path),
+    onArchiveProgress: bytes => {
+      if (Date.now() - last < 1000) return
+      last = Date.now()
+      report("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), stage)
+    },
+    hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
+    desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+  const { hubDb, decisionsDb, originals, recordings, desktopRecordings } = backups.targets
+  await requireBackupSpace(directory, [source, hubDb, decisionsDb],
+    [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, size + 1024n ** 3n)
   mkdirSync(work, { mode: 0o700 })
   for (const suffix of ["", "-wal"]) {
     if (suffix && !stat(source + suffix)?.size) continue
@@ -116,18 +129,9 @@ async function prepare(directory: string, source: string, vault: Vault, fingerpr
   validateMigrationVersions(versions)
   const before = inspect(stage, false)
   if (!before.has("entities") || !before.has("fragments")) fail("upgrade_unknown_schema")
-  let last = 0
-  const backups = new SnapshotStore(directory, vault, {
-    onArchiveProgress: bytes => {
-      if (Date.now() - last < 1000) return
-      last = Date.now()
-      report("Guardando el respaldo", 10 + Math.min(35, Math.floor(30 * bytes / Number(size))), stage)
-    },
-    hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
-    desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   // F1 takes its SQLite writer barrier on the private copy. Never checkpoint the rollback image.
   backups.targets.memoryDb = stage
-  report("Guardando el respaldo", 10, stage)
+  report("Guardando el respaldo", 8, stage)
   const capture = await backups.create({ reason: "upgrade-v1" })
   report("Verificando el respaldo", 48, stage)
   const manifest = await backups.verify(capture.path)

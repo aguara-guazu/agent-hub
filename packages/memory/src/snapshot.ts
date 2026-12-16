@@ -196,6 +196,8 @@ export interface SnapshotRestorePlan {
 }
 
 export interface SnapshotOptions {
+  cutTimeoutMs?: number
+  onBackupCopy?: (path: string) => void
   onArchiveProgress?: (rawBytes: number) => void
   hubDatabase?: string | undefined
   appVersion?: string | undefined
@@ -776,9 +778,11 @@ export class SnapshotStore {
       releaseRecordings = pause.release
       releaseBarrier = barrier ? await barrier() : async () => {}
       const workerDatabases = snapshotWorkerSources(this.targets)
+      const cutTimeout = this.options.cutTimeoutMs ?? CUT_TIMEOUT_MS
+      this.options.onBackupCopy?.(join(temp, "databases", "memory.sqlite"))
       const startWorker = async () => {
         worker = new Worker(fileURLToPath(new URL("./snapshot-worker.js", import.meta.url)), {
-          workerData: { targets: this.targets, databases: workerDatabases, temp, deadline: Date.now() + CUT_TIMEOUT_MS, desktopRecordingIds: pause.finalized } satisfies SnapshotWorkerInput,
+          workerData: { targets: this.targets, databases: workerDatabases, temp, deadline: Date.now() + cutTimeout, desktopRecordingIds: pause.finalized } satisfies SnapshotWorkerInput,
         })
         timeout = setTimeout(() => {
           if (settled) return
@@ -791,7 +795,7 @@ export class SnapshotStore {
           const error = new Error("snapshot_cut_timeout")
           cutReject(error); doneReject(error)
           void worker?.terminate()
-        }, CUT_TIMEOUT_MS)
+        }, cutTimeout)
         worker.on("message", message => {
           if (message.type === "cut-complete") {
             cutSettled = true

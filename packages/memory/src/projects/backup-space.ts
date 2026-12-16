@@ -17,8 +17,8 @@ async function size(path: string): Promise<bigint> {
   return bytes
 }
 
-export async function requireBackupSpace(directory: string, databases: string[], roots: string[], portable = false) {
-  let estimate = 0n
+export async function requireBackupSpace(directory: string, databases: string[], roots: string[], portable = false, reserve = 0n) {
+  let estimate = reserve
   // The database image, compressed payload and final archive may coexist.
   for (const file of databases) {
     if (file === ":memory:") continue

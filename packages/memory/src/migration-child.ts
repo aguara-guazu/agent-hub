@@ -119,6 +119,7 @@ async function main(): Promise<void> {
       return
     }
     engine = new SqliteEngine(file, "writer")
+    engine.exec("PRAGMA temp_store=FILE; PRAGMA mmap_size=0")
     let applied = 0
     engine.exec("BEGIN IMMEDIATE")
     try {
