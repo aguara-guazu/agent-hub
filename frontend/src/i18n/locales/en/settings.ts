@@ -737,6 +737,9 @@ const settings = {
   },
   system: {
     previous: {
+      importFailed: "Could not import changes from 0.15",
+      preserved: "You’re still using your 1.x data. The backup has been kept.",
+      notImported: "Not imported",
       label: "0.15 backup",
       deadline: "Scheduled for deletion {{when}}",
       soon: "Expiring soon",

@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { api } from "../../lib/api"
 
 export interface PreviousBackup {
+  migration_failed?: false
   attempt: string
   bytes: number
   delete_at: string
@@ -16,7 +17,7 @@ export const previousKey = ["memory", "previous-backup"] as const
 export function usePreviousData(enabled: boolean) {
   return useQuery({
     queryKey: previousKey,
-    queryFn: async ({ signal }) => (await api.get<{ backup: PreviousBackup | null }>(previousPath, signal)).backup,
+    queryFn: async ({ signal }) => (await api.get<{ backup: PreviousBackup | { migration_failed: true } | null }>(previousPath, signal)).backup,
     enabled,
     staleTime: 60_000,
     refetchInterval: query => query.state.data ? 3_600_000 : false,

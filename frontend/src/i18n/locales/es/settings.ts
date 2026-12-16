@@ -735,6 +735,9 @@ const settings = {
   },
   system: {
     previous: {
+      importFailed: "No se pudieron traer los cambios de 0.15",
+      preserved: "Seguís con los datos de 1.x. Conservamos el respaldo.",
+      notImported: "Sin importar",
       label: "Respaldo de 0.15",
       deadline: "Se borra {{when}}",
       soon: "Por vencer",

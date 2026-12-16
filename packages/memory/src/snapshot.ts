@@ -497,6 +497,39 @@ function protectedSnapshots(directory: string, memoryDatabase: string, verified:
   return protectedPaths
 }
 
+// El respaldo de un reemplazo se prepara en el stage. Bajo el mismo lock
+// que la rotación, su publicación se puede retomar entre los dos renombres.
+export async function withReplacementBackup<T>(directory: string, work: string, id: string, action: (publish: () => void) => Promise<T>) {
+  return withSnapshotLock(directory, async () => {
+    if (pendingRestore(directory)) throw new Error("snapshot_restore_pending")
+    const from = join(work, "backups", id + ".ahb")
+    const to = join(directory, "backups", id + ".ahb")
+    if (!existsSync(from)) {
+      if (!existsSync(to)) throw new Error("upgrade_backup_changed")
+      return action(() => fsyncDirectorySync(dirname(to)))
+    }
+    const entry = readJournals(work).find(({ state }) => state.backup_id === id && state.state === "published" && state.reason === "upgrade-v1")
+    if (!entry || existsSync(to) || !entry.state.manifest?.upgrade?.parent ||
+        entry.state.manifest.id !== id || entry.state.generation !== entry.state.manifest.generation)
+      throw new Error("upgrade_backup_changed")
+    const staged = { ...entry.state, snapshot: to }
+    journalSync(directory, { ...staged, state: "preparing" })
+    try {
+      return await action(() => {
+        renameWithRetrySync(from, to)
+        fsyncDirectorySync(dirname(to))
+        fsyncDirectorySync(dirname(from))
+        journalSync(directory, staged)
+      })
+    } catch (error) {
+      if (!existsSync(to)) {
+        removeDurableSync(journalFile(directory, staged.generation))
+      }
+      throw error
+    }
+  })
+}
+
 export async function withUpgradeBackups<T>(directory: string, action: (names: string[]) => T) {
   return withSnapshotLock(directory, async () => {
     const backups = join(directory, "backups")
@@ -820,21 +853,25 @@ export class SnapshotStore {
   async create(opts: { method?: "vacuum" | "backup"; barrier?: () => Promise<() => Promise<void>>; reason?: string } = {}): Promise<SnapshotReceipt> {
     return withSnapshotLock<SnapshotReceipt>(this.directory, () => withSharedDataLocks(this.targets, async () => {
       if (pendingRestore(this.directory)) throw new Error("snapshot_restore_pending")
-      await mkdir(this.backups, { recursive: true, mode: 0o700 })
+      // Una segunda migración puede fallar sin dejar un respaldo público.
+      // El corte y sus locks siguen correspondiendo al perfil real.
+      const root = this.options.upgrade?.parent ? dirname(this.targets.memoryDb) : this.directory
+      const archiveDir = join(root, "backups")
+      await mkdir(archiveDir, { recursive: true, mode: 0o700 })
       const { originals, recordings, desktopRecordings } = this.targets
-      await requireBackupSpace(this.backups, dataLockFiles(this.targets),
+      await requireBackupSpace(archiveDir, dataLockFiles(this.targets),
         [originals, recordings, ...(desktopRecordings ? [desktopRecordings] : [])], false, 0n, this.options.onSpaceEntry)
       const id = randomUUID(), generation = randomUUID(), createdAt = now()
-      const finalPath = join(this.backups, `${id}.ahb`)
+      const finalPath = join(archiveDir, `${id}.ahb`)
       const journalState: SnapshotJournal = { generation, backup_id: id, state: "preparing", snapshot: finalPath, ...(opts.reason ? { reason: opts.reason } : {}), updated_at: createdAt }
-      await journal(this.directory, journalState)
-      const temp = join(this.backups, `.tmp-${generation}`)
+      await journal(root, journalState)
+      const temp = join(archiveDir, `.tmp-${generation}`)
       await mkdir(temp, { mode: 0o700 })
       try {
         const info = await lstat(temp, { bigint: true })
         if (!info.isDirectory()) throw new Error("snapshot_temp_changed")
         journalState.capture_owner = { pid: process.pid, dev: String(info.dev), ino: String(info.ino), birth: String(info.birthtimeNs) }
-        await journal(this.directory, journalState)
+        await journal(root, journalState)
         const manifest = await this.capture(temp, id, generation, createdAt, opts.barrier ?? this.options.barrier)
         const tempArchive = join(temp, `${id}.ahb.tmp`)
         await this.writeArchive(temp, tempArchive, manifest)
@@ -843,20 +880,20 @@ export class SnapshotStore {
           await this.verifyGood(tempArchive)
           // Record the verified generation before the rename, including its signed origin.
           journalState.manifest = manifest
-          await journal(this.directory, journalState)
+          await journal(root, journalState)
         } else await this.verify(tempArchive)
         await renameWithRetryAsync(tempArchive, finalPath)
-        await fsyncDirectory(this.backups)
-        await journal(this.directory, { ...journalState, state: "published", snapshot: finalPath, manifest, updated_at: now() })
+        await fsyncDirectory(archiveDir)
+        await journal(root, { ...journalState, state: "published", snapshot: finalPath, manifest, updated_at: now() })
         let retention: RetentionReport
         try {
           if (opts.reason === "upgrade-v1") {
             // Upgrade preserves all older archives. Retention needs only sizes,
             // not a second extraction and integrity scan of every old database.
             let kept = 0, bytes = 0
-            for (const name of await readdir(this.backups)) {
+            for (const name of await readdir(archiveDir)) {
               if (!name.endsWith(".ahb")) continue
-              const info = await lstat(join(this.backups, name))
+              const info = await lstat(join(archiveDir, name))
               if (info.isFile()) { kept++; bytes += info.size }
             }
             const cap = this.options.retentionBytes ?? DEFAULT_CAP
@@ -868,7 +905,7 @@ export class SnapshotStore {
       } catch (error) {
         // Si el archivo ya se publicó, conservar el journal para recuperarlo al reiniciar.
         if (journalState.manifest?.upgrade && existsSync(finalPath)) throw error
-        await journal(this.directory, { ...journalState, state: "failed", error: error instanceof Error ? error.message : String(error), updated_at: now() }).catch(() => undefined)
+        await journal(root, { ...journalState, state: "failed", error: error instanceof Error ? error.message : String(error), updated_at: now() }).catch(() => undefined)
         throw error
       } finally {
         if (ownedCapture(temp, journalState, true)) await rm(temp, { recursive: true }).catch(() => undefined)

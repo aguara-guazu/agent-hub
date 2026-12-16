@@ -64,6 +64,9 @@ export function PreviousBackupSetting({ ready }: { ready: boolean }) {
   </SettingRow>
   const backup = query.data
   if (!backup) return null
+  if (backup.migration_failed) return <SettingRow label={t("system.previous.importFailed")} hint={t("system.previous.preserved")}>
+    <Chip tone="warn">{t("system.previous.notImported")}</Chip>
+  </SettingRow>
   const large = backup.bytes >= 1024 ** 3
   const size = format.number(backup.bytes / (large ? 1024 ** 3 : 1024 ** 2), { maximumFractionDigits: 2 }) + (large ? " GiB" : " MiB")
   return <>
