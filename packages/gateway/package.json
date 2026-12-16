@@ -22,6 +22,6 @@
     "@modelcontextprotocol/sdk": "1.30.0"
   },
   "devDependencies": {
-    "@agenthub/testdata": "0.15.12"
+    "@agenthub/testdata": "1.0.0"
   }
 }
