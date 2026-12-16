@@ -18,10 +18,21 @@ jobs:
         include:
           - os: macos-latest
             platform: mac
+            installers: release/AgentHub-arm64.dmg
           - os: windows-latest
             platform: win
+            installers: |-
+              release/AgentHub-Setup-x64.exe
+              release/AgentHub-Setup-arm64.exe
+              release/AgentHub-x64.zip
+              release/AgentHub-arm64.zip
           - os: ubuntu-latest
             platform: linux
+            installers: |-
+              release/AgentHub-x86_64.AppImage
+              release/AgentHub-arm64.AppImage
+              release/AgentHub-amd64.deb
+              release/AgentHub-arm64.deb
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -29,7 +40,16 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Prepare macOS arm64 compilers
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: |
+          xcrun --find clang
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin --no-self-update
+          dirname "$(rustup which --toolchain 1.100.1 rustc)" >> "$GITHUB_PATH"
       - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
       # Compila shared, core, daemon, gateway, desktop y la consola.
       - run: npm run build
       - run: npx electron-builder --${{ matrix.platform }} --publish never
@@ -37,15 +57,21 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
           # Public trust store embedded in every build (after-pack.cjs). Same value is checked in publish.
           AGENTHUB_UPDATE_TRUST: ${{ vars.AGENTHUB_UPDATE_TRUST }}
+      - name: Require every installer for this platform
+        shell: bash
+        env:
+          INSTALLERS: ${{ matrix.installers }}
+        run: |
+          while IFS= read -r file; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing or empty installer $file"
+              exit 1
+            fi
+          done <<< "$INSTALLERS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: installers-${{ matrix.platform }}
-          path: |
-            release/*.dmg
-            release/*.exe
-            release/*.zip
-            release/*.AppImage
-            release/*.deb
+          path: ${{ matrix.installers }}
           if-no-files-found: error
 
   publish:
