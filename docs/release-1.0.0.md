@@ -1,0 +1,17 @@
+# Agent Hub 1.0.0
+
+Agent Hub reorganiza la memoria local para que la búsqueda consulte índices en lugar de recorrer toda la base. También reduce las consultas en segundo plano cuando no hay trabajo pendiente. En Ajustes, los respaldos `.ahb` reúnen las bases de datos, los archivos originales y las grabaciones finalizadas. Se pueden restaurar desde un archivo local.
+
+## Primer arranque después de actualizar
+
+Si ya hay una base de memoria de 0.15, aparece **Actualizando tus datos…** con la etapa en curso, el tiempo transcurrido y una estimación de lo que falta. Hay que dejar la aplicación abierta. Las consultas de los agentes se reanudan cuando termina la actualización.
+
+- El Hub trabaja sobre una copia, crea y verifica un respaldo antes de migrarla y comprueba la integridad de la nueva base antes de usarla. Conserva tanto la base anterior (`memory.sqlite`) como el respaldo previo. A partir de ese momento escribe en `memory-v1.sqlite`.
+- Como referencia, en una actualización de 0.15.12 en macOS con Apple Silicon, la migración tardó **6 min 23 s**. La base pasó de 5,0 a 4,1 GiB y el índice de texto completo contenía tantos documentos como entidades había en la memoria (78 871). Son mediciones del registro de migración de Agent Hub del 16 de diciembre de 2026. El tiempo y el tamaño final dependen del equipo y de los datos.
+- El espacio libre necesario supera el tamaño de la base. Para una base de 5 GiB, el cálculo inicial parte de unos **29 GiB libres** y aumenta según las demás bases, los cambios pendientes, los originales y las grabaciones. La copia de trabajo, el respaldo y los archivos temporales pueden coexistir. Si falta espacio, el Hub indica cuánto hay que liberar.
+- Si la actualización se interrumpe, la base anterior se conserva. Después de resolver el problema indicado en pantalla, **Reintentar** vuelve a iniciar el proceso.
+
+## Límites conocidos
+
+- El respaldo admite hasta 8 GiB por archivo y 64 GiB en total antes de la compresión.
+- Agent Hub 1.x no ofrece una vuelta automática a 0.15. Para volver hay que desinstalar la aplicación sin borrar la carpeta de datos y reinstalar manualmente [Agent Hub 0.15.12](https://github.com/aguara-guazu/agent-hub/releases/tag/v0.15.12). Esa versión abre directamente la base anterior. Los cambios hechos en 1.x no aparecen en ella.
