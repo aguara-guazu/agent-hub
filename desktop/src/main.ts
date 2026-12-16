@@ -80,6 +80,7 @@ let stopped = false
 let maintenance: Promise<void> | null = null
 /** Tope para el apagado ordenado; pasado este tiempo la app sale igual. */
 const QUIT_DEADLINE_MS = 30_000
+const FORCED_QUIT_DEADLINE_MS = 10_000
 /** Una señal del sistema no puede quedar esperando a servicios que ya no hacen falta. */
 const FORCED_STOP_GRACE_MS = 3_000
 const FORCED_RECORDING_STOP_MS = 1_000
@@ -1687,35 +1688,38 @@ async function stopHubForQuit(): Promise<"proceed" | "cancelled"> {
   })
 }
 
-async function quit(): Promise<void> {
-  // Un segundo pedido de cierre no fuerza nada: se cancela desde el tray o vence el plazo de core.
-  if (quitting) return
-  quitting = true
-  // Si algo se cuelga al cerrar, la app sale igual: un proceso que no termina obliga a
-  // forzar el cierre y dejaba core y daemon huérfanos bloqueando el próximo arranque.
-  const deadline = setTimeout(() => {
-    console.error(`[quit] apagado ordenado excedió ${QUIT_DEADLINE_MS} ms; saliendo`)
+function quitDeadline(ms: number) {
+  return setTimeout(() => {
+    console.error(`[quit] el apagado excedió ${ms} ms`)
     stopped = true
     if (relaunchAfterQuit || installOnQuit) app.relaunch({ args: updateRelaunchArgs(process.argv.slice(1)) })
     app.exit(1)
-  }, QUIT_DEADLINE_MS)
-  // Una señal del sistema no necesita la consola: cerrarla libera las conexiones que mantienen ocupado al core.
-  if (forceQuit) {
+  }, ms)
+}
+
+let forcedDeadline: NodeJS.Timeout | undefined
+async function quit(): Promise<void> {
+  // A signal can interrupt an existing user quit while the leaders are still draining.
+  if (forceQuit && !forcedDeadline && !stopped) {
+    forcedDeadline = quitDeadline(FORCED_QUIT_DEADLINE_MS)
     windowMayClose = true
     for (const win of BrowserWindow.getAllWindows()) win.destroy()
   }
+  if (quitting || stopped) return
+  quitting = true
   // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
   if (reconcilePending && !forceQuit) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
   // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
   if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === "running") {
-    if (await guardedQuitStop(stopHubForQuit, updaterLog) === "cancelled") {
-      clearTimeout(deadline)
+    if (await guardedQuitStop(stopHubForQuit, updaterLog) === "cancelled" && !forceQuit) {
       quitting = false
       updaterLog("[quit] cierre cancelado")
       refreshTray()
       return
     }
   }
+  // Coordination and its backup have their own deadlines in the core.
+  const deadline = forceQuit ? undefined : quitDeadline(QUIT_DEADLINE_MS)
   windowMayClose = true
   silentUpdates.stop()
   updateHints.stop()
@@ -1750,6 +1754,7 @@ async function quit(): Promise<void> {
     }
   } finally {
     clearTimeout(deadline)
+    clearTimeout(forcedDeadline)
     stopped = true
     // Tras intercambiar el bundle en macOS, la misma ruta ya es la versión nueva.
     if (relaunchAfterQuit) app.relaunch({ args: updateRelaunchArgs(process.argv.slice(1)) })
