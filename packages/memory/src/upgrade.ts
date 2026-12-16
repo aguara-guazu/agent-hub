@@ -78,8 +78,10 @@ function requireOffline(directory: string, file: string) {
   if (migrationBlockers(directory).length) fail("upgrade_legacy_busy")
   if (process.platform === "win32") {
     const probe = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "$ErrorActionPreference='Stop'; $f=[IO.File]::Open($env:AH_UPGRADE_FILE,'Open','Read','None'); $f.Dispose()"],
+      "$ErrorActionPreference='Stop'; try { $f=[IO.File]::Open($env:AH_UPGRADE_FILE,'Open','Read','None'); $f.Dispose() } " +
+      "catch { $e=$_.Exception.GetBaseException(); if (($e.HResult -band 65535) -in 32,33) { exit 32 }; throw }"],
     { env: { ...process.env, AH_UPGRADE_FILE: file }, windowsHide: true, timeout: 5000 })
+    if (!probe.error && probe.status === 32) fail("upgrade_legacy_busy")
     if (probe.error || probe.status !== 0) fail("upgrade_runtime_unconfirmed")
   } else if (process.platform === "linux") {
     const usage = linuxFileUse(file)
@@ -94,6 +96,7 @@ function requireOffline(directory: string, file: string) {
   } else {
     const probe = spawnSync(process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof", ["-nP", "-Fp", "--", file],
       { timeout: 5000, encoding: "utf8" })
+    if (/^p\d+$/m.test(probe.stdout ?? "")) fail("upgrade_legacy_busy")
     if (probe.error || probe.status !== 1 || probe.stdout || probe.stderr) fail("upgrade_runtime_unconfirmed")
   }
 }
@@ -737,12 +740,16 @@ function retirementFiles(directory: string, saved: Receipt, backups: string[]) {
 
 export async function previousData(directory: string, action: RetirementAction) {
   const receipt = join(directory, ".upgrade-v1.json")
-  if (!stat(receipt)) return null
+  if (!stat(receipt)) {
+    if ("attempt" in action) fail("upgrade_attempt_changed")
+    return null
+  }
   const release = await acquireFileLock(join(directory, ".upgrade.lock"))
   try {
     const saved = readReceipt(receipt)
+    if ("attempt" in action && (action.attempt !== saved?.attempt || !saved.published || saved.cleanup_done))
+      fail("upgrade_attempt_changed")
     if (!saved?.published || !saved.published_at || saved.cleanup_done) return null
-    if ("attempt" in action && action.attempt !== saved.attempt) fail("upgrade_attempt_changed")
     if (saved.failed_sha256 && !saved.retired) {
       if (action.kind === "retire") return fail("upgrade_source_changed")
       return { migration_failed: true as const }

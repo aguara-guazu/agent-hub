@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Button, Chip, ConfirmDialog, Row, SkeletonRows, useToast } from "../../components/ui"
 import { useFormat, useT } from "../../i18n"
-import { api } from "../../lib/api"
+import { api, ApiError } from "../../lib/api"
 import { useDocumentVisible } from "../../lib/visibility"
 import { SettingRow } from "../../pages/settings/SettingRow"
 import { useModules } from "../state"
@@ -17,16 +17,30 @@ function Deadline({ backup, compact = false }: { backup: PreviousBackup; compact
   const visible = useDocumentVisible()
   const ref = useRef<HTMLSpanElement>(null)
   const { attempt, warn, acknowledged, retiring, delete_at } = backup
-  useEffect(() => {
-    if (!ref.current || !visible || !warn || acknowledged || retiring || typeof IntersectionObserver === "undefined") return
+  useLayoutEffect(() => {
+    const element = ref.current
+    if (!element || !visible || !warn || acknowledged || retiring || typeof IntersectionObserver === "undefined") return
+    const controller = new AbortController()
+    const { signal } = controller
+    let revision = 0
     const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting && entry.intersectionRatio >= 0.5)) return
-      observer.disconnect()
-      void api.post(previousPath + "/notice", { attempt }).then(() => cache.invalidateQueries({ queryKey: previousKey }))
-        .catch(() => { /* Sin acuse se posterga el borrado. */ })
+      const entry = entries.at(-1)
+      const current = ++revision
+      if (signal.aborted || !entry?.isIntersecting || entry.intersectionRatio < 0.5) return
+      const notify = async () => {
+        const shown = await (window.agentHub?.getWindowVisibility?.() ?? true)
+        if (signal.aborted || current !== revision || !element.isConnected || !shown || document.visibilityState !== "visible") return
+        observer.disconnect()
+        await api.post(previousPath + "/notice", { attempt }, signal)
+        if (!signal.aborted) await cache.invalidateQueries({ queryKey: previousKey })
+      }
+      void notify().catch(error => {
+        if (!signal.aborted && error instanceof ApiError && error.code === "upgrade_attempt_changed")
+          void cache.invalidateQueries({ queryKey: previousKey })
+      })
     }, { threshold: 0.5 })
-    observer.observe(ref.current)
-    return () => observer.disconnect()
+    observer.observe(element)
+    return () => { controller.abort(); observer.disconnect() }
   }, [visible, warn, acknowledged, retiring, attempt, cache, delete_at])
   const date = format.date(delete_at)
   return <span ref={ref} title={date}>{t("system.previous.deadline", { when: compact ? format.relative(delete_at) : date })}</span>
@@ -48,18 +62,32 @@ export function PreviousBackupSetting({ ready }: { ready: boolean }) {
   const toast = useToast()
   const cache = useQueryClient()
   const [confirm, setConfirm] = useState<string | null>(null)
+  const detail = (error: unknown) => {
+    const code = error instanceof ApiError ? error.code : undefined
+    switch (code) {
+      case "upgrade_legacy_busy": return t("system.previous.busy")
+      case "upgrade_attempt_changed": return t("system.previous.stale")
+      case "upgrade_disk_full": return t("system.previous.full")
+      case "upgrade_permission_denied": return t("system.previous.permissions")
+      case "upgrade_disk_io": return t("system.previous.disk")
+      case "upgrade_retirement_blocked": return t("system.previous.blocked")
+      case "upgrade_access_unknown": return t("system.previous.unknown")
+      case "upgrade_data_changed": return t("system.previous.changed")
+      default: return t("system.previous.retry")
+    }
+  }
   const remove = useMutation({
     mutationFn: (attempt: string) => api.post(previousPath + "/retire", { attempt }),
     onSuccess: () => {
       cache.setQueryData(previousKey, null)
       toast.success(t("system.previous.deleted"))
     },
-    onError: () => toast.error(t("system.previous.failed"), t("system.previous.retry")),
+    onError: error => toast.error(t("system.previous.failed"), detail(error)),
     onSettled: () => { setConfirm(null); void cache.invalidateQueries({ queryKey: previousKey }) },
   })
   if (!enabled) return null
   if (query.isPending) return <SkeletonRows count={1} avatar={false} />
-  if (query.isError) return <SettingRow label={t("system.previous.failed")} hint={t("system.previous.retry")}>
+  if (query.isError) return <SettingRow label={t("system.previous.failed")} hint={detail(query.error)}>
     <Button small onClick={() => void query.refetch()}>{common("actions.retry")}</Button>
   </SettingRow>
   const backup = query.data

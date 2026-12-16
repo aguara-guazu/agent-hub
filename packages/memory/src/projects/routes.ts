@@ -8,6 +8,7 @@ import { MemoryService } from '../service.js'
 import { extractionClis, validCliModel } from '../cli-extraction.js'
 import { reasoningEffortSchema } from '../reasoning.js'
 import { check, id, MemoryError, parse, localPath } from "../contracts.js"
+import { MemoryMigrationError } from "../migration-runner.js"
 import { previousData } from "../upgrade.js"
 import { streamBackup } from "../backup.js"
 import { importLegacyJson } from "../legacy-import.js"
@@ -15,6 +16,31 @@ import { restoreError } from "./restore-error.js"
 import { setProjectArchive } from './archive.js'
 import { globalSearch } from './global-search.js'
 import type { OwnerGuard } from '../http.js'
+
+function previousBackupError(error: unknown) {
+  const cause = error instanceof MemoryMigrationError ? error.detail
+    : (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : "")
+  switch (cause) {
+    case "upgrade_legacy_busy":
+      return new MemoryError(409, "La base de 0.15 está en uso. Cerrá la versión anterior y volvé a intentarlo.", false, "upgrade_legacy_busy")
+    case "upgrade_attempt_changed":
+      return new MemoryError(409, "El respaldo cambió. Volvé a revisar los datos actualizados.", false, "upgrade_attempt_changed")
+    case "ENOSPC": case "EDQUOT":
+      return new MemoryError(507, "Falta espacio en el disco. Liberá espacio y volvé a intentarlo.", false, "upgrade_disk_full")
+    case "EPERM": case "EACCES": case "EROFS":
+      return new MemoryError(403, "Revisá los permisos de la carpeta de datos.", false, "upgrade_permission_denied")
+    case "EIO":
+      return new MemoryError(500, "Falló el acceso al disco. Revisá la unidad y volvé a intentarlo.", false, "upgrade_disk_io")
+    case "upgrade_retirement_blocked":
+      return new MemoryError(409, "Hay una migración o restauración pendiente. Reiniciá Agent Hub.", false, "upgrade_retirement_blocked")
+    case "upgrade_runtime_unconfirmed": case "upgrade_proc_unavailable":
+      return new MemoryError(409, "No se pudo comprobar el acceso exclusivo a la base. Revisá los permisos.", false, "upgrade_access_unknown")
+    case "upgrade_source_changed": case "upgrade_cleanup_changed":
+      return new MemoryError(409, "Los datos cambiaron. Reiniciá Agent Hub para volver a comprobarlos.", false, "upgrade_data_changed")
+    default:
+      return new MemoryError(409, "No se pudo verificar el respaldo. Revisá los archivos y volvé a intentarlo.", false, "upgrade_backup_unavailable")
+  }
+}
 
 export function registerProjectRoutes(app: FastifyInstance, service: MemoryService, auth: OwnerGuard, enabled: ModuleEnabled, trackingChanged?: (project: string) => Promise<void>) {
   app.put('/api/memory/projects/:id/archive', { preHandler: auth }, async request => {
@@ -79,7 +105,7 @@ export function registerProjectRoutes(app: FastifyInstance, service: MemoryServi
     if (!enabled("memory")) throw new MemoryError(409, "Módulo desactivado en Ajustes", false, "module_disabled")
     await service.get()
     try { return { backup: await previousData(service.directory, action) } }
-    catch { throw new MemoryError(409, "No se pudo comprobar el respaldo anterior. Cerrá la versión anterior y volvé a intentarlo.", false, "upgrade_backup_unavailable") }
+    catch (error) { throw previousBackupError(error) }
   })
   app.get("/api/memory/backups/previous", { preHandler: auth }, () => previous({ kind: "status" }))
   for (const kind of ["notice", "retire"] as const) {
