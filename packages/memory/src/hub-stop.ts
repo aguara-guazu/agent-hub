@@ -129,7 +129,7 @@ export class HubStopCoordinator {
     await this.exclusive(async () => {
       const stop = await this.active()
       if (!stop) {
-        await this.deps.db.query("DELETE FROM settings WHERE key='update_admission'")
+        if (!this.deps.admission.isClosed()) await this.deps.db.query("DELETE FROM settings WHERE key='update_admission'")
         return
       }
       if (stop.state === "applied") {
@@ -143,9 +143,9 @@ export class HubStopCoordinator {
         }
         return
       }
-      if (stop.reason === "quit") {
-        if (stop.gate_owner === "drain") await this.releaseDrain(stop)
-        await this.terminal(await this.requireStop(stop.id), "cancelled", "core_restarted")
+      if (stop.reason === "quit" || this.deps.startupTransaction ||
+          (stop.source_id && stop.source_id === process.env.AGENTHUB_PREVIOUS_STOP_SOURCE)) {
+        await this.cancelInherited(stop)
         return
       }
       if (stop.gate_owner === "drain") {
@@ -156,6 +156,27 @@ export class HubStopCoordinator {
       await this.advance(stop.id)
       this.arm(await this.requireStop(stop.id))
     })
+  }
+
+  // The coordinator is still private to the database writer during initialize().
+  // An admission token already in memory belongs to this boot's UpdateDrain.
+  private async cancelInherited(stop: StopRow): Promise<void> {
+    check(!this.gateToken && !this.drain && !this.timer && stop.apply_boot_id !== this.bootId,
+      "La parada pertenece al arranque actual.", 409)
+    await this.deps.db.transaction(async sql => {
+      const rows = await sql.query(`UPDATE hub_stops SET state='cancelled',terminal_reason='core_restarted',
+        gate_owner=NULL,drain_lease=NULL,drain_generation=NULL,drain_boot_id=NULL,updated_at=now()
+        WHERE id=$1 AND source_id=$2 AND reason=$3 AND state=$4 AND state NOT IN ('applied','cancelled','resumed','postponed')
+        AND apply_boot_id IS NULL AND drain_boot_id IS $5 RETURNING id`,
+      [stop.id, stop.source_id, stop.reason, stop.state, stop.drain_boot_id ?? null])
+      check(rows.length === 1, "Cambió la identidad de la parada anterior.", 409)
+      await sql.query("UPDATE chat_status_notices SET cancelled_at=COALESCE(cancelled_at,now()),error='Parada cancelled' WHERE turn_id LIKE $1 AND handled_at IS NULL", [`%:${stop.id}:%`])
+      if (!this.deps.admission.isClosed()) await sql.query("DELETE FROM settings WHERE key='update_admission'")
+      await this.event(sql, stop.id, "cancelled", { reason: "core_restarted", reopened: !this.deps.admission.isClosed() })
+    })
+    this.deps.fleet?.endCoordinatedStop(stop.id)
+    this.deps.chat.events.emit("change")
+    this.log(stop.id, "cancelled", { reason: "core_restarted" })
   }
 
   async request(input: HubStopRequest): Promise<HubStopView> {

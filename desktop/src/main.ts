@@ -173,7 +173,9 @@ function startupTransactionId(): string {
     const physicallySwapped = phase === "swap_intent" && inspectSides(read.tx) === "swapped"
     return (["swapped", "launched", "admitting", "admitted"].includes(phase) || physicallySwapped) && to.version === app.getVersion() ? id : ""
   })()
-  return startupTransactionFor(updateStore.readStopIntent(), journal, app.getVersion())
+  const intent = updateStore.readStopIntent()
+  return startupTransactionFor(intent?.reason === "quit" && intent.source_id === coreEnv.AGENTHUB_PREVIOUS_STOP_SOURCE
+    ? null : intent, journal, app.getVersion())
 }
 delete process.env.AGENTHUB_UPDATE_TX
 Object.defineProperty(coreEnv, 'AGENTHUB_UPDATE_TX', { enumerable: true, configurable: true, get: startupTransactionId })
@@ -882,15 +884,24 @@ async function cancelUpdateStops(): Promise<void> {
  * app está corriendo de nuevo, así que esa parada ya no tiene sentido y no debe forzar un cierre del Hub: se cancela.
  */
 let reconcilePending: Promise<void> | null = null
-async function reconcileQuitIntent(): Promise<void> {
-  const intent = updateStore.readStopIntent()
-  if (intent?.reason !== 'quit') return
+async function reconcileInheritedIntent(intent: StopIntent | null): Promise<void> {
+  if (!intent || updateStore.readStopIntent()?.source_id !== intent.source_id) return
+  if (intent.reason === "update") {
+    // An applied update still owns admission and, on macOS, the rollback journal.
+    if (intentOpensCore(intent, app.getVersion()) || intent.cooldown_until) return
+    const known = await hubStopClient.status(intent.stop_id)
+    if (known.status === 404 || known.body === "null" ||
+        (known.view?.sourceId === intent.source_id && known.view.state === "cancelled")) {
+      clearIntentIfSame(updateStore, intent)
+    }
+    return
+  }
   // Sólo se borra la intención de ESTE cierre anterior: un cierre nuevo puede haber guardado la suya.
   await reconcileQuitStop({
     client: hubStopClient,
     intent: { source_id: intent.source_id, ...(intent.stop_id ? { stop_id: intent.stop_id } : {}) },
     coreRunning: () => coreSupervisor.state === "running",
-    clearIntent: () => { if (updateStore.readStopIntent()?.source_id === intent.source_id) updateStore.clearStopIntent() },
+    clearIntent: () => { clearIntentIfSame(updateStore, intent) },
     log: updaterLog,
   })
 }
@@ -1660,7 +1671,7 @@ async function stopHubForQuit(): Promise<"proceed" | "cancelled"> {
   return runQuitFlow({
     activeUpdate: activeStop,
     startQuit: () => {
-      // Un cierre que quedó a medias antes de reiniciar lo cancela reconcileQuitIntent con su propia copia; este parte de cero.
+      // La reconciliación de arranque conserva su propio source_id.
       if (updateStore.readStopIntent()?.reason === 'quit') updateStore.clearStopIntent()
       return startHubStop(stopAttempt({ reason: 'quit' }), view => { quitView = view; refreshTray() })
     },
@@ -1749,6 +1760,9 @@ async function quit(): Promise<void> {
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 else {
+  // Capture once under Electron's single-instance lock, before any new stop.
+  const inheritedStop = updateStore.readStopIntent()
+  coreEnv.AGENTHUB_PREVIOUS_STOP_SOURCE = inheritedStop?.source_id ?? ""
   app.on('second-instance', (_event, argv) => { if (!hiddenUpdateLaunch(argv)) showWindow() })
   app.whenReady().then(async () => {
     // Electron resuelve las señales del sistema como salida de la app; los manejadores de Node se registran al estar listo.
@@ -1782,7 +1796,7 @@ else {
     registerShowWindowShortcut()
     app.on('activate', showWindow)
     // Recover any interrupted transaction and finish cleanup before a new download can create a directory it might remove.
-    reconcilePending = reconcileQuitIntent().catch(error => updaterLog(`[quit] intención anterior: ${error instanceof Error ? error.message : String(error)}`))
+    reconcilePending = reconcileInheritedIntent(inheritedStop).catch(error => updaterLog(`[quit] intención anterior: ${error instanceof Error ? error.message : String(error)}`))
     void startUpdateBookkeeping().then(() => updater.cleanup()).catch(error => updaterLog(`[updater] arranque: ${error instanceof Error ? error.message : String(error)}`)).then(() => silentUpdates.start())
     if (app.isPackaged && overrideSafe) updateHints.start()
     setInterval(() => void pollPendingRestarts(), PENDING_RESTART_POLL_MS).unref()
