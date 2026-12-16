@@ -16,7 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
-import { acquireFileLock, inspectPauseLock, recordingsLockPath } from "@agenthub/memory/file-lock"
+import { acquireFileLock, acquireSharedLock, recordingActivityPath, inspectPauseLock, recordingsLockPath } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -324,9 +324,21 @@ export function createDesktopRecording(host: RecordingHost) {
     broadcastRecording()
   }
 
+  async function recordingActivity() {
+    await mkdir(recordingsDir, { recursive: true, mode: 0o700 })
+    const memory = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
+    return acquireSharedLock(recordingActivityPath(recordingsDir, memory))
+  }
+  let captureLease: (() => Promise<void>) | undefined
+  function releaseCapture() {
+    const release = captureLease
+    captureLease = undefined
+    void release?.().catch(() => host.log("[backup] no se pudo liberar la reserva de grabación"))
+  }
+
   function onRecordingChange(state: RecordingState): void {
     const active = state.phase !== "idle"
-    if (!active) calendarRequiresChoice = false
+    if (!active) { releaseCapture(); calendarRequiresChoice = false }
     if (state.phase !== "recording") closeSilenceNotice()
     if (state.phase === "starting") { recordingHeardAt = Date.now(); recordingRemoteHeardAt = 0; recordingSilenceRemindedAt = 0; recordingSystemSilentSince = Date.now() }
     calendarEndReminder.sync()
@@ -341,7 +353,16 @@ export function createDesktopRecording(host: RecordingHost) {
     if (!RECORDING_SUPPORTED || host.isQuitting() || !recordingOffers.enabled) return recording.state
     await refreshRecordingEnabled()
     if (!recordingOffers.enabled || host.isQuitting()) return recording.state
-    const state = await recording.start(request)
+    const lease = await recordingActivity().catch(() => null)
+    if (!lease) return recording.state
+    if (captureLease || recording.active || host.isQuitting() || !recordingOffers.enabled) {
+      await lease()
+      return recording.state
+    }
+    captureLease = lease
+    const state = await recording.start(request).finally(() => {
+      if (!recording.active && captureLease === lease) releaseCapture()
+    })
     if (state.error === "microphone_denied") notifyRecording(t("recording.micDeniedTitle"), t("recording.micDeniedBody"))
     else if (state.error === "capture_failed") notifyRecording(t("recording.failedTitle"), t("recording.failedBody"))
     return state
@@ -513,7 +534,8 @@ type PauseAuthorization = { ok: true; pause: AuthorizedPause } | { ok: false; di
 
   function submitRecordings(): Promise<void> {
     return waitWhileBackupPaused().then(() => {
-      submittingRecordings ??= (async () => {
+      submittingRecordings ??= recordingActivity().then(async release => {
+      try {
       for (const name of await readdir(recordingsDir).catch(() => [] as string[])) {
         const directory = join(recordingsDir, name)
         if (name.endsWith(RECORDING_REJECTED)) {
@@ -551,7 +573,8 @@ type PauseAuthorization = { ok: true; pause: AuthorizedPause } | { ok: false; di
           host.log(`[recording] entrega de ${name} pendiente: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-      })().finally(() => { submittingRecordings = null })
+      } finally { await release() }
+      }).catch(() => host.log("[backup] entrega de grabaciones pendiente")).finally(() => { submittingRecordings = null })
       return submittingRecordings
     })
   }

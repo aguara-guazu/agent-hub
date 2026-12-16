@@ -15,7 +15,7 @@ import { canonical } from "./store.js"
 import { backupAuthKey, backupAuthKeys, type BackupAuthKey } from "./os-secret.js"
 import { hubLog } from "./report.js"
 import type { SnapshotWorkerInput, SnapshotWorkerDone, SnapshotWorkerSource } from "./snapshot-worker.js"
-import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, isReservedRecordingsLockName, legacyRecordingsLockPath, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingsLockPath, restartRequiredError } from "./file-lock.js"
+import { acquireFileLock, acquireFileLockSync, acquireSharedLocks, acquireSharedLocksSync, acquireFileLocks, acquireFileLocksSync, dataAdmissionForLockPath, dataLockPaths, inspectPauseLock, isReservedRecordingsLockName, legacyRecordingsLockPath, lockFileIdentity, lockOwner, openDatabaseWithGate, probeLockState, recordingActivityPath, recordingsLockPath, restartRequiredError } from "./file-lock.js"
 import { clearRestoreMarkers, removeRestoreMarker, restoreMarkerPathForFile, restorePendingReason, writeRestoreMarkers } from "./restore-state.js"
 import { fsyncDirectory, fsyncDirectorySync, isCurrentRestoreTempNonce, renameWithRetryAsync, renameWithRetrySync, restoreTempNonce } from "./durable-fs.js"
 import { databaseFileIdentity, MEMORY_FILE } from "./database-path.js"
@@ -679,6 +679,27 @@ export class SnapshotStore {
     const directory = this.targets.desktopRecordings
     if (!directory) return { release: async () => {}, finalized: [] }
     await mkdir(directory, { recursive: true, mode: 0o700 })
+    const releaseIdle = await acquireFileLock(recordingActivityPath(directory, this.directory), { timeoutMs: 50 })
+      .catch(error => {
+        if (error instanceof Error && error.message === "snapshot_lock_timeout") return null
+        throw error
+      })
+    if (releaseIdle) {
+      try {
+        const finalized: string[] = []
+        for (const entry of await readdir(directory, { withFileTypes: true })) {
+          if (!entry.isDirectory() || !RECORDING_ID.test(entry.name)) continue
+          const meta = join(directory, entry.name, "meta.json")
+          if (!(await lstat(meta).catch(() => null))?.isFile()) continue
+          const data = await readFile(meta, "utf8").then(text => JSON.parse(text)).catch(() => null)
+          if (data?.ended_at) finalized.push(entry.name)
+        }
+        return { finalized: finalized.sort(), release: releaseIdle }
+      } catch (error) {
+        await releaseIdle()
+        throw error
+      }
+    }
     const captureLock = join(this.backups, `.capture-${generation}.lock`)
     const releaseLock = await acquireFileLock(captureLock)
     const marker = join(directory, `.backup-pause-${generation}`)

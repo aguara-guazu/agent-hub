@@ -959,3 +959,8 @@ export function openDatabaseWithGate(file: string, options: { readOnly?: boolean
     throw error
   }
 }
+// Capture and submission share this lease. An idle desktop needs no pause
+// round trip: the snapshot holds the exclusive side until the cut completes.
+export function recordingActivityPath(directory: string, memoryDirectory: string) {
+  return recordingsLockPath(directory, memoryDirectory) + ".activity"
+}
