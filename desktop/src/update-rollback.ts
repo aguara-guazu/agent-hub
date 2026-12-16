@@ -4,7 +4,8 @@
  */
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { advancePhase, clearTransactionFiles, healthyFile, readTransaction, startedFile, writeJsonDurable, type UpdateTransaction } from "./update-transaction.js"
+import { existsSync } from "node:fs"
+import { inspectSides, rollbackRequestFile, validateLayout, advancePhase, clearTransactionFiles, healthyFile, readTransaction, startedFile, writeJsonDurable, type UpdateTransaction } from "./update-transaction.js"
 
 /** Arranque de core y sesión del escritorio: igual a `SESSION_TIMEOUT_MS` de main.ts. */
 export const HEALTH_STARTUP_MS = 60_000
@@ -127,4 +128,44 @@ export function confirmWhenHealthy(deps: HealthDeps): () => void {
       deps.log(`[updater] no se confirmó la actualización; se conserva el respaldo y la evidencia: ${error instanceof Error ? error.message : String(error)}`)
     }
   })
+}
+
+/**
+ * The 0.15 watchdog understands only a versioned marker. A responsive migration
+ * can outlive its entire deadline. Leave the journal and incoming bundle intact
+ * until the normal admission, daemon and MCP probes finish.
+ */
+export function migrationWatchdog(options: {
+  updateDir: string
+  stateDir: string
+  installed: string
+  version: string
+  transaction: string
+  runtimeReady: () => boolean
+}) {
+  const { updateDir, transaction, version } = options
+  let since = 0, previous = 0, pid = 0, confirmed = false
+  return (corePid: number, progress: number) => {
+    if (confirmed || !transaction) return
+    const now = Date.now()
+    if (corePid !== pid || progress < previous || !progress) {
+      since = now
+      pid = corePid
+      previous = progress
+      return
+    }
+    if (previous === progress) return
+    previous = progress
+    if (now - since < HEALTH_STABLE_MS || !options.runtimeReady()) return
+    const current = readTransaction(updateDir)
+    if (current.kind !== "ok") return
+    const { tx } = current
+    if (tx.transaction_id !== transaction || tx.to.version !== version || tx.paths.installed !== options.installed ||
+        !/^0\.15\./.test(tx.from.version) || tx.phase !== "launched" || tx.new_app?.pid !== process.pid ||
+        !tx.watchdog || existsSync(rollbackRequestFile(updateDir, transaction))) return
+    validateLayout(tx, options.stateDir)
+    if (inspectSides(tx) !== "swapped") return
+    writeJsonDurable(healthyFile(updateDir, transaction), { transaction_id: transaction, version, at: new Date(now).toISOString() })
+    confirmed = true
+  }
 }
