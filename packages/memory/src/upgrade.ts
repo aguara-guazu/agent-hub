@@ -15,7 +15,7 @@ import { MemoryMigrationError, runMigrationChild } from "./migration-runner.js"
 import { readMigrationVersions, validateMigrationVersions } from "./migration-state.js"
 import { restoreStateBlock } from "./restore-state.js"
 import { requireBackupSpace } from "./projects/backup-space.js"
-import { SnapshotStore, withReplacementBackup, withUpgradeBackups } from "./snapshot.js"
+import { SnapshotStore, discardProvisionalBackup, type ProvisionalBackup, withReplacementBackup, withUpgradeBackups } from "./snapshot.js"
 import { logicalDigest } from "./upgrade-origin.js"
 import { hubLog } from "./report.js"
 
@@ -129,7 +129,7 @@ type Receipt = {
   failed_sha256?: string; failed_source?: string
   retired?: true; notice_shown_at?: string
   cleanup?: Record<string, string>; cleanup_done?: true
-  abandoned?: Archive[]; replacing?: true
+  abandoned?: Archive[]; replacing?: true; provisional?: ProvisionalBackup
 }
 function checkReceipt(receipt: string, expected: Receipt | undefined) {
   const current = readReceipt(receipt)
@@ -437,7 +437,7 @@ export function needsStartupUpgrade(directory: string): boolean {
     const saved = readReceipt(join(directory, ".upgrade-v1.json"))
     const source = join(directory, PREVIOUS_MEMORY_FILE)
     if (!saved) return Boolean(stat(source)?.size || auxiliaries.some(suffix => stat(source + suffix)))
-    if (saved.replacing || !saved.published) return true
+    if (saved.provisional || saved.replacing || !saved.published) return true
     const current = stat(join(directory, MEMORY_FILE))
     if (!current?.isFile() || current.nlink !== 1n || !current.size) return true
     return needsOriginCheck(directory, saved)
@@ -539,31 +539,47 @@ async function publishReplacement(directory: string, item: Receipt, previous?: R
   const source = join(directory, PREVIOUS_MEMORY_FILE)
   const work = join(directory, ".upgrade-" + item.attempt), stage = join(work, MEMORY_FILE)
   const receipt = join(directory, ".upgrade-v1.json")
-  return withReplacementBackup(directory, work, item.backup, async publishBackup => {
+  return withReplacementBackup(directory, work, item.backup, async (publishBackup, provisional) => {
     const unlock = await acquireFileLocks([target], { timeoutMs: 60_000 })
     try {
       checkReceipt(receipt, previous ?? item)
       requireOffline(directory, target)
       if (restoreStateBlock(target) || !stat(work)?.isDirectory() || auxiliaries.some(suffix => stat(stage + suffix)))
         fail("upgrade_cut_changed")
+      let rollback = previous
       if (previous) {
         requireOffline(directory, source)
         if (origin(source) !== item.source || restoreStateBlock(source) || stamp(stage) !== item.sealed)
           fail("upgrade_cut_changed")
-        item.abandoned = [...(previous.abandoned ?? []), planArchive(target)]
-        item.replacing = true
-        persistReceipt(directory, receipt, item, previous)
-      } else fsyncDirectorySync(directory)
-      try { replaceActive(directory, target, stage, item) } catch (error) {
-        if (previous) undoUnswapped(directory, item, previous)
-        throw error
+        if (provisional) {
+          rollback = { ...previous, provisional }
+          persistReceipt(directory, receipt, rollback, previous)
+        }
       }
       publishBackup()
+      if (previous) {
+        if (origin(source) !== item.source || stamp(stage) !== item.sealed) fail("upgrade_cut_changed")
+        item.abandoned = [...(previous.abandoned ?? []), planArchive(target)]
+        item.replacing = true
+        persistReceipt(directory, receipt, item, rollback)
+      } else fsyncDirectorySync(directory)
+      try { replaceActive(directory, target, stage, item) } catch (error) {
+        if (rollback) undoUnswapped(directory, item, rollback)
+        throw error
+      }
       const result = published(item)
       persistReceipt(directory, receipt, result, item)
       return result
     } finally { await unlock() }
   })
+}
+
+async function clearProvisional(directory: string, saved: Receipt) {
+  const { provisional, ...previous } = saved
+  if (!provisional || !saved.published || saved.backup === provisional.id) return saved
+  await discardProvisionalBackup(directory, provisional, saved.attempt)
+  persistReceipt(directory, join(directory, ".upgrade-v1.json"), previous, saved)
+  return previous
 }
 
 async function migrateAgain(directory: string, vault: Vault, saved: Receipt, report: Progress, attempt: string) {
@@ -591,7 +607,9 @@ async function migrateAgain(directory: string, vault: Vault, saved: Receipt, rep
     if (current.attempt !== saved.attempt) return
     logUpgrade(directory, "previous_migration_failed")
     try {
-      persistReceipt(directory, receipt, { ...saved, failed_sha256: changed.hash, failed_source: changed.identity }, saved)
+      const failed = { ...current, failed_sha256: changed.hash, failed_source: changed.identity }
+      persistReceipt(directory, receipt, failed, current)
+      await clearProvisional(directory, failed)
     } catch { logUpgrade(directory, "previous_failure_record_deferred") }
   }
 }
@@ -616,6 +634,12 @@ async function runUpgrade(directory: string, vault: Vault, report: Progress, sta
     if (!startup && saved?.published) {
       if (needsOriginCheck(directory, saved)) logUpgrade(directory, "previous_deferred_until_restart")
       return
+    }
+    if (saved?.provisional && saved.published) {
+      try { saved = await clearProvisional(directory, saved) } catch {
+        logUpgrade(directory, "provisional_cleanup_deferred")
+        return
+      }
     }
     if (saved?.replacing) {
       await verifyReceiptBackup(directory, vault, saved, report)
@@ -749,7 +773,7 @@ export async function previousData(directory: string, action: RetirementAction) 
     const saved = readReceipt(receipt)
     if ("attempt" in action && (action.attempt !== saved?.attempt || !saved.published || saved.cleanup_done))
       fail("upgrade_attempt_changed")
-    if (!saved?.published || !saved.published_at || saved.cleanup_done) return null
+    if (!saved?.published || !saved.published_at || saved.cleanup_done || saved.provisional) return null
     if (saved.failed_sha256 && !saved.retired) {
       if (action.kind === "retire") return fail("upgrade_source_changed")
       return { migration_failed: true as const }

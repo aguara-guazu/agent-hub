@@ -497,9 +497,38 @@ function protectedSnapshots(directory: string, memoryDatabase: string, verified:
   return protectedPaths
 }
 
-// El respaldo de un reemplazo se prepara en el stage. Bajo el mismo lock
-// que la rotación, su publicación se puede retomar entre los dos renombres.
-export async function withReplacementBackup<T>(directory: string, work: string, id: string, action: (publish: () => void) => Promise<T>) {
+export type ProvisionalBackup = { id: string; generation: string; identity: string }
+
+function archiveIdentity(path: string) {
+  const info = lstatSync(path, { bigint: true })
+  if (!info.isFile() || info.nlink !== 1n) throw new Error("upgrade_backup_changed")
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.birthtimeNs].join("/")
+}
+
+// Solo se deshace la captura identificada por el recibo anterior. Un corte
+// entre los dos borrados deja ese mismo recibo para continuar al reiniciar.
+export async function discardProvisionalBackup(directory: string, backup: ProvisionalBackup, parent: string) {
+  return withSnapshotLock(directory, async () => {
+    if (pendingRestore(directory) || !SNAPSHOT_ID.test(backup.id) || !SNAPSHOT_ID.test(backup.generation))
+      throw new Error("upgrade_backup_changed")
+    const path = join(directory, "backups", backup.id + ".ahb")
+    const journalPath = journalFile(directory, backup.generation)
+    const entry = readJournals(directory).find(item => item.path === journalPath)
+    if (entry && (entry.state.backup_id !== backup.id || entry.state.reason !== "upgrade-v1" ||
+        entry.state.generation !== backup.generation || entry.state.manifest?.upgrade?.parent !== parent ||
+        !["preparing", "published", "failed"].includes(entry.state.state))) throw new Error("upgrade_backup_changed")
+    if (existsSync(path)) {
+      if (!entry || archiveIdentity(path) !== backup.identity) throw new Error("upgrade_backup_changed")
+      removeDurableSync(path)
+    }
+    if (entry) removeDurableSync(journalPath)
+  })
+}
+
+// El catálogo y su journal deben quedar firmes antes de tocar la activa.
+// El recibo publicado identifica el F1 provisional hasta iniciar el intercambio.
+export async function withReplacementBackup<T>(directory: string, work: string, id: string,
+  action: (publish: () => void, provisional?: ProvisionalBackup) => Promise<T>) {
   return withSnapshotLock(directory, async () => {
     if (pendingRestore(directory)) throw new Error("snapshot_restore_pending")
     const from = join(work, "backups", id + ".ahb")
@@ -513,20 +542,15 @@ export async function withReplacementBackup<T>(directory: string, work: string, 
         entry.state.manifest.id !== id || entry.state.generation !== entry.state.manifest.generation)
       throw new Error("upgrade_backup_changed")
     const staged = { ...entry.state, snapshot: to }
-    journalSync(directory, { ...staged, state: "preparing" })
-    try {
-      return await action(() => {
-        renameWithRetrySync(from, to)
-        fsyncDirectorySync(dirname(to))
-        fsyncDirectorySync(dirname(from))
-        journalSync(directory, staged)
-      })
-    } catch (error) {
-      if (!existsSync(to)) {
-        removeDurableSync(journalFile(directory, staged.generation))
-      }
-      throw error
-    }
+    const provisional = { id, generation: staged.generation, identity: archiveIdentity(from) }
+    return action(() => {
+      journalSync(directory, { ...staged, state: "preparing" })
+      if (archiveIdentity(from) !== provisional.identity || existsSync(to)) throw new Error("upgrade_backup_changed")
+      renameWithRetrySync(from, to)
+      fsyncDirectorySync(dirname(to))
+      fsyncDirectorySync(dirname(from))
+      journalSync(directory, staged)
+    }, provisional)
   })
 }
 
