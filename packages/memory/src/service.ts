@@ -315,7 +315,7 @@ export class MemoryService {
     const snapshots = new SnapshotStore(this.directory, this.vault, {
       store,
       hubDatabase: process.env.AGENTHUB_DATABASE_PATH,
-      appVersion: "1.0.0",
+      appVersion: "1.0.1",
       desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR,
     })
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
@@ -584,7 +584,7 @@ export class MemoryService {
       throw new MemoryError(409, error instanceof Error ? error.message : "La carpeta de datos está en conflicto", false, (error as { code?: string }).code ?? "legacy_import_conflict")
     }
     if (!migrating) throw new MemoryError(409, "La memoria local está disponible: no hace falta restaurar desde acá.", false, "restore_not_needed")
-    return new SnapshotStore(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.0", desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
+    return new SnapshotStore(this.directory, this.vault, { hubDatabase: process.env.AGENTHUB_DATABASE_PATH, appVersion: "1.0.1", desktopRecordings: process.env.AGENTHUB_RECORDINGS_DIR })
   }
   private async listOffline(snapshots: SnapshotStore) {
     try { return await snapshots.list() } catch {

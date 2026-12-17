@@ -1,6 +1,6 @@
 {
   "name": "@agenthub/desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Aplicación Electron local de Agent Hub",
@@ -12,9 +12,9 @@
     "dev": "electron dist/entry.js"
   },
   "dependencies": {
-    "@agenthub/core": "1.0.0",
-    "@agenthub/daemon": "1.0.0",
-    "@agenthub/gateway": "1.0.0",
-    "@agenthub/memory": "1.0.0"
+    "@agenthub/core": "1.0.1",
+    "@agenthub/daemon": "1.0.1",
+    "@agenthub/gateway": "1.0.1",
+    "@agenthub/memory": "1.0.1"
   }
 }
