@@ -1,3 +1,4 @@
+import { PreviousBackupSetting } from "../../../modules/memory/PreviousBackup"
 import { useEffect } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Button, Chip, List, useToast } from "../../../components/ui"
@@ -6,7 +7,7 @@ import { useFormat, useT } from "../../../i18n"
 import { useOverview } from "../../../lib/local"
 import { useMemoryStatus } from "../../../lib/memory"
 import type { CoreState, CoreStatus, VersionState } from "../../../electron"
-import { workerActive } from "../memory"
+import { workerActive, workerRetrying } from "../memory"
 import { SettingRow, SettingsSection, useErrorDetail } from "../SettingRow"
 
 /** Misma clave que `useShellStatus`: el pie de la barra lateral y esta sección comparten el estado del escritorio. */
@@ -30,8 +31,7 @@ function address(url: string): string {
 
 /**
  * Sistema: servicio local y sincronizador de clientes (puente de escritorio), memoria local y esta computadora.
- * «Reiniciar servicio» se ejecuta sin confirmación: no borra datos y el estado vuelve solo (Ajustes solo confirma
- * «Restaurar»). La versión en ejecución y el último release publicado llegan por el puente de escritorio (solo lectura:
+ * «Reiniciar servicio» se ejecuta sin confirmación: no borra datos y el estado vuelve solo. La versión en ejecución y el último release publicado llegan por el puente de escritorio (solo lectura:
  * no descarga ni instala); las rutas de datos no están expuestas por la API ni por el puente.
  */
 export default function Sistema() {
@@ -91,12 +91,13 @@ export default function Sistema() {
           )}
           <SettingRow
             label={t("system.memory.label")}
-            hint={memory.data?.ready ? t(workerActive(memory.data) ? "system.memory.workerActive" : "system.memory.workerIdle") : undefined}
+            hint={memory.data?.ready ? t(workerRetrying(memory.data) ? "system.memory.workerRetrying" : workerActive(memory.data) ? "system.memory.workerActive" : "system.memory.workerIdle") : undefined}
           >
             {memory.error
               ? <Chip tone="danger">{t("system.memory.state.unavailable")}</Chip>
               : memoryState && MEMORY_TONES[memoryState] && <Chip tone={MEMORY_TONES[memoryState]}>{t(`system.memory.state.${memoryState}`)}</Chip>}
           </SettingRow>
+          <PreviousBackupSetting ready={memory.data?.ready === true} />
           <SettingRow label={t("system.computer.label")} hint={computer || undefined} />
         </List>
       </SettingsSection>

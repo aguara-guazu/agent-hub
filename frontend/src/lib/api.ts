@@ -35,6 +35,45 @@ export class ApiError extends Error {
   }
 }
 
+export interface SaveFileHandle { createWritable(): Promise<WritableStream> }
+interface SaveFilePickerOptions {
+  suggestedName?: string
+  types?: Array<{ description: string; accept: Record<string, string[]> }>
+}
+type SaveFilePicker = (options?: SaveFilePickerOptions) => Promise<SaveFileHandle>
+
+async function savePicker(): Promise<SaveFilePicker> {
+  const picker = (window as unknown as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker
+  if (typeof picker !== "function") throw new ApiError(0, "Este entorno no permite guardar la descarga sin cargarla en memoria", "save_picker_unavailable")
+  return picker
+}
+
+/** Opens the native save picker while the click still has user activation. */
+export async function pickSaveFile(filename: string): Promise<SaveFileHandle> {
+  const picker = await savePicker()
+  return picker({ suggestedName: filename, types: [{ description: "Agent Hub", accept: { "application/octet-stream": [".ahb", ".json"] } }] })
+}
+
+/** Streams a large response directly to disk; the renderer never holds the whole file as a Blob. */
+async function downloadTo(path: string, filename: string, target?: SaveFileHandle): Promise<void> {
+  const handle = target ?? await pickSaveFile(filename)
+  const token = getToken()
+  const headers: Record<string, string> = {}
+  if (token) headers.Authorization = `Bearer ${token}`
+  let response = await fetch(`/api${path}`, { method: "GET", headers })
+  if (response.status === 401 && window.agentHub) {
+    sessionRenewal ??= window.agentHub.getSession().finally(() => { sessionRenewal = null })
+    setToken(await sessionRenewal)
+    response = await fetch(`/api${path}`, { method: "GET", headers: { Authorization: `Bearer ${getToken() ?? ""}` } })
+  }
+  if (!response.ok || !response.body) {
+    let message = `${response.status} ${response.statusText}`
+    try { const data = await response.json(); if (typeof data?.detail === "string") message = data.detail } catch { /* empty error body */ }
+    throw new ApiError(response.status, message)
+  }
+  await response.body.pipeTo(await handle.createWritable())
+}
+
 let sessionRenewal: Promise<string> | null = null
 
 async function request<T>(method: string, path: string, body?: unknown, retry = true, asBlob = false, signal?: AbortSignal): Promise<T> {
@@ -88,6 +127,7 @@ async function request<T>(method: string, path: string, body?: unknown, retry = 
 
 export const api = {
   download: (path: string) => request<Blob>('GET', path, undefined, true, true),
+  downloadTo,
   get: <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, true, false, signal),
   post: <T>(path: string, body?: unknown, signal?: AbortSignal) => request<T>('POST', path, body, true, false, signal),
   /** Cuerpo binario; sin `type` en el Blob sale como application/octet-stream. */

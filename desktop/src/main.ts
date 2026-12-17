@@ -15,6 +15,8 @@ import {
 } from 'electron'
 import { buildReport, LogFile, tailLog } from '@agenthub/memory/report'
 
+import { UpgradeWindow } from "./upgrade-window.js"
+import { closeLegacyRollback } from "./update-rollback.js"
 import { waitForDesktopSession } from './session.js'
 import { CoreSupervisor } from './supervisor.js'
 import { resolvePaths, type PathContext } from './paths.js'
@@ -28,11 +30,11 @@ import { AutostartOffer } from './autostart-offer.js'
 import type { Notice } from './modules/schedules/schedule-feed.js'
 import { AutoUpdater, bundlePathFrom, fetchLatestRelease, fsyncPath, newTransactionId, realBundlePath, resolveFeed, revalidateArtifact, type UpdateStatus } from "./updater.js"
 import { UpdateStateCorruptError, UpdateStore } from './update-state.js'
-import { advancePhase, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
+import { advancePhase, crossesMemoryUpgrade, inspectSides, readJson, readTransaction, removeTreeDurable, rollbackReadyFile, rollbackRequestFile, writeJsonDurable, type UpdateTransaction } from './update-transaction.js'
 import { prepareWatchdog } from './update-watchdog.js'
-import { recoverTransaction } from './update-recovery.js'
+import { recoverTransaction, settled } from "./update-recovery.js"
 import { parseTrustSet } from './update-trust.js'
-import { collectRuntimes, ensureGatewayRuntime, runtimeBundlePath, runtimePaths, swapHelperPath } from './gateway-runtime.js'
+import { collectRuntimes, ensureGatewayRuntime, runtimeCopyValid, runtimeBundlePath, runtimePaths, swapHelperPath } from './gateway-runtime.js'
 import { DRAIN_SECRET_HEADER, DrainClient, type DrainLease } from './update-lease.js'
 import { formatCountdown, HubStopClient, HubStopRun, guardedQuitStop, quitPhaseOf, reconcileQuitStop, runQuitFlow, stopReasons, stopReportOf, type HubStopReason, type HubStopView } from './hub-stop.js'
 import { clearIntentIfSame, cooldownAfter, cooldownUntilMs, intentFromActiveStop, intentOpensCore, nsisBeforeCommit, sameAttempt, startupTransactionFor, type StopIntent, type StopStrategy } from './stop-intent.js'
@@ -78,6 +80,10 @@ let stopped = false
 let maintenance: Promise<void> | null = null
 /** Tope para el apagado ordenado; pasado este tiempo la app sale igual. */
 const QUIT_DEADLINE_MS = 30_000
+const FORCED_QUIT_DEADLINE_MS = 10_000
+/** Una señal del sistema no puede quedar esperando a servicios que ya no hacen falta. */
+const FORCED_STOP_GRACE_MS = 3_000
+const FORCED_RECORDING_STOP_MS = 1_000
 let relaunchAfterQuit = false
 /** Instaladores externos corren después de detener core y daemon. */
 let installOnQuit: Extract<UpdateStatus, { state: 'downloaded' }> | null = null
@@ -114,8 +120,9 @@ const paths = resolvePaths(pathContext())
 const stateDir = app.getPath('userData')
 /** Salida del core, del daemon y del worker de memoria; el diálogo de arranque y los reportes de trabajos leen su final. */
 const logsDir = join(stateDir, 'logs')
-const coreLog = new LogFile(join(logsDir, 'core.log'))
-const daemonLog = new LogFile(join(logsDir, 'daemon.log'))
+let coreLog: Pick<LogFile, 'write'> = consoleLog()
+let daemonLog: Pick<LogFile, 'write'> = consoleLog()
+function consoleLog() { return { write: (line: string) => console.error(line) } }
 const SESSION_TIMEOUT_MS = 60_000
 /** Puerto elegido en un arranque anterior porque el habitual no se podía usar; queda fijo porque las URLs de OAuth lo incluyen. */
 const portFile = join(stateDir, 'hub-port')
@@ -131,7 +138,6 @@ function persistentSecret(path: string): string {
   return value
 }
 
-const jwtSecret = persistentSecret(join(stateDir, 'jwt.secret'))
 const desktopBootstrap = randomBytes(32).toString('base64url')
 /** Sólo el escritorio presenta este secreto para pedir el drenaje de una actualización; vive en memoria y va únicamente al entorno de core. */
 const updateDrainSecret = randomBytes(32).toString('base64url')
@@ -143,11 +149,12 @@ const sharedEnv: NodeJS.ProcessEnv = {
 /** Entorno de core. Es un objeto vivo: el runtime versionado agrega sus variables antes de arrancar y el supervisor lo lee en cada arranque. */
 const coreEnv: NodeJS.ProcessEnv = {
     ...sharedEnv,
+    NODE_COMPILE_CACHE: join(stateDir, "compile-cache", app.getVersion()),
     AGENTHUB_HUB_HOST: CORE_HOST,
     AGENTHUB_HUB_PORT: String(CORE_PORT),
-    AGENTHUB_LOCAL_MODE: '1',
+    AGENTHUB_LOCAL_MODE: "1",
     AGENTHUB_DATABASE_PATH: join(stateDir, 'hub.db'),
-    AGENTHUB_JWT_SECRET: jwtSecret,
+    AGENTHUB_RECORDINGS_DIR: join(stateDir, "recordings"),
     AGENTHUB_UPDATE_DRAIN_SECRET: updateDrainSecret,
     AGENTHUB_CONSOLE_DIST: dirname(paths.rendererIndex),
     // Credenciales OAuth de los MCP servers: mismo directorio que lee el gateway.
@@ -166,8 +173,11 @@ function startupTransactionId(): string {
     const physicallySwapped = phase === "swap_intent" && inspectSides(read.tx) === "swapped"
     return (["swapped", "launched", "admitting", "admitted"].includes(phase) || physicallySwapped) && to.version === app.getVersion() ? id : ""
   })()
-  return startupTransactionFor(updateStore.readStopIntent(), journal, app.getVersion())
+  const intent = updateStore.readStopIntent()
+  return startupTransactionFor(intent?.reason === "quit" && intent.source_id === coreEnv.AGENTHUB_PREVIOUS_STOP_SOURCE
+    ? null : intent, journal, app.getVersion())
 }
+const inheritedTransaction = process.env.AGENTHUB_UPDATE_TX
 delete process.env.AGENTHUB_UPDATE_TX
 Object.defineProperty(coreEnv, 'AGENTHUB_UPDATE_TX', { enumerable: true, configurable: true, get: startupTransactionId })
 const coreSupervisor = new CoreSupervisor({
@@ -178,9 +188,12 @@ const coreSupervisor = new CoreSupervisor({
   env: coreEnv,
 })
 /** Entorno del daemon; vivo por la misma razón que el de core. */
+const desktopStarted = performance.timeOrigin
 const daemonEnv: NodeJS.ProcessEnv = {
     ...sharedEnv,
     AGENTHUBD_LOCAL: '1',
+    AGENTHUBD_DESKTOP_PID: String(process.pid),
+    AGENTHUBD_DESKTOP_STARTED: String(desktopStarted),
     AGENTHUBD_URL: CORE_BASE_URL,
     AGENTHUBD_STATE_DIR: stateDir,
     AGENTHUBD_REQUEST_TIMEOUT: '3',
@@ -442,10 +455,10 @@ const autostartOffer = new AutostartOffer({
 })
 const schedules = createDesktopSchedules({
   coreFetch, notifyOpening,
-  canPoll: () => !quitting && coreSupervisor.state === 'running',
+  canPoll: () => !quitting && coreSupervisor.state === "running",
   offerAutostart: async events => { if (!isolatedInstance) await autostartOffer.consider(events) },
 })
-const assistants = assistantFeed(coreFetch, notifyOpening, () => !quitting && coreSupervisor.state === 'running')
+const assistants = assistantFeed(coreFetch, notifyOpening, () => !quitting && coreSupervisor.state === "running")
 
 let updateReport: UpdateReport = { phase: 'idle' }
 function setUpdateReport(next: UpdateReport): void {
@@ -602,11 +615,13 @@ async function applyThroughHubStop(update: Extract<UpdateStatus, { state: 'downl
       return postpone(update.version, [{ code: outcome.code }])
     }
     const cooldown = cooldownAfter(outcome, Date.now())
-    const view = outcome.kind === 'postponed' || outcome.kind === 'cancelled' ? outcome.view : outcome.kind === 'failed' ? outcome.view : null
+    const view = outcome.kind === "postponed" || outcome.kind === "cancelled" ? outcome.view : outcome.kind === "failed" ? outcome.view : null
     try { updateStore.writeStopIntent({ ...(updateStore.readStopIntent() ?? intent), ...(view ? { stop_id: view.stopId } : {}), cooldown_until: cooldown }) }
     catch (error) { updaterLog(`[updater] no se pudo guardar el enfriamiento: ${error instanceof Error ? error.message : String(error)}`) }
     updaterLog(`[updater] v${update.version}: parada coordinada ${outcome.kind}${outcome.kind === 'failed' ? ` (${outcome.code})` : ''}; sin nueva parada hasta ${cooldown}`)
-    return postpone(update.version, [{ code: outcome.kind === 'failed' ? outcome.code : `stop_${outcome.kind}` }])
+    const code = outcome.kind === 'failed' ? outcome.code
+      : view?.error?.code === 'backup_failed' ? 'backup_failed' : `stop_${outcome.kind}`
+    return postpone(update.version, [{ code }])
   }
   lastPostponed = ''
   setUpdateReport({ phase: 'applying', version: update.version, ...(update.trust ? { trust: update.trust } : {}) })
@@ -818,7 +833,7 @@ const updateHints = new UpdateHintListener({
     return response
   },
   onHint: onUpdateHint,
-  ready: () => coreSupervisor.state === 'running' && !quitting,
+  ready: () => coreSupervisor.state === "running" && !quitting,
 })
 
 /** Anuncia a los hubs con proyectos compartidos la versión que corre; core deduplica, repetirlo no cuesta nada. */
@@ -851,7 +866,7 @@ async function cancelUpdateStops(): Promise<void> {
   if (run?.reason === 'update') {
     run.cancel('updates_disabled')
     const outcome = await Promise.race([run.done, new Promise<null>(resolve => { setTimeout(() => resolve(null), 10_000).unref() })])
-    if (outcome?.kind !== 'cancelled') updaterLog(`[updater] no se confirmó la cancelación de la parada al desactivar (${outcome ? outcome.kind : 'sin respuesta'})`)
+    if (outcome?.kind !== "cancelled") updaterLog(`[updater] no se confirmó la cancelación de la parada al desactivar (${outcome ? outcome.kind : "sin respuesta"})`)
     return
   }
   const intent = updateStore.readStopIntent()
@@ -859,10 +874,10 @@ async function cancelUpdateStops(): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const known = intent.stop_id ? await hubStopClient.status(intent.stop_id) : await hubStopClient.status()
     const view = known.view
-    if (known.status === 404 || (view && (view.sourceId !== intent.source_id || ['cancelled', 'postponed', 'resumed'].includes(view.state)))) { updateStore.clearStopIntent(); return }
+    if (known.status === 404 || (view && (view.sourceId !== intent.source_id || ["cancelled", "postponed", "resumed"].includes(view.state)))) { updateStore.clearStopIntent(); return }
     if (view?.sourceId === intent.source_id) {
       const cancelled = await hubStopClient.cancel(view.stopId, 'updates_disabled')
-      if (cancelled.view?.state === 'cancelled') { updateStore.clearStopIntent(); return }
+      if (cancelled.view?.state === "cancelled") { updateStore.clearStopIntent(); return }
     }
     await new Promise<void>(resolve => setTimeout(resolve, 2_000))
   }
@@ -875,15 +890,24 @@ async function cancelUpdateStops(): Promise<void> {
  * app está corriendo de nuevo, así que esa parada ya no tiene sentido y no debe forzar un cierre del Hub: se cancela.
  */
 let reconcilePending: Promise<void> | null = null
-async function reconcileQuitIntent(): Promise<void> {
-  const intent = updateStore.readStopIntent()
-  if (intent?.reason !== 'quit') return
+async function reconcileInheritedIntent(intent: StopIntent | null): Promise<void> {
+  if (!intent || updateStore.readStopIntent()?.source_id !== intent.source_id) return
+  if (intent.reason === "update") {
+    // An applied update still owns admission and, on macOS, the rollback journal.
+    if (intentOpensCore(intent, app.getVersion()) || intent.cooldown_until) return
+    const known = await hubStopClient.status(intent.stop_id)
+    if (known.status === 404 || known.body === "null" ||
+        (known.view?.sourceId === intent.source_id && known.view.state === "cancelled")) {
+      clearIntentIfSame(updateStore, intent)
+    }
+    return
+  }
   // Sólo se borra la intención de ESTE cierre anterior: un cierre nuevo puede haber guardado la suya.
   await reconcileQuitStop({
     client: hubStopClient,
     intent: { source_id: intent.source_id, ...(intent.stop_id ? { stop_id: intent.stop_id } : {}) },
-    coreRunning: () => coreSupervisor.state === 'running',
-    clearIntent: () => { if (updateStore.readStopIntent()?.source_id === intent.source_id) updateStore.clearStopIntent() },
+    coreRunning: () => coreSupervisor.state === "running",
+    clearIntent: () => { clearIntentIfSame(updateStore, intent) },
     log: updaterLog,
   })
 }
@@ -920,7 +944,7 @@ async function startUpdateBookkeeping(): Promise<void> {
     // Un state.json ilegible no se reescribe: se conserva como evidencia y la actualización queda en pausa.
     updaterLog(`[updater] ${error instanceof UpdateStateCorruptError ? 'state.json dañado: no se sobrescribe' : error instanceof Error ? error.message : String(error)}`)
   }
-  // Salud = procesos arriba, sesión del escritorio y un `tools/list` real contra el MCP de memoria con la credencial de los gateways.
+  // Los servicios opcionales solo intervienen cuando Ajustes confirma que están activos.
   // Una versión recién aplicada también debe estar apuntada por `runtime/current`: si no, los gateways nuevos arrancarían de otra.
   let expectRuntime = false
   let startupTransaction: string | null = null
@@ -963,6 +987,7 @@ async function startUpdateBookkeeping(): Promise<void> {
       return false
     }
     activeTransaction = current.tx
+    if (crossesMemoryUpgrade(current.tx)) return false
     const request = readJson(rollbackRequestFile(updateStore.dir, current.tx.transaction_id))
     const value = request.ok ? request.value as { transaction_id?: unknown; version?: unknown } : null
     if (value?.transaction_id !== current.tx.transaction_id || value.version !== current.tx.to.version) return false
@@ -973,8 +998,15 @@ async function startUpdateBookkeeping(): Promise<void> {
   }
   const healthy = async (): Promise<boolean> => {
     if (observeRollback()) return false
-    if (!stateOk || coreSupervisor.state !== "running" || daemonSupervisor.state !== "running" || !sessionToken) return false
+    if (!stateOk || coreSupervisor.state !== "running" || !sessionToken) return false
     if (expectRuntime && !runtimeCurrentMatches(app.getVersion())) return false
+    const response = await fetch(CORE_BASE_URL + "/api/modules", {
+      headers: { Authorization: "Bearer " + sessionToken }, signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
+    })
+    if (!response.ok) return false
+    const modules = await response.json() as { agents?: boolean; mcp?: boolean }
+    if (typeof modules.agents !== "boolean" || typeof modules.mcp !== "boolean") return false
+    if (modules.agents && daemonSupervisor.state !== "running") return false
     // Windows y Linux: no hay journal de intercambio; el core nuevo nació cerrado y lo abre la intención de la parada.
     // Si falta o está dañada, el core sigue cerrado (el backend recupera la actualización aplicada): se reconstruye desde la parada activa.
     const pendingStop = await recoverStopIntent()
@@ -995,7 +1027,7 @@ async function startUpdateBookkeeping(): Promise<void> {
       if (current.tx.phase === "admitting") advancePhase(updateStore.dir, startupTransaction, "admitted")
       if (updateStore.readStopIntent()?.transaction_id === startupTransaction) updateStore.clearStopIntent()
     }
-    return probeMemoryMcp({ baseUrl: CORE_BASE_URL, credentialPath: memoryCredentialPath(stateDir), timeoutMs: HEALTH_PROBE_TIMEOUT_MS })
+    return !modules.mcp || probeMemoryMcp({ baseUrl: CORE_BASE_URL, credentialPath: memoryCredentialPath(stateDir), timeoutMs: HEALTH_PROBE_TIMEOUT_MS })
   }
   // Una versión con claves que se mantiene sana fija la firma como obligatoria para siempre. Lanza si no se pudo persistir.
   const ratchetStrict = (): void => {
@@ -1018,11 +1050,20 @@ async function startUpdateBookkeeping(): Promise<void> {
   const cleanupPending = outcome === 'cleanup_pending' && recovered.kind === 'ok' && ['healthy', 'done'].includes(recovered.tx.phase)
     && recovered.tx.to.version === app.getVersion() && recovered.tx.paths.installed === bundle
   let transaction = recovered.kind === 'ok' && (monitor || cleanupPending) ? recovered.tx : null
-  if (transaction && outcome === 'monitor_without_watchdog') {
+  // A replacement would immediately exit on the durable marker. Continue
+  // normal admission and the stability window with the backup still in place.
+  if (transaction && !crossesMemoryUpgrade(transaction) && outcome === "monitor_without_watchdog" && settled(updateStore.dir, transaction.transaction_id) !== "healthy") {
     try { transaction = await replaceRecoveryWatchdog(transaction) }
     catch (error) { updaterLog(`[updater] no se pudo reemplazar el vigía: ${error instanceof Error ? error.message : String(error)}`); return }
   }
   if (!transaction) {
+    if (bundle && recovered.kind === "missing" && (outcome === "none" || outcome === "cleaned")) {
+      whenStablyHealthy({ healthy }, () => {
+        if (readTransaction(updateStore.dir).kind !== "missing") return
+        void collectRuntimes({ stateDir, executable: basename(process.execPath), appName: basename(bundle), startup: true, keep: [app.getVersion()] })
+          .catch(() => updaterLog("[updater] recolección de runtimes omitida"))
+      })
+    }
     whenStablyHealthy({ healthy }, ratchet)
     // Una versión que todavía no anunció (p. ej. tras el salto desde 0.14.2) lo hace tras un arranque estable de 180 s.
     whenStablyHealthy({ healthy, stableMs: HEALTH_DEADLINE_MS }, () => { void announceVersion() })
@@ -1238,8 +1279,10 @@ async function restartCore(): Promise<void> {
   maintenance = (async () => {
   await daemonSupervisor.stop()
   await coreSupervisor.stop()
+  if (quitting) return
   coreSupervisor.start()
   const token = await waitForSession()
+  if (quitting) return
   daemonSupervisor.start()
   const window = liveWindow()
   if (token && window) void window.loadURL(consoleUrl(token))
@@ -1250,6 +1293,7 @@ async function syncNow(): Promise<void> {
   if (maintenance) return maintenance
   maintenance = (async () => {
     await daemonSupervisor.stop()
+    if (forceQuit) return
     try {
       const daemon = new DaemonApp({ ...loadConfig({ stateDir, controlPlaneUrl: CORE_BASE_URL, local: true,
         home: process.env.AGENTHUBD_HOME_DIR ?? app.getPath('home') }), requestTimeout: 3 }, { maxAttempts: 1 })
@@ -1319,9 +1363,28 @@ function consoleUrl(token: string): string {
   url.searchParams.set('sso_token', token)
   return url.toString()
 }
+function recordDesktopVisibility(visible: boolean) {
+  const state = { pid: process.pid, started: desktopStarted, visible, at: Date.now() }
+  try { writeFileSync(join(stateDir, "desktop-visibility.json"), JSON.stringify(state), { mode: 0o600 }) } catch { /* best effort */ }
+}
+function publishDesktopVisibility(visible: boolean) {
+  recordDesktopVisibility(visible)
+  const win = liveWindow()
+  if (!win) return
+  try { win.webContents.send(IPC.windowVisibilityChanged, visible) } catch { /* renderer no disponible */ }
+}
 function createWindow(token: string, hidden: boolean): void {
   const win = new BrowserWindow(windowOptions(paths.preloadPath, paths.iconPath))
   mainWindow = win
+  const publishVisibility = () => publishDesktopVisibility(win.isVisible() && !win.isMinimized())
+  win.on("show", publishVisibility)
+  win.on("hide", publishVisibility)
+  win.on("minimize", publishVisibility)
+  win.on("restore", publishVisibility)
+  win.on("maximize", publishVisibility)
+  win.on("unmaximize", publishVisibility)
+  win.on("closed", () => publishDesktopVisibility(false))
+  publishDesktopVisibility(false)
   win.on('close', (event) => {
     if (windowMayClose) return
     event.preventDefault()
@@ -1382,6 +1445,10 @@ function registerIpc(): void {
   ipcMain.handle(IPC.getSession, waitForSession)
   ipcMain.handle(IPC.syncNow, syncNow)
   ipcMain.handle(IPC.getCoreStatus, coreStatus)
+  ipcMain.handle(IPC.getWindowVisibility, event => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized())
+  })
   ipcMain.handle(IPC.restartCore, restartCore)
   ipcMain.handle(IPC.openStoredPdf, (_event, versionId: unknown) => openStoredPdf(versionId).catch((error: unknown) =>
     ({ ok: false, detail: error instanceof Error ? error.message : String(error) })))
@@ -1413,9 +1480,34 @@ function registerIpc(): void {
     return safeAutostart()
   })
 }
-/** Plazo medido en tiempo (cuánto tarda una conexión rechazada depende del sistema); corta antes si el core ya no se reinicia. */
-function waitForSession(): Promise<string> {
-  return waitForDesktopSession(CORE_BASE_URL, desktopBootstrap, () => coreSupervisor.state === 'failed', SESSION_TIMEOUT_MS)
+async function upgradeFailure(message: string) {
+  const { response } = await dialog.showMessageBox({
+    type: "error", title: "Agent Hub", message: "No se completó la actualización",
+    detail: message + "\n\nTus datos previos están guardados. En las notas de la versión podés consultar cómo reinstalar manualmente la versión anterior.",
+    buttons: ["Reintentar", "Cerrar"],
+    defaultId: 0, cancelId: 1, noLink: true,
+  })
+  if (response === 0) {
+    const result = await fetch(CORE_BASE_URL + "/api/internal/upgrade-retry", {
+      method: "POST", headers: { Authorization: "Bearer " + desktopBootstrap }, signal: AbortSignal.timeout(3000),
+    })
+    if (!result.ok) throw new Error("No se pudo reintentar")
+  } else {
+    forceQuit = true
+    await quit()
+  }
+}
+
+async function waitForSession(): Promise<string> {
+  const view = new UpgradeWindow()
+  try {
+    return await waitForDesktopSession(CORE_BASE_URL, desktopBootstrap, () => coreSupervisor.state === "failed", SESSION_TIMEOUT_MS,
+      async state => {
+        if (state.pid !== coreSupervisor.pid) return
+        await view.show(state)
+        if (state.error) await upgradeFailure(state.error)
+      })
+  } finally { view.close() }
 }
 function environment(): Record<string, string> {
   return { Versión: app.getVersion(), Sistema: `${process.platform} ${release()} (${process.arch})`,
@@ -1519,9 +1611,18 @@ function quitStatusLine(): string | null {
   if (!quitRun || !quitView) return null
   const { phase, remainingMs } = quitPhaseOf(quitView, Date.now())
   const time = formatCountdown(remainingMs)
-  if (phase === 'waiting') return t('tray.quitWaiting', { time })
-  if (phase === 'grace') return t('tray.quitGrace', { time })
-  return t(phase === 'forced' ? 'tray.quitForced' : 'tray.quitClosing')
+  if (phase === "waiting") return t("tray.quitWaiting", { time })
+  if (phase === "grace") return t("tray.quitGrace", { time })
+  return t(phase === "forced" ? "tray.quitForced" : "tray.quitClosing")
+}
+
+async function boundedQuitStep(task: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([
+    task.catch(() => undefined),
+    new Promise<void>(resolve => { timer = setTimeout(resolve, ms) }),
+  ])
+  if (timer) clearTimeout(timer)
 }
 
 /**
@@ -1529,11 +1630,11 @@ function quitStatusLine(): string | null {
  * la gracia y a los 45 core fuerza el cierre ordenado. Se puede cancelar desde el tray hasta el commit. Una señal del sistema
  * (`forceQuit`) no espera: cancela la parada y sigue. Devuelve 'cancelled' si la persona canceló el cierre.
  */
-async function stopHubForQuit(): Promise<'proceed' | 'cancelled'> {
+async function stopHubForQuit(): Promise<"proceed" | "cancelled"> {
   return runQuitFlow({
     activeUpdate: activeStop,
     startQuit: () => {
-      // Un cierre que quedó a medias antes de reiniciar lo cancela reconcileQuitIntent con su propia copia; este parte de cero.
+      // La reconciliación de arranque conserva su propio source_id.
       if (updateStore.readStopIntent()?.reason === 'quit') updateStore.clearStopIntent()
       return startHubStop(stopAttempt({ reason: 'quit' }), view => { quitView = view; refreshTray() })
     },
@@ -1549,37 +1650,60 @@ async function stopHubForQuit(): Promise<'proceed' | 'cancelled'> {
   })
 }
 
-async function quit(): Promise<void> {
-  // Un segundo pedido de cierre no fuerza nada: se cancela desde el tray o vence el plazo de core.
-  if (quitting) return
-  quitting = true
-  // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
-  if (reconcilePending) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
-  // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
-  if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === 'running') {
-    if (await guardedQuitStop(stopHubForQuit, updaterLog) === 'cancelled') { quitting = false; updaterLog('[quit] cierre cancelado'); refreshTray(); return }
-  }
-  windowMayClose = true
-  silentUpdates.stop()
-  updateHints.stop()
-  await recordings.stopForQuit()
-  schedules.close()
-  assistants.close()
-  // Si algo se cuelga al cerrar, la app sale igual: un proceso que no termina obliga a
-  // forzar el cierre y dejaba core y daemon huérfanos bloqueando el próximo arranque.
-  const deadline = setTimeout(() => {
-    console.error(`[quit] apagado ordenado excedió ${QUIT_DEADLINE_MS} ms; saliendo`)
+function quitDeadline(ms: number) {
+  return setTimeout(() => {
+    console.error(`[quit] el apagado excedió ${ms} ms`)
     stopped = true
     if (relaunchAfterQuit || installOnQuit) app.relaunch({ args: updateRelaunchArgs(process.argv.slice(1)) })
     app.exit(1)
-  }, QUIT_DEADLINE_MS)
+  }, ms)
+}
+
+let forcedDeadline: NodeJS.Timeout | undefined
+async function quit(): Promise<void> {
+  // A signal can interrupt an existing user quit while the leaders are still draining.
+  if (forceQuit && !forcedDeadline && !stopped) {
+    forcedDeadline = quitDeadline(FORCED_QUIT_DEADLINE_MS)
+    windowMayClose = true
+    for (const win of BrowserWindow.getAllWindows()) win.destroy()
+  }
+  if (quitting || stopped) return
+  quitting = true
+  // Si el arranque todavía está cancelando la parada de un cierre anterior, se la espera un momento para no adoptarla.
+  if (reconcilePending && !forceQuit) await Promise.race([reconcilePending, new Promise<void>(resolve => { setTimeout(resolve, 3_000).unref() })])
+  // Un cierre de la persona pasa por la parada coordinada; una actualización ya tiene core detenido por su commit.
+  if (!installOnQuit && !relaunchAfterQuit && coreSupervisor.state === "running") {
+    if (await guardedQuitStop(stopHubForQuit, updaterLog) === "cancelled" && !forceQuit) {
+      quitting = false
+      updaterLog("[quit] cierre cancelado")
+      refreshTray()
+      return
+    }
+  }
+  // Coordination and its backup have their own deadlines in the core.
+  const deadline = forceQuit ? undefined : quitDeadline(QUIT_DEADLINE_MS)
+  windowMayClose = true
+  silentUpdates.stop()
+  updateHints.stop()
+  if (forceQuit) await boundedQuitStep(recordings.stopForQuit(), FORCED_RECORDING_STOP_MS)
+  else await recordings.stopForQuit()
+  schedules.close()
+  assistants.close()
   try {
-    await maintenance?.catch(() => undefined)
-    // Flush the last saved switches before stopping the authority used by offline gateways.
-    if (coreSupervisor.state === 'running') await syncNow().catch(error => console.error('[sync on quit]', error.message))
-    await daemonSupervisor.stop()
-    await coreSupervisor.stop()
-    if (installOnQuit) {
+    if (!forceQuit) {
+      await maintenance?.catch(() => undefined)
+      // Flush the last saved switches before stopping the authority used by offline gateways.
+      if (coreSupervisor.state === "running") await syncNow().catch(error => console.error("[sync on quit]", error.message))
+      await daemonSupervisor.stop()
+      await coreSupervisor.stop()
+    } else {
+      // En SIGTERM/fin de sesión la consola ya está cerrada y no hay drenaje que esperar.
+      await Promise.all([
+        daemonSupervisor.stop(FORCED_STOP_GRACE_MS),
+        coreSupervisor.stop(FORCED_STOP_GRACE_MS),
+      ])
+    }
+    if (installOnQuit && !forceQuit) {
       try {
         // External installers relaunch themselves; release the lock only after services stop.
         app.releaseSingleInstanceLock()
@@ -1592,6 +1716,7 @@ async function quit(): Promise<void> {
     }
   } finally {
     clearTimeout(deadline)
+    clearTimeout(forcedDeadline)
     stopped = true
     // Tras intercambiar el bundle en macOS, la misma ruta ya es la versión nueva.
     if (relaunchAfterQuit) app.relaunch({ args: updateRelaunchArgs(process.argv.slice(1)) })
@@ -1602,10 +1727,35 @@ async function quit(): Promise<void> {
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 else {
-  process.once('SIGTERM', () => { forceQuit = true; void quit() })
-  process.once('SIGINT', () => { forceQuit = true; void quit() })
+  // Capture once under Electron's single-instance lock, before any new stop.
+  const inheritedStop = updateStore.readStopIntent()
+  coreEnv.AGENTHUB_PREVIOUS_STOP_SOURCE = inheritedStop?.source_id ?? ""
   app.on('second-instance', (_event, argv) => { if (!hiddenUpdateLaunch(argv)) showWindow() })
   app.whenReady().then(async () => {
+    // Electron resuelve las señales del sistema como salida de la app; los manejadores de Node se registran al estar listo.
+    process.once("SIGTERM", () => { forceQuit = true; void quit() })
+    process.once("SIGINT", () => { forceQuit = true; void quit() })
+    // Verificar el runtime instalado en modo de lectura. La copia versionada,
+    // los archivos de configuración y cualquier relanzamiento quedan para después.
+    let legacyUpgrade = false
+    if (app.isPackaged && process.platform === "darwin") {
+      try {
+        legacyUpgrade = await closeLegacyRollback({
+          updateDir: updateStore.dir, stateDir, installed: realBundlePath(process.execPath),
+          version: app.getVersion(), expectedId: inheritedTransaction,
+          runtimeReady: async installed => await runtimeCopyValid(installed, basename(process.execPath), app.getVersion()) && !quitting,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        console.error("[updater] " + message)
+        if (!process.argv.includes("--updated")) dialog.showErrorBox("Agent Hub", message)
+        app.exit(1)
+        return
+      }
+    }
+    if (quitting) return
+    coreLog = new LogFile(join(logsDir, "core.log"))
+    daemonLog = new LogFile(join(logsDir, "daemon.log"))
     applyLanguagePreference()
     onLanguageChange(refreshTray)
     coreSupervisor.on('state', broadcastCoreState)
@@ -1622,8 +1772,24 @@ else {
     const hidden = hiddenUpdateLaunch(process.argv)
     migrateWindowsLoginItem()
     await ensureCorePort()
-    syncDaemonUrl()
+    coreEnv.AGENTHUB_JWT_SECRET = persistentSecret(join(stateDir, "jwt.secret"))
     await prepareGatewayRuntime()
+    if (legacyUpgrade && (!coreEnv.AGENTHUB_GATEWAY_RUNTIME || !runtimeCurrentMatches(app.getVersion()))) {
+      throw new Error("No se pudo preparar la copia de Agent Hub. Volvé a abrir la aplicación.")
+    }
+    syncDaemonUrl()
+    try {
+      const directory = join(stateDir, "memory")
+      if (existsSync(join(directory, "backups")) && (!process.env.AGENTHUB_MEMORY_DIR ||
+          realpathSync(process.env.AGENTHUB_MEMORY_DIR) === realpathSync(directory))) {
+        const { cleanLegacyBackupTemps } = await import("@agenthub/memory/upgrade")
+        const bytes = await cleanLegacyBackupTemps(directory, join(stateDir, "hub.db"), {
+          ownsInstance: () => app.hasSingleInstanceLock() && !quitting && !coreSupervisor.pid,
+          corePortFree: async () => await bindProblem(CORE_PORT) === null,
+        })
+        if (bytes) coreLog.write(`[updater] temporales de respaldo de 0.15 eliminados, ${bytes} bytes`)
+      }
+    } catch { coreLog.write("[updater] se omitió la limpieza de temporales de respaldo de 0.15") }
     coreSupervisor.start()
     const token = await waitForSession()
     sessionToken = token
@@ -1631,10 +1797,14 @@ else {
     registerIpc()
     createTray()
     createWindow(token, hidden)
+    setInterval(() => {
+      const win = liveWindow()
+      recordDesktopVisibility(Boolean(win?.isVisible() && !win.isMinimized()))
+    }, 15_000).unref()
     registerShowWindowShortcut()
     app.on('activate', showWindow)
     // Recover any interrupted transaction and finish cleanup before a new download can create a directory it might remove.
-    reconcilePending = reconcileQuitIntent().catch(error => updaterLog(`[quit] intención anterior: ${error instanceof Error ? error.message : String(error)}`))
+    reconcilePending = reconcileInheritedIntent(inheritedStop).catch(error => updaterLog(`[quit] intención anterior: ${error instanceof Error ? error.message : String(error)}`))
     void startUpdateBookkeeping().then(() => updater.cleanup()).catch(error => updaterLog(`[updater] arranque: ${error instanceof Error ? error.message : String(error)}`)).then(() => silentUpdates.start())
     if (app.isPackaged && overrideSafe) updateHints.start()
     setInterval(() => void pollPendingRestarts(), PENDING_RESTART_POLL_MS).unref()

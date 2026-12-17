@@ -13,6 +13,14 @@ export const KIRO_V3_EFFORT_OPTION = 'effortLevel'
 /** Autopilot keeps a v3 session working without stopping for the user; tool trust is a separate per-prompt grant. */
 export const KIRO_V3_AUTOPILOT_OPTION = 'autopilot'
 
+export function kiroV3ConfigUpdate(packet: Record<string, any>): { sessionId: string; configOptions: unknown[] } | undefined {
+  if (packet.method !== "session/update") return
+  const { sessionId, update } = packet.params ?? {}
+  if (typeof sessionId === "string" && update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+    return { sessionId, configOptions: update.configOptions }
+  }
+}
+
 /** Sessions created by the v3 engine carry this prefix; the legacy engine returns bare UUIDs. */
 export function isKiroV3Session(id: string | undefined): boolean { return typeof id === 'string' && id.startsWith('sess_') }
 

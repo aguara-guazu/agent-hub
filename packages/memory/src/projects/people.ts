@@ -68,6 +68,10 @@ export async function mergePeople(sql: Sql, fromId: string, intoId: string, acto
   await sql.query('UPDATE identities SET person_id=$2 WHERE person_id=$1', [fromId, intoId])
   await sql.query('UPDATE fragments SET speaker_id=$2 WHERE speaker_id=$1', [fromId, intoId])
   await sql.query('UPDATE rules SET person_id=$2 WHERE person_id=$1', [fromId, intoId])
+  // Speaker names are part of shared publications: drop their sync checkpoints in this transaction.
+  await sql.query(`DELETE FROM shared_source_sync WHERE entity_id IN (
+    SELECT DISTINCT s.entity_id FROM sources s JOIN fragments f ON f.version_id=s.current_version_id
+    WHERE f.speaker_id IN (SELECT value FROM json_each($1)))`, [JSON.stringify([fromId, intoId])])
   const links = await sql.query('SELECT * FROM links WHERE from_id=$1 OR to_id=$1', [fromId])
   for (const link of links) {
     const a = link.from_id === fromId ? intoId : link.from_id, b = link.to_id === fromId ? intoId : link.to_id

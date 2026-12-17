@@ -94,13 +94,13 @@ export interface EmptyProps {
   /** Una oración: cuándo aparece o qué hacer. */
   detail?: string
   action?: ReactNode
-  tone?: "neutral" | "danger"
+  tone?: "neutral" | "warn" | "danger"
 }
 
 export function Empty({ icon = "info", title, detail, action, tone = "neutral" }: EmptyProps) {
   return (
     <div className="empty" role={tone === "danger" ? "alert" : undefined}>
-      <Icon name={icon} style={tone === "danger" ? { color: "var(--danger)" } : undefined} />
+      <Icon name={icon} style={tone === "danger" ? { color: "var(--danger)" } : tone === "warn" ? { color: "var(--warn-text)" } : undefined} />
       <span className="h3">{title}</span>
       {detail && <span className="t3 xs" style={{ maxWidth: 320 }}>{detail}</span>}
       {action && <div style={{ marginTop: "var(--sp-1)" }}>{action}</div>}

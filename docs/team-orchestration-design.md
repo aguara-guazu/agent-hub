@@ -121,7 +121,9 @@ El cliente ACP anuncia `fs` y `terminal` deshabilitados, abre `session/new`
 sin servidores MCP adicionales (rige la configuración propia de Kiro, que
 incluye el Hub) y envía la tarea con `session/prompt`. Esa RPC queda abierta
 durante todo el turno: sólo su `stopReason` marca al trabajador idle
-(`refusal` lo marca fallido). La interrupción usa `session/cancel`. En el
+(con `refusal` se cierra el turno y el miembro queda `idle` con
+`stop_reason=refusal`).
+La interrupción usa `session/cancel`. En el
 motor v3, `session/request_permission` llega aunque el cliente propio de Kiro
 se haya lanzado con `--trust-all-tools`; el Hub responde como ese cliente: elige
 `allow_once` sólo para la sesión del propio miembro, nunca `allow_always`, para

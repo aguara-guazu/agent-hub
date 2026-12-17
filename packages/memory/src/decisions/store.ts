@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { admissionError, dataAdmissionForLockPath, dataLockPath, openDatabaseWithGate, registerDataHandleProvider, restartRequiredError, type GatedDatabase } from "../file-lock.js"
 import { codeHmac, deriveCode, formatCode, sameHmac } from './codes.js'
 import { MAX_FOLLOW_UP_CHARS } from './verifier.js'
 import {
@@ -168,30 +167,123 @@ const LIVE_INTENT = '(\'pending\',\'prepared\',\'dispatching\',\'uncertain\',\'s
  * los efectos sobre sistemas externos nunca ocurren dentro de una transacción de este archivo.
  */
 export class DecisionStore {
-  private readonly db: DatabaseSync
-  private readonly now: () => Date
-  private readonly key: Buffer
-  private readonly exclusions: ExclusionSink
-  private readonly publicState: PublicStateSink | undefined
-  private readonly validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
+  private _db!: DatabaseSync
+  private now!: () => Date
+  private key!: Buffer
+  private exclusions!: ExclusionSink
+  private publicState: PublicStateSink | undefined
+  private validateEffect: ((kind: DecisionItemKind, effect: unknown) => void) | undefined
   private readonly dirty = new Set<string>()
+  private gated: GatedDatabase | null = null
+  private suspended = false
+  private restartRequired = false
+  private providerError: Error | null = null
+  private readonly memory: boolean
+  private readonly lockPath: string | null
+  private readonly unregisterProvider: (() => void) | null
 
-  constructor(path: string, options: DecisionStoreOptions) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    this.db = new DatabaseSync(path)
-    this.key = Buffer.from(options.key)
-    if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
-    if (!options.exclusions) throw new DecisionError('exclusions_required', 'El registro de exclusiones es obligatorio')
-    this.now = options.now ?? (() => new Date())
-    this.exclusions = options.exclusions
-    this.publicState = options.publicState
-    this.validateEffect = options.validateEffect
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;')
-    this.db.exec(SCHEMA)
-    this.db.prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION))
+  constructor(private readonly path: string, private readonly options: DecisionStoreOptions) {
+    this.memory = path === ":memory:"
+    this.lockPath = this.memory ? null : dataLockPath(path)
+    if (this.memory) {
+      this._db = new DatabaseSync(path)
+      this.configure()
+      this.unregisterProvider = null
+    } else {
+      this.openGated()
+      this.unregisterProvider = registerDataHandleProvider({
+        lockPath: this.lockPath!,
+        sync: true,
+        suspend: async () => this.suspendHandle(),
+        resume: async () => { this.resumeHandle() },
+        close: async () => { this.close() },
+        suspendSync: () => this.suspendHandle(),
+        resumeSync: () => { this.resumeHandle() },
+        restartRequired: () => { this.restartRequired = true; this.providerError = null; this.suspended = true },
+      })
+    }
   }
 
-  close(): void { this.db.close() }
+  private get db(): DatabaseSync {
+    if (this.restartRequired) throw this.providerError ?? restartRequiredError()
+    if (this.lockPath) {
+      const admission = dataAdmissionForLockPath(this.lockPath)
+      if (admission === "closed-pending") throw restartRequiredError()
+      if (admission !== "open") throw admissionError(admission)
+    }
+    if (this.suspended) throw new Error("database_suspended")
+    return this._db
+  }
+
+  private configure(): void {
+    this.key = Buffer.from(this.options.key)
+    if (this.key.length < 32) throw new DecisionError('weak_key', 'La clave del verificador debe tener al menos 32 bytes')
+    if (!this.options.exclusions) throw new DecisionError("exclusions_required", "El registro de exclusiones es obligatorio")
+    this.now = this.options.now ?? (() => new Date())
+    this.exclusions = this.options.exclusions
+    this.publicState = this.options.publicState
+    this.validateEffect = this.options.validateEffect
+    this._db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;")
+    this._db.exec(SCHEMA)
+    this._db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)").run("schema_version", String(SCHEMA_VERSION))
+  }
+
+  private openGated(): void {
+    const existing = this.gated
+    try {
+      const gated = existing ?? openDatabaseWithGate(this.path)
+      if (!existing) this.gated = gated
+      this._db = gated.reopen()
+      this.configure()
+      this.suspended = false
+      this.restartRequired = false
+      this.providerError = null
+    } catch (error) {
+      if (!existing && this.gated) {
+        this.gated.dispose()
+        this.gated = null
+      }
+      throw error
+    }
+  }
+
+  private suspendHandle(): boolean {
+    if (this.memory || this.suspended) return false
+    this.suspended = true
+    this.gated?.release()
+    return true
+  }
+
+  private resumeHandle(): void {
+    if (this.memory || !this.suspended) return
+    this.restartRequired = false
+    try {
+      this.openGated()
+    } catch (error) {
+      this.restartRequired = true
+      this.providerError = error instanceof Error ? error : new Error(String(error))
+      this.suspended = true
+      throw error
+    }
+  }
+
+  close(): void {
+    if (this.memory) {
+      if ((this._db as unknown as { isOpen?: boolean }).isOpen === true) this._db.close()
+      return
+    }
+    if (this.gated) {
+      try {
+        this.gated.dispose()
+      } catch (error) {
+        this.suspended = true
+        throw error
+      }
+      this.gated = null
+    }
+    this.unregisterProvider?.()
+    this.suspended = true
+  }
 
   private tx<T>(work: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')

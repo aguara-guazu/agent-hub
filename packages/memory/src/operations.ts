@@ -48,6 +48,12 @@ const definitions = {
 
 // MCP requires an object at the root, including for discriminated unions (which Zod emits as oneOf).
 const scopedReads = new Set<string>([...projectReadOperations, ...sharingReadOperations, ...transcriptionReadOperations, ...projectAutomationReadOperations, ...scheduleReadOperations])
+// Writes that can make a queued job claimable without going through MemoryStore.enqueue.
+const JOB_WAKE_OPERATIONS = new Set([
+  "save_connector", "sync_sources", "sync_connector", "repair_google",
+  "retry_job", "cancel_job", "reprocess", "rebuild_embeddings", "process_files",
+  "review_duplicate", "review_identity", "merge_people", "assign_fragment",
+])
 export const memoryTools = Object.entries(definitions).map(([name, [description, schema]]) => {
   const inputSchema = { ...z.toJSONSchema(schema), type: 'object' } as Record<string, any>
   if (scopedReads.has(name)) inputSchema.properties = { ...inputSchema.properties,
@@ -65,34 +71,42 @@ export class MemoryOperations {
   private readonly projects: ProjectServices
   private readonly connections: ConnectionOperations
   moduleEnabled: ModuleEnabled = () => true
+  /** Set by the service to wake the in-process job loop after scheduling writes. */
+  jobsChanged: () => void = () => {}
+  onChanged: () => void = () => {}
   readonly usage: UsageQuotas
   readonly usageNotices: UsageNotices
   readonly chat: LocalChat
   /** Set once the P2P replica and the inter-hub chat model exist; absent where they do not run. */
   private interhubServices: InterhubServices | undefined
   get interhub(): InterhubServices { return this.interhubServices ??= createInterhubServices(this.store, { events: this.chat.events, enabled: () => this.sharingEnabled() }) }
-  sharingEnabled() { return this.moduleEnabled('sharing') && this.moduleEnabled('memory') }
+  /** Set by the service: false while a restored P2P log waits for sequence/gap reconciliation. */
+  networkGate: () => boolean = () => true
+  sharingEnabled() { return this.moduleEnabled("sharing") && this.moduleEnabled("memory") && this.networkGate() }
   set interhub(value: InterhubServices | undefined) { this.interhubServices = value }
   /** Stops the timers of the inter-hub service without creating it when it was never used. */
   closeInterhub() { this.interhubServices?.dispose() }
   readonly interhubTools: InterhubTools
   readonly teams: TeamOrchestration | undefined
   readonly fleet: TeamOrca | undefined
-  /** Set by the service once the schedule runtime exists; absent in worker processes, where schedule tools are unavailable. */
+  /** Set by the service once the schedule runtime exists; absent in standalone job loops, where schedule tools are unavailable. */
   schedules: ScheduleAdmin | undefined
   setSharedPaused: ((projectId: string, paused: boolean) => Promise<{ paused: boolean }>) | undefined
   /** Set by the service: backups run inside it so a stop never cuts one. */
   admission: AdmissionGate | undefined
-  /** Set by the core service; absent in worker-only memory processes. */
+  /** Set by the core service; absent in standalone memory job loops. */
   hubStop: HubStopCoordinator | undefined
   readonly projectAutomation: ProjectAutomationService
-  get sharing() { return new SharedPublications(this.store) }
+  private readonly sharedPublications: SharedPublications
+  get sharing() { return this.sharedPublications }
   constructor(readonly store: MemoryStore, ai: MemoryAI, google?: GoogleAuth, private vault?: Vault, fetcher: typeof fetch = fetch,
     jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private media?: import('./transcriptions/media-runtime.js').MediaRuntime,
     teamRuntime?: { catalog: TeamCatalog; orca: TeamOrca | ((chat:LocalChat)=>TeamOrca) }, readonly collaborationEnabled: () => boolean = () => true) {
+    this.sharedPublications = new SharedPublications(store)
     this.connections = new ConnectionOperations(store, google, vault)
     this.projects = {
       store, ai, fetcher, jiraMcp,
+      moduleEnabled: id => this.moduleEnabled(id),
       scheduleContext: id => this.moduleEnabled('schedules') ? scheduleContext(store.db, id) : Promise.resolve({}),
       mediaCapabilities: () => this.moduleEnabled('transcriptions') ? mediaCapabilities(store) : Promise.resolve({}),
       requireVault: () => this.requireVault(),
@@ -106,21 +120,23 @@ export class MemoryOperations {
       },
       backup: () => this.admission ? this.admission.track('backup', () => exportMemory(store)) : exportMemory(store),
       beforeProjectDelete: id => this.schedules?.beforeProjectDelete(id),
-      changed: () => { this.chat.events.emit('change') },
+      changed: () => { this.sharedPublications.markDirty(); this.chat.events.emit("change"); this.onChanged() },
     }
-    this.chat = new LocalChat(store)
+    this.chat = new LocalChat(store, 60_000, id => this.moduleEnabled(id))
     this.interhubTools = new InterhubTools(this.chat, () => this.interhub)
     this.chat.interhubSweep = async () => { if (this.sharingEnabled()) await this.interhub.sweepEscalations() }
     this.usage = new UsageQuotas(store.db)
     this.usageNotices = new UsageNotices(this.chat)
     this.fleet = typeof teamRuntime?.orca === 'function' ? teamRuntime.orca(this.chat) : teamRuntime?.orca
     this.teams = teamRuntime && this.fleet ? new TeamOrchestration(this.chat, teamRuntime.catalog, this.fleet, this.usage, () => this.collaborationEnabled(), async (sql, projectId, delegate) => {
-      check(operationModules('resident_team').every(this.moduleEnabled) && this.collaborationEnabled(),
-        'Los equipos del asistente están pausados.', 409)
+      check(operationModules("resident_team").every(this.moduleEnabled) && this.collaborationEnabled(),
+        "Los equipos del asistente están pausados.", 409)
       await requireResidentProject(sql, projectId, delegate)
     }) : undefined
     this.projectAutomation = new ProjectAutomationService({ db: store.db, chat: this.chat, teams: () => this.teams, schedules: () => this.schedules })
   }
+  /** The service supplies the barrier-aware snapshot creator. */
+  setBackupHandler(handler: () => Promise<unknown>) { this.projects.backup = handler }
   private async isSharedProject(id: string) {
     return (await this.store.db.query('SELECT id FROM shared_projects WHERE id=$1', [id])).length > 0
   }
@@ -153,9 +169,11 @@ export class MemoryOperations {
     if (operation === 'save_task' && (raw as { jira?: unknown } | null)?.jira) required.push('connections')
     const disabled = required.find(id => !this.moduleEnabled(id))
     if (disabled) throw new MemoryError(409, 'El módulo «' + moduleDefinition(disabled).label + '» está desactivado en Ajustes', false, 'module_disabled')
-    if (scopedReads.has(operation))
-      return projectReadScope(this.store.db, operation, raw, actor !== 'mcp', input => this.dispatch(operation, input, actor, agent, signal))
-    return this.dispatch(operation, raw, actor, agent, signal)
+    const result = scopedReads.has(operation)
+      ? await projectReadScope(this.store.db, operation, raw, actor !== "mcp", input => this.dispatch(operation, input, actor, agent, signal))
+      : await this.dispatch(operation, raw, actor, agent, signal)
+    if (JOB_WAKE_OPERATIONS.has(operation)) this.jobsChanged()
+    return result
   }
 
   private async dispatch(operation: string, raw: unknown, actor: string, agent?: AgentContext, signal?: AbortSignal): Promise<any> {

@@ -9,6 +9,7 @@ import { GlobalSearch } from "./GlobalSearch"
 import { Sidebar } from "./Sidebar"
 import { hasBlockingLayer } from "./ui/layers"
 import { useShellStatus } from "./useShellStatus"
+import { useMemoryRevision } from "../lib/memory"
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
 
@@ -18,6 +19,7 @@ export function Layout() {
   const closeSearch = useCallback(() => setSearchOpen(false), [])
   const theme = useTheme()
   const status = useShellStatus()
+  useMemoryRevision()
   const owner = destinationModule(useLocation().pathname)
   const modules = useModules()
   useDesktopNavigation()

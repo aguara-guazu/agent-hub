@@ -108,8 +108,8 @@ export async function channelWithinProject(db: Sql, project: string, id: string,
 
 export async function discoverBindings(db: Sql, identities: Identities, connections: boolean) {
   const projects =
-    await db.query(`SELECT e.id,e.title,e.data,p.config,p.source_overrides,p.version FROM assistant_profiles p JOIN entities e
-    ON e.id=p.project_id WHERE coalesce(e.data->>'memory_state','')<>'archived' AND e.id NOT IN (SELECT project_id FROM archived_projects) ORDER BY e.id`)
+    await db.query(`SELECT e.id,e.title,e.data,p.config,p.source_overrides,p.version FROM assistant_profiles p INDEXED BY assistant_profiles_active_project CROSS JOIN entities e
+    ON e.id=p.project_id WHERE p.config->>'active'=1 AND coalesce(e.data->>'memory_state','')<>'archived' AND e.id NOT IN (SELECT project_id FROM archived_projects) ORDER BY p.project_id`)
   const repositories = await db.query('SELECT project_id,canonical_remote_url FROM project_repositories ORDER BY project_id,id')
   const connectors = connections
     ? await db.query("SELECT id,config,project_ids FROM connectors WHERE enabled AND provider='slack' ORDER BY id")

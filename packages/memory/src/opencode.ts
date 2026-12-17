@@ -7,7 +7,7 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { childEnv, killTree } from '@agenthub/gateway/platform'
-import { Ajv2020 } from 'ajv/dist/2020.js'
+import { jsonValidator2020 } from "./json-validator.js"
 import { check, MemoryError } from './contracts.js'
 
 export interface OpenCodeModel { id: string; name: string; reasoning_efforts: string[] }
@@ -71,7 +71,7 @@ function textValue(result: any, schema: Record<string, unknown>): unknown {
   let value: unknown
   try { value = JSON.parse(fenced?.[1] ?? text) } catch { throw new MemoryError(502, 'OpenCode no devolvió JSON válido para la extracción.') }
   // Text mode is only a compatibility fallback. Validate the exact same schema, without coercing or removing fields.
-  const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema)
+  const validate = new (jsonValidator2020())({ strict: false, validateFormats: false }).compile(schema)
   check(validate(value), 'La respuesta de OpenCode no cumple el esquema de extracción. Probá otro modelo si el error persiste.', 502)
   return value
 }

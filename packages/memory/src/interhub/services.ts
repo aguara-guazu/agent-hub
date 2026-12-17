@@ -49,6 +49,7 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
   const chat = new InterhubChat(store, {
     hubs: async channelId => (await network.listHubs(channelId)).map(hub => ({ id: String(hub.id), name: String(hub.name), is_local: Boolean(hub.is_local), connection: hub.connection === "online" ? "online" : "offline" })),
     localHubId,
+    sharingActive: () => options.enabled?.() !== false,
     // Signs and appends to the event log every member pulls from; with a transport it is also announced to connected members.
     // origin_agent_id is the signed author receivers match against the payload; escalation events are hub-level.
     publish: async (channelId, payload: InterhubChatPayload) => {
@@ -139,6 +140,8 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
     await backfilled
     await backfill().then(() => undefined, error => { console.error("interhub: project reconciliation failed:", error instanceof Error ? error.message : "unknown error") })
   }
+  /** Strict variant used after a restore: failures must keep the P2P network gated. */
+  const reconcileProjectsStrict = async () => { await backfilled; await backfill() }
   projectReconcilers.set(store, reconcileProjects)
   const isHubLeader = async (channelId: string, caller: InterhubCaller) => isLocalHubLeader(db, channelId, await localHubId(), caller.id)
   /**
@@ -203,6 +206,8 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
     /** Settles once the startup backfill has run; it never rejects. */
     ready: backfilled,
     reconcileProjects,
+    reconcileProjectsStrict,
+    reconcileTransport: () => transport?.resetCursors(),
     dispose() { disposed = true; clearTimeout(expiryTimer); expiryTimer = undefined },
     async createChannel(caller, input) {
       const requested = await channelProject(caller, input.projectId)
@@ -314,8 +319,10 @@ export function createInterhubServices(store: MemoryStore, options: { network?: 
      * Remote hubs: sessions announced by signed presence plus the leader of their signed membership. The role is always
      * derived from the hub's leader_session_id, so each hub shows at most one leader.
      */
-    async roster(channelId): Promise<InterhubRoster | null> {
-      if (!await interhubChannel(channelId)) return null
+    async roster(channelId, projectId?): Promise<InterhubRoster | null> {
+      const channel = await interhubChannel(channelId)
+      if (!channel) return null
+      if (projectId !== undefined && await channelProjectId(db, channelId) !== projectId) return null
       const local = await localIdentity()
       const members = await db.query("SELECT hub_id,peer_identity,leader_session_id,leader_label FROM interhub_members WHERE channel_id=$1 AND removed_at IS NULL ORDER BY hub_id=$2 DESC,joined_at,hub_id", [channelId, local.id])
       const hubs: InterhubRosterHub[] = []

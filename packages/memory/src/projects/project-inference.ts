@@ -180,16 +180,21 @@ export async function reviewProjectSuggestion(store: MemoryStore, raw: unknown, 
 /** Pending suggestions with what a person needs to decide: the source, its people, what was extracted and the candidate. */
 export async function listProjectSuggestions(store: MemoryStore, input: { state: string; limit: number; offset: number }) {
   const where = `${visibleEntity("src.id")} AND ${visibleProject("e.data->>'candidate_project_id'")} AND e.kind='fact' AND e.data->>'category'='project_match' AND e.data->>'review_state'=$1`
-  const items = await store.db.query(`SELECT e.*,src.title AS source_title,src.kind AS source_kind,src.data->>'occurred_at' AS occurred_at,
+  const items = await store.db.query(`WITH page AS MATERIALIZED (
+    SELECT e.*,src.id AS source_id,src.title AS source_title,src.kind AS source_kind,src.data->>'occurred_at' AS occurred_at
+    FROM entities e JOIN entities src ON src.id=e.data->>'source_entity_id'
+    WHERE ${where}
+    ORDER BY COALESCE(src.data->>'occurred_at',src.created_at) DESC,e.id LIMIT $2 OFFSET $3
+  )
+  SELECT page.*,
     (SELECT json_group_array(json_object('id',p.id,'title',p.title,'email',p.data->>'email') ORDER BY p.title) FROM links l JOIN entities p ON p.id=l.to_id
-      WHERE l.from_id=src.id AND l.type='participant') AS "participants:json",
+      WHERE l.from_id=page.source_id AND l.type='participant') AS "participants:json",
     (SELECT json_group_array(json_object('id',f.id,'category',f.data->>'category','text',f.data->>'text') ORDER BY f.created_at) FROM (
-      SELECT f.id,f.data,f.created_at FROM links d JOIN entities f ON f.id=d.from_id AND f.kind='fact' WHERE d.to_id=src.id AND d.type='derived_from'
+      SELECT f.id,f.data,f.created_at FROM links d JOIN entities f ON f.id=d.from_id AND f.kind='fact' WHERE d.to_id=page.source_id AND d.type='derived_from'
         AND f.data->>'category' IN ('summary','decision','commitment','finding','risk') ORDER BY f.created_at LIMIT 8) f) AS "facts:json",
-    (SELECT count(*) FROM links d JOIN entities f ON f.id=d.from_id AND f.kind='fact' WHERE d.to_id=src.id AND d.type='derived_from'
+    (SELECT count(*) FROM links d JOIN entities f ON f.id=d.from_id AND f.kind='fact' WHERE d.to_id=page.source_id AND d.type='derived_from'
       AND f.data->>'category' IN ('summary','decision','commitment','finding','risk')) AS fact_count
-    FROM entities e JOIN entities src ON src.id=e.data->>'source_entity_id' WHERE ${where}
-    ORDER BY COALESCE(src.data->>'occurred_at',src.created_at) DESC,e.id LIMIT $2 OFFSET $3`, [input.state, input.limit, input.offset])
+  FROM page`, [input.state, input.limit, input.offset])
   const total = (await store.db.query(`SELECT count(*) AS total FROM entities e JOIN entities src ON src.id=e.data->>'source_entity_id' WHERE ${where}`, [input.state]))[0]!.total
   return { items, total, limit: input.limit, offset: input.offset }
 }

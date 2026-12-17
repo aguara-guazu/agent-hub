@@ -47,8 +47,6 @@ export type InterhubProjectUnlinkReason = "membership_expired" | "membership_rev
 export interface InterhubOrphanChannel {
   channel_id: string
   name: string
-  created_at: string
-  archived_at: string | null
-  closed_at: string | null
+  hubs: { id: string; name: string | null; is_local: boolean }[]
   project_unlink_reason?: InterhubProjectUnlinkReason | null
 }

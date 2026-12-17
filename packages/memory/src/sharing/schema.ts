@@ -18,7 +18,7 @@ export const policySchema = z.object({ project: z.string().uuid(), revision: z.n
 export type Policy = z.infer<typeof policySchema>
 export const invitationSchema = z.object({ format: z.literal('agenthub-invitation-v1'), genesis: genesisSchema, policies: z.array(policySchema).min(1).max(10_000),
   proofs: z.array(policySchema).max(10_000).default([]) }).strict()
-export const eventSchema = z.object({ id: z.string().regex(/^[a-f0-9]{64}$/), project: z.string().uuid(), policy: z.string(), author: z.string(),
+export const eventSchema = z.object({ origin_seq: z.number().int().positive().optional(), id: z.string().regex(/^[a-f0-9]{64}$/), project: z.string().uuid(), policy: z.string(), author: z.string(),
   created_at: z.string().datetime(), nonce: z.string().uuid(), body: boxSchema, signature: z.string().max(200) }).strict()
 export type SharedEvent = z.infer<typeof eventSchema>
 export const messageSchema = z.object({ kind: z.literal('message'), text: z.string().min(1).max(8000), agent: z.string().max(200).nullable(),

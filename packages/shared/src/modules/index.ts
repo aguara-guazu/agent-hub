@@ -36,8 +36,16 @@ function requirements(owners: readonly ModuleId[]): ModuleId[] {
 function pathMatches(path: string, prefix: string) { return path === prefix || path.startsWith(prefix + '/') }
 
 export function routeModules(path: string): ModuleId[] {
-  const ids: ModuleId[] = appModules.filter(module => module.routes.some(prefix => pathMatches(path, prefix))).map(module => module.id)
-  return requirements(ids)
+  const ids = new Set<ModuleId>(appModules.filter(module => module.routes.some(prefix => pathMatches(path, prefix))).map(module => module.id))
+  // A route may cross into another module without making the whole owner depend on it.
+  for (const module of appModules as readonly (ModuleDefinition & { id: ModuleId })[]) {
+    if (!ids.has(module.id)) continue
+    for (const [prefix, required] of Object.entries(module.routeRequires ?? {})) {
+      if (!pathMatches(path, prefix)) continue
+      for (const id of required) if (isModuleId(id)) ids.add(id)
+    }
+  }
+  return requirements([...ids])
 }
 export function destinationModule(path: string): ModuleId | undefined {
   return appModules.find(module => module.destinations.some(prefix => pathMatches(path, prefix)))?.id

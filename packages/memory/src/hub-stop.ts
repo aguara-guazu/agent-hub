@@ -11,6 +11,7 @@ import type { DrainResult, UpdateDrain } from "./update-drain.js"
 const TERMINAL_STATES = ["resumed", "postponed", "cancelled"] as const
 const ACTIVE_PLAN_SQL = "('launching','launched','partial','uncertain','active')"
 const UPDATE_DEADLINE_MS = 30 * 60_000
+const QUIT_BACKUP_TIMEOUT_MS = 30_000
 const QUIT_GRACE_MS = 15 * 60_000
 const GATE_RENEW_MS = 5 * 60_000
 const QUIT_READY_TIMEOUT_MS = 15 * 60_000
@@ -36,6 +37,7 @@ export interface HubStopView {
   force_at: string | null
   grace_started_at: string | null
   backup_id: string | null
+  backup_pending: boolean
   retry_not_before: string | null
   ready: boolean
   forced: boolean
@@ -47,6 +49,8 @@ export interface HubStopView {
 
 type StopRow = Record<string, any> & { id: string; reason: HubStopReason; state: HubStopState }
 type BackupReceipt = { id: string }
+type BackupResult = { receipt: BackupReceipt } | { error: unknown }
+type PendingBackup = { controller: AbortController; task: Promise<BackupResult>; result?: BackupResult }
 
 /** Durable protocol that keeps MCP open while leaders coordinate and owns the non-MCP gate until UpdateDrain adopts it. */
 export class HubStopCoordinator {
@@ -55,13 +59,16 @@ export class HubStopCoordinator {
   private drain: UpdateDrain | null = null
   private timer: ReturnType<typeof setTimeout> | undefined
   private tail: Promise<void> = Promise.resolve()
+  private readonly backups = new Map<string, PendingBackup>()
+  private readonly pendingCancellations = new Map<string, string>()
 
   constructor(private readonly deps: {
     db: MemoryDatabase
     chat: LocalChat
     fleet?: HubTeamRuntime
     admission: AdmissionGate
-    backup(): Promise<BackupReceipt>
+    backup(reason?: string, signal?: AbortSignal): Promise<BackupReceipt>
+    confirmUpdate?(id: string): Promise<void>
     log: HubLog
     startupTransaction?: string
     legacyGateways?(): Promise<import("./update-drain.js").LegacyGatewayScan>
@@ -88,7 +95,9 @@ export class HubStopCoordinator {
       : stop.reason === "quit" && stop.grace_started_at && stop.force_at ? Date.parse(stop.force_at) : deadline)
     const renewalAt = stop.gate_owner === "coordinator" ? this.now() + GATE_RENEW_MS : Infinity
     const drainCheckAt = stop.gate_owner === "drain" ? this.now() + 60_000 : Infinity
-    const at = Math.min(protocolAt, renewalAt, drainCheckAt)
+    // Also finish a cancellation if the desktop stops retrying before the backup releases its barrier.
+    const cancelCheckAt = this.pendingCancellations.has(stop.id) ? this.now() + 2_000 : Infinity
+    const at = Math.min(protocolAt, renewalAt, drainCheckAt, cancelCheckAt)
     if (!Number.isFinite(at)) return
     const delay = Math.max(1_000, at - this.now())
     this.timer = setTimeout(() => {
@@ -128,7 +137,7 @@ export class HubStopCoordinator {
     await this.exclusive(async () => {
       const stop = await this.active()
       if (!stop) {
-        await this.deps.db.query("DELETE FROM settings WHERE key='update_admission'")
+        if (!this.deps.admission.isClosed()) await this.deps.db.query("DELETE FROM settings WHERE key='update_admission'")
         return
       }
       if (stop.state === "applied") {
@@ -142,9 +151,10 @@ export class HubStopCoordinator {
         }
         return
       }
-      if (stop.reason === "quit") {
-        if (stop.gate_owner === "drain") await this.releaseDrain(stop)
-        await this.terminal(await this.requireStop(stop.id), "cancelled", "core_restarted")
+      // A backup without a receipt belonged to the previous core. Its promise cannot be resumed.
+      if (!stop.backup_id || stop.reason === "quit" || this.deps.startupTransaction ||
+          (stop.source_id && stop.source_id === process.env.AGENTHUB_PREVIOUS_STOP_SOURCE)) {
+        await this.cancelInherited(stop)
         return
       }
       if (stop.gate_owner === "drain") {
@@ -155,6 +165,27 @@ export class HubStopCoordinator {
       await this.advance(stop.id)
       this.arm(await this.requireStop(stop.id))
     })
+  }
+
+  // The coordinator is still private to the database writer during initialize().
+  // An admission token already in memory belongs to this boot's UpdateDrain.
+  private async cancelInherited(stop: StopRow): Promise<void> {
+    check(!this.gateToken && !this.drain && !this.timer && stop.apply_boot_id !== this.bootId,
+      "La parada pertenece al arranque actual.", 409)
+    await this.deps.db.transaction(async sql => {
+      const rows = await sql.query(`UPDATE hub_stops SET state='cancelled',terminal_reason='core_restarted',
+        gate_owner=NULL,drain_lease=NULL,drain_generation=NULL,drain_boot_id=NULL,updated_at=now()
+        WHERE id=$1 AND source_id=$2 AND reason=$3 AND state=$4 AND state NOT IN ('applied','cancelled','resumed','postponed')
+        AND apply_boot_id IS NULL AND drain_boot_id IS $5 RETURNING id`,
+      [stop.id, stop.source_id, stop.reason, stop.state, stop.drain_boot_id ?? null])
+      check(rows.length === 1, "Cambió la identidad de la parada anterior.", 409)
+      await sql.query("UPDATE chat_status_notices SET cancelled_at=COALESCE(cancelled_at,now()),error='Parada cancelled' WHERE turn_id LIKE $1 AND handled_at IS NULL", [`%:${stop.id}:%`])
+      if (!this.deps.admission.isClosed()) await sql.query("DELETE FROM settings WHERE key='update_admission'")
+      await this.event(sql, stop.id, "cancelled", { reason: "core_restarted", reopened: !this.deps.admission.isClosed() })
+    })
+    this.deps.fleet?.endCoordinatedStop(stop.id)
+    this.deps.chat.events.emit("change")
+    this.log(stop.id, "cancelled", { reason: "core_restarted" })
   }
 
   async request(input: HubStopRequest): Promise<HubStopView> {
@@ -255,9 +286,17 @@ export class HubStopCoordinator {
   async cancel(stopId: string, reason: string): Promise<HubStopView> {
     return this.exclusive(async () => {
       const stop = await this.requireStop(stopId)
-      check(!["applied", "resumed", "postponed", "cancelled"].includes(stop.state), "La parada ya no se puede cancelar.", 409)
+      if (stop.state === "cancelled") return this.view(stopId)
+      check(!["applied", "resumed", "postponed"].includes(stop.state), "La parada ya no se puede cancelar.", 409)
+      if (stop.reason === "quit" && stop.force_at && this.now() >= Date.parse(stop.force_at)) {
+        await this.advance(stopId)
+        this.arm(await this.requireStop(stopId))
+        throw new MemoryError(409, "Ya venció el plazo para cancelar el cierre forzado.")
+      }
       if (stop.gate_owner === "drain") await this.releaseDrain(stop)
-      await this.terminal(await this.requireStop(stopId), "cancelled", reason)
+      // Preserve the first reason even if a foreign gate delays confirmation past the HTTP response.
+      if (!this.pendingCancellations.has(stopId)) this.pendingCancellations.set(stopId, reason)
+      await this.advance(stopId)
       const result = await this.requireStop(stopId)
       check(result.state === "cancelled", "La reapertura no quedó confirmada; la parada sigue activa.", 409)
       return this.view(stopId)
@@ -320,7 +359,9 @@ export class HubStopCoordinator {
       await this.advance(stopId)
       this.drain = drain
       const stop = await this.requireStop(stopId)
+      check(!this.pendingCancellations.has(stopId), "La cancelación de la parada está pendiente.", 409)
       check(stop.state === "ready", "La flota todavía no confirmó una parada segura.", 409)
+      check(stop.reason !== "update" || stop.backup_id, "Falta el respaldo de la actualización.", 409)
       if (stop.gate_owner === "drain") {
         check(drain.hasPendingAttempt, "El dueño del cierre de admisiones es ambiguo; reintentá o cancelá la parada.", 409)
       } else {
@@ -357,9 +398,11 @@ export class HubStopCoordinator {
     return this.exclusive(async () => {
       this.drain = drain
       let stop = await this.requireStop(stopId)
+      check(!this.pendingCancellations.has(stopId), "La cancelación de la parada está pendiente.", 409)
       check(stop.state === "ready" || stop.state === "applied", "La parada no está lista para aplicar.", 409)
       check(stop.drain_boot_id && stop.drain_lease && stop.drain_generation !== null && stop.drain_generation !== undefined,
         "La parada no tiene un lease verificable para aplicar.", 409)
+      check(stop.reason !== "update" || stop.backup_id, "Falta el respaldo de la actualización.", 409)
       check(stop.reason !== "update" || transactionId, "Una actualización aplicada requiere la transacción durable.", 409)
       check(stop.state !== "applied" || stop.apply_transaction_id === (transactionId ?? null), "El commit reintentado pertenece a otra transacción.", 409)
       const lease = String(stop.drain_lease), generation = Number(stop.drain_generation), bootId = String(stop.drain_boot_id)
@@ -376,6 +419,10 @@ export class HubStopCoordinator {
         })
         this.log(stopId, "applied", { drain_boot_id: bootId, transaction_id: transactionId ?? null })
         stop = await this.requireStop(stopId)
+      }
+      if (stop.reason === "update" && this.deps.confirmUpdate) {
+        check(stop.backup_id, "Falta el respaldo de la actualización.", 409)
+        await this.deps.confirmUpdate(stop.backup_id)
       }
       check(drain.requestCommittedStop(), "No se pudo programar el cierre del core; reintentá el mismo commit.", 503)
       clearTimeout(this.timer)
@@ -443,30 +490,30 @@ export class HubStopCoordinator {
     return reopened
   }
 
+  /** The quit budget applies only to the optional backup, never to the leaders' coordination time. */
+  private async quitBackup(controller: AbortController): Promise<BackupReceipt> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        this.deps.backup(undefined, controller.signal),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error("quit_backup_timeout")
+            controller.abort(error)
+            reject(error)
+          }, QUIT_BACKUP_TIMEOUT_MS)
+          timer.unref()
+        }),
+      ])
+    } finally { clearTimeout(timer) }
+  }
+
   private async prepare(stop: StopRow): Promise<void> {
-    // Pre-runtime gateways do not block an update; their count is recorded so a client that loses the MCP after the swap can be traced.
     if (stop.reason === "update" && this.deps.legacyGateways && !stop.backup_id) {
       try {
         const legacy = await this.deps.legacyGateways()
         if (legacy.error === undefined && legacy.count > 0) this.log(stop.id, "legacy_gateways_ignored", { count: legacy.count })
       } catch { /* Diagnostic only. */ }
-    }
-    if (!stop.backup_id) {
-      try {
-        const backup = await this.deps.backup()
-        await this.deps.db.transaction(async sql => {
-          await sql.query("UPDATE hub_stops SET backup_id=$2,last_error_code=NULL,last_error_detail=NULL,updated_at=now() WHERE id=$1", [stop.id, backup.id])
-          await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
-        })
-        this.log(stop.id, "backup_completed", { backup_id: backup.id })
-      } catch (error) {
-        await this.deps.db.transaction(async sql => {
-          await sql.query("UPDATE hub_stops SET last_error_code='backup_failed',last_error_detail=$2,updated_at=now() WHERE id=$1", [stop.id, error instanceof Error ? error.message : String(error)])
-          await this.event(sql, stop.id, "blocked", { error_code: "backup_failed" })
-        })
-        this.log(stop.id, "blocked", { error_code: "backup_failed" })
-        return
-      }
     }
     const snapshot = await this.deps.fleet?.coordinatedSnapshot()
     const livePlanIds = [...new Set((snapshot?.members ?? []).filter(member => member.live).map(member => member.plan_id))]
@@ -510,6 +557,61 @@ export class HubStopCoordinator {
     })
     this.deps.chat.events.emit("change")
     this.log(stop.id, "notified", { plans: livePlanIds.length })
+    if (!stop.backup_id) this.startBackup(stop)
+  }
+
+  private startBackup(stop: StopRow): void {
+    const id = stop.id
+    if (this.backups.has(id)) return
+    const controller = new AbortController()
+    // Start after the current serial operation returns its view. Never chain the copy into the tail.
+    const task = this.tail.then(async (): Promise<BackupResult> => {
+      try {
+        controller.signal.throwIfAborted()
+        const receipt = stop.reason === "update" ? await this.deps.backup("update", controller.signal) : await this.quitBackup(controller)
+        check(receipt?.id, "Falta el identificador del respaldo.", 409)
+        return { receipt }
+      } catch (error) { return { error } }
+    })
+    const pending: PendingBackup = { controller, task }
+    this.backups.set(id, pending)
+    void task.then(result => this.exclusive(async () => {
+      if (this.backups.get(id) !== pending) return
+      pending.result = result
+      try { await this.advance(id) }
+      finally { this.arm(await this.requireStop(id)) }
+    })).catch(error => {
+      this.log(id, "blocked", { error_code: "backup_completion_failed", message: error instanceof Error ? error.message : String(error) })
+    })
+  }
+
+  private abandonBackup(id: string): void {
+    const pending = this.backups.get(id)
+    this.backups.delete(id)
+    pending?.controller.abort()
+  }
+
+  private async recordBackup(stop: StopRow, result: BackupResult): Promise<void> {
+    if ("receipt" in result) {
+      const backup = result.receipt
+      await this.deps.db.transaction(async sql => {
+        await sql.query("UPDATE hub_stops SET backup_id=$2,updated_at=now() WHERE id=$1", [stop.id, backup.id])
+        await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
+      })
+      this.log(stop.id, "backup_completed", { backup_id: backup.id })
+      return
+    }
+    const { error } = result
+    const message = error instanceof Error ? error.message : String(error)
+    const cause = (error as { code?: unknown } | null)?.code
+    const fields = { error_code: "backup_failed", message, ...(typeof cause === "string" ? { cause_code: cause } : {}) }
+    this.log(stop.id, "backup_failed", fields)
+    await this.deps.db.transaction(async sql => {
+      if (stop.reason === "update") {
+        await sql.query("UPDATE hub_stops SET last_error_code='backup_failed',last_error_detail=$2,updated_at=now() WHERE id=$1", [stop.id, message])
+      }
+      await this.event(sql, stop.id, stop.reason === "update" ? "blocked" : "backup_failed", fields)
+    })
   }
 
   /** Finds launches admitted before the gate closed, including new members of an already confirmed plan. */
@@ -630,8 +732,17 @@ export class HubStopCoordinator {
     if (TERMINAL_STATES.includes(stop.state as typeof TERMINAL_STATES[number]) || stop.state === "applied") return
     const now = this.now(), deadline = Date.parse(stop.deadline_at), forceAt = stop.force_at ? Date.parse(stop.force_at) : Infinity
     // Manual quit is irreversible at force_at by explicit contract; it outranks backup, authority and liveness blockers.
-    if (stop.reason === "quit" && now >= forceAt && stop.state !== "ready") {
-      await this.forceStop(stop, await this.deps.fleet?.coordinatedSnapshot())
+    if (stop.reason === "quit" && now >= forceAt) {
+      this.pendingCancellations.delete(stopId)
+      if (stop.state !== "ready") {
+        await this.forceStop(stop, await this.deps.fleet?.coordinatedSnapshot())
+        return
+      }
+    }
+    // All paths, including backup completion, must settle cancellation before touching the fleet.
+    const cancellation = this.pendingCancellations.get(stopId)
+    if (cancellation !== undefined) {
+      await this.terminal(stop, "cancelled", cancellation)
       return
     }
     const drainActive = stop.gate_owner === "drain" && (this.drainCommitted(stop) || this.drainLeaseValid(stop) || Boolean(this.drain?.hasPendingAttempt))
@@ -677,8 +788,21 @@ export class HubStopCoordinator {
       await this.prepare(stop)
       stop = await this.requireStop(stopId)
       if (stop.reason === "quit" && this.now() >= forceAt) return this.advance(stopId)
-      if (stop.last_error_code) return
+      if (stop.last_error_code || TERMINAL_STATES.includes(stop.state as typeof TERMINAL_STATES[number])) return
       if (this.now() >= deadline && now < deadline) return this.advance(stopId)
+    }
+    // Deadlines and grace take precedence. Keep admission open for leaders while the copy runs.
+    const backup = this.backups.get(stopId)
+    if (backup) {
+      if (!backup.result) return
+      // A failed database write retries only persistence on the next status, never the copy.
+      await this.recordBackup(stop, backup.result)
+      this.backups.delete(stopId)
+      stop = await this.requireStop(stopId)
+    }
+    if (stop.reason === "update" && !stop.backup_id) {
+      await this.terminal(stop, "postponed", "backup_failed")
+      return
     }
     let snapshot = await this.deps.fleet?.coordinatedSnapshot()
     await this.reconcile(stop, snapshot)
@@ -768,6 +892,7 @@ export class HubStopCoordinator {
   }
 
   private async forceStop(stop: StopRow, snapshot: Awaited<ReturnType<HubTeamRuntime["coordinatedSnapshot"]>> | undefined): Promise<void> {
+    this.abandonBackup(stop.id)
     if (stop.force_next_at && this.now() < Date.parse(stop.force_next_at)) return
     if (!await this.ensureGate(stop)) {
       const failures = Number(stop.force_gate_failures ?? 0) + 1
@@ -840,6 +965,8 @@ export class HubStopCoordinator {
       await sql.query("UPDATE chat_status_notices SET cancelled_at=COALESCE(cancelled_at,now()),error=$2 WHERE turn_id LIKE $1 AND handled_at IS NULL", [`%:${stop.id}:%`, `Parada ${state}`])
       await this.event(sql, stop.id, state, { reason, reopened })
     })
+    this.pendingCancellations.delete(stop.id)
+    this.abandonBackup(stop.id)
     this.deps.chat.events.emit("change")
     this.log(stop.id, state, { reason, reopened })
   }
@@ -870,6 +997,7 @@ export class HubStopCoordinator {
       transaction_id: stop.apply_transaction_id ?? null,
       requested_at: String(stop.requested_at), deadline_at: String(stop.deadline_at), force_at: stop.force_at ? String(stop.force_at) : null,
       grace_started_at: stop.grace_started_at ? String(stop.grace_started_at) : null, backup_id: stop.backup_id ?? null,
+      backup_pending: this.backups.has(stopId),
       retry_not_before: stop.retry_not_before ? String(stop.retry_not_before) : null,
       ready: stop.state === "ready", forced: stop.reason === "quit" && Boolean(stop.force_at) && this.now() >= Date.parse(stop.force_at),
       waiting_for: {

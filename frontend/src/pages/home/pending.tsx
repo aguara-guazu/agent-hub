@@ -1,3 +1,4 @@
+import { PreviousBackupNotice } from "../../modules/memory/PreviousBackup"
 import { useState } from "react"
 import type { ReactNode } from "react"
 import { Link, useNavigate } from "react-router-dom"
@@ -161,6 +162,8 @@ export function usePendingRows(inbox: PendingInbox, projectNames: Map<string, st
   const rows: PendingRow[] = []
   const { connections: c, agents: a, memory: m } = inbox
   const busy = decide.isPending
+
+  if (m.previous) rows.push({ id: "previous-backup", group: "memory", node: <PreviousBackupNotice key="previous-backup" backup={m.previous} /> })
 
   if (c.oauthServers.length > 0) {
     const names = c.oauthServers.map(server => server.display_name)

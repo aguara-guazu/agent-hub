@@ -8,30 +8,6 @@ export const projectState = z.enum(['active', 'archived'])
 export type ProjectState = z.infer<typeof projectState>
 export const archiveInput = z.object({ state: projectState, version: z.number().int().nonnegative() }).strict()
 
-export const archiveMigration = `
-CREATE TABLE project_archive_state (
-  project_id TEXT PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
-  archived_at TIMESTAMP, resumed_at TIMESTAMP, version INTEGER NOT NULL
-);
-INSERT INTO project_archive_state SELECT id,updated_at,NULL,1 FROM entities
-  WHERE kind='project' AND data->>'memory_state'='archived' AND data->>'merged_into' IS NULL;
-UPDATE entities SET data=json_remove(data,'$.memory_state') WHERE id IN (SELECT project_id FROM project_archive_state);
-CREATE INDEX project_archive_candidates ON entities((data->>'candidate_project_id')) WHERE kind='fact' AND data->>'category'='project_match';
-CREATE VIEW archived_projects AS SELECT a.project_id FROM project_archive_state a JOIN entities e ON e.id=a.project_id
-  WHERE a.archived_at IS NOT NULL AND e.data->>'merged_into' IS NULL;
-CREATE VIEW archived_only_entities AS
-  SELECT project_id AS id FROM archived_projects
-  UNION SELECT l.from_id FROM archived_projects a JOIN links l ON l.to_id=a.project_id AND l.type='project'
-    WHERE NOT EXISTS (SELECT 1 FROM links other WHERE other.from_id=l.from_id AND other.type='project'
-      AND other.to_id NOT IN (SELECT project_id FROM archived_projects))
-  UNION SELECT e.id FROM archived_projects a CROSS JOIN entities e ON e.data->>'candidate_project_id'=a.project_id
-    WHERE e.kind='fact' AND e.data->>'category'='project_match';
-CREATE VIEW archived_only_fragments AS
-  SELECT DISTINCT fp.fragment_id AS id FROM archived_projects a JOIN fragment_projects fp ON fp.project_id=a.project_id
-    WHERE NOT EXISTS (SELECT 1 FROM fragment_projects other WHERE other.fragment_id=fp.fragment_id
-      AND other.project_id NOT IN (SELECT project_id FROM archived_projects));
-`
-
 // An explicit archive lookup affects only this asynchronous read and one project. Ingestion always uses the underlying records.
 const archiveRead = new AsyncLocalStorage<string>()
 export const withArchivedProject = <T>(project: string, fn: () => T) => archiveRead.run(id.parse(project), fn)
@@ -43,18 +19,26 @@ export function visibleProject(column: string) {
   return includeSelected(`(${column} IS NULL OR ${column} NOT IN (SELECT project_id FROM archived_projects))`, p => `${column}=${p}`)
 }
 export function visibleEntity(column: string) {
-  return includeSelected(`${column} NOT IN (SELECT id FROM archived_only_entities)`, p =>
+  // Materialized archive membership avoids correlated project/link scans on hot list/count paths.
+  const predicate = `${column} NOT IN (SELECT id FROM archived_entity_index)`
+  return includeSelected(predicate, p =>
     `${column}=${p} OR EXISTS(SELECT 1 FROM links va WHERE va.from_id=${column} AND va.type='project' AND va.to_id=${p})`)
 }
+function hiddenFragment(column: string) {
+  return `(EXISTS(SELECT 1 FROM fragment_projects av WHERE av.fragment_id=${column}
+      AND av.project_id IN (SELECT project_id FROM archived_projects))
+    AND NOT EXISTS(SELECT 1 FROM fragment_projects act WHERE act.fragment_id=${column}
+      AND act.project_id NOT IN (SELECT project_id FROM archived_projects)))`
+}
 export function visibleFragment(column: string) {
-  return includeSelected(`${column} NOT IN (SELECT id FROM archived_only_fragments)`, p =>
+  return includeSelected(`NOT ${hiddenFragment(column)}`, p =>
     `EXISTS(SELECT 1 FROM fragment_projects va WHERE va.fragment_id=${column} AND va.project_id=${p})`)
 }
 /** Whole-source metadata can contain the original transcript of a source with differently assigned fragments. */
 export function containsHiddenFragments(version: string) {
   const project = archiveRead.getStore()
-  const outsideScope = project ? ` AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=hf.id AND fp.project_id='${project}')` : ''
-  return `EXISTS(SELECT 1 FROM archived_only_fragments h JOIN fragments hf ON hf.id=h.id WHERE hf.version_id=${version}${outsideScope})`
+  const outsideScope = project ? ` AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=hf.id AND fp.project_id='${project}')` : ""
+  return `EXISTS(SELECT 1 FROM fragments hf WHERE hf.version_id=${version} AND ${hiddenFragment("hf.id")}${outsideScope})`
 }
 export async function projectReadEntities<T extends { id: string; data: Record<string, any> }>(sql: Sql, rows: T[]): Promise<T[]> {
   if (!rows.length) return rows

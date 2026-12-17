@@ -1,6 +1,7 @@
+import { vectorCandidates } from "./vector-search.js"
 import { visibleEntity, visibleFragment, visibleProject } from './archive.js'
 import { fullTextMatches, substringMatch } from '../full-text.js'
-import { queryVector, type MemoryDatabase } from '../database.js'
+import { queryVector, type MemoryDatabase, type Sql } from '../database.js'
 import { check, parse, searchInput, type SearchInput, MemoryError } from '../contracts.js'
 import { requireEntity } from '../store.js'
 import type { MemoryAI } from '../ai.js'
@@ -17,9 +18,19 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
     try {
       const { model, vectors } = await ai.embedQuery(input.query)
       const vector = vectors[0]!
-      semantic = await db.query(`SELECT f.id,vec_distance(emb.embedding,$8) AS distance ${currentJoins}
-        JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$9 AND emb.dimension=$10
-        WHERE ${filters.where} ORDER BY distance,f.id LIMIT 200`, [...filters.params, queryVector(vector), model, vector.length])
+      const params = [...filters.params, queryVector(vector), model, vector.length]
+      const scope = `${currentJoins}
+        CROSS JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$9 AND emb.dimension=$10
+        WHERE ${filters.where}`
+      // ids came from the complete scope on this very read snapshot.
+      const rank = (sql: Sql, ids?: number[]) => sql.query(`SELECT f.id,vec_distance(emb.embedding,$8) AS distance
+        ${ids ? `FROM fragments f CROSS JOIN embeddings emb ON emb.fragment_id=f.id AND emb.model=$9
+          AND emb.dimension=$10 WHERE f.rid IN (SELECT value FROM json_each($11))` : scope}
+        ORDER BY distance,f.id LIMIT 200`, ids ? [...params, ids] : params)
+      semantic = db.inTransaction() ? await rank(db) : await db.transaction(async sql => {
+        const ids = await vectorCandidates(db, sql, "embeddings", vector, model, `SELECT f.rid+0 AS rid ${scope}`, params)
+        return rank(sql, ids)
+      }, "read").catch(() => rank(db))
       semanticStatus = 'ready'
     } catch (error) {
       if (input.mode === 'semantic') throw error instanceof MemoryError ? error : new MemoryError(503, 'La búsqueda semántica no está disponible; podés usar búsqueda textual')
@@ -36,6 +47,16 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
   const substring = substringMatch(input.query)
   const substringParam = substring && !matches.operators ? (lexicalParams.push(substring), `$${lexicalParams.length}`) : null
   const textMatch = `ilike(f.text,'%' || $8 || '%')`
+  // The title fallback uses the entity trigram index as a candidate superset, then keeps the exact title ILIKE.
+  // Driving from entities also avoids walking every current fragment when the title does not match.
+  const titleCandidates = substringParam ? `FROM entities_substrings
+    CROSS JOIN entities e ON e.rid=entities_substrings.rowid
+    CROSS JOIN sources s ON s.entity_id=e.id AND s.status='active'
+    CROSS JOIN fragments f ON f.version_id=s.current_version_id
+    WHERE entities_substrings MATCH ${substringParam} AND ${filters.where} AND ilike(e.title,'%' || $8 || '%')`
+    : `FROM entities e CROSS JOIN sources s ON s.entity_id=e.id AND s.status='active'
+    CROSS JOIN fragments f ON f.version_id=s.current_version_id
+    WHERE ${filters.where} AND ilike(e.title,'%' || $8 || '%')`
   const lexical = input.mode === 'semantic' ? [] : await db.query(`WITH fts AS MATERIALIZED (${matches.sql}),
     candidates AS (
       SELECT f.id,fts.rank/(1+fts.rank) + CASE WHEN ${textMatch} THEN 1 ELSE 0 END AS score
@@ -48,14 +69,14 @@ export async function searchMemory(db: MemoryDatabase, ai: MemoryAI, raw: unknow
         WHERE ${filters.where} AND ${textMatch} ${substringParam ? `AND fragments_substrings MATCH ${substringParam}` : ''}
         UNION ALL
         SELECT f.id,CASE WHEN ${textMatch} THEN 1 ELSE 0 END AS score
-        ${currentJoins} WHERE ${filters.where} AND ilike(e.title,'%' || $8 || '%')`}
+        ${titleCandidates}`}
     ) SELECT id,max(score) AS score FROM candidates GROUP BY id ORDER BY score DESC,id LIMIT 200`, lexicalParams)
 
   const scores = new Map<string, number>()
   for (const results of [lexical, semantic]) results.forEach((r, rank) => scores.set(r.id, (scores.get(r.id) ?? 0) + 1 / (60 + rank + 1)))
   const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
   const page = ranked.slice(input.offset, input.offset + input.limit)
-  const rows = page.length ? await db.query(`${select} ${joins} WHERE f.id IN (SELECT value FROM json_each($1)) AND ${visibleFragment("f.id")} AND ${visibleEntity("e.id")}`, [page.map(([fragmentId]) => fragmentId)]) : []
+  const rows = page.length ? await db.query(`${select} ${joins} WHERE f.id IN (SELECT value FROM json_each($8)) AND ${filters.where}`, [...filters.params, page.map(([fragmentId]) => fragmentId)]) : []
   const byId = new Map(rows.map(row => [row.id, row]))
   return { items: page.flatMap(([fragmentId, score]) => { const row = byId.get(fragmentId); return row ? [{ ...citation(row), score }] : [] }), total: ranked.length,
     limit: input.limit, offset: input.offset, semantic_status: semanticStatus, exhaustive: false,
@@ -74,10 +95,12 @@ function filterSql(input: SearchInput) {
   return {
     params: [input.project_id ?? null, input.person_id ?? null, input.kind ?? null, input.provider ?? null, input.from ?? null, input.to ?? null, 'active'],
     where: `${visibleEntity("e.id")} AND ${visibleFragment("f.id")} AND s.current_version_id=f.version_id AND s.status=$7
-      AND ($1 IS NULL OR EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=f.id AND fp.project_id=$1))
-      AND ($2 IS NULL OR f.speaker_id=$2) AND ($3 IS NULL OR e.kind=$3) AND ($4 IS NULL OR s.provider=$4)
-      AND ($5 IS NULL OR ${occurredAt}>=ts($5))
-      AND ($6 IS NULL OR ${occurredAt}<=ts($6))
+      ${input.project_id ? "AND EXISTS (SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=f.id AND fp.project_id=$1)" : ""}
+      ${input.person_id ? "AND f.speaker_id=$2" : ""}
+      ${input.kind ? "AND e.kind=$3" : ""}
+      ${input.provider ? "AND s.provider=$4" : ""}
+      ${input.from ? `AND ${occurredAt}>=ts($5)` : ""}
+      ${input.to ? `AND ${occurredAt}<=ts($6)` : ""}
       ${input.unassigned ? `AND NOT EXISTS(SELECT 1 FROM fragment_projects fp WHERE fp.fragment_id=f.id) AND NOT EXISTS(SELECT 1 FROM links pl WHERE pl.from_id=e.id AND pl.type='project')` : ''}`,
   }
 }

@@ -172,6 +172,8 @@ export class ScheduleRuntime {
 
   /** One pass: switch handling, time zone, expiry, due occurrences, runnable runs and the durable delivery scan. */
   async tick() {
+    // A closed admission gate is a barrier: no new schedule writes until the owner reopens it.
+    if (this.o.admission?.isClosed()) return
     const enabled = this.o.automation.enabled()
     if (!enabled) { await this.suspend(); await this.sweepDerivedPlans(); return }
     this.automationsWere = true
@@ -602,13 +604,20 @@ export class ScheduleRuntime {
   private async terminateOwned(identities: Array<{ pid: number | null; started: string | null; group: boolean }>, processes: ProcessControl) {
     let action: 'terminated' | 'already_exited' | 'unverified_left_running' | 'termination_unknown' = 'already_exited'
     for (const identity of identities) {
+      if (!identity.pid || !Number.isSafeInteger(identity.pid) || identity.pid <= 1 || identity.pid === process.pid) return "unverified_left_running" as const
       const live = await processes.inspect(identity.pid!).catch(() => undefined)
       if (live === undefined) return 'termination_unknown' as const
       if (live === null) continue
       if (!identity.started || live.started !== identity.started) { action = 'unverified_left_running'; continue }
       processes.signal(identity.pid!, 'SIGTERM', identity.group)
       await new Promise(resolve => setTimeout(resolve, 200))
-      if (await processes.inspect(identity.pid!).catch(() => undefined)) { processes.signal(identity.pid!, 'SIGKILL', identity.group); await new Promise(resolve => setTimeout(resolve, 200)) }
+      const remaining = await processes.inspect(identity.pid!).catch(() => undefined)
+      if (remaining === undefined) return "termination_unknown" as const
+      if (remaining && remaining.started !== identity.started) return "unverified_left_running" as const
+      if (remaining) {
+        processes.signal(identity.pid!, "SIGKILL", identity.group)
+        await new Promise(resolve => setTimeout(resolve, 200))
+      }
       const after = await processes.inspect(identity.pid!).catch(() => undefined)
       if (after === null && action !== 'unverified_left_running') action = 'terminated'
       else if (after !== null) return 'termination_unknown' as const

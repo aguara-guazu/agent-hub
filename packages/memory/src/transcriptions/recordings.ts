@@ -56,6 +56,8 @@ export interface RecordingRow {
 export const recordingDirectory = (memoryDirectory: string, recordingId: string): string => join(memoryDirectory, "recordings", recordingId)
 
 const activeJob = "EXISTS(SELECT 1 FROM jobs j WHERE j.kind='recording' AND j.payload->>'recording_id'=recordings.id AND j.state IN ('queued','running','waiting'))"
+export const AUDIO_DUE_AT = "COALESCE(audio_retry_at,audio_expires_at)"
+export const AUDIO_PENDING = `audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL AND NOT ${activeJob}`
 
 /**
  * Copies a finished recording under the memory directory, stores its row and queues its processing.
@@ -64,7 +66,7 @@ const activeJob = "EXISTS(SELECT 1 FROM jobs j WHERE j.kind='recording' AND j.pa
  * job again if it never started and removes the source. Only the known files of the source directory are read and
  * deleted, and only regular files are accepted, so a path that is not a recording directory is left untouched.
  */
-export async function registerRecording(store: MemoryStore, memoryDirectory: string, request: unknown) {
+async function registerRecordingLocked(store: MemoryStore, memoryDirectory: string, request: unknown) {
   const input = parse(registerRecordingInput, request)
   check(isAbsolute(input.directory), "La carpeta de la grabación debe ser una ruta absoluta")
   const raw = await readFile(join(input.directory, "meta.json"), "utf8").catch(() => null)
@@ -109,6 +111,10 @@ export async function registerRecording(store: MemoryStore, memoryDirectory: str
   return view(row)
 }
 
+export async function registerRecording(store: MemoryStore, memoryDirectory: string, request: unknown) {
+  return store.db.withOriginals(() => registerRecordingLocked(store, memoryDirectory, request))
+}
+
 function view(row: RecordingRow) {
   return { id: row.id, state: row.state, title: row.title, started_at: row.started_at, ended_at: row.ended_at, entity_id: row.entity_id, error: row.error,
     tracks: Object.keys(row.tracks), audio_expires_at: row.audio_expires_at, audio_deleted_at: row.audio_deleted_at,
@@ -120,7 +126,7 @@ export async function listRecordings(store: MemoryStore) {
 }
 
 /** Deletes the audio of one recording; the meeting and its transcript are kept. Refused only while its job is queued or running. */
-export async function deleteRecordingAudio(store: MemoryStore, recordingId: string) {
+async function deleteRecordingAudioLocked(store: MemoryStore, recordingId: string) {
   const row = (await store.db.query<RecordingRow & { busy: boolean }>(`SELECT recordings.*,${activeJob} AS "busy:bool" FROM recordings WHERE id=$1`, [recordingId]))[0]
   check(row, "La grabación no existe", 404)
   check(!row.busy, "La grabación todavía se está procesando", 409)
@@ -128,19 +134,30 @@ export async function deleteRecordingAudio(store: MemoryStore, recordingId: stri
   return view((await store.db.query<RecordingRow>("UPDATE recordings SET audio_deleted_at=now(),updated_at=now() WHERE id=$1 RETURNING *", [recordingId]))[0]!)
 }
 
+export async function deleteRecordingAudio(store: MemoryStore, recordingId: string) {
+  return store.db.withOriginals(() => deleteRecordingAudioLocked(store, recordingId))
+}
+
 /**
  * Housekeeping from the job scheduler: a recording whose job ended without reaching a final state (cancelled, or the
  * worker died on every attempt) is marked failed, and audio past its retention date is removed whatever its state.
  */
 export async function sweepRecordings(store: MemoryStore): Promise<number> {
+  return store.db.withOriginals(() => sweepRecordingsLocked(store))
+}
+
+async function sweepRecordingsLocked(store: MemoryStore): Promise<number> {
   await store.db.query(`UPDATE recordings SET state='failed',error=COALESCE(error,'El procesamiento de la grabación se interrumpió'),updated_at=now()
     WHERE state IN ('queued','processing') AND NOT ${activeJob} AND updated_at<strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes')`)
-  const due = await store.db.query<RecordingRow>(`SELECT * FROM recordings WHERE audio_deleted_at IS NULL AND audio_expires_at IS NOT NULL AND audio_expires_at<now() AND NOT ${activeJob}`)
+  const due = await store.db.query<RecordingRow>(`SELECT * FROM recordings WHERE ${AUDIO_PENDING} AND ${AUDIO_DUE_AT}<now()`)
   let removed = 0
   for (const row of due) {
     // A directory that could not be removed is tried again on the next pass instead of being reported as deleted.
-    if (!await rm(row.directory, { recursive: true, force: true }).then(() => true, () => false)) continue
-    await store.db.query("UPDATE recordings SET audio_deleted_at=now(),updated_at=now() WHERE id=$1", [row.id])
+    if (!await rm(row.directory, { recursive: true, force: true }).then(() => true, () => false)) {
+      await store.db.query("UPDATE recordings SET audio_retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'),updated_at=now() WHERE id=$1", [row.id])
+      continue
+    }
+    await store.db.query("UPDATE recordings SET audio_deleted_at=now(),audio_retry_at=NULL,updated_at=now() WHERE id=$1", [row.id])
     removed++
   }
   return removed

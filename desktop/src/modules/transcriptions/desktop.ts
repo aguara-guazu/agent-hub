@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { CalendarEndReminder, type EndNotice } from "./calendar-end-reminder.js"
 import { showCalendarEndNotice } from "./calendar-end-notice.js"
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { join, sep } from 'node:path'
 import { app, ipcMain, Menu, Notification, powerSaveBlocker, systemPreferences } from 'electron'
 
 import type { resolvePaths } from '../../paths.js'
@@ -16,6 +16,7 @@ import {
 import { openRecorderWindow } from "./recorder-window.js"
 import { RecordingOffers, type UpcomingEvent, type UpcomingResponse } from "./recording-offers.js"
 import { writeJsonDurable } from '../../update-transaction.js'
+import { acquireFileLock, acquireSharedLock, recordingActivityPath, inspectPauseLock, recordingsLockPath } from "@agenthub/memory/file-lock"
 
 interface RecordingHost {
   stateDir: string
@@ -323,9 +324,21 @@ export function createDesktopRecording(host: RecordingHost) {
     broadcastRecording()
   }
 
+  async function recordingActivity() {
+    await mkdir(recordingsDir, { recursive: true, mode: 0o700 })
+    const memory = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
+    return acquireSharedLock(recordingActivityPath(recordingsDir, memory))
+  }
+  let captureLease: (() => Promise<void>) | undefined
+  function releaseCapture() {
+    const release = captureLease
+    captureLease = undefined
+    void release?.().catch(() => host.log("[backup] no se pudo liberar la reserva de grabación"))
+  }
+
   function onRecordingChange(state: RecordingState): void {
     const active = state.phase !== "idle"
-    if (!active) calendarRequiresChoice = false
+    if (!active) { releaseCapture(); calendarRequiresChoice = false }
     if (state.phase !== "recording") closeSilenceNotice()
     if (state.phase === "starting") { recordingHeardAt = Date.now(); recordingRemoteHeardAt = 0; recordingSilenceRemindedAt = 0; recordingSystemSilentSince = Date.now() }
     calendarEndReminder.sync()
@@ -340,7 +353,16 @@ export function createDesktopRecording(host: RecordingHost) {
     if (!RECORDING_SUPPORTED || host.isQuitting() || !recordingOffers.enabled) return recording.state
     await refreshRecordingEnabled()
     if (!recordingOffers.enabled || host.isQuitting()) return recording.state
-    const state = await recording.start(request)
+    const lease = await recordingActivity().catch(() => null)
+    if (!lease) return recording.state
+    if (captureLease || recording.active || host.isQuitting() || !recordingOffers.enabled) {
+      await lease()
+      return recording.state
+    }
+    captureLease = lease
+    const state = await recording.start(request).finally(() => {
+      if (!recording.active && captureLease === lease) releaseCapture()
+    })
     if (state.error === "microphone_denied") notifyRecording(t("recording.micDeniedTitle"), t("recording.micDeniedBody"))
     else if (state.error === "capture_failed") notifyRecording(t("recording.failedTitle"), t("recording.failedBody"))
     return state
@@ -400,8 +422,120 @@ export function createDesktopRecording(host: RecordingHost) {
    * Un rechazo definitivo del core no se reintenta: la carpeta se aparta con `RECORDING_REJECTED` y se avisa a la persona.
    */
   let submittingRecordings: Promise<void> | null = null
+  const backupPauses = new Set<string>()
+  let scanningBackupPauses: Promise<void> | null = null
+
+  /** Finalized recordings at the instant of the ACK; active, incomplete or new IDs stay out of the snapshot. */
+  async function frozenRecordingIds(): Promise<string[]> {
+    const finalized: string[] = []
+    for (const entry of await readdir(recordingsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !RECORDING_DIRECTORY.test(entry.name)) continue
+      if (recording.state.id === entry.name) continue
+      const meta = await readFile(join(recordingsDir, entry.name, RECORDING_META_FILE), "utf8").then(text => JSON.parse(text) as { ended_at?: string | null }).catch(() => null)
+      if (meta?.ended_at) finalized.push(entry.name)
+    }
+    return finalized.sort()
+  }
+
+  interface AuthorizedPause { generation: string; lock: string; probe: "free" | "held" | "unknown" }
+type PauseAuthorization = { ok: true; pause: AuthorizedPause } | { ok: false; discrepancy: string }
+
+  async function authorizePauseMarker(name: string): Promise<PauseAuthorization> {
+    const match = /^\.backup-pause-(.+)$/.exec(name)
+    if (!match) return { ok: false, discrepancy: "marker_name_invalid" }
+    const generation = match[1]!
+    const marker = join(recordingsDir, name)
+    try {
+      const info = await lstat(marker)
+      if (!info.isFile() || info.isSymbolicLink()) return { ok: false, discrepancy: "marker_invalid" }
+      const [root, realMarker] = await Promise.all([realpath(recordingsDir), realpath(marker)])
+      if (realMarker !== join(root, name)) return { ok: false, discrepancy: "marker_path_invalid" }
+      const data = JSON.parse(await readFile(marker, "utf8")) as { generation?: unknown; lock?: unknown; lock_identity?: unknown; owner?: { token?: unknown } }
+      const token = typeof data.owner?.token === "string" ? data.owner.token : null
+      const memoryDir = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
+      const expectedLock = join(memoryDir, "backups", `.capture-${generation}.lock`)
+      const memoryRoot = await realpath(memoryDir).catch(() => null)
+      if (data.generation !== generation || !token || !memoryRoot) return { ok: false, discrepancy: "marker_fields_invalid" }
+      const inspection = inspectPauseLock(expectedLock, data.lock, data.lock_identity)
+      if (!inspection.ok) return inspection
+      if (!inspection.identity.path.startsWith(`${memoryRoot}${sep}`)) return { ok: false, discrepancy: "lock_outside_memory" }
+      if (inspection.owner.token !== token) return { ok: false, discrepancy: "lock_owner_mismatch" }
+      return { ok: true, pause: { generation, lock: inspection.identity.path, probe: inspection.probe } }
+    } catch {
+      return { ok: false, discrepancy: "marker_unreadable" }
+    }
+  }
+
+  async function scanBackupPauses(): Promise<void> {
+    if (scanningBackupPauses) return scanningBackupPauses
+    scanningBackupPauses = (async () => {
+      let release: (() => Promise<void>) | null = null
+      try {
+        const directory = await stat(recordingsDir).catch(() => null)
+        if (!directory?.isDirectory()) return
+        const memoryDir = process.env.AGENTHUB_MEMORY_DIR || join(stateDir, "memory")
+        try { release = await acquireFileLock(recordingsLockPath(recordingsDir, memoryDir)) } catch (error) {
+          host.log(`[backup] no se pudo bloquear el directorio de grabaciones: ${error instanceof Error ? error.message : String(error)}`)
+          return
+        }
+        let names: string[]
+        try { names = await readdir(recordingsDir) } catch (error) {
+          host.log(`[backup] no se pudieron enumerar las pausas: ${error instanceof Error ? error.message : String(error)}`)
+          return
+        }
+      const active = new Set<string>()
+      for (const name of names) {
+        const match = /^\.backup-pause-(.+)$/.exec(name)
+        if (!match) continue
+        const generation = match[1]!
+        const ack = join(recordingsDir, `.backup-paused-${generation}`)
+        const authorization = await authorizePauseMarker(name)
+        if (!authorization.ok) {
+          host.log(`[backup] pausa de grabaciones ${generation}: ${authorization.discrepancy}; se conserva`)
+          active.add(generation)
+          backupPauses.add(generation)
+          continue
+        }
+        const authorized = authorization.pause
+        const ownerState = authorized.probe
+        if (ownerState === "free") {
+          await rm(join(recordingsDir, name), { force: true }).catch(() => undefined)
+          await rm(ack, { force: true }).catch(() => undefined)
+          continue
+        }
+        active.add(generation)
+        backupPauses.add(generation)
+        if (ownerState === "unknown") {
+          host.log(`[backup] pausa de grabaciones ${generation}: estado del lock desconocido`)
+          continue
+        }
+        if (await readFile(ack, "utf8").then(() => true).catch(() => false)) continue
+        // Stop new submissions before acknowledging; the one already running is allowed to finish.
+        await new Promise(resolve => setImmediate(resolve))
+        await submittingRecordings?.catch(() => undefined)
+        try {
+          const finalized = await frozenRecordingIds()
+          await writeFile(ack, JSON.stringify({ generation, at: new Date().toISOString(), finalized }), { mode: 0o600, flag: "wx" })
+        } catch (error) {
+          host.log(`[backup] pausa de grabaciones ${generation}: no se pudo confirmar: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      for (const generation of backupPauses) if (!active.has(generation)) backupPauses.delete(generation)
+      } finally {
+        if (release) await release().catch(() => undefined)
+      }
+    })().finally(() => { scanningBackupPauses = null })
+    return scanningBackupPauses
+  }
+
+  async function waitWhileBackupPaused(): Promise<void> {
+    while (backupPauses.size) await new Promise(resolve => setTimeout(resolve, 50))
+  }
+
   function submitRecordings(): Promise<void> {
-    submittingRecordings ??= (async () => {
+    return waitWhileBackupPaused().then(() => {
+      submittingRecordings ??= recordingActivity().then(async release => {
+      try {
       for (const name of await readdir(recordingsDir).catch(() => [] as string[])) {
         const directory = join(recordingsDir, name)
         if (name.endsWith(RECORDING_REJECTED)) {
@@ -439,8 +573,10 @@ export function createDesktopRecording(host: RecordingHost) {
           host.log(`[recording] entrega de ${name} pendiente: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-    })().finally(() => { submittingRecordings = null })
-    return submittingRecordings
+      } finally { await release() }
+      }).catch(() => host.log("[backup] entrega de grabaciones pendiente")).finally(() => { submittingRecordings = null })
+      return submittingRecordings
+    })
   }
 
   function storedRecordingEvent({ key: _key, ...event }: UpcomingEvent): Omit<UpcomingEvent, "key"> { return event }
@@ -482,10 +618,12 @@ export function createDesktopRecording(host: RecordingHost) {
       if (!RECORDING_SUPPORTED || timers.length) return
       void refreshRecordingEnabled()
       void submitRecordings()
+      void scanBackupPauses()
       timers.push(
         setInterval(() => void pollRecordingOffers(), RECORDING_OFFERS_POLL_MS).unref(),
         setInterval(recordingTick, RECORDING_TICK_MS).unref(),
         setInterval(() => void submitRecordings(), RECORDING_SUBMIT_RETRY_MS).unref(),
+        setInterval(() => void scanBackupPauses(), 100).unref(),
       )
       void pollRecordingOffers()
     },

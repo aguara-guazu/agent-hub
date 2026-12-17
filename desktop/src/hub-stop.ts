@@ -25,6 +25,7 @@ export interface HubStopView {
   graceStartedAt: string | null
   /** Después de un `postponed`, hasta cuándo el backend devuelve esa misma parada en vez de crear otra. */
   retryNotBefore: string | null
+  backupPending: boolean
   ready: boolean
   forced: boolean
   waitingFor: { coordinators: string[]; leadersInTurn: string[]; members: string[] }
@@ -60,6 +61,7 @@ export function parseStopView(body: unknown): HubStopView | null {
   return {
     stopId, sourceId, transactionId: text(view.transaction_id), targetVersion: text(view.target_version), reason: view.reason, state: view.state,
     deadlineAt: text(view.deadline_at), forceAt: text(view.force_at), graceStartedAt: text(view.grace_started_at), retryNotBefore: text(view.retry_not_before),
+    backupPending: view.backup_pending === true,
     ready: view.ready === true, forced: view.forced === true,
     waitingFor: {
       coordinators: list(waiting.coordinators), leadersInTurn: list(waiting.leaders_in_turn),
@@ -361,6 +363,7 @@ function withCount(code: string, detail: string | null): UpdateReason {
 /** Razones estables, con el mismo formato que las del drenaje, para el texto de «pospuesta». */
 export function stopReasons(view: HubStopView): UpdateReason[] {
   const reasons: UpdateReason[] = []
+  if (view.backupPending) reasons.push({ code: "backup_pending" })
   if (view.error) reasons.push(view.error.code === "legacy_gateways" ? withCount(view.error.code, view.error.detail) : { code: view.error.code })
   if (view.waitingFor.leadersInTurn.length) reasons.push({ code: "stop_waiting_leaders", count: view.waitingFor.leadersInTurn.length })
   if (view.waitingFor.coordinators.length) reasons.push({ code: "stop_waiting_coordinators", count: view.waitingFor.coordinators.length })

@@ -9,6 +9,7 @@ import { active, type Member } from "../sharing/schema.js"
 import { canonical, digest, publicIdentity, publicIdentitySchema, signature, validSignature, validateIdentity, type Identity, type PublicIdentity } from "../sharing/crypto.js"
 import { INTERHUB_REMOTE_CLI_KIND, interhubChatPayloadSchema, interhubRemoteSessionId } from "./chat.js"
 import { settleChannelProject, sharedProjectUsable } from "./project-association.js"
+import { prepareSequence, recordSequenceFloorFrom } from "../sharing/sequences.js"
 
 /** Upper bound of one envelope on the wire; the largest legitimate payload is a 16 000 character message. */
 export const MAX_ENVELOPE_BYTES = 96_000
@@ -66,7 +67,7 @@ const membershipSchema = z.object({ action: z.enum(["joined", "removed"]), hub_i
 const codeSchema = z.object({ action: z.enum(["revoked", "regenerated"]), generation: z.number().int().nonnegative() }).strict()
 const projectSchema = z.object({ project_id: uuid }).strict()
 const envelopeSchema = z.object({
-  version: z.literal(1), id: uuid, channel_id: uuid, origin_hub_id: hubId, origin_peer_public_key: z.string().min(1).max(200),
+  version: z.literal(1), origin_seq: z.number().int().positive().optional(), id: uuid, channel_id: uuid, origin_hub_id: hubId, origin_peer_public_key: z.string().min(1).max(200),
   origin_agent_id: z.string().max(200).nullable(), kind: z.enum(["membership", "message", "thread", "presence", "escalation", "code", "project"]),
   occurred_at: iso, payload: z.unknown(), signature: z.string().min(1).max(200),
 }).strict()
@@ -205,8 +206,15 @@ export class InterhubNetwork {
   async append(channelId: string, kind: InterHubEventKind, payload: unknown, originAgentId: string | null = null) {
     const envelope = await this.signEnvelope({ version: 1, channel_id: channelId, origin_agent_id: originAgentId, kind, occurred_at: new Date().toISOString(), payload })
     check(Buffer.byteLength(canonical(envelope)) <= MAX_ENVELOPE_BYTES, "Evento inter-hub demasiado grande", 413)
-    await this.store.db.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now())",
-      [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
+    await this.store.db.transaction(async sql => {
+      await prepareSequence(sql, this.vault.directory, "interhub_events")
+      const inserted = await sql.query<{ seq: number }>("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,'local',now()) RETURNING seq",
+        [envelope.id, channelId, envelope.origin_hub_id, JSON.stringify(envelope)])
+      if (inserted.length) await recordSequenceFloorFrom(sql, this.vault, {
+        kind: "interhub_events", signer: envelope.origin_hub_id, at: envelope.occurred_at, id: envelope.id,
+        origin_seq: envelope.origin_seq ?? null,
+      })
+    })
     return envelope
   }
 
@@ -325,8 +333,16 @@ export class InterhubNetwork {
     const known = raw && typeof raw === "object" && typeof (raw as { id?: unknown }).id === "string" ? (raw as { id: string }).id : null
     if (known && (await this.store.db.query("SELECT 1 FROM interhub_events WHERE id=$1", [known]))[0]) return { stored: false }
     const verified = await this.verify(raw, via), event = verified.envelope, local = await this.localIdentity()
-    const inserted = await this.store.db.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING seq",
-      [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
+    const inserted = await this.store.db.transaction(async sql => {
+      await prepareSequence(sql, this.vault.directory, "interhub_events")
+      const rows = await sql.query("INSERT INTO interhub_events(id,channel_id,origin_hub_id,envelope,received_from,applied_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING seq",
+        [event.id, event.channel_id, event.origin_hub_id, JSON.stringify(event), via.id, event.origin_hub_id === local.id ? new Date().toISOString() : null])
+      if (rows.length) await recordSequenceFloorFrom(sql, this.vault, {
+        kind: "interhub_events", signer: event.origin_hub_id, at: event.occurred_at, id: event.id,
+        origin_seq: event.origin_seq ?? null,
+      })
+      return rows
+    })
     if (!inserted.length) return { stored: false }
     return { stored: true, seq: Number(inserted[0]!.seq), ...(event.origin_hub_id === local.id ? {} : { verified }) }
   }

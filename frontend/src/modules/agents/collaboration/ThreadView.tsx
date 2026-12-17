@@ -17,14 +17,16 @@ function latestOffset(total: number): number {
 }
 
 /** Debate de un hilo, solo lectura: mensajes tipados de los agentes. La X cierra la columna (limpia `?thread=`). */
-export function ThreadView({ threadId, channel, onClose }: { threadId: string; channel: BoardChannel; onClose: () => void }) {
+export function ThreadView({ threadId, channel, projectId, onClose }: { threadId: string; channel: BoardChannel; projectId?: string; onClose: () => void }) {
   const { t } = useT("project")
   const format = useFormat()
+  // El scope viaja con cada lectura: el backend comprueba que el hilo sea del canal visible y, si corresponde, de su proyecto.
+  const scope = { channel_id: channel.id, ...(projectId ? { project_id: projectId } : {}) }
   // null sigue los últimos mensajes (también cuando el hilo crece); un número es la página que eligió la persona.
   const [page, setPage] = useState<number | null>(null)
-  const probe = useMemory<ThreadRead>("chat_read", { thread_id: threadId, limit: 1, offset: 0 }, page === null)
+  const probe = useMemory<ThreadRead>("chat_read", { ...scope, thread_id: threadId, limit: 1, offset: 0 }, page === null)
   const offset = page ?? (probe.data ? latestOffset(probe.data.total) : undefined)
-  const read = useMemory<ThreadRead>("chat_read", { thread_id: threadId, limit: MESSAGE_PAGE, offset: offset ?? 0 }, offset !== undefined)
+  const read = useMemory<ThreadRead>("chat_read", { ...scope, thread_id: threadId, limit: MESSAGE_PAGE, offset: offset ?? 0 }, offset !== undefined)
   // Al pasar de página se sigue viendo la anterior hasta que llega la nueva, sin parpadeo de carga.
   const kept = useRef<ThreadRead | undefined>(undefined)
   if (read.data) kept.current = read.data

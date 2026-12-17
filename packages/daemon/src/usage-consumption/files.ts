@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder"
 import { open } from "node:fs/promises"
 import type { ConsumptionEvent } from "@agenthub/shared"
 
@@ -37,24 +38,31 @@ export function parseLine(line: string): Record<string, any> | null {
  * Reads complete lines from `offset`. A file smaller than the offset was truncated or replaced,
  * so the read restarts at zero. The returned offset never points inside a line.
  */
-export async function readFrom(path: string, offset: number): Promise<{ text: string; offset: number; restarted: boolean }> {
+export async function readFrom(path: string, offset: number, consume: (text: string, restarted: boolean) => void): Promise<number> {
   const handle = await open(path, "r")
   try {
     const { size } = await handle.stat()
-    const restarted = size < offset
-    const start = restarted ? 0 : offset
-    const length = size - start
-    const buffer = Buffer.alloc(length)
-    let filled = 0
-    while (filled < length) {
-      const { bytesRead } = await handle.read(buffer, filled, length - filled, start + filled)
-      if (bytesRead === 0) break
-      filled += bytesRead
+    const start = size < offset ? 0 : offset
+    if (start !== offset) consume("", true)
+    if (start === size) return start
+    const buffer = Buffer.allocUnsafe(Math.min(1024 * 1024, size - start))
+    const decoder = new StringDecoder("utf8")
+    let pos = start, complete = start, carry = ""
+    while (pos < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - pos), pos)
+      if (!bytesRead) break
+      const part = buffer.subarray(0, bytesRead)
+      let from = 0
+      for (let lf = part.indexOf(10); lf !== -1; lf = part.indexOf(10, from)) {
+        const line = carry + decoder.write(part.subarray(from, lf + 1))
+        consume(line.slice(0, -1), false)
+        carry = ""
+        from = lf + 1
+        complete = pos + from
+      }
+      if (from < bytesRead) carry += decoder.write(part.subarray(from))
+      pos += bytesRead
     }
-    const end = buffer.subarray(0, filled).lastIndexOf(0x0a)
-    if (end < 0) return { text: "", offset: start, restarted }
-    return { text: buffer.subarray(0, end).toString("utf8"), offset: start + end + 1, restarted }
-  } finally {
-    await handle.close()
-  }
+    return complete
+  } finally { await handle.close() }
 }

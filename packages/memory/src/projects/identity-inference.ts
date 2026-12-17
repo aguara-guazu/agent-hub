@@ -106,6 +106,7 @@ export async function inferIdentities(store: MemoryStore, ai: MemoryAI, source: 
       valid.push({ ...raw, speaker_id: speaker, candidate_id: candidate, evidence_ids: evidence as string[] })
     }
     totals.identity_input_tokens += result.usage.input_tokens; totals.identity_output_tokens += result.usage.output_tokens
+    let autoApplied = false
     await store.db.transaction(async sql => {
       // Check source freshness after the network call.
       check((await sql.query('SELECT current_version_id FROM sources WHERE id=$1', [source.id]))[0]?.current_version_id === source.current_version_id, 'La fuente cambió; volvé a inferir sus identidades', 409)
@@ -132,8 +133,9 @@ export async function inferIdentities(store: MemoryStore, ai: MemoryAI, source: 
         for (const [target, type] of [[source.entity_id, 'derived_from'], [person.id, 'identity_subject']]) await sql.query('INSERT INTO links(id,from_id,to_id,type) VALUES($1,$2,$3,$4)', [randomUUID(), factId, target, type])
         await sql.query("INSERT INTO changes(entity_id,action,actor,after_value) VALUES($1,'identity.proposed','ai',$2)", [person.id, JSON.stringify({ proposal_id: factId, email: candidate.email, confidence: match.confidence })])
         totals.identity_suggestions++
-        if (autoMerge && match.confidence === 'high' && await autoApplyIdentity(sql, factId)) totals.identity_auto_applied++
+        if (autoMerge && match.confidence === "high" && await autoApplyIdentity(sql, factId)) { totals.identity_auto_applied++; autoApplied = true }
       }
+    if (autoApplied) sql.afterCommit(() => store.changed())
     })
     await progress({ identity_batch: Math.floor(i / 8) + 1, ...totals })
   }
@@ -157,7 +159,11 @@ export async function autoApplyIdentity(sql: Sql, proposalId: string): Promise<b
 }
 
 export async function reviewIdentity(store: MemoryStore, proposalId: string, decision: 'accepted' | 'rejected', actor: string) {
-  return store.db.transaction(sql => applyIdentityDecision(sql, proposalId, decision, actor, false))
+  return store.db.transaction(async sql => {
+    const result = await applyIdentityDecision(sql, proposalId, decision, actor, false)
+    sql.afterCommit(() => store.changed())
+    return result
+  })
 }
 
 async function candidateStillExists(sql: Sql, origins: { kind: string; entity_id: string }[], email: string): Promise<boolean> {

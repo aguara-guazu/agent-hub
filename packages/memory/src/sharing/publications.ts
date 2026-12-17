@@ -1,3 +1,4 @@
+import type { TransactionSql } from "../database.js"
 import { createHash, randomUUID } from 'node:crypto'
 import { check, parse, MemoryError } from '../contracts.js'
 import { type AgentContext } from '../agents.js'
@@ -9,48 +10,70 @@ const content = (p: Publication) => { const { previous: _previous, agent: _agent
 const versionContent = (p: Publication) => { const { facts: _facts, processing_key: _processing, ...value } = content(p); return value }
 const factKey = (f: Publication['facts'][number]) => digest({ text: f.text.trim().replace(/\s+/g, ' '), category: f.category, evidence: [...f.evidence].sort((a, b) => a - b) })
 const inputHash = (p: Publication) => digest({ ...content(p), facts: [...p.facts].sort((a, b) => factKey(a).localeCompare(factKey(b))) })
+const SOURCE_RETRY_MS = 60_000
 export class SharedPublications extends SharedEvents {
+  private dirty = true
+  markDirty() { this.dirty = true }
+  consumeDirty() { const dirty = this.dirty; this.dirty = false; return dirty }
   /** Scan all project sources in bounded, fair batches, including connector/worker writes.
    * Persist the local input separately from received heads so unchanged local copies
    * never overwrite remote changes or implicitly resolve concurrent versions. */
   async syncSources(projectId?: string, limit = 50) {
     const db = this.store.db, projects = await db.query('SELECT id FROM shared_projects WHERE enabled=1 AND ($1 IS NULL OR id=$1) ORDER BY id', [projectId ?? null])
-    let published = 0
+    let published = 0, retryAt: number | null = null
     for (const project of projects) {
       try { await this.member(project.id, true) }
       catch (error) { if (error instanceof MemoryError && [403, 409].includes(error.statusCode)) continue; throw error }
-      const sources = await db.query(`SELECT s.entity_id FROM sources s JOIN links l ON l.from_id=s.entity_id AND l.type='project' AND l.to_id=$1
-        LEFT JOIN shared_source_sync c ON c.project_id=$1 AND c.entity_id=s.entity_id
-        WHERE s.current_version_id IS NOT NULL ORDER BY COALESCE(c.checked_at,''),s.entity_id LIMIT $2`, [project.id, limit])
-      for (const source of sources) {
-        try {
-          await db.withOriginals(() => db.transaction(async () => {
-            await this.member(project.id, true)
-            const previous = (await db.query('SELECT * FROM shared_source_sync WHERE project_id=$1 AND entity_id=$2', [project.id, source.entity_id]))[0]
-            const payload = await this.source(project.id, source.entity_id, previous?.item_key ?? undefined), fingerprint = inputHash(payload)
-            const result = fingerprint === previous?.input_hash ? null
-              : await this.publish(project.id, source.entity_id, payload.key, undefined, previous?.heads ?? [])
-            await this.sourceCheckpoint(project.id, source.entity_id, payload.key, fingerprint,
-              result ? [result.event_id] : previous?.heads ?? payload.previous)
-            if (result && !result.duplicate) published++
-          }))
-        } catch (error) {
-          // One source still being prepared or too large must not prevent sharing the others.
-          const message = error instanceof MemoryError ? error.message : 'No se pudo preparar esta fuente para compartir'
-          await db.query(`INSERT INTO shared_source_sync(project_id,entity_id,error) VALUES($1,$2,$3)
-            ON CONFLICT(project_id,entity_id) DO UPDATE SET checked_at=now(),error=excluded.error`, [project.id, source.entity_id, message])
+      // Keyset pages make one call complete a full pass even with more sources than the batch size.
+      let cursor = ""
+      for (;;) {
+        const sources = await db.query(`SELECT s.entity_id FROM sources s JOIN links l ON l.from_id=s.entity_id AND l.type='project' AND l.to_id=$1
+          LEFT JOIN shared_source_sync c ON c.project_id=$1 AND c.entity_id=s.entity_id
+          WHERE s.current_version_id IS NOT NULL AND s.entity_id>$3
+            AND (c.next_retry_at IS NULL OR c.next_retry_at<=now())
+          ORDER BY s.entity_id LIMIT $2`, [project.id, limit, cursor])
+        if (!sources.length) break
+        for (const source of sources) {
+          try {
+            await db.withOriginals(() => db.transaction(async () => {
+              await this.member(project.id, true)
+              const previous = (await db.query("SELECT * FROM shared_source_sync WHERE project_id=$1 AND entity_id=$2", [project.id, source.entity_id]))[0]
+              const payload = await this.source(project.id, source.entity_id, previous?.item_key ?? undefined), fingerprint = inputHash(payload)
+              const result = fingerprint === previous?.input_hash ? null
+                : await this.publish(project.id, source.entity_id, payload.key, undefined, previous?.heads ?? [])
+              await this.sourceCheckpoint(project.id, source.entity_id, payload.key, fingerprint,
+                result ? [result.event_id] : previous?.heads ?? payload.previous)
+              if (result && !result.duplicate) published++
+            }))
+          } catch (error) {
+            // A source still being prepared or too large must not prevent sharing the others; retry it later.
+            const message = error instanceof MemoryError ? error.message : "No se pudo preparar esta fuente para compartir"
+            const retryAt = new Date(Date.now() + SOURCE_RETRY_MS).toISOString()
+            await db.query(`INSERT INTO shared_source_sync(project_id,entity_id,error,next_retry_at) VALUES($1,$2,$3,$4)
+              ON CONFLICT(project_id,entity_id) DO UPDATE SET checked_at=now(),error=excluded.error,next_retry_at=excluded.next_retry_at`, [project.id, source.entity_id, message, retryAt])
+          }
         }
+        cursor = sources.at(-1)!.entity_id
+        if (sources.length < limit) break
+      }
+      const next = (await db.query<{ at: string | null }>(`SELECT MIN(c.next_retry_at) AS at FROM shared_source_sync c
+        JOIN sources s ON s.entity_id=c.entity_id
+        JOIN links l ON l.from_id=s.entity_id AND l.type='project' AND l.to_id=c.project_id
+        WHERE c.project_id=$1 AND c.next_retry_at IS NOT NULL AND s.current_version_id IS NOT NULL`, [project.id]))[0]?.at
+      if (next) {
+        const at = Date.parse(next)
+        if (Number.isFinite(at)) retryAt = retryAt === null ? at : Math.min(retryAt, at)
       }
     }
-    return { published }
+    return { published, retryAt }
   }
   private async sourceCheckpoint(projectId: string, entityId: string, key: string, fingerprint: string, heads: string[]) {
     await this.store.db.query(`INSERT INTO shared_source_sync(project_id,entity_id,item_key,input_hash,heads) VALUES($1,$2,$3,$4,$5)
-      ON CONFLICT(project_id,entity_id) DO UPDATE SET item_key=excluded.item_key,input_hash=excluded.input_hash,heads=excluded.heads,checked_at=now(),error=NULL`,
+      ON CONFLICT(project_id,entity_id) DO UPDATE SET item_key=excluded.item_key,input_hash=excluded.input_hash,heads=excluded.heads,checked_at=now(),error=NULL,next_retry_at=NULL`,
     [projectId, entityId, key, fingerprint, JSON.stringify(heads)])
   }
   async sourceSyncStatus(projectId: string) {
-    return this.store.db.query(`SELECT e.id,e.title,c.error,c.checked_at FROM sources s JOIN entities e ON e.id=s.entity_id
+    return this.store.db.query(`SELECT e.id,e.title,c.error,c.checked_at,c.next_retry_at FROM sources s JOIN entities e ON e.id=s.entity_id
       JOIN links l ON l.from_id=e.id AND l.type='project' AND l.to_id=$1
       LEFT JOIN shared_source_sync c ON c.project_id=$1 AND c.entity_id=e.id
       WHERE c.input_hash IS NULL OR c.error IS NOT NULL ORDER BY e.title LIMIT 100`, [projectId])
@@ -254,20 +277,89 @@ export class SharedPublications extends SharedEvents {
       await sql.query("UPDATE shared_events SET applied=1 WHERE project_id=$1 AND payload->>'kind'='object' AND payload->>'key'=$2", [projectId, key])
     })
   }
-  async publications(projectId: string) {
-    const rows = await this.store.db.query('SELECT * FROM shared_items WHERE project_id=$1 ORDER BY item_key', [projectId])
-    const items = []
+  /** Keep attachments and text out of list pages. Only competing heads need a content digest. */
+  private async headsForKeys(sql: TransactionSql, projectId: string, keys: string[], kind: "publication" | "object") {
+    type Summary = { event_id: string; title: string; facts: Publication["facts"]; fragments: number }
+    const heads = new Map<string, { versions: Summary[]; conflict: boolean }>()
+    if (!keys.length) return heads
+    const projection = kind === "publication"
+      ? `payload->>'title' AS title,payload->'facts' AS "facts:json",json_array_length(payload,'$.fragments') AS fragments`
+      : `payload->>'$.value.title' AS title,'[]' AS "facts:json",0 AS fragments`
+    const rows = await sql.query<Summary & { item_key: string; previous: string[] }>(
+      `SELECT id AS event_id,payload->>'key' AS item_key,payload->'previous' AS "previous:json",${projection}
+       FROM shared_events WHERE project_id=$1 AND payload->>'kind'=$2
+         AND payload->>'key' IN (SELECT value FROM json_each($3)) ORDER BY id`, [projectId, kind, JSON.stringify(keys)])
+    const superseded = new Map<string, Set<string>>()
     for (const row of rows) {
-      const heads = await this.publicationHeads(projectId, row.item_key)
-      items.push({ key: row.item_key, entity_id: row.entity_id, contributors: await this.contributors(projectId, row.item_key), conflict: new Set(heads.map(h => digest(versionContent(h.payload)))).size > 1,
-        versions: heads.map(h => ({ event_id: h.id, title: h.payload.title, facts: h.payload.facts, fragments: h.payload.fragments.length })) })
+      const ids = superseded.get(row.item_key) ?? new Set<string>()
+      for (const id of row.previous) ids.add(id)
+      superseded.set(row.item_key, ids)
     }
-    for (const row of await this.store.db.query('SELECT * FROM shared_objects WHERE project_id=$1', [projectId])) {
-      const heads = await this.objectHeads(projectId, row.item_key)
-      items.push({ key: row.item_key, entity_id: row.local_id, contributors: await this.contributors(projectId, row.item_key), conflict: new Set(heads.map(h => digest(h.payload.value))).size > 1,
-        versions: heads.map(h => ({ event_id: h.id, title: h.payload.value.title, facts: [], fragments: 0 })) })
+    for (const { item_key, event_id, title, facts, fragments } of rows) {
+      if (superseded.get(item_key)?.has(event_id)) continue
+      const item = heads.get(item_key) ?? { versions: [], conflict: false }
+      item.versions.push({ event_id, title, facts, fragments })
+      heads.set(item_key, item)
     }
-    return items
+    const competing = [...heads.values()].flatMap(item => item.versions.length > 1 ? item.versions.map(v => v.event_id) : [])
+    if (competing.length) {
+      const hashes = new Map<string, string>()
+      const batches = sql.batches<{ payload: Publication | SharedObject }>(
+        "SELECT payload FROM shared_events WHERE project_id=$1 AND id IN (SELECT value FROM json_each($2))",
+        [projectId, JSON.stringify(competing)], 1)
+      for await (const batch of batches) for (const { payload } of batch) {
+        const hash = digest(payload.kind === "publication" ? versionContent(payload) : payload.value)
+        if (hashes.has(payload.key) && hashes.get(payload.key) !== hash) heads.get(payload.key)!.conflict = true
+        hashes.set(payload.key, hash)
+      }
+    }
+    return heads
+  }
+  /** One indexed query for all listed keys, preserving contributors' per-key seq order. */
+  private async contributorsForKeys(projectId: string, keys: string[]) {
+    const contributors = new Map<string, Record<string, any>[]>()
+    if (!keys.length) return contributors
+    const project = await this.get(projectId)
+    const rows = await this.store.db.query<Record<string, any>>(`SELECT e.id,e.document->>'author' AS author,
+      e.payload->>'agent' AS agent,e.received_from,e.document->>'created_at' AS created_at,
+      CASE WHEN e.payload->>'kind'='observation' THEN (
+        SELECT target.payload->>'key' FROM shared_events target
+        WHERE target.project_id=e.project_id AND target.id=e.payload->>'publication'
+      ) ELSE e.payload->>'key' END AS item_key
+      FROM shared_events e
+      WHERE e.project_id=$1 AND (
+        e.payload->>'key' IN (SELECT value FROM json_each($2))
+        OR (e.payload->>'kind'='observation' AND e.payload->>'publication' IN (
+          SELECT id FROM shared_events WHERE project_id=$1
+            AND payload->>'key' IN (SELECT value FROM json_each($2))
+        ))
+      ) ORDER BY e.seq`, [projectId, JSON.stringify(keys)])
+    for (const row of rows) {
+      const { item_key, ...contributor } = row
+      if (!item_key) continue
+      const list = contributors.get(item_key) ?? []
+      list.push({ ...contributor, name: project.policy.members.find(m => m.identity.id === row.author)?.identity.name ?? row.author })
+      contributors.set(item_key, list)
+    }
+    return contributors
+  }
+  async publications(projectId: string) {
+    return this.store.db.transaction(async sql => {
+      const rows = await sql.query("SELECT item_key,entity_id FROM shared_items WHERE project_id=$1 ORDER BY item_key", [projectId])
+      const objects = await sql.query("SELECT item_key,local_id FROM shared_objects WHERE project_id=$1", [projectId])
+      const publicationKeys = rows.map(row => row.item_key as string)
+      const objectKeys = objects.map(row => row.item_key as string)
+      const keys = [...new Set([...publicationKeys, ...objectKeys])]
+      const publications = await this.headsForKeys(sql, projectId, publicationKeys, "publication")
+      const objectHeads = await this.headsForKeys(sql, projectId, objectKeys, "object")
+      const contributors = await this.contributorsForKeys(projectId, keys)
+      const item = (key: string, entity_id: string | null, heads: typeof publications) => {
+        const entry = heads.get(key)
+        return { key, entity_id, contributors: contributors.get(key) ?? [], conflict: entry?.conflict ?? false, versions: entry?.versions ?? [] }
+      }
+      return [...rows.map(row => item(row.item_key, row.entity_id, publications)),
+        ...objects.map(row => item(row.item_key, row.local_id, objectHeads))]
+    }, "read")
   }
   async contributors(projectId: string, key: string) {
     const project = await this.get(projectId)

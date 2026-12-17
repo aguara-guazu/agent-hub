@@ -6,6 +6,7 @@ import { findExtractionCli, isExtractionCli } from './cli-extraction.js'
 import { findOpenCode } from './opencode.js'
 import { NATIVE_EMBEDDING_MODEL } from './embedding-model.js'
 import { MEDIA_MODULES } from './transcriptions/media-runtime.js'
+import { mediaSettings } from "./transcriptions/media-processing.js"
 import type { MemoryService } from './service.js'
 
 export const EXTRACTION_PRIORITY = ['claude_code','codex_cli','opencode','kiro','ollama','deepseek'] as const
@@ -56,8 +57,10 @@ export class MemoryDefaults {
    * Keeps every local model installed regardless of the selected engine. A missing one (first run, or a new revision
    * after an update) starts downloading, one at a time; a failed or cancelled download waits for an explicit retry.
    */
-  private installModels(setup: Setup) {
-    const media = this.service.media, models = [this.service.nativeEmbeddings, ...(this.service.moduleEnabled?.('transcriptions') === false ? [] : MEDIA_MODULES.map(name => media[name]))]
+  private async installModels(setup: Setup) {
+    const { store } = await this.service.get()
+    const automatic = (await mediaSettings(store)).automatic
+    const media = this.service.media, models = [this.service.nativeEmbeddings, ...(this.service.moduleEnabled?.("transcriptions") === false || !automatic ? [] : MEDIA_MODULES.map(name => media[name]))]
     if (models.some(model => model.status().state === 'downloading')) return
     models.find(model => model.status().state === 'missing' &&
       (model !== this.service.nativeEmbeddings || !['paused', 'error'].includes(setup.embedding_state)))?.install()
@@ -77,7 +80,7 @@ export class MemoryDefaults {
     })
     let setup = await this.status()
     if (!setup || this.stopped) return
-    this.installModels(setup)
+    await this.installModels(setup)
     if (setup.embedding_state === 'pending' || setup.embedding_state === 'downloading') {
       const status = native.status()
       if (status.state === 'ready') {
@@ -90,6 +93,7 @@ export class MemoryDefaults {
           await store.enqueue('index_entities', {}, `entity-index:${NATIVE_EMBEDDING_MODEL}`, sql)
           await sql.query('UPDATE settings SET value=$1 WHERE key=$2', [JSON.stringify({ ...current, embedding_state: 'ready', completed_at: new Date().toISOString() }), DEFAULTS_KEY])
         })
+        this.service.kickJobs()
       } else if (status.state === 'error') {
         await db.query("UPDATE settings SET value=json_set(value,'$.embedding_state','error','$.error',$1) WHERE key=$2 AND value->>'embedding_state' IN ('pending','downloading')", [status.error ?? 'No se pudo descargar Gemma', DEFAULTS_KEY])
       } else if (status.state !== 'downloading') {

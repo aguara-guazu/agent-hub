@@ -1,3 +1,4 @@
+import { missing, positions, positionsSchema, sequenceReply } from "../sharing/positions.js"
 import { randomBytes, randomUUID } from "node:crypto"
 import type { EventEmitter } from "node:events"
 import { z } from "zod"
@@ -35,7 +36,7 @@ const REMOTE_CHANNELS_PER_PEER = 512
  * rendezvous of an unknown or revoked code, so a separate "no answer" text would tell an active code from a dead one.
  */
 export const INVALID_CODE = "Código inválido o revocado, o el hub que creó el canal no respondió a tiempo. Verificá el código y que ese hub esté abierto, y reintentá."
-const FRAME_LIMITS: Record<string, number> = { ih_join: 4_096, ih_join_result: 262_144, ih_have: 1_024, ih_pull: 1_024, ih_page: 2_000_000, ih_project_offer: MAX_FRAME, ih_project_result: 4_096 }
+const FRAME_LIMITS: Record<string, number> = { ih_join: 4_096, ih_join_result: 262_144, ih_have: 128_000, ih_pull: 1_024, ih_page: 2_000_000, ih_project_offer: MAX_FRAME, ih_project_result: 4_096 }
 /** Only a version 2 join result may carry the project package; version 1 keeps its original bound. */
 const frameLimit = (type: string, frame: Record<string, unknown>) => type === "ih_join_result" && frame.version === 2 ? MAX_FRAME : FRAME_LIMITS[type]
 
@@ -64,9 +65,9 @@ const projectOfferFrame = z.object({ type: z.literal("ih_project_offer"), reques
 const projectResultFrame = z.object({ type: z.literal("ih_project_result"), request: uuid, channel_id: uuid, project_id: uuid, policy_hash: policyHash,
   status: z.enum(["accepted", "pending", "rejected"]), message: z.string().max(500).optional() }).strict()
 
-const haveFrame = z.object({ type: z.literal("ih_have"), channel_id: uuid, last: seq }).strict()
+const haveFrame = z.object({ type: z.literal("ih_have"), positions: positionsSchema.optional(), channel_id: uuid, last: seq }).strict()
 const pullFrame = z.object({ type: z.literal("ih_pull"), channel_id: uuid, after: seq }).strict()
-const pageFrame = z.object({ type: z.literal("ih_page"), channel_id: uuid, cursor: seq, last: seq,
+const pageFrame = z.object({ type: z.literal("ih_page"), voided: seq.optional(), channel_id: uuid, cursor: seq, last: seq,
   events: z.array(z.object({ seq: seq, envelope: z.unknown() }).strict()).max(PAGE_EVENTS) }).strict()
 
 interface PeerState { pulling: Set<string>; announced: Map<string, number>; remote: Map<string, number>; joinAttempts: number }
@@ -97,6 +98,9 @@ const reason = (error: unknown) => error instanceof MemoryError ? error.message 
 export class InterhubTransport implements NetworkExtension {
   private readonly states = new WeakMap<NetworkPeer, PeerState>()
   private readonly cursors = new Map<string, number>()
+
+  /** A restored log may have gaps even when its head is high; force peers to resend from the origin. */
+  resetCursors(): void { this.cursors.clear() }
   private readonly joins = new Map<string, PendingJoin>()
   private readonly attempts = new Map<string, number[]>()
   private readonly touched = new Map<string, number>()
@@ -135,6 +139,13 @@ export class InterhubTransport implements NetworkExtension {
     }
     for (const join of this.joins.values()) if (!topics.has(join.topic)) topics.set(join.topic, { topic: join.topic, server: false, client: true, refreshMs: 3_000 })
     return [...topics.values()]
+  }
+
+  async exchange(peer: NetworkPeer) {
+    const state = this.state(peer)
+    state.announced.clear()
+    state.remote.clear()
+    await this.announce(peer)
   }
 
   async connected(peer: NetworkPeer) {
@@ -180,6 +191,11 @@ export class InterhubTransport implements NetworkExtension {
     if (type === "ih_have") {
       const have = parse(haveFrame, frame), state = this.state(peer)
       if (!state.remote.has(have.channel_id) && state.remote.size >= REMOTE_CHANNELS_PER_PEER) return
+      if (peer.positions && have.positions && !state.remote.has(have.channel_id)
+        && await this.network.isMember(have.channel_id, peer.identity.id) && await this.network.isMember(have.channel_id, await this.local())
+        && missing(await positions(this.store.db, "interhub_events", have.channel_id), have.positions)) {
+        this.cursors.delete(`${peer.identity.id}:${have.channel_id}`)
+      }
       state.remote.set(have.channel_id, have.last)
       return this.pull(peer, have.channel_id)
     }
@@ -389,7 +405,8 @@ export class InterhubTransport implements NetworkExtension {
       const last = await this.network.lastSeq(channel_id)
       if (state.announced.get(channel_id) === last) continue
       state.announced.set(channel_id, last)
-      await peer.send({ type: "ih_have", channel_id, last }).catch(() => state.announced.delete(channel_id))
+      const extra = peer.positions ? { positions: await positions(this.store.db, "interhub_events", channel_id) } : {}
+      await peer.send({ type: "ih_have", channel_id, last, ...extra }).catch(() => state.announced.delete(channel_id))
     }
   }
   private async announceAll(channelId: string) {
@@ -431,11 +448,11 @@ export class InterhubTransport implements NetworkExtension {
       const size = Buffer.byteLength(JSON.stringify(envelope))
       if (events.length && bytes + size > PAGE_BYTES) break
       cursor = Number(row.seq)
-      // The requester already holds its own events.
-      if (row.origin_hub_id === peer.identity.id) continue
+      // Include the requester's own events: after a restore its local log may be behind this replica.
       events.push({ seq: cursor, envelope }); bytes += size
     }
-    await peer.send({ type: "ih_page", channel_id: request.channel_id, cursor, last: await this.network.lastSeq(request.channel_id), events })
+    const extra = peer.positions ? await sequenceReply(this.store.db, "interhub_events", request.after) : {}
+    await peer.send({ type: "ih_page", ...extra, channel_id: request.channel_id, cursor, last: await this.network.lastSeq(request.channel_id), events })
   }
 
   private async onPage(peer: NetworkPeer, page: z.infer<typeof pageFrame>) {

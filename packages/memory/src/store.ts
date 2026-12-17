@@ -109,7 +109,9 @@ export async function inheritFactProjects(sql: Sql, sourceEntityId: string, proj
 }
 
 export class MemoryStore {
-  constructor(readonly db: MemoryDatabase, readonly directory: string) {}
+  constructor(readonly db: MemoryDatabase, readonly directory: string, private readonly onChange?: (resource?: string | string[]) => void) {}
+
+  changed(resource?: string | string[]) { this.onChange?.(resource) }
 
   async create(raw: unknown, actor = 'user', transaction?: Sql): Promise<Entity> {
     const input = parse(entityInput, raw)
@@ -127,7 +129,13 @@ export class MemoryStore {
       await audit(sql, row.id, "created", actor, null, input.assigned_project_override ? { ...row, assigned_project_override: input.assigned_project_override } : row)
       return row
     }
-    return transaction ? run(transaction) : this.db.transaction(run)
+    const write = async (sql: Sql) => {
+      const row = await run(sql)
+      if (sql.afterCommit) sql.afterCommit(() => this.changed())
+      else this.db.afterCommit(() => this.changed())
+      return row
+    }
+    return transaction ? write(transaction) : this.db.transaction(write)
   }
 
   async update(entityId: string, raw: unknown, actor = 'user'): Promise<Entity> {
@@ -187,24 +195,31 @@ export class MemoryStore {
       }
       await audit(sql, entityId, 'updated', actor, old, row)
       return row
-    })
+    }).then(row => { this.changed(); return row })
   }
 
   /** `unassigned` keeps sources, notes and facts that belong to no project; projects, companies, people and collections are excluded from that scope. `include: ["summary"]` adds `summary` (EntitySummary) to each item. */
   async list(input: { project_state?: ProjectState; kind?: EntityKind; project_id?: string; query?: string; unassigned?: boolean; limit?: number; offset?: number; include?: EntityListInclude[] } = {}) {
     const limit = Math.min(Math.max(input.limit ?? 50, 1), 200), offset = Math.max(input.offset ?? 0, 0)
     if (input.project_id) await requireEntity(this.db, input.project_id, 'project')
-    const params = [input.kind ?? null, input.project_id ?? null, input.query ?? '', Boolean(input.unassigned), limit, offset]
+    const params: unknown[] = []
+    const bind = (value: unknown) => { params.push(value); return `$${params.length}` }
     const visible = input.kind === 'project' && input.project_state === 'archived'
       ? 'e.id IN (SELECT project_id FROM archived_projects)' : visibleEntity('e.id')
-    const where = `${visible} AND e.data->>'memory_state' IS NOT 'archived' AND ($1 IS NULL OR e.kind=$1) AND ($2 IS NULL OR EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.to_id=$2 AND l.type='project'))
-      AND ($3='' OR ilike(e.title,'%' || $3 || '%') OR (e.kind='project' AND EXISTS(
-        SELECT 1 FROM entities company WHERE company.id=e.data->>'company_id' AND ilike(company.title,'%' || $3 || '%'))))
-      AND (NOT $4 OR (e.kind IN ('meeting','document','message','issue','note','fact','event')
-        AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')))`
+    let where = `${visible} AND e.data->>'memory_state' IS NOT 'archived'`
+    if (input.kind) where += ` AND e.kind=${bind(input.kind)}`
+    if (input.project_id) where += ` AND e.id IN (SELECT l.from_id FROM links l WHERE l.to_id=${bind(input.project_id)} AND l.type='project')`
+    if (input.query) {
+      const query = bind(input.query)
+      where += ` AND (ilike(e.title,'%' || ${query} || '%') OR (e.kind='project' AND EXISTS(
+        SELECT 1 FROM entities company WHERE company.id=e.data->>'company_id' AND ilike(company.title,'%' || ${query} || '%'))))`
+    }
+    if (input.unassigned) where += ` AND e.kind IN ('meeting','document','message','issue','note','fact','event')
+      AND NOT EXISTS(SELECT 1 FROM links l WHERE l.from_id=e.id AND l.type='project')`
+    const limitParam = bind(limit), offsetParam = bind(offset)
     const rows = await this.db.query<Entity>(`SELECT e.*,coalesce(a.version,0) AS archive_version,a.archived_at FROM entities e
-      LEFT JOIN project_archive_state a ON a.project_id=e.id WHERE ${where} ORDER BY COALESCE(e.data->>'occurred_at',e.created_at) DESC,e.id LIMIT $5 OFFSET $6`, params)
-    const count = (await this.db.query(`SELECT count(*) AS total FROM entities e WHERE ${where}`, params.slice(0, 4)))[0]!
+      LEFT JOIN project_archive_state a ON a.project_id=e.id WHERE ${where} ORDER BY COALESCE(e.data->>'occurred_at',e.created_at) DESC,e.id LIMIT ${limitParam} OFFSET ${offsetParam}`, params)
+    const count = (await this.db.query(`SELECT count(*) AS total FROM entities e WHERE ${where}`, params.slice(0, -2)))[0]!
     const readable = await projectReadEntities(this.db, rows)
     const items = input.include?.includes("summary") ? await this.withSummaries(readable) : readable
     return { items, total: count.total as number, limit, offset }
@@ -299,7 +314,13 @@ export class MemoryStore {
       await audit(sql, input.from_id, 'linked', actor, null, input)
       return row
     }
-    return transaction ? run(transaction) : this.db.transaction(run)
+    const write = async (sql: Sql) => {
+      const row = await run(sql)
+      if (sql.afterCommit) sql.afterCommit(() => this.changed())
+      else this.db.afterCommit(() => this.changed())
+      return row
+    }
+    return transaction ? write(transaction) : this.db.transaction(write)
   }
 
   async unlink(linkId: string, actor = 'user') {
@@ -419,14 +440,14 @@ export class MemoryStore {
           (SELECT ev.entity_id FROM evidence ev JOIN fragments f ON f.id=ev.fragment_id WHERE f.version_id=$1)`, [versionId])
       }
       await audit(sql, source.entity_id, 'imported', actor, { previous_version: source.current_version_id }, { version_id: versionId, fragments: parts.length })
-      await this.enqueue('process', { version_id: versionId, ...(indexOnly ? { index_only: true } : {}) }, `process:${versionId}`, sql)
+      await this.enqueue("process", { version_id: versionId, ...(indexOnly ? { index_only: true } : {}) }, `process:${versionId}`, sql)
       // Metadata inference needs readable content: a binary attachment only qualifies once OCR, PDF text or transcription added it.
       if (input.metadata.infer_metadata === true && parts.some(part => part.metadata?.annotation !== true)
         && (await sql.query("SELECT 1 FROM entities WHERE id=$1 AND (data->>'inferred_metadata') IS NULL", [source.entity_id])).length) {
         await this.enqueue('describe_source', { version_id: versionId }, `describe:${versionId}`, sql)
       }
       return { entity_id: source.entity_id as string, source_id: source.id as string, version_id: versionId, duplicate: false, fragments: parts.length }
-    })
+    }).then(result => { this.changed(); return result })
   }
 
   /** Versions stored before content keys get theirs from the original on first comparison, so an unchanged source does not get a new version. */
@@ -572,6 +593,8 @@ export class MemoryStore {
   async enqueue(kind: string, payload: unknown, key: string, sql: Sql = this.db) {
     const row = (await sql.query(`INSERT INTO jobs(id,kind,payload,dedupe_key) VALUES($1,$2,$3,$4)
       ON CONFLICT(dedupe_key) WHERE state IN ('queued','running','waiting') DO UPDATE SET dedupe_key=excluded.dedupe_key RETURNING *`, [randomUUID(), kind, JSON.stringify(payload), key]))[0]!
+    // Inside an explicit transaction the caller wakes the loop after commit; waking now could be observed before it.
+    if (sql === this.db) this.changed()
     return row
   }
 }

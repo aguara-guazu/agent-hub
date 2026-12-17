@@ -4,13 +4,16 @@ import type { AIConfig } from '../config.js'
 import { MemoryError } from '../contracts.js'
 import type { MediaRuntime } from './media-runtime.js'
 import { processMedia, queueMedia } from './media-processing.js'
-import { linkRecordingEvents, processRecording } from './recording-processing.js'
-import { sweepRecordings } from './recordings.js'
+import { linkRecordingEvents, processRecording } from "./recording-processing.js"
+import { sweepRecordings, AUDIO_DUE_AT, AUDIO_PENDING } from "./recordings.js"
 
-export async function scheduleTranscriptions(store: MemoryStore, media?: MediaRuntime) {
+export async function scheduleTranscriptions(store: MemoryStore, media?: MediaRuntime): Promise<number | null> {
   if (media) await queueMedia(store, {}, true, media)
   await sweepRecordings(store)
   await linkRecordingEvents(store)
+  const row = (await store.db.query<{ at: string | null }>(`SELECT MIN(${AUDIO_DUE_AT}) AS at
+    FROM recordings WHERE ${AUDIO_PENDING}`))[0]
+  return row?.at ? Date.parse(row.at) : null
 }
 
 export async function runTranscriptionJob(

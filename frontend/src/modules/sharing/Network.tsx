@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import type { KeyboardEvent } from "react"
 import { useMutation } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
-import { Avatar, Button, Chip, Empty, ErrorState, Field, Input, List, MoreMenu, Row, SkeletonRows, useToast } from "../../components/ui"
+import { Avatar, Banner, Button, Chip, ConfirmDialog, Empty, ErrorState, Field, Input, List, MoreMenu, Row, SkeletonRows, useToast } from "../../components/ui"
 import type { ChipTone, MenuItem } from "../../components/ui"
 import { useT } from "../../i18n"
 import { useMemoryStatus } from "../../lib/memory"
@@ -33,6 +33,11 @@ export default function NetworkSection() {
   const identity = sharing.data?.identity
   const network = sharing.data?.network
   const [name, setName] = useState<string | null>(null)
+  const [resumeOpen, setResumeOpen] = useState(false)
+  const resumeNetwork = useSharingAction(
+    error => toast.error(t("collaboration.network.resumeNetworkFailed"), detail(error)),
+    () => { setResumeOpen(false); toast.success(t("collaboration.network.resumeNetworkDone")) },
+  )
   const rename = useSharingAction(error => { setName(null); toast.error(t("collaboration.network.renameFailed"), detail(error)) }, () => setName(null))
   function commitName() {
     const next = name?.trim()
@@ -56,6 +61,14 @@ export default function NetworkSection() {
       {sharing.error ? (
         <ErrorState error={sharing.error} title={t("collaboration.network.loadFailed")} onRetry={() => void sharing.refetch()} />
       ) : !sharing.data ? <SkeletonRows count={3} avatar={false} /> : <>
+        {sharing.data.reconcile_pending && (
+          <Banner
+            tone="warn"
+            action={<Button small onClick={() => setResumeOpen(true)}>{t("collaboration.network.resumeNetwork")}</Button>}
+          >
+            {t("collaboration.network.reconcilePending")}
+          </Banner>
+        )}
         <List>
           <SettingRow label={t("collaboration.network.name")} htmlFor="settings-network-name" hint={t("collaboration.network.nameHint")}>
             <Input
@@ -88,6 +101,16 @@ export default function NetworkSection() {
       </>}
     </section>
     {sharing.data && <SharedProjects projects={sharing.data.projects} identityId={identity?.id} />}
+    <ConfirmDialog
+      open={resumeOpen}
+      title={t("collaboration.network.resumeNetworkTitle")}
+      message={t("collaboration.network.resumeNetworkMessage")}
+      confirmLabel={t("collaboration.network.resumeNetworkConfirm")}
+      destructive
+      busy={resumeNetwork.isPending}
+      onClose={() => { if (!resumeNetwork.isPending) setResumeOpen(false) }}
+      onConfirm={() => { resumeNetwork.mutate({ operation: "resume_network" }); setResumeOpen(false) }}
+    />
   </>
 }
 

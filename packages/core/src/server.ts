@@ -2,12 +2,38 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import staticPlugin from '@fastify/static'
+import { serveUpgrade } from "./upgrade-server.js"
+import { loadSettings } from "./config.js"
 import { buildApp } from './app.js'
 import { exitWithParent } from "@agenthub/gateway"
 
+// Node consumes the cache directory before imports. Keep it out of connector environments.
+if (process.env.ELECTRON_RUN_AS_NODE === "1") delete process.env.NODE_COMPILE_CACHE
+
 const host = process.env.AGENTHUB_HUB_HOST?.trim() || '127.0.0.1'
 const port = Number.parseInt(process.env.AGENTHUB_HUB_PORT || '8765', 10)
-const core = buildApp()
+let stopCore: () => void = () => { process.exit(0) }
+let parentGone = false
+const exitAfterParent = (): void => {
+  if (parentGone) return
+  parentGone = true
+  console.error("[core] el proceso padre terminó; apagado ordenado")
+  setTimeout(() => process.exit(1), 10_000).unref()
+  stopCore()
+}
+if (process.env.AGENTHUB_STDIN_LIFELINE === '1') {
+  // La app de escritorio mantiene abierto stdin. Si muere sin poder detenernos, el EOF
+  // apaga el core y libera el puerto en vez de dejar un huérfano que bloquee el
+  // próximo arranque.
+  process.stdin.resume()
+  process.stdin.once('end', exitAfterParent)
+  process.stdin.once('close', exitAfterParent)
+}
+exitWithParent(exitAfterParent)
+
+const settings = loadSettings()
+await serveUpgrade(host, port, settings)
+const core = buildApp({ settings })
 
 if (core.settings.consoleDist && existsSync(core.settings.consoleDist)) {
   await core.fastify.register(staticPlugin, {
@@ -47,20 +73,4 @@ const shutdown = (): Promise<void> => {
 const exitAfterShutdown = (): void => void shutdown().then(() => process.exit(0))
 process.once('SIGINT', exitAfterShutdown)
 process.once('SIGTERM', exitAfterShutdown)
-let parentGone = false
-const exitAfterParent = (): void => {
-  if (parentGone) return
-  parentGone = true
-  console.error("[core] el proceso padre terminó; apagado ordenado")
-  setTimeout(() => process.exit(1), 10_000).unref()
-  exitAfterShutdown()
-}
-if (process.env.AGENTHUB_STDIN_LIFELINE === '1') {
-  // La app de escritorio mantiene abierto stdin. Si muere sin poder detenernos, el EOF
-  // apaga el core y libera el puerto en vez de dejar un huérfano que bloquee el
-  // próximo arranque.
-  process.stdin.resume()
-  process.stdin.once('end', exitAfterParent)
-  process.stdin.once('close', exitAfterParent)
-}
-exitWithParent(exitAfterParent)
+stopCore = exitAfterShutdown

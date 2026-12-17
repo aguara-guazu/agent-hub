@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { MEMORY_FILE } from '../src/database-path.js'
 import { MemoryDatabase } from '../src/database.js'
 import { MemoryStore } from '../src/store.js'
 import { MemoryService } from '../src/service.js'
@@ -38,7 +39,7 @@ class Orca implements TeamOrca {
   workspace=vi.fn(async(id:string)=>{const value=this.spaces.get(id);if(!value)throw new Error('missing');return value})
 }
 
-beforeEach(async()=>{dir=await realpath(await mkdtemp(join(tmpdir(),'hub-team-')));db=new MemoryDatabase(join(dir,'memory.sqlite'));await db.migrate();store=new MemoryStore(db,dir);chat=new LocalChat(store)})
+beforeEach(async()=>{dir=await realpath(await mkdtemp(join(tmpdir(),'hub-team-')));db=new MemoryDatabase(join(dir,MEMORY_FILE));await db.migrate();store=new MemoryStore(db,dir);chat=new LocalChat(store)})
 afterEach(async()=>{await db.close();await rm(dir,{recursive:true,force:true})})
 
 async function session(name:string,path=dir,workspace=`${randomUUID()}::${path}`,cli='kiro') {

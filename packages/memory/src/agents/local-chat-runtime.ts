@@ -211,9 +211,12 @@ export class LocalChatRuntime {
     const sessions = await this.chat.db.query(`SELECT s.* FROM chat_sessions s JOIN chat_channels c ON c.id=s.channel_id
       WHERE s.nickname IS NOT NULL AND s.capability IN ('codex_queue','hub_fleet') AND (s.capability='hub_fleet' OR s.native_id IS NOT NULL) AND (s.state='idle' OR s.capability='hub_fleet' OR (s.state='busy' AND s.cli_kind='codex_cli')) AND s.closed_at IS NULL AND c.closed_at IS NULL
       AND (c.kind<>'virtual' OR c.activated_at IS NOT NULL OR EXISTS(SELECT 1 FROM chat_channels led WHERE led.leader_id=s.id AND led.closed_at IS NULL))
-      AND (EXISTS(SELECT 1 FROM chat_deliveries d WHERE d.recipient_id=s.id AND d.read_at IS NULL AND d.notified_at IS NULL AND d.cancelled_at IS NULL AND d.next_attempt_at<=now() AND d.attempts<5)
-        OR EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.handled_at IS NULL AND n.cancelled_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5) OR EXISTS(SELECT 1 FROM usage_quota_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5))
-      ORDER BY EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.cause='delivery_stalled' AND n.handled_at IS NULL AND n.cancelled_at IS NULL)`)
+      AND (EXISTS(SELECT 1 FROM chat_deliveries d WHERE d.recipient_id=s.id AND d.read_at IS NULL AND d.notified_at IS NULL AND d.cancelled_at IS NULL AND d.next_attempt_at<=now() AND d.attempts<5
+        AND ($1=1 OR EXISTS(SELECT 1 FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id WHERE m.id=d.message_id AND c.kind<>'inter-hub')))
+        OR EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.handled_at IS NULL AND n.cancelled_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5
+          AND ($1=1 OR n.channel_id IS NULL OR n.channel_id NOT IN (SELECT id FROM chat_channels WHERE kind='inter-hub'))) OR EXISTS(SELECT 1 FROM usage_quota_notices n WHERE n.recipient_id=s.id AND n.read_at IS NULL AND n.notified_at IS NULL AND n.next_attempt_at<=now() AND n.attempts<5))
+      ORDER BY EXISTS(SELECT 1 FROM chat_status_notices n WHERE n.recipient_id=s.id AND n.cause='delivery_stalled' AND n.handled_at IS NULL AND n.cancelled_at IS NULL)`,
+      [this.chat.sharingActive()?1:0])
     for (const s of sessions) {
       if (this.stopped) return
       if (!this.enabled(s.agent_id) || this.held(String(s.id),"deliveries")) continue
@@ -223,8 +226,15 @@ export class LocalChatRuntime {
       const probed=s.capability==='hub_fleet' ? await this.bounded(`readiness:${s.id}`,"fleet_readiness",()=>this.fleetReadiness(s),String(s.id)) : undefined
       if (probed===TIMED_OUT || probed===FAILED || probed==='busy' || this.stopped) continue
       const readiness=probed
-      const deliveries = await this.claim(s.id,true,readiness!==undefined)
+      let deliveries = await this.claim(s.id,true,readiness!==undefined)
       const quota=new UsageNotices(this.chat),notices=await quota.claim(s.id)
+      // Sharing may have changed while quota was claimed: re-check the destination before dispatch.
+      const visible=await this.chat.visibleDeliveries(String(s.id),deliveries)
+      if(visible.length!==deliveries.length) {
+        const keep=new Set(visible)
+        await this.releaseHidden(String(s.id),deliveries.filter(d=>!keep.has(d)))
+        deliveries=visible
+      }
       if (!deliveries.length && !notices.length) continue
       try {
         if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) continue
@@ -304,6 +314,14 @@ export class LocalChatRuntime {
     }
     for(const n of notices)await this.chat.db.query('UPDATE usage_quota_notices SET attempts=MAX(attempts-1,0) WHERE id=$1 AND recipient_id=$2 AND notified_at IS NULL AND read_at IS NULL',[n.id,sid])
   }
+  /** A destination that became hidden after the claim must not consume an attempt or block local deliveries. */
+  private async releaseHidden(sid:string,deliveries:{message_id:string;kind:string}[]) {
+    for(const d of deliveries) {
+      const table=d.kind==="status_notice"?"chat_status_notices":"chat_deliveries",column=d.kind==="status_notice"?"id":"message_id"
+      await this.chat.db.query(`UPDATE ${table} SET attempts=MAX(attempts-1,0),next_attempt_at=now(),error=NULL
+        WHERE recipient_id=$1 AND ${column}=$2 AND notified_at IS NULL AND read_at IS NULL AND cancelled_at IS NULL`,[sid,d.message_id])
+    }
+  }
   private async dispatch(session:Record<string,any>,text:string) {
     if(session.capability==='hub_fleet') {
       if(!await this.fleet?.wake(String(session.id),text))throw new Error('El Hub no controla esta sesión')
@@ -319,11 +337,13 @@ export class LocalChatRuntime {
     return this.chat.db.transaction(async()=>{
       await this.chat.cancelInvalidTurnAlerts()
       const mentions=await this.chat.db.query(`UPDATE chat_deliveries SET attempts=attempts+1,next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||min(300,30*(attempts+1))||' seconds')
-      WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND cancelled_at IS NULL AND EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=$1 AND s.closed_at IS NULL AND s.removed_at IS NULL AND (s.state='idle' OR $3=1 OR ($2=1 AND s.state='busy' AND s.cli_kind='codex_cli'))) AND attempts<5 AND next_attempt_at<=now() RETURNING message_id`,[sid,midTurn?1:0,managerApproved?1:0])
+      WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND cancelled_at IS NULL AND EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=$1 AND s.closed_at IS NULL AND s.removed_at IS NULL AND (s.state='idle' OR $3=1 OR ($2=1 AND s.state='busy' AND s.cli_kind='codex_cli'))) AND attempts<5 AND next_attempt_at<=now()
+      AND ($4=1 OR EXISTS(SELECT 1 FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id WHERE m.id=chat_deliveries.message_id AND c.kind<>'inter-hub')) RETURNING message_id`,[sid,midTurn?1:0,managerApproved?1:0,this.chat.sharingActive()?1:0])
       const notices=await this.chat.db.query(`UPDATE chat_status_notices SET attempts=attempts+1,next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||min(300,30*(attempts+1))||' seconds')
         WHERE recipient_id=$1 AND read_at IS NULL AND handled_at IS NULL AND cancelled_at IS NULL AND notified_at IS NULL
         AND EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=$1 AND s.closed_at IS NULL AND s.removed_at IS NULL AND (s.state='idle' OR $3=1 OR ($2=1 AND s.state='busy' AND s.cli_kind='codex_cli')))
-        AND attempts<5 AND next_attempt_at<=now() RETURNING id AS message_id`,[sid,midTurn?1:0,managerApproved?1:0])
+        AND attempts<5 AND next_attempt_at<=now()
+        AND ($4=1 OR channel_id IS NULL OR channel_id NOT IN (SELECT id FROM chat_channels WHERE kind='inter-hub')) RETURNING id AS message_id`,[sid,midTurn?1:0,managerApproved?1:0,this.chat.sharingActive()?1:0])
       return [...mentions.map(d=>({message_id:String(d.message_id),kind:'mention'})),...notices.map(d=>({message_id:String(d.message_id),kind:'status_notice'}))]
     })
   }
@@ -368,8 +388,14 @@ export class LocalChatRuntime {
               if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) return { closed:true, messages:[] }
               return {messages:[],bootstrap:true,context:teamBootstrap}
             }
-            const deliveries = await this.claim(sid)
+            let deliveries = await this.claim(sid)
             const quota=new UsageNotices(this.chat),notices=await quota.claim(sid)
+            const visible=await this.chat.visibleDeliveries(sid,deliveries)
+            if(visible.length!==deliveries.length) {
+              const keep=new Set(visible)
+              await this.releaseHidden(sid,deliveries.filter(d=>!keep.has(d)))
+              deliveries=visible
+            }
             if (deliveries.length || notices.length) {
               if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) return { closed:true, messages:[] }
               const ids = deliveries.map(d=>String(d.message_id)); await this.notified(sid,ids)

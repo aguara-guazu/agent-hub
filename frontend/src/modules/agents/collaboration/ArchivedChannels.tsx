@@ -9,6 +9,7 @@ const ARCHIVE_PAGE = 50
 
 interface ArchivedChannelsProps {
   projectId: string
+  sharing: boolean
   open: boolean
   onToggle: () => void
   activeId: string | undefined
@@ -19,17 +20,18 @@ interface ArchivedChannelsProps {
  * Pie de la columna de canales: los archivados, plegados por defecto. Solo para ver; abrir uno muestra sus hilos como
  * cualquier canal. El backend los ordena por `archived_at` descendente.
  */
-export function ArchivedChannels({ projectId, open, onToggle, activeId, href }: ArchivedChannelsProps) {
+export function ArchivedChannels({ projectId, sharing, open, onToggle, activeId, href }: ArchivedChannelsProps) {
   const { t, plural } = useT("project")
   const common = useT("common").t
   const [limit, setLimit] = useState(ARCHIVE_PAGE)
-  const scope = { project_id: projectId, archived: true, offset: 0 }
+  const scope = { project_id: projectId, include_interhub: sharing, archived: true, offset: 0 }
+  const scopeKey = JSON.stringify(scope)
   // Plegada solo hace falta el total; la página se pide al desplegarla y queda visible mientras llega la siguiente.
   const count = useMemory<Page<BoardChannel>>("chat_channels", { ...scope, limit: 1 }, !open)
   const page = useMemory<Page<BoardChannel>>("chat_channels", { ...scope, limit }, open)
-  const kept = useRef<Page<BoardChannel> | undefined>(undefined)
-  if (page.data) kept.current = page.data
-  const data = page.data ?? kept.current
+  const kept = useRef<{ key: string; page: Page<BoardChannel> } | undefined>(undefined)
+  if (page.data) kept.current = { key: scopeKey, page: page.data }
+  const data = page.data ?? (kept.current?.key === scopeKey ? kept.current.page : undefined)
   const total = (open ? data?.total : undefined) ?? count.data?.total
 
   if (!open && count.isPending) return null

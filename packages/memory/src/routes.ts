@@ -1,4 +1,4 @@
-import { moduleStates, operationModules, type ModuleEnabled, type ModuleId } from '@agenthub/shared/modules'
+import { operationModules, type ModuleEnabled, type ModuleId } from "@agenthub/shared/modules"
 import { registerUpdateDrain, updateSecretAuthorizer } from './update-drain.js'
 import { sharingRoutes } from './sharing/routes.js'
 import { interhubRoutes } from './interhub/routes.js'
@@ -8,11 +8,10 @@ import { z } from 'zod'
 import { MemoryService } from './service.js'
 import { memoryTools } from './operations.js'
 import { check, id, parse } from './contracts.js'
-import { WorkerSupervisor, workerLogPath } from './supervisor.js'
 import { buildReport, tailLog } from './report.js'
 import { createRequire } from 'node:module'
 import { homedir, release } from 'node:os'
-import { requestMigrationRetry } from './legacy-postgres.js'
+import { join } from "node:path"
 import { registerScheduleRoutes } from './schedules/schedule-routes.js'
 import { registerDecisionRoutes } from './decision-routes.js'
 import { registerProjectAutomationRoutes } from './schedules/project-automation-routes.js'
@@ -68,7 +67,6 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     return (await service.get()).stop.commit(input.stop_id, updateDrain, input.transaction_id)
   })
   if (options.authorizeUpdate) registerUpdateHintRoutes(app, async () => (await service.get()).hints, options.authorizeUpdate)
-  const worker = new WorkerSupervisor(options.directory, service.google.redirectUrl, () => moduleStates(enabled))
   const auth = async (request: FastifyRequest) => { await options.authorize(request) }
   const agents = registerAgentRuntime(app, service, auth, options, enabled, collaborationEnabled, requireCollaboration)
   const openResidentTeams = registerResidentTeams(app, { backend: async () => (await service.get()).operations.teams,
@@ -86,13 +84,23 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   registerProjectAutomationRoutes(app, async () => (await service.get()).operations.projectAutomation, options.authorize)
   sharingRoutes(app, service, options.authorize)
   app.get('/api/memory/status', { preHandler: auth }, () => service.status())
+  app.post("/api/memory/restore-warnings/ack", { preHandler: auth }, async request => {
+    const input = parse(z.object({ ids: z.array(z.string().min(1).max(200)).max(1000) }).strict(), request.body)
+    return service.acknowledgeRestoreWarnings(input.ids)
+  })
+  app.get("/api/memory/revision", { preHandler: auth }, async request => {
+    const { since } = parse(z.object({ since: z.coerce.number().int().nonnegative().default(0) }), request.query)
+    await service.get()
+    const revision = await service.waitForRevision(since)
+    return { revision, resources: service.revisionResourcesSince(since) }
+  })
   // Public issue: kind, state, stage, model and the worker lines of this job only. Source titles and payloads stay out
   // because they name clients and projects.
   app.get('/api/memory/jobs/:id/report', { preHandler: auth }, async request => {
     const { id: jobId } = parse(z.object({ id }), request.params)
     const job = (await (await service.get()).db.query('SELECT * FROM jobs WHERE id=$1', [jobId]))[0]
-    check(job, 'El trabajo no existe', 404)
-    const lines = tailLog(workerLogPath(options.directory), 5000)
+    check(job, "El trabajo no existe", 404)
+    const lines = tailLog(join(process.env.AGENTHUB_LOG_DIR || join(options.directory, "logs"), "core.log"), 5000)
     const progress = job.progress ?? {}
     return buildReport({
       title: `Trabajo de memoria ${job.kind} falló: ${String(job.error ?? 'sin mensaje').slice(0, 120)}`,
@@ -102,8 +110,8 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
       details: { Tipo: job.kind, Estado: job.state, Etapa: String(progress.stage ?? '-'), Intentos: `${job.attempts}/${job.max_attempts}`,
         ...(progress.provider ? { Proveedor: `${progress.provider}${progress.model ? ` / ${progress.model}` : ''}` } : {}),
         Creado: String(job.created_at), Actualizado: String(job.updated_at) },
-      logs: [{ name: 'worker, este trabajo', lines: lines.filter(line => line.includes(job.id)).slice(-60) },
-        { name: 'worker, cierres del proceso', lines: lines.filter(line => line.includes('[supervisor]')).slice(-10) }],
+      logs: [{ name: "core, este trabajo", lines: lines.filter(line => line.includes(job.id)).slice(-60) },
+        { name: "core, cierres del bucle de trabajos", lines: lines.filter(line => line.includes("[supervisor]")).slice(-10) }],
       home: homedir(),
     })
   })
@@ -115,8 +123,13 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     try { return await (await service.get()).operations.call(input.operation, input.input, actor.id, undefined, controller.signal) }
     finally { reply.raw.off('close', abort) }
   })
-  app.post('/api/memory/migration/retry', { preHandler: auth }, async () => {
-    requestMigrationRetry(options.directory)
+  app.get("/api/memory/migration/backups", { preHandler: auth }, async () => ({ items: await service.offlineBackups() }))
+  app.post("/api/memory/migration/restore", { preHandler: auth }, async request => service.admission.track("backup", async () => {
+    const input = parse(z.object({ id }).strict(), request.body)
+    return service.prepareOfflineRestore(input.id)
+  }))
+  app.post("/api/memory/migration/recover-copy", { preHandler: auth }, async () => {
+    await service.recoverSurvivingCopy()
     return service.status()
   })
   let defaultsTimer: ReturnType<typeof setInterval> | undefined
@@ -124,15 +137,15 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
     const prepare = () => {
       if (!enabled('memory')) return
       void service.defaults.tick().catch(() => {})
-      if (enabled('sharing')) void service.get().then(({ network }) => network.start()).catch(() => {})
+      if (service.networkAllowed()) void service.get().then(({ network }) => network.start()).catch(() => {})
     }
     prepare()
-    defaultsTimer = setInterval(prepare, 5000); defaultsTimer.unref(); worker.start()
+    defaultsTimer = setInterval(prepare, 5000); defaultsTimer.unref(); service.startJobs()
   })
   app.addHook("onClose", async () => {
     clearInterval(defaultsTimer)
     const failures: unknown[] = []
-    for (const step of [() => assistants.close(), () => agents.close(), () => service.defaults.stop(), () => worker.stop(), () => service.close()]) {
+    for (const step of [() => assistants.close(), () => agents.close(), () => service.defaults.stop(), () => service.close()]) {
       try { await step() } catch (error) { failures.push(error) }
     }
     if (failures.length) throw failures[0]
@@ -140,14 +153,17 @@ export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions
   // Re-read committed settings when the transition reaches the front of the queue.
   let transition = Promise.resolve()
   function modulesChanged(id: ModuleId) {
-    worker.updateModules()
+    service.refreshWorkerModules()
     const next = transition.then(async () => {
       await assistants.update(id)
       if (id === 'agents') await agents.update()
       if ((id === 'sharing' || id === 'memory') && options.worker && app.server.listening) {
         await service.refreshSharingNetwork()
       }
-      if (id === 'memory' && !enabled(id)) await service.nativeEmbeddings.cancelInstall()
+      if (id === "memory" && !enabled(id)) {
+        await service.nativeEmbeddings.cancelInstall()
+        await service.nativeEmbeddings.unload()
+      }
       if (id === 'transcriptions' && !enabled(id)) {
         await Promise.all(ALL_MEDIA_MODULES.map(name => service.media[name].cancelInstall()))
       }

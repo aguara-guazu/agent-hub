@@ -4,7 +4,9 @@
  */
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { advancePhase, clearTransactionFiles, healthyFile, readTransaction, startedFile, writeJsonDurable, type UpdateTransaction } from "./update-transaction.js"
+import { existsSync } from "node:fs"
+import { settled } from "./update-watchdog.js"
+import { crossesMemoryUpgrade, hasIncomingRemnants, inspectSides, rollbackRequestFile, validateLayout, advancePhase, clearTransactionFiles, healthyFile, readTransaction, startedFile, writeJsonDurable, type UpdateTransaction } from "./update-transaction.js"
 
 /** Arranque de core y sesión del escritorio: igual a `SESSION_TIMEOUT_MS` de main.ts. */
 export const HEALTH_STARTUP_MS = 60_000
@@ -127,4 +129,73 @@ export function confirmWhenHealthy(deps: HealthDeps): () => void {
       deps.log(`[updater] no se confirmó la actualización; se conserva el respaldo y la evidencia: ${error instanceof Error ? error.message : String(error)}`)
     }
   })
+}
+
+/**
+ * El vigía de 0.15 sólo entiende el marcador de salud. Antes de cambiar datos
+ * cerramos su ventana de reversión. La admisión, el journal y el respaldo
+ * siguen pendientes hasta que confirmWhenHealthy complete sus comprobaciones.
+ */
+export async function closeLegacyRollback(options: {
+  updateDir: string
+  stateDir: string
+  installed: string | null
+  version: string
+  expectedId: string | undefined
+  runtimeReady: (installed: string) => Promise<boolean>
+}): Promise<boolean> {
+  const { updateDir, installed, version, expectedId } = options
+  const failure = new Error("No se pudo confirmar la instalación de Agent Hub antes de actualizar la memoria.")
+  const initial = readTransaction(updateDir)
+  if (initial.kind !== "ok") {
+    if (expectedId || initial.kind === "corrupt" || (installed && hasIncomingRemnants(installed))) throw failure
+    return false
+  }
+  const { transaction_id: id, watchdog } = initial.tx
+  if (expectedId && expectedId !== id) throw failure
+  if (!crossesMemoryUpgrade(initial.tx)) return false
+  if (initial.tx.to.version !== version || initial.tx.paths.installed !== installed) throw failure
+  validateLayout(initial.tx, options.stateDir)
+  if (["healthy", "done"].includes(initial.tx.phase)) return false
+  if (!watchdog) throw failure
+
+  const current = () => {
+    const read = readTransaction(updateDir)
+    if (read.kind !== "ok") throw failure
+    const { tx } = read
+    if (tx.transaction_id !== id || tx.to.version !== version || tx.from.version !== initial.tx.from.version ||
+        tx.paths.installed !== installed || tx.watchdog?.pid !== watchdog.pid || tx.watchdog.start !== watchdog.start ||
+        existsSync(rollbackRequestFile(updateDir, id))) throw failure
+    validateLayout(tx, options.stateDir)
+    return tx
+  }
+  const deadline = Date.now() + 15_000
+  const pause = async () => {
+    if (Date.now() >= deadline) throw failure
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  const watchdogAlive = async () => {
+    const probe = await probeProcessStart(watchdog.pid)
+    if (probe.kind === "unknown") throw failure
+    return probe.kind === "alive" && probe.start === watchdog.start
+  }
+  // El proceso puede arrancar antes de que el vigía registre su PID.
+  while (["swap_intent", "swapped"].includes(current().phase) && await watchdogAlive()) await pause()
+  const tx = current()
+  if (!["swap_intent", "swapped", "launched", "admitting", "admitted"].includes(tx.phase)) throw failure
+  const confirmed = settled(updateDir, id) === "healthy"
+  if (!confirmed && await watchdogAlive()) {
+    if (tx.phase !== "launched" || tx.new_app?.pid !== process.pid ||
+        tx.new_app.start !== await processStartTime(process.pid)) throw failure
+  }
+  if (!await options.runtimeReady(tx.paths.installed) || inspectSides(current()) !== "swapped") throw failure
+  // Un relanzamiento por cambio de puerto conserva el marcador del primer proceso.
+  if (!confirmed) {
+    if (tx.phase === "swap_intent") advancePhase(updateDir, id, "swapped")
+    writeJsonDurable(healthyFile(updateDir, id), { transaction_id: id, version, at: new Date().toISOString() })
+  }
+  // Si el vigía ya había tomado su última decisión, el marcador solo no basta.
+  while (await watchdogAlive()) await pause()
+  if (inspectSides(current()) !== "swapped" || settled(updateDir, id) !== "healthy") throw failure
+  return true
 }

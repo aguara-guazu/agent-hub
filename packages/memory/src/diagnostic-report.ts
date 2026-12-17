@@ -171,6 +171,6 @@ export async function diagnosticReport(sql: Sql, memoryDirectory: string, raw: z
   })
   const bodyFile = writeDraft(memoryDirectory, report.text)
   return { ...report, repository: "aguara-guazu/agent-hub", published: false, ...(bodyFile ? { body_file: bodyFile } : {}),
-    local_logs: "core.log, daemon.log and worker.log stay in the Hub logs folder; attach them only if the person reviews and chooses to.",
+    local_logs: "core.log and daemon.log stay in the Hub logs folder; attach them only if the person reviews and chooses to.",
     guidance: "Show the person the exact title and body (text) with times in their local zone. If they edit anything, call this tool again with the edited fields and show the new result. Publish only the last returned title and body_file, after their explicit approval; never add content after it. body_file is private and the Hub deletes it within an hour if it is not published (if the Hub was closed, at its original one-hour expiry after the next start)." }
 }

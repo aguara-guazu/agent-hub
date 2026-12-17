@@ -88,9 +88,11 @@ export function buildHeadlessGateway(options: HeadlessOptions): { gateway: Gatew
   // Local HTTP is the authority for a call: a saved OFF applies before daemon polling.
   const refreshPolicy = options.controlPlaneUrl && options.token ? async (): Promise<void> => {
     try {
-      const response = await fetch(`${api}/policy/snapshot/${encodeURIComponent(options.agentInstanceId)}`, {
+      const known = store.current.snapshotHash
+      const response = await fetch(`${api}/policy/snapshot/${encodeURIComponent(options.agentInstanceId)}?known_hash=${encodeURIComponent(known)}`, {
         headers, signal: AbortSignal.timeout(1500),
       })
+      if (response.status === 304) return
       if (response.status === 401 || response.status === 403 || response.status === 404) {
         store.replace(SnapshotView.empty(options.agentInstanceId))
       } else if (response.ok) {

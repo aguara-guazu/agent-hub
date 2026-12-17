@@ -193,7 +193,7 @@ export class TeamCatalog {
     const client = catalogCli(cli, status)
     check(client.catalogable, `${cliLabels[cli]} no admite catálogo de modelos para equipos.`, 409)
     check(client.installed === true, `${cliLabels[cli]} no está instalado o no se pudo verificar.`, 409)
-    check(client.model_selectable, `${cliLabels[cli]} no devolvió un catálogo de modelos; no se puede lanzar el miembro.`, 409)
+    check(client.model_selectable, (cli === "kiro" && client.detail) || `${cliLabels[cli]} no devolvió un catálogo de modelos; no se puede lanzar el miembro.`, 409)
     const discovered = status.models.find(candidate => candidate.id === model)
     check(discovered, `${cliLabels[cli]} no ofrece el modelo elegido. Actualizá el catálogo y volvé a elegirlo.`, 409)
     const selected = catalogModel(cli, status, discovered)

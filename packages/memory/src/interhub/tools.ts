@@ -27,6 +27,9 @@ export interface InterhubServices {
   readonly ready: Promise<void>
   /** Assigns the channels whose current shared-project policies leave a single candidate and notifies listeners. Never rejects. */
   reconcileProjects(): Promise<void>
+  reconcileProjectsStrict(): Promise<void>
+  /** Forces inter-hub peers to resend events after a restore. */
+  reconcileTransport(): void
   /** Cancels the expiry timer; the service stays usable but schedules no further wake-ups. */
   dispose(): void
   listOrphans(): Promise<InterhubOrphanChannel[]>
@@ -51,7 +54,7 @@ export interface InterhubServices {
   /** Authority: only the current leader of the hub that created the channel. */
   rotateCode(caller: InterhubCaller, channelId: string, action: InterhubCodeAction, role?: InterhubCodeRole): Promise<{ code?: string; role?: InterhubCodeRole; revoked?: boolean }>
   /** Null when the channel does not exist or is not an inter-hub channel. */
-  roster(channelId: string): Promise<InterhubRoster | null>
+  roster(channelId: string, projectId?: string): Promise<InterhubRoster | null>
   /** Escalations addressed to this hub that no leader has resolved yet. */
   pendingEscalations(channelId: string): Promise<InterhubPendingEscalation[]>
   /** Authority: the caller must be the current leader of its hub in the channel. */

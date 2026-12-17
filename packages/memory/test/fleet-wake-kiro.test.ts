@@ -56,7 +56,7 @@ it('serves a Kiro worker over ACP without hooks: output before the join, wake of
   await expect.poll(async()=>(await backend.status(member.id))?.state).toBe('busy')
   await expect.poll(()=>(backend as unknown as {manager:{activityAt(id:string):unknown}}).manager.activityAt(member.id)).toBeTruthy()
 
-  // A hookless Kiro registers through the tools only: no lifecycle event ever stores its native id.
+  // Without a lifecycle hook the native session is linked by the fleet protocol at team_join.
   const worker:AgentContext={agent_id:'kiro-client',session_id:`native:${randomUUID()}`,cli_kind:'kiro',client:'Kiro',cwd:member.workspace_path},workerKey=randomUUID()
   const joined=await chat.call('chat_join',{session_key:workerKey,path:member.workspace_path},worker)
   await chat.call('chat_set_nick',{session_key:workerKey,nickname:'KiroWorker'},worker)
@@ -64,7 +64,9 @@ it('serves a Kiro worker over ACP without hooks: output before the join, wake of
   await teams.call('team_join',{session_key:workerKey,invitation:token},worker)
   const sessionId=joined.session.id as string
   const row=async()=>(await db.query('SELECT * FROM chat_sessions WHERE id=$1',[sessionId]))[0]
-  expect((await row()).native_id).toBeNull()
+  const runtime=await backend.status(member.id)
+  expect(runtime?.native_id).toMatch(/^sess_kiro-\d+$/)
+  expect(await row()).toMatchObject({native_id:runtime!.native_id,id_captured_by:'fleet_protocol',resumable:1})
   expect((await row()).capability).toBe('hub_fleet')
   expect(await backend.readiness(sessionId)).toBe('busy')
 
@@ -79,7 +81,7 @@ it('serves a Kiro worker over ACP without hooks: output before the join, wake of
   await dispatcher.tick()
   expect((await db.query('SELECT attempts,notified_at FROM chat_deliveries WHERE message_id=$1',[early.id]))[0]).toMatchObject({attempts:0,notified_at:null})
 
-  // Once the worker is idle, the Hub wakes it although its row has no native id.
+  // Once the worker is idle, the Hub wakes it using the bound native session.
   await backend.interrupt(member.id)
   await expect.poll(async()=>(await backend.status(member.id))?.state).toBe('idle')
   expect(await backend.readiness(sessionId)).toBe('idle')

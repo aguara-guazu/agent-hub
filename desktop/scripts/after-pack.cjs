@@ -2,7 +2,7 @@ const { execFileSync } = require('node:child_process')
 const { dirname, join } = require('node:path')
 const { copyFileSync, readdirSync, readFileSync, rmSync, existsSync, mkdirSync, writeFileSync } = require('node:fs')
 const { Buffer } = require('node:buffer')
-const { createPublicKey } = require('node:crypto')
+const { createPublicKey, createHash } = require('node:crypto')
 const { Arch } = require('builder-util')
 const { prepareArgon2, prepareSharp, preparePty, prepareSherpa } = require('./prepare-sharp.cjs')
 
@@ -100,6 +100,66 @@ function bundleVcRuntime(appDir, arch) {
   console.log(`Bundled the Visual C++ runtime (${runtime.join(', ')}) next to ${folders.size} native module folder(s)`)
 }
 
+function selectNativeFiles(modules, platform, arch) {
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const path = join(dir, entry.name)
+      if (entry.name !== "prebuilds") walk(path)
+      else {
+        const targets = readdirSync(path)
+        if (!targets.includes(platform + "-" + arch)) continue
+        for (const name of targets) {
+          if (/^(android|ios|win32|darwin|linux)-/.test(name) && name !== platform + "-" + arch) {
+            rmSync(join(path, name), { recursive: true })
+          }
+        }
+      }
+    }
+  }
+  walk(modules)
+  // The Node OCR worker requests only LSTM models and loads .js + .wasm separately.
+  const ocr = join(modules, "tesseract.js-core")
+  if (existsSync(ocr)) for (const name of readdirSync(ocr)) {
+    if (name.startsWith("tesseract-core") && (!name.includes("-lstm.") || name.endsWith(".wasm.js"))) rmSync(join(ocr, name))
+  }
+  // Transformers is bundled into embedding-worker.js. Retain its license and dependency tree.
+  for (const dir of ["src", "dist"]) {
+    const path = join(modules, "@huggingface", "transformers", dir)
+    if (existsSync(path)) rmSync(path, { recursive: true })
+  }
+  if (platform === "darwin") {
+    const dir = join(modules, "onnxruntime-node", "bin", "napi-v6", platform, arch)
+    const runtime = join(dir, "libonnxruntime.1.dylib")
+    const versioned = join(dir, "libonnxruntime.1.30.0.dylib")
+    if (existsSync(versioned) && existsSync(runtime) && !require("node:fs").lstatSync(runtime).isSymbolicLink()
+      && readFileSync(versioned).equals(readFileSync(runtime))) rmSync(versioned)
+  }
+}
+
+function nativeManifest(resources, platform, arch) {
+  const binaries = []
+  const scan = (root, prefix) => {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name)
+      const name = prefix + "/" + entry.name
+      if (entry.isDirectory()) scan(path, name)
+      else if (entry.isFile() && (prefix === "bin" || /\.(node|dylib|dll|exe|wasm|so(?:\.\d+)*)$/i.test(entry.name))) {
+        const bytes = readFileSync(path)
+        binaries.push({ path: name, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") })
+      }
+    }
+  }
+  scan(join(resources, "app"), "app")
+  if (existsSync(join(resources, "bin"))) scan(join(resources, "bin"), "bin")
+  binaries.sort((a, b) => a.path.localeCompare(b.path, "en"))
+  if (!binaries.some(file => file.path.includes("/onnxruntime-node/bin/") && file.path.endsWith(".node"))) {
+    throw new Error("Missing native ONNX bindings")
+  }
+  const manifest = { schema: 1, platform, arch, binaries }
+  writeFileSync(join(resources, "native-manifest.json"), JSON.stringify(manifest, null, 2))
+}
+
 // `identity: null` hace que electron-builder no firme nada, y el bundle queda con la
 // firma del enlazador pero sin sello de recursos. Se vuelve a firmar ad hoc para que
 // la firma sea internamente consistente. Distribuir a otras Mac sin avisos de
@@ -120,13 +180,28 @@ exports.default = async (context) => {
     if (platform !== context.electronPlatformName) rmSync(directory, { recursive: true, force: true })
     else for (const arch of readdirSync(directory)) if (arch !== Arch[context.arch]) rmSync(join(directory, arch), { recursive: true, force: true })
   }
+  selectNativeFiles(join(resources, "app", "node_modules"), context.electronPlatformName, Arch[context.arch])
   if (context.electronPlatformName === 'win32') bundleVcRuntime(join(resources, 'app'), Arch[context.arch])
   if (context.electronPlatformName === process.platform && Arch[context.arch] === process.arch) {
     execFileSync(process.execPath, [join(context.packager.projectDir, 'scripts', 'verify-embedding-runtime.mjs'),
       join(resources, 'app', 'packages', 'memory', 'dist', 'embedding-worker.js')], { stdio: 'inherit' })
   }
-  if (context.electronPlatformName !== 'darwin') return
+  if (context.electronPlatformName !== "darwin") {
+    nativeManifest(resources, context.electronPlatformName, Arch[context.arch])
+    return
+  }
+  if (Arch[context.arch] !== "arm64") throw new Error("Unsupported macOS architecture")
   const appPath = join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`)
-  if (Arch[context.arch] === 'arm64') compileSwapHelper(context.packager.projectDir, resources)
-  execFileSync('codesign', ['--force', '--deep', '--sign', '-', appPath], { stdio: 'inherit' })
+  if (Arch[context.arch] === "arm64") {
+    compileSwapHelper(context.packager.projectDir, resources)
+    const vectorPath = join(resources, "bin", "agenthub-vectors")
+    execFileSync("rustc", ["--edition=2021", "--target", "aarch64-apple-darwin", "-O", "-D", "warnings",
+      join(context.packager.projectDir, "packages", "memory", "native", "vectors.rs"), "-o", vectorPath], { stdio: "inherit" })
+    execFileSync("codesign", ["--force", "--sign", "-", vectorPath])
+  }
+  // Hash the nested binaries after signing them. Reseal only the outer bundle after adding the manifest.
+  execFileSync("codesign", ["--force", "--deep", "--sign", "-", appPath], { stdio: "inherit" })
+  nativeManifest(resources, context.electronPlatformName, Arch[context.arch])
+  execFileSync("codesign", ["--force", "--sign", "-", appPath], { stdio: "inherit" })
+  execFileSync("codesign", ["--verify", "--deep", "--strict", appPath], { stdio: "inherit" })
 }

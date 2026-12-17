@@ -8,7 +8,7 @@ export type AdmissionKind = "fleet" | "schedule" | "job" | "sync" | "backup"
 export const UPDATE_LEASE_TTL_MS = 10 * 60_000
 /** A closed gate that nobody reopens frees itself, so a vanished desktop cannot leave core refusing work. Always longer than the lease. */
 export const ADMISSION_MAX_CLOSED_MS = UPDATE_LEASE_TTL_MS + 60_000
-/** `settings` row that publishes a closed gate to the worker process: `{ token, until }` with `until` in epoch milliseconds. */
+/** `settings` row that publishes a closed gate to the job loop: `{ token, until }` with `until` in epoch milliseconds. */
 export const ADMISSION_SETTING = "update_admission"
 
 const REFUSAL = "Agent Hub se está actualizando; reintente en unos segundos"

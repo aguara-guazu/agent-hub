@@ -70,6 +70,8 @@ export interface InterhubHub {
 export interface InterhubChatDependencies {
   hubs(channelId: string): Promise<InterhubHub[]>
   localHubId(): Promise<string>
+  /** Effective sharing state; with the module off no new inter-hub notices are created. */
+  sharingActive?(): boolean
   /** Signs and records the payload for the channel's peers. Always called after the state change committed. */
   publish(channelId: string, payload: InterhubChatPayload): Promise<void>
   /** Wakes local listeners (UI refresh, delivery runtime) after a committed change. */
@@ -257,6 +259,7 @@ export class InterhubChat {
 
   /** Private Hub notice (never a thread message: the UI shows no escalation notices). One pending per escalation and recipient. */
   private async escalationNotice(sql: Sql, channelId: string, escalationId: string, recipientId: string, threadId: string, cause: string, text: string) {
+    if (this.transport.sharingActive?.() === false) return
     const sender = `${ESCALATION_SENDER}${escalationId}`
     await sql.query(`INSERT OR IGNORE INTO chat_sessions(id,agent_id,key_hash,label,cli_kind,channel_id,state,event_at,closed_at)
       VALUES($1,'agenthub-system',$1,'Agent Hub','hub',$2,'offline',now(),now())`, [sender, channelId])

@@ -1,3 +1,4 @@
+import { fleetDiagnostics } from "./fleet-process.js"
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -62,6 +63,10 @@ const asObject = (value: unknown) => typeof value === 'string' ? JSON.parse(valu
 const session = { session_key: z.string().min(32).max(200).optional() }
 const identifier = z.string().uuid()
 const revision = z.union([z.string().regex(/^[a-f0-9]{40,64}$/i),z.literal('virtual')])
+const kiroRecoveryPending = (runtime: Record<string, any> | undefined) => runtime?.cli === "kiro" && (
+  runtime.error_code === "fleet_kiro_auth_required" || runtime.error_code === "fleet_kiro_auth_required_load"
+  || ["auth_required_mid_turn", "auth_required_load", "load_failed", "resume_unsupported", "recovery_instruction_failed"].includes(runtime.recovery_state ?? "")
+  || ["pending", "in_progress", "rejected", "uncertain"].includes(runtime.recovery_instruction_state ?? ""))
 const cli = z.enum(['kiro','claude_code','codex_cli'])
 const member = z.object({
   worktree_name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
@@ -334,6 +339,20 @@ export class TeamOrchestration {
     check(who,'La sesión coordinadora no existe.',409)
     return this.view(planId,who)
   }
+  private async retireWorkspace(planId: string, memberId: string, handle: string) {
+    if (!this.orca.retire) return
+    const [member] = await this.db.query("SELECT * FROM chat_team_members WHERE team_id=$1 AND id=$2 AND launch_handle=$3", [planId, memberId, handle])
+    if (!member?.workspace_path || member.workspace_head === "virtual") return
+    const closed = async () => Boolean((await this.db.query(`SELECT 1 FROM chat_team_members m JOIN chat_team_plans p ON p.id=m.team_id
+      WHERE p.id=$1 AND m.id=$2 AND m.launch_handle=$3 AND m.workspace_path=$4 AND p.state IN ('completed','cancelled') AND p.closed_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM chat_sessions s WHERE (s.id=m.session_id OR s.channel_id=m.channel_id OR s.native_cwd=m.workspace_path)
+        AND s.closed_at IS NULL AND s.removed_at IS NULL)`, [planId, memberId, handle, member.workspace_path]))[0])
+    const reason = await this.orca.retire({ id: member.workspace_id, path: member.workspace_path, repo_id: member.workspace_repo_id,
+      head: member.workspace_head }, closed).catch(() => "unverified")
+    await this.event(this.db, planId, memberId, reason === "removed" ? "workspace_removed" : "workspace_preserved",
+      null, member.channel_id, null, { reason })
+  }
+
   async stopTransferredPlans(planIds:string[]) {
     const uncertain:string[]=[]
     if(this.orca.provider==='hub')for(const planId of planIds) {
@@ -343,6 +362,7 @@ export class TeamOrchestration {
           const receipt=await this.orca.stop?.(member.launch_handle)
           check(receipt && typeof receipt==='object' && ['stopped','failed'].includes(String((receipt as {state?:string}).state)),'Detención no confirmada.',409)
           await this.updateRuntime(member.id,{state:'stopped'})
+          if ((receipt as { id?: string }).id === member.launch_handle) await this.retireWorkspace(planId, member.id, member.launch_handle).catch(() => undefined)
         }
         catch {uncertain.push(member.id);await this.updateRuntime(member.id,{state:'unknown'})}
       })
@@ -667,6 +687,7 @@ export class TeamOrchestration {
       const ok=recorded || Boolean(value && typeof value==='object' && TERMINAL_RUNTIME.includes(String(value.state)) && value.id===item.launch_handle)
       if(ok) {
         confirmed.push(item.id)
+        await this.retireWorkspace(plan.id, item.id, item.launch_handle).catch(() => undefined)
         if(item.error===STOP_UNCONFIRMED) {
           await this.db.query('UPDATE chat_team_members SET error=NULL,updated_at=now() WHERE id=$1',[item.id])
           await this.event(this.db,plan.id,item.id,'stop_confirmed',who.id,plan.master_channel_id,plan.root_thread_id,{generation})
@@ -768,7 +789,7 @@ export class TeamOrchestration {
       check(row?.enabled && !row.revoked_at,'El proyecto no tiene una delegación vigente.',409)
       const delegation=asObject(row.document) as StoredDelegation
       check(delegation.channel,'La delegación no autoriza un canal de automatización; sin él no hay coordinador ni planes derivados.',409)
-      const source=row.channel_id?(await sql.query('SELECT * FROM chat_channels WHERE id=$1 AND closed_at IS NULL',[row.channel_id]))[0]:undefined
+      const source=row.channel_id?(await sql.query("SELECT * FROM chat_channels WHERE id=$1 AND closed_at IS NULL AND kind<>'inter-hub'",[row.channel_id]))[0]:undefined
       check(source && source.project_id===projectId,'El canal autorizado del proyecto no está disponible.',409)
       const scope=`automation:${projectId}`
       const existing=(await sql.query('SELECT id,closed_at,leader_id FROM chat_channels WHERE scope_key=$1',[scope]))[0]
@@ -1099,14 +1120,20 @@ export class TeamOrchestration {
       await sql.query("INSERT OR IGNORE INTO chat_deliveries(message_id,recipient_id,response_required) VALUES($1,$2,$3)",[row.message_id,sessionId,row.response_required])
       await sql.query("UPDATE chat_deliveries SET error=$3 WHERE message_id=$1 AND recipient_id=$2",[row.message_id,row.recipient_id,"Transferida a la nueva conversación del worker"])
     }
-    const work=await sql.query(`SELECT work_id,thread_id,status,waiting_for,summary,report_message_id,updated_at FROM chat_work_state
-      WHERE session_id IN (SELECT value FROM json_each($1)) ORDER BY updated_at DESC LIMIT 3`,[ids])
+    const work=await sql.query(`SELECT w.work_id,w.thread_id,w.status,w.waiting_for,w.summary,w.report_message_id,w.updated_at FROM chat_work_state w
+      JOIN chat_threads t ON t.id=w.thread_id JOIN chat_channels c ON c.id=t.channel_id
+      WHERE w.session_id IN (SELECT value FROM json_each($1)) AND ($2=1 OR c.kind<>'inter-hub')
+      ORDER BY w.updated_at DESC LIMIT 3`,[ids,this.chat.sharingActive()?1:0])
     const pending=await sql.query(`SELECT m.id AS message_id,m.thread_id,COALESCE(s.nickname,s.label) AS author,m.created_at,d.response_required,
       substr(replace(m.text,char(10),' '),1,200) AS excerpt FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
+      JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
       LEFT JOIN chat_sessions s ON s.id=m.author_id WHERE d.recipient_id=$1 AND d.handled_at IS NULL AND d.cancelled_at IS NULL
-      ORDER BY m.created_at LIMIT $2`,[sessionId,CARRY_OVER_LIMIT])
+      AND ($3=1 OR c.kind<>'inter-hub')
+      ORDER BY m.created_at LIMIT $2`,[sessionId,CARRY_OVER_LIMIT,this.chat.sharingActive()?1:0])
     const last=(await sql.query(`SELECT m.id AS message_id,m.created_at,COALESCE(s.nickname,s.label) AS author,substr(replace(m.text,char(10),' '),1,200) AS excerpt
-      FROM chat_messages m LEFT JOIN chat_sessions s ON s.id=m.author_id WHERE m.thread_id=$1 ORDER BY m.seq DESC LIMIT 1`,[member.work_thread_id]))[0] ?? null
+      FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id JOIN chat_channels c ON c.id=t.channel_id
+      LEFT JOIN chat_sessions s ON s.id=m.author_id WHERE m.thread_id=$1 AND ($2=1 OR c.kind<>'inter-hub')
+      ORDER BY m.seq DESC LIMIT 1`,[member.work_thread_id,this.chat.sharingActive()?1:0]))[0] ?? null
     return {previous_work:work,last_message_in_work_thread:last,pending_messages:pending.map(row=>({...row,response_required:Boolean(row.response_required)}))}
   }
   private authorization(plan:Record<string,any>) {
@@ -1128,7 +1155,7 @@ export class TeamOrchestration {
   private runtime(value:Partial<TeamRuntimeMetadata>|null|undefined,generation?:string):TeamRuntimeMetadata {
     const questions=pendingQuestions.safeParse(value?.questions)
     const safe=(text:unknown)=>typeof text==='string' && text.length<=512 && !/[\x00-\x1f\x7f]/.test(text)
-    return {...(this.orca.provider==='hub'?{provider:'hub' as const}:{}),...(questions.success?{questions:questions.data as TeamPendingQuestion[]}:{}),generation:generation ?? (typeof value?.generation==='string'?value.generation:randomUUID()),
+    return {...(this.orca.provider === "hub" ? { provider: "hub" as const, ...fleetDiagnostics(value) } : {}),...(questions.success?{questions:questions.data as TeamPendingQuestion[]}:{}),generation:generation ?? (typeof value?.generation==='string'?value.generation:randomUUID()),
       state:safe(value?.state)?value!.state!:'unknown',native_id:safe(value?.native_id)?value!.native_id!:null,
       turn_id:safe(value?.turn_id)?value!.turn_id!:null,updated_at:typeof value?.updated_at==='string' && Number.isFinite(Date.parse(value.updated_at))?value.updated_at:new Date().toISOString()}
   }
@@ -1204,6 +1231,27 @@ export class TeamOrchestration {
         await this.checkQuota([item],who)
         if(plan.delegation_project_id)await this.assertDerivedLaunchable(plan)
         item=await load()
+        // Kiro auth recovery is a pending state, not a failed launch: keep identity, work and deliveries until a valid retry or clear.
+        if(effectiveAction==="start" && kiroRecoveryPending(item.runtime)) {
+          check(this.orca.resumeMember,"El backend no permite reanudar la sesión de Kiro.",409)
+          let receipt:Awaited<ReturnType<NonNullable<TeamOrca["resumeMember"]>>>
+          try {
+            receipt=await this.orca.resumeMember(item.id,{prompt:"",pool_key:""})
+          } catch(error) {
+            const failure=error as {error_code?:unknown;recovery_state?:unknown}
+            await this.event(this.db,plan.id,item.id,"control",who.id,who.channel_id,plan.root_thread_id,{
+              action:"start",recovery:"kiro_auth_recovery",outcome:"failed",
+              ...(typeof failure?.error_code==="string"?{error_code:failure.error_code}:{}),
+              ...(typeof failure?.recovery_state==="string"?{recovery_state:failure.recovery_state}:{}),
+            })
+            throw error
+          }
+          await this.event(this.db,plan.id,item.id,"control",who.id,who.channel_id,plan.root_thread_id,{
+            action:"start",recovery:"kiro_auth_recovery",outcome:"resumed_same_session",
+            native_id:receipt.runtime?.native_id ?? item.runtime.native_id,prompt_outcome:receipt.prompt_outcome,
+          })
+          return this.view(plan.id,who)
+        }
         const exitRecorded=async()=>{
           const generation=item.runtime?.generation ?? null
           return generation!==null && Boolean((await this.db.query(`SELECT 1 FROM process_incidents WHERE subject_kind='fleet_member' AND subject_id=$1 AND generation=$2

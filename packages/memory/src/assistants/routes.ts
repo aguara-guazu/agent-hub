@@ -340,7 +340,7 @@ export function registerAssistants(
     async update(id: ModuleId) {
       if (['assistants', 'memory', 'connections', 'agents', 'mcp', 'skills'].includes(id)) {
         await stop()
-        if (['assistants', 'memory', 'agents', 'mcp'].includes(id) && !enabled(id)) await (await service.get()).operations.teams?.closeResidentTeams()
+        if (["assistants", "memory", "agents", "mcp"].includes(id) && !enabled(id)) await service.closeResidentTeams()
         if (app.server.listening) start()
       }
     },

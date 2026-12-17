@@ -11,6 +11,9 @@ artifactName: AgentHub-${arch}.${ext}
 copyright: Copyright © 2026 Craftech
 asar: false
 npmRebuild: false
+# Chromium UI locales. Speech recognition and OCR select their own models.
+electronLanguages: [en, en-US, en-GB, es, es-419]
+
 directories:
   output: release
   buildResources: build
@@ -25,6 +28,7 @@ files:
   - frontend/dist/**/*
   - packages/*/package.json
   - packages/*/dist/**/*
+  - "!**/node_modules/onnxruntime-web/**"
   - "!**/*.map"
   - "!**/*.d.ts"
   - "!**/*.test.js"
@@ -34,6 +38,23 @@ files:
   - "!node_modules/@agenthub/*/scripts/**"
 afterPack: desktop/scripts/after-pack.cjs
 mac:
+  electronLanguages:
+    - en
+    - en_GB
+    - es
+    - es_419
+    - en_FEMININE
+    - en_MASCULINE
+    - en_NEUTER
+    - en_GB_FEMININE
+    - en_GB_MASCULINE
+    - en_GB_NEUTER
+    - es_FEMININE
+    - es_MASCULINE
+    - es_NEUTER
+    - es_419_FEMININE
+    - es_419_MASCULINE
+    - es_419_NEUTER
   icon: desktop/assets/icon.icns
   category: public.app-category.developer-tools
   # Sin Developer ID: el hook afterPack firma ad hoc para que el bundle sea consistente.
@@ -44,7 +65,7 @@ mac:
     NSAudioCaptureUsageDescription: Agent Hub captura el audio del sistema para grabar las reuniones que aceptás grabar.
   target:
     - target: dmg
-      arch: [arm64, x64]
+      arch: [arm64]
 win:
   icon: desktop/assets/icon.ico
   target:
@@ -72,3 +93,5 @@ linux:
       arch: [x64, arm64]
     - target: deb
       arch: [x64, arm64]
+deb:
+  recommends: [libappindicator3-1, lsof, libsecret-tools]

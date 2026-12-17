@@ -36,28 +36,27 @@ export function CollaborationBoard({ project }: { project: MemoryEntity }) {
   const { patch, archived: archiveOpen } = params
   const setArchiveOpen = (open: boolean) => patch({ archived: open ? "1" : null })
 
-  const channels = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, limit: CHANNEL_LIMIT, offset: 0 })
   const sharing = useModules().data?.sharing !== false
+  const channels = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, include_interhub: sharing, limit: CHANNEL_LIMIT, offset: 0 })
   const orphans = useInterhubOrphans()
-  const unassigned: BoardChannel[] = (orphans.data?.items ?? []).map(item => ({ id: item.channel_id, name: item.name, path: "", branch: null, threads: 0, kind: "inter-hub", archived_at: item.archived_at, closed_at: item.closed_at, project_unlink_reason: item.project_unlink_reason }))
+  const unassigned: BoardChannel[] = (orphans.data?.items ?? []).map(item => ({ id: item.channel_id, name: item.name, path: "", branch: null, threads: 0, kind: "inter-hub", hubs: item.hubs, project_unlink_reason: item.project_unlink_reason }))
   const all = channels.data?.items ?? []
   // Locales primero y compartidos entre hubs después, como se ven en la columna.
   const local = all.filter(item => !isInterhub(item))
   const shared = sharing ? all.filter(isInterhub) : []
   const items = [...local, ...shared]
-  const orphanSelected = unassigned.find(item => item.id === params.channel)
-  const listed = items.find(item => item.id === params.channel) ?? orphanSelected
+  const listed = items.find(item => item.id === params.channel)
   // Un canal que no está en la lista activa (archivado o fuera de la primera página) se busca por id: esa consulta ignora el filtro de archivo.
   const lookingUp = Boolean(params.channel) && Boolean(channels.data) && !listed
-  const lookup = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, channel_id: params.channel, limit: 1, offset: 0 }, lookingUp)
+  const lookup = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, channel_id: params.channel, include_interhub: sharing, limit: 1, offset: 0 }, lookingUp)
   const resolving = lookingUp && lookup.isPending
-  const channel = listed ?? (lookingUp ? lookup.data?.items[0] : undefined) ?? (resolving ? undefined : items[0])
-  const archivedCount = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, archived: true, limit: 1, offset: 0 }, Boolean(channels.data) && items.length === 0)
+  const channel = listed ?? (lookingUp ? lookup.data?.items[0] : undefined) ?? (lookingUp ? undefined : items[0])
+  const archivedCount = useMemory<Page<BoardChannel>>("chat_channels", { project_id: project.id, include_interhub: sharing, archived: true, limit: 1, offset: 0 }, Boolean(channels.data) && items.length === 0)
   const hasArchived = (archivedCount.data?.total ?? 0) > 0
 
   // Un enlace a un canal archivado sin `?archived=1` despliega la sección una vez por canal, para que se vea cuál está
   // abierto; después la persona puede plegarla sin que vuelva a abrirse.
-  const archivedSelected = channel?.archived_at && !orphanSelected ? channel.id : null
+  const archivedSelected = channel?.archived_at ? channel.id : null
   const autoOpened = useRef<string | null>(null)
   useEffect(() => {
     if (!archivedSelected || autoOpened.current === archivedSelected) return
@@ -116,12 +115,13 @@ export function CollaborationBoard({ project }: { project: MemoryEntity }) {
             </>}
           <ArchivedChannels
             projectId={project.id}
+            sharing={sharing}
             open={archiveOpen}
             onToggle={() => setArchiveOpen(!archiveOpen)}
             activeId={channel?.id}
             href={id => params.href({ channel: id, thread: null, tstate: null })}
           />
-          {sharing && <OrphanChannels orphans={orphans} items={unassigned} activeId={orphanSelected?.id} href={id => params.href({ channel: id, thread: null, tstate: null })} />}
+          {sharing && <OrphanChannels orphans={orphans} items={unassigned} />}
         </nav>
 
         {channels.data && !channel && !resolving && !(items.length === 0 && archivedCount.isPending)
@@ -147,7 +147,6 @@ export function CollaborationBoard({ project }: { project: MemoryEntity }) {
                 key={channel.id}
                 projectId={project.id}
                 channel={channel}
-                unassigned={Boolean(orphanSelected)}
                 state={params.state}
                 threadId={params.thread}
                 onState={state => params.patch({ tstate: state === "open" ? null : state, thread: null })}
@@ -169,7 +168,7 @@ export function CollaborationBoard({ project }: { project: MemoryEntity }) {
   )
 }
 
-function OrphanChannels({ orphans, items, activeId, href }: { orphans: ReturnType<typeof useInterhubOrphans>; items: BoardChannel[]; activeId: string | undefined; href: (id: string) => string }) {
+function OrphanChannels({ orphans, items }: { orphans: ReturnType<typeof useInterhubOrphans>; items: BoardChannel[] }) {
   const { t } = useT("project")
   if (orphans.data?.items.length === 0) return null
 
@@ -178,17 +177,18 @@ function OrphanChannels({ orphans, items, activeId, href }: { orphans: ReturnTyp
     {orphans.isPending ? <SkeletonRows count={1} avatar={false} label={t("collaboration.board.loadingChannels")} />
       : orphans.error ? <ErrorState error={orphans.error} title={t("collaboration.board.channelsError")} onRetry={() => void orphans.refetch()} />
       : items.map(item => {
+        const hubs = item.hubs?.map(hub => hub.name).filter((name): name is string => Boolean(name)).join(" · ")
         const reason = item.project_unlink_reason === "membership_expired" ? t("collaboration.interhub.unlinkExpired")
           : item.project_unlink_reason === "membership_revoked" ? t("collaboration.interhub.unlinkRevoked")
           : item.project_unlink_reason === "project_unavailable" ? t("collaboration.interhub.unlinkUnavailable") : null
-        const detail = [item.closed_at ? t("collaboration.interhub.orphanClosed") : item.archived_at ? t("collaboration.interhub.orphanArchived") : null, reason].filter(Boolean).join(" · ")
-        return <Link replace key={item.id} className={cx("nav-item", "nav-item-2", activeId === item.id && "is-active")} aria-current={activeId === item.id ? "page" : undefined} to={href(item.id)}>
+        const detail = [hubs, reason].filter(Boolean).join(" · ")
+        return <div key={item.id} className="nav-item nav-item-2" aria-disabled="true" style={{ cursor: "default" }}>
           <Icon name="interhub" small />
           <span className="nav-item-text">
             <span className="trunc" title={item.name}>{item.name}</span>
             {detail && <span className="xs t3 trunc" title={detail}>{detail}</span>}
           </span>
-        </Link>
+        </div>
       })}
   </section>
 }
@@ -211,7 +211,6 @@ function AgentPanelLoader({ projectId, agentId, onClose }: { projectId: string; 
 interface ChannelColumnsProps {
   projectId: string
   channel: BoardChannel
-  unassigned: boolean
   state: ThreadState
   threadId: string
   onState: (state: ThreadState) => void
@@ -223,13 +222,13 @@ interface ChannelColumnsProps {
   onDeleted: (uncertain: boolean) => void
 }
 
-function ChannelColumns({ projectId, channel, unassigned, state, threadId, onState, onThread, onCloseThread, onAgents, onPlan, onTrash, onDeleted }: ChannelColumnsProps) {
+function ChannelColumns({ projectId, channel, state, threadId, onState, onThread, onCloseThread, onAgents, onPlan, onTrash, onDeleted }: ChannelColumnsProps) {
   const { t, plural } = useT("project")
   const common = useT("common").t
   const format = useFormat()
   const [limit, setLimit] = useState(THREAD_PAGE)
   const [deleting, setDeleting] = useState(false)
-  const scope = { ...(unassigned ? {} : { project_id: projectId }), channel_id: channel.id }
+  const scope = { channel_id: channel.id, project_id: projectId }
   const threads = useMemory<Page<BoardThread>>("chat_threads", { ...scope, query: "", state, limit, offset: 0 })
   const other = useMemory<Page<BoardThread>>("chat_threads", { ...scope, query: "", state: state === "open" ? "resolved" : "open", limit: 1, offset: 0 })
   const shared = isInterhub(channel)
@@ -238,7 +237,7 @@ function ChannelColumns({ projectId, channel, unassigned, state, threadId, onSta
   const cause = archiveCause(channel.archive_cause)
   // En un canal compartido los agentes vienen agrupados por hub (roster); chat_agents solo conoce los locales.
   const agents = useAllAgents({ ...scope, include_team_history: true }, !shared && !archived)
-  const roster = useInterhubRoster(channel.id, shared)
+  const roster = useInterhubRoster(channel.id, projectId, shared)
   const visible = visibleAgents(agents.items)
   const list = threads.data?.items ?? []
   const selected = list.find(item => item.id === threadId)?.id ?? threadId
@@ -277,7 +276,7 @@ function ChannelColumns({ projectId, channel, unassigned, state, threadId, onSta
               {shared ? <Icon name="interhub" /> : <span className="chan-hash" aria-hidden="true">#</span>} {channel.name}
             </h2>
             {shared
-              ? <span className="row-sub">{unassigned ? t("collaboration.interhub.orphanGlobal") : hubCount !== undefined ? plural("collaboration.interhub.sharedBetween", hubCount) : t("collaboration.interhub.shared")}</span>
+              ? <span className="row-sub">{hubCount !== undefined ? plural("collaboration.interhub.sharedBetween", hubCount) : t("collaboration.interhub.shared")}</span>
               : channel.description && <span className="row-sub" title={channel.description}>{channel.description}</span>}
           </div>
           {archived && (
@@ -351,7 +350,7 @@ function ChannelColumns({ projectId, channel, unassigned, state, threadId, onSta
 
     {selected && (
       <section className="collab-thread" aria-label={t("collaboration.board.threadLabel")}>
-        <ThreadView key={selected} threadId={selected} channel={channel} onClose={closeThread} />
+        <ThreadView key={selected} threadId={selected} channel={channel} projectId={projectId} onClose={closeThread} />
       </section>
     )}
 

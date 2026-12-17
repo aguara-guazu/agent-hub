@@ -78,6 +78,7 @@ export class CoreSupervisor extends EventEmitter {
   private restarts = 0
   private windowStart = 0
   private stopping = false
+  private stopPromise: Promise<void> | null = null
   private holds = 0
   private restartPending = false
   private readonly opts: {
@@ -131,7 +132,7 @@ export class CoreSupervisor extends EventEmitter {
 
   /** Arranca el core si no está corriendo. */
   start(): void {
-    if (this.proc || this.stateValue === 'starting') return
+    if (this.proc || this.stateValue === "starting" || this.stopPromise) return
     this.stopping = false
     this.windowStart = Date.now()
     this.restarts = 0
@@ -239,7 +240,14 @@ export class CoreSupervisor extends EventEmitter {
    * pedido ordenado es cerrar stdin; si no responde, se mata el árbol (core y worker de
    * memoria) mientras la raíz todavía existe.
    */
-  async stop(): Promise<void> {
+  async stop(graceMs = this.opts.stopGraceMs): Promise<void> {
+    if (this.stopPromise) return this.stopPromise
+    const run = this.stopProcess(graceMs)
+    this.stopPromise = run
+    try { await run } finally { if (this.stopPromise === run) this.stopPromise = null }
+  }
+
+  private async stopProcess(graceMs: number): Promise<void> {
     const child = this.proc
     this.stopping = true
     if (!child) {
@@ -253,12 +261,12 @@ export class CoreSupervisor extends EventEmitter {
     const windows = process.platform === 'win32'
     if (windows && child.stdin) child.stdin.end()
     else child.kill('SIGTERM')
-    const timeout = this.opts.sleepFn(this.opts.stopGraceMs).then(() => 'timeout' as const)
-    const result = await Promise.race([exited.then(() => 'exited' as const), timeout])
-    if (result === 'timeout' && this.proc) {
+    const timeout = this.opts.sleepFn(graceMs).then(() => "timeout" as const)
+    const result = await Promise.race([exited.then(() => "exited" as const), timeout])
+    if (result === "timeout" && this.proc) {
       if (windows && this.proc.pid) killTree(this.proc.pid, 'SIGKILL')
       else this.proc.kill('SIGKILL')
-      await exited
+      await Promise.race([exited, this.opts.sleepFn(graceMs)])
     }
     this.proc = null
     this.setState('stopped')

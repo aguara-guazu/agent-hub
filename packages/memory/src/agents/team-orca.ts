@@ -1,3 +1,4 @@
+import type { FleetDiagnostics } from "./fleet-process.js"
 import { execFile } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
@@ -13,7 +14,14 @@ export interface TeamLaunchReceipt { handle: string; kind: string; operation_id?
 export interface TeamQuestion { id: string; header: string; question: string; isOther?: boolean; isSecret?: boolean; options?: Array<{label:string;description:string}> | null }
 export interface TeamPendingQuestion { id: string; questions: TeamQuestion[] }
 export type TeamQuestionAnswers = Record<string,{answers:string[]}>
-export interface TeamRuntimeMetadata { questions?: TeamPendingQuestion[]; provider?: 'hub' | 'orca'; generation: string; state: string; native_id?: string | null; turn_id?: string | null; updated_at: string }
+export interface TeamRuntimeMetadata extends FleetDiagnostics {
+  error_code?: string
+  phase?: string
+  acp_error_code?: number
+  exit_code?: number | null
+  exit_signal?: string | null
+  hub_signal?: string | null
+  questions?: TeamPendingQuestion[]; provider?: 'hub' | 'orca'; generation: string; state: string; native_id?: string | null; turn_id?: string | null; updated_at: string }
 /** Run identity for members of derived plans; issued by the backend per generation, never taken from a model or a reply. */
 export interface ActionProfile { kind: 'action'; agent_instance_id: string; principal_handle: string }
 export interface TeamLaunchMember { member_id?: string; resume_worktree?: boolean; authorize?: () => Promise<void>; profile?: ActionProfile; cli: ExtractionCli; model: string; effort?: string; prompt: string }
@@ -26,6 +34,7 @@ export interface TeamOrca {
   send?(handle: string, text: string): Promise<unknown>
   interrupt?(handle: string): Promise<unknown>
   coordinatedStopping?(): boolean
+  retire?(workspace: TeamWorkspace, closed: () => Promise<boolean>): Promise<string>
   stop?(handle: string): Promise<unknown>
   bind?(memberId: string, sessionId: string): Promise<unknown>
   /** Set by the orchestration: a launched member of this generation ended a turn idle without having joined. */
@@ -38,6 +47,8 @@ export interface TeamOrca {
   baseRevision?(parent: TeamWorkspace, revision: string): Promise<string>
   create(parent: TeamWorkspace, name: string, baseRevision?: string): Promise<TeamWorkspace>
   launch(workspace: TeamWorkspace, member: TeamLaunchMember): Promise<TeamLaunchReceipt>
+  /** Same-session recovery when the runtime can prove the previous process exited and the CLI supports it. */
+  resumeMember?(handle: string, request: { prompt: string; pool_key: string }): Promise<TeamLaunchReceipt>
 }
 
 /** A durable operation identifier is safe to retain for inspection; raw CLI output is not. */

@@ -60,7 +60,11 @@ function PageBanner() {
     return <Banner tone="danger" action={window.agentHub && <Button small disabled={restart.isPending} onClick={() => restart.mutate()}>{t("banner.restartService")}</Button>}>{t("banner.serviceStopped")}</Banner>
   }
   const state = memory.data?.state
-  if (state === "migrating" || state === "migration_pending") {
+  if (state === "migration_pending") {
+    // Without progress to show: the memory is waiting for a decision or for another importer.
+    return <Banner tone="warn" action={<Link className="btn btn-sm" to="/memory">{t("banner.openMemory")}</Link>}>{t("banner.memoryNeedsAttention")}</Banner>
+  }
+  if (state === "migrating") {
     return <Banner tone="neutral" action={<Link className="btn btn-sm" to="/activity?tab=procesamiento">{t("banner.viewProcessing")}</Link>}>{t("banner.memoryMigrating")}</Banner>
   }
   if (memory.isError || (memory.data && !memory.data.ready)) {
@@ -69,7 +73,7 @@ function PageBanner() {
   return null
 }
 
-function Pending({ inbox, rows, dialog }: { inbox: PendingInbox; rows: PendingRow[]; dialog: ReactNode }) {
+function Pending({ inbox, rows, dialog, onLoadDetails }: { inbox: PendingInbox; rows: PendingRow[]; dialog: ReactNode; onLoadDetails?: () => void }) {
   const { t } = useT("home")
   const [filter, setFilter] = useState<Filter>("all")
   const groups = GROUPS.filter(group => rows.some(row => row.group === group))
@@ -81,6 +85,7 @@ function Pending({ inbox, rows, dialog }: { inbox: PendingInbox; rows: PendingRo
   let body
   if (inbox.loading) body = <SkeletonRows count={3} />
   else if (inbox.error) body = <List><ErrorState error={inbox.error} title={t("pending.loadError")} onRetry={inbox.refetch} /></List>
+  else if (rows.length === 0 && inbox.count > 0 && onLoadDetails) body = <List><Empty icon="done" title={t("pending.title")} action={<Button small onClick={onLoadDetails}>{t("pending.showAll")}</Button>} /></List>
   else if (rows.length === 0) body = <List><Empty icon="done" title={t("pending.empty")} /></List>
   else if (shown.length === 0) body = <List><EmptyFiltered text={t("pending.emptyFiltered")} onClear={() => setFilter("all")} /></List>
   else body = (
@@ -161,7 +166,8 @@ function Recent({ recent }: { recent: ReturnType<typeof useRecentProjects> }) {
 /** Inicio · plantilla D (bandeja): lo que necesita una decisión, lo que corre hoy y los proyectos recientes. Sin acciones de creación. */
 export default function HomePage() {
   const now = useNow()
-  const inbox = usePendingInbox()
+  const [details, setDetails] = useState(false)
+  const inbox = usePendingInbox({ summaryOnly: !details })
   const modules = useModules().data
   const recent = useRecentProjects()
   const pending = usePendingRows(inbox, recent.names)
@@ -171,7 +177,7 @@ export default function HomePage() {
         <Greeting now={now} count={inbox.count} />
         <PageBanner />
         <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--sp-5)", alignItems: "flex-start" }}>
-          <Pending inbox={inbox} rows={pending.rows} dialog={pending.dialog} />
+          <Pending inbox={inbox} rows={pending.rows} dialog={pending.dialog} onLoadDetails={() => setDetails(true)} />
           <aside style={{ flex: "1 1 300px", minWidth: 0, display: "flex", flexDirection: "column", gap: "var(--sp-5)" }}>
             {modules?.schedules !== false && <Today now={now} projectNames={recent.names} />}
             {modules?.memory !== false && <Recent recent={recent} />}

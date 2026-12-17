@@ -29,6 +29,8 @@ const home = {
     serviceStopped: "The Agent Hub service is stopped: clients aren’t getting tools.",
     restartService: "Restart service",
     memoryUnavailable: "Memory isn’t responding. Agent Hub keeps trying to open it.",
+    memoryNeedsAttention: "Local memory is missing or another import is running. Open Memory to resolve it.",
+    openMemory: "Open Memory",
     memoryMigrating: "Memory is being upgraded. Memory items show up when it finishes.",
     viewProcessing: "View processing",
   },

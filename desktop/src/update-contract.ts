@@ -49,6 +49,10 @@ export const isStrictSemver = (value: unknown): value is string => typeof value 
 
 /** Respaldo / stage de una transacción: `<bundle>.incoming-<id>` junto al bundle instalado. Único lugar que arma ese nombre. */
 export const incomingPath = (installed: string, txId: string): string => join(dirname(installed), `${basename(installed)}.incoming-${txId}`)
+export function crossesMemoryUpgrade(tx: UpdateTransaction): boolean {
+  return /^0\.15\./.test(tx.from.version) && !tx.to.version.startsWith("0.")
+}
+
 export const incomingPrefix = (installed: string): string => `${basename(installed)}.incoming-`
 
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value)

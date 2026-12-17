@@ -4,6 +4,8 @@ export interface ModuleDefinition {
   label: string
   setting: string
   routes: readonly string[]
+  /** Extra module dependencies for a route prefix, when only that surface crosses modules. */
+  routeRequires?: Readonly<Record<string, readonly string[]>>
   destinations: readonly string[]
   operations: readonly string[]
   operationPrefixes: readonly string[]

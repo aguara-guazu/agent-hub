@@ -27,7 +27,7 @@ import { runChatTerminal } from './chat-terminal.js'
 import { runChatBridge } from './chat-bridge.js'
 import { runHeadless, recordLifecycle, integrationDirectory } from '@agenthub/gateway'
 
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from "node:fs"
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -414,6 +414,22 @@ function cmdWhy(app: DaemonApp, args: ParsedArgs): number {
   return EXIT_OK
 }
 
+// La visibilidad solo cambia la frecuencia. Un daemon independiente o un
+// indicador vencido, ilegible o de otra instancia conservan el ritmo normal.
+function desktopHidden(stateDir: string): boolean {
+  const pid = Number(process.env.AGENTHUBD_DESKTOP_PID)
+  const started = Number(process.env.AGENTHUBD_DESKTOP_STARTED)
+  if (process.env.AGENTHUB_STDIN_LIFELINE !== "1" || pid !== process.ppid || pid <= 1 || !Number.isFinite(started) || started <= 0) return false
+  try {
+    const value = JSON.parse(readFileSync(join(stateDir, "desktop-visibility.json"), "utf8"))
+    const now = Date.now()
+    if (value.pid !== pid || value.started !== started || value.visible !== false ||
+        !Number.isSafeInteger(value.at) || value.at > now || value.at < started || now - value.at > 45_000) return false
+    process.kill(pid, 0)
+    return true
+  } catch { return false }
+}
+
 async function cmdRun(app: DaemonApp, args: ParsedArgs): Promise<number> {
   if (app.config.local && app.state.loadCredentials() === null) {
     const bootstrap = process.env.AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN ?? ''
@@ -441,7 +457,8 @@ async function cmdRun(app: DaemonApp, args: ParsedArgs): Promise<number> {
   } catch {
     /* un temporal huérfano no justifica frenar el arranque */
   }
-  const stopWatching = app.watchExternalSkills()
+  let changed = false
+  const stopWatching = app.watchExternalSkills(() => { changed = true })
   const stopConsumption = startConsumptionCollectors(app.state, app.home)
   const first = await app.syncOnce({ apply: true, wait: 0 })
   printSync(app, first, true)
@@ -451,12 +468,16 @@ async function cmdRun(app: DaemonApp, args: ParsedArgs): Promise<number> {
   say('Listo. Ctrl-C para salir.')
 
   let cycles = 1
-  while (!stop.aborted) {
-    if (args.maxCycles && cycles >= args.maxCycles) break
-    const pass = await app.syncOnce({ apply: true, wait: 0 })
-    printExternalSkills(pass)
+  let lastSync = performance.now()
+  while (!stop.aborted && (!args.maxCycles || cycles < args.maxCycles)) {
     await new Promise<void>(resolve => setTimeout(resolve, 1000))
+    if (stop.aborted) break
+    if (!changed && performance.now() - lastSync < 15_000 && desktopHidden(app.config.stateDir)) continue
+    changed = false
+    const pass = await app.syncOnce({ apply: true, wait: 0 })
     cycles += 1
+    lastSync = performance.now()
+    printExternalSkills(pass)
   }
   stopWatching()
   stopConsumption.close()

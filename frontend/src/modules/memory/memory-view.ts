@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react"
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useInfiniteQuery, useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useToast } from "../../components/ui/Toast"
 import { useT } from "../../i18n/useT"
 import { errorKey } from "../../i18n/errors"
@@ -98,7 +98,7 @@ export function useMemoryAction<T = any>(operation: string, onSuccess?: (data: T
   })
 }
 
-export interface MemoryStatus { ready: boolean; state?: string; detail?: string; migration?: { total?: number; copied?: number; error?: string; next_attempt_at?: string } }
+export interface MemoryStatus { ready: boolean; state?: string; detail?: string; migration?: { code?: string; total?: number; copied?: number; error?: string; action_required?: boolean; blocking?: boolean; next_attempt_at?: string } }
 
 export function useMemoryReady() {
   return useQuery({
@@ -108,9 +108,42 @@ export function useMemoryReady() {
   })
 }
 
-export function useRetryMigration() {
+/** Native copies that can be restored while the memory waits for an import; the answer is 409 once it is ready. */
+export function useOfflineBackups(enabled = true) {
+  return useQuery({ queryKey: ["memory-offline-backups"], retry: false, enabled, queryFn: () => api.get<{ items: Array<{ id: string; created_at: string; bytes: number; verified: boolean }> }>("/memory/migration/backups") })
+}
+
+/** Once a restore is prepared the notice to restart stays, whichever screen shows the recovery. */
+export function useRestorePrepared(): boolean {
+  return useQuery({ queryKey: ["memory-restore-prepared"], queryFn: () => false, enabled: false, initialData: false, staleTime: Infinity, gcTime: Infinity }).data === true
+}
+
+const recoveryKey = ["memory-recovery"] as const
+type Recovery = { kind: "restore"; id: string } | { kind: "recover" }
+
+export function useMemoryRecovery() {
+  const { t } = useT("memory")
+  const toast = useToast()
   const cache = useQueryClient()
-  return useMutation({ mutationFn: () => api.post("/memory/migration/retry"), onSuccess: () => void cache.invalidateQueries({ queryKey: ["memory-status"] }) })
+  const busy = useIsMutating({ mutationKey: recoveryKey }) > 0
+  const mutation = useMutation({
+    mutationKey: recoveryKey,
+    retry: false,
+    mutationFn: (action: Recovery) => action.kind === "restore"
+      ? api.post("/memory/migration/restore", { id: action.id })
+      : api.post("/memory/migration/recover-copy"),
+    onSuccess: async (_, action) => {
+      if (action.kind === "restore") cache.setQueryData(["memory-restore-prepared"], true)
+      toast.success(action.kind === "restore" ? t("gate.restoreDone") : t("gate.recoverDone"))
+      await cache.invalidateQueries({ queryKey: ["memory-status"] })
+    },
+    onError: (error, action) => toast.error(action.kind === "restore" ? t("gate.restoreFailed") : t("gate.recoverFailed"), error.message),
+  })
+  function run(action: Recovery) {
+    if (cache.isMutating({ mutationKey: recoveryKey }) || cache.getQueryData(["memory-restore-prepared"])) return
+    mutation.mutate(action)
+  }
+  return { busy, run }
 }
 
 export function entityHref(entity: { id: string; kind?: string }): string {

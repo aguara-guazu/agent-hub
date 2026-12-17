@@ -5,14 +5,17 @@
  *   - el connect falló antes de establecerse el socket (ECONNREFUSED, ENOENT, etc.), o
  *   - el core respondió 503 con `x-agenthub-draining: 1` sin ejecutar nada.
  * Un reset después de escribir la petición es ambiguo (puede haberse ejecutado) y se
- * propaga como error: no se duplican efectos. Cada petición usa su propia conexión
- * (`agent: false`) para no heredar sockets keep-alive que el core viejo ya cerró.
+ * propaga como error: no se duplican efectos. Las peticiones comparten conexiones
+ * keep-alive; un socket viejo que falla se descarta sin reintentar el efecto.
  */
 
-import { request as httpRequest, type IncomingMessage } from "node:http"
-import { request as httpsRequest } from "node:https"
+import { Agent as HttpAgent, request as httpRequest, type IncomingMessage } from "node:http"
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https"
 import { Readable } from "node:stream"
 import { setTimeout as sleep } from "node:timers/promises"
+
+const loopbackHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 1000 })
+const loopbackHttpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 1000 })
 
 export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>
 
@@ -97,7 +100,7 @@ function attemptOnce(url: URL, method: string, headers: Record<string, string>, 
   return new Promise((resolve) => {
     const state: Attempt = { connected: false }
     const send = url.protocol === "https:" ? httpsRequest : httpRequest
-    const req = send(url, { method, headers: { ...headers, ...(body ? { "content-length": String(body.length) } : {}) }, agent: false, ...(signal ? { signal } : {}) })
+    const req = send(url, { method, headers: { ...headers, ...(body ? { "content-length": String(body.length) } : {}) }, agent: url.protocol === "https:" ? loopbackHttpsAgent : loopbackHttpAgent, ...(signal ? { signal } : {}) })
     req.once("socket", (socket) => {
       if (!socket.connecting) state.connected = true
       else socket.once("connect", () => { state.connected = true })
@@ -144,6 +147,12 @@ export function createResilientLoopbackFetch(options: ResilientFetchOptions = {}
       if (signal?.aborted) throw abortError(signal)
       const attempt = await attemptOnce(url, method, headers, body, signal)
       if (attempt.response) {
+        if ([503, 507].includes(attempt.response.statusCode ?? 0) && attempt.response.headers["x-agenthub-upgrading"] === "1") {
+          attempt.response.resume()
+          throw new CoreUnavailableError(attempt.response.statusCode === 507
+            ? "Agent Hub necesita espacio para actualizar tus datos. Liberá espacio y reintentá desde la app."
+            : "Agent Hub está actualizando tus datos. Volvé a intentarlo en unos minutos.")
+        }
         const draining = attempt.response.statusCode === 503 && attempt.response.headers[DRAIN_HEADER] === "1"
         if (!draining) return toResponse(attempt.response)
         attempt.response.resume()

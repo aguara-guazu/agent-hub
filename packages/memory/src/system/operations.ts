@@ -38,8 +38,12 @@ export async function callSystemOperation(store: MemoryStore, stop: HubStopCoord
       total: (await db.query(`SELECT count(*) AS total FROM jobs j WHERE ${where}`, [kinds,input.state ?? null]))[0]!.total }
     }
     case 'processing_status': {
-      const states = await db.query("SELECT state,count(*) AS count FROM jobs WHERE kind IN ('process','describe_source','index_entities','dedupe_people','tidy_memory','media','recording') GROUP BY state")
-      const [usage] = await db.query("SELECT CAST(COALESCE(sum(CAST(progress->>'input_tokens' AS INTEGER)),0) AS REAL) AS input_tokens,CAST(COALESCE(sum(CAST(progress->>'output_tokens' AS INTEGER)),0) AS REAL) AS output_tokens FROM jobs WHERE kind IN ('process','describe_source')")
+      const states = await db.query("SELECT state,sum(n) AS count FROM (SELECT state,count(*) AS n FROM jobs WHERE kind IN ('process','describe_source','index_entities','dedupe_people','tidy_memory','media','recording') GROUP BY state UNION ALL SELECT 'completed',completed FROM job_history WHERE kind IN ('process','describe_source','index_entities','dedupe_people','tidy_memory','media','recording')) GROUP BY state")
+      const [usage] = await db.query(`SELECT CAST(coalesce(sum(input_tokens),0) AS REAL) AS input_tokens,
+        CAST(coalesce(sum(output_tokens),0) AS REAL) AS output_tokens FROM (
+          SELECT CAST(progress->>'input_tokens' AS INTEGER) AS input_tokens,CAST(progress->>'output_tokens' AS INTEGER) AS output_tokens
+            FROM jobs WHERE kind IN ('process','describe_source')
+          UNION ALL SELECT input_tokens,output_tokens FROM job_history WHERE kind IN ('process','describe_source'))`)
       const [coverage] = await db.query(`SELECT count(*) AS sources,count(*) FILTER(WHERE json_type(v.metadata,'$.extraction_key') IS NOT NULL) AS extracted
         FROM sources s JOIN versions v ON v.id=s.current_version_id WHERE s.status='active'`)
       return { states: Object.fromEntries(states.map(r => [r.state,r.count])), usage, coverage }

@@ -89,6 +89,9 @@ export interface AgentHubBridge {
   getAutostart(): Promise<boolean>
   setAutostart(enabled: boolean): Promise<boolean>
   onCoreStateChanged(listener: (status: CoreStatus) => void): () => void
+  /** Visibilidad real de la ventana Electron; ausente en versiones anteriores del escritorio. */
+  getWindowVisibility?(): Promise<boolean>
+  onWindowVisibilityChanged?(listener: (visible: boolean) => void): () => void
   readonly platform: NodeJS.Platform
   getSession(): Promise<string>
   syncNow(): Promise<void>
