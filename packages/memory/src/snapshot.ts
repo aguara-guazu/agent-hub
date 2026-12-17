@@ -1116,7 +1116,7 @@ export class SnapshotStore {
       const memory = databases.find(db => db.name === "memory.sqlite")
       const directories = result.clones.map(clone => clone.prefix) as SnapshotManifest["directories"]
       const unsigned: Omit<SnapshotManifest, "auth"> = {
-        format: FORMAT, version: 1, id, generation, created_at: createdAt, app_version: this.options.appVersion ?? "1.0.0",
+        format: FORMAT, version: 1, id, generation, created_at: createdAt, app_version: this.options.appVersion ?? "1.0.1",
         sqlite_version: memory?.sqlite_version ?? process.versions.sqlite ?? "unknown", compression, directories,
         entries, databases, counts: memory?.counts ?? {}, total_bytes: payload.offset,
         total_uncompressed: entries.reduce((sum, entry) => sum + entry.raw_bytes, 0),

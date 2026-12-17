@@ -1,6 +1,6 @@
 {
   "name": "agent-hub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Un solo hub para los MCP servers y skills de tus agentes: Claude Code, Codex CLI, Gemini CLI, Kiro, OpenCode, Antigravity y Claude Desktop.",
   "author": {
@@ -48,11 +48,11 @@
     "benchmark:memory": "npm run build --workspace @agenthub/memory && node scripts/benchmark-memory.mjs"
   },
   "dependencies": {
-    "@agenthub/core": "1.0.0",
-    "@agenthub/daemon": "1.0.0",
-    "@agenthub/gateway": "1.0.0",
-    "@agenthub/memory": "1.0.0",
-    "@agenthub/shared": "1.0.0",
+    "@agenthub/core": "1.0.1",
+    "@agenthub/daemon": "1.0.1",
+    "@agenthub/gateway": "1.0.1",
+    "@agenthub/memory": "1.0.1",
+    "@agenthub/shared": "1.0.1",
     "@fastify/cors": "11.1.0",
     "@fastify/static": "10.1.3",
     "@iarna/toml": "2.2.5",
