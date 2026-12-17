@@ -4,6 +4,12 @@
 
 Agent Hub reorganiza la memoria local para que la búsqueda consulte índices en lugar de recorrer toda la base. También reduce las consultas en segundo plano cuando no hay trabajo pendiente. En Ajustes, los respaldos `.ahb` reúnen las bases de datos, los archivos originales y las grabaciones finalizadas. Se pueden restaurar desde un archivo local.
 
+## Cómo recibir la actualización
+
+- Con las actualizaciones automáticas activadas, Agent Hub busca la versión nueva al abrirse y cada seis horas. Puede instalarla en macOS con Apple Silicon, Windows con instalador y Linux con AppImage si tiene permisos de escritura.
+- Si usás el ZIP portable de Windows o el paquete `.deb` de Linux, descargá el archivo de tu arquitectura e instalalo a mano. Consultá la [guía de instalación](https://github.com/aguara-guazu/agent-hub/blob/main/docs/installation.md).
+- En Linux ARM64, si la AppImage indica que falta `libz.so`, en Debian podés ejecutar `sudo apt install zlib1g-dev` y volver a abrirla. También podés usar [AgentHub-arm64.deb](https://github.com/aguara-guazu/agent-hub/releases/download/v1.0.0/AgentHub-arm64.deb).
+
 ## Primer arranque después de actualizar
 
 Si ya hay una base de memoria de 0.15, aparece **Actualizando tus datos…** con la etapa en curso, el tiempo transcurrido y una estimación de lo que falta. Hay que dejar la aplicación abierta. Las consultas de los agentes se reanudan cuando termina la actualización.
