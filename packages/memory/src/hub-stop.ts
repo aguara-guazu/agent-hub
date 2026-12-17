@@ -49,7 +49,7 @@ export interface HubStopView {
 
 type StopRow = Record<string, any> & { id: string; reason: HubStopReason; state: HubStopState }
 type BackupReceipt = { id: string }
-type BackupResult = { receipt: BackupReceipt | null } | { error: unknown }
+type BackupResult = { receipt: BackupReceipt } | { error: unknown }
 type PendingBackup = { controller: AbortController; task: Promise<BackupResult>; result?: BackupResult }
 
 /** Durable protocol that keeps MCP open while leaders coordinate and owns the non-MCP gate until UpdateDrain adopts it. */
@@ -66,7 +66,7 @@ export class HubStopCoordinator {
     chat: LocalChat
     fleet?: HubTeamRuntime
     admission: AdmissionGate
-    backup(reason?: string, signal?: AbortSignal): Promise<BackupReceipt | null>
+    backup(reason?: string, signal?: AbortSignal): Promise<BackupReceipt>
     confirmUpdate?(id: string): Promise<void>
     log: HubLog
     startupTransaction?: string
@@ -478,7 +478,7 @@ export class HubStopCoordinator {
   }
 
   /** The quit budget applies only to the optional backup, never to the leaders' coordination time. */
-  private async quitBackup(controller: AbortController): Promise<BackupReceipt | null> {
+  private async quitBackup(controller: AbortController): Promise<BackupReceipt> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       return await Promise.race([
@@ -556,7 +556,7 @@ export class HubStopCoordinator {
       try {
         controller.signal.throwIfAborted()
         const receipt = stop.reason === "update" ? await this.deps.backup("update", controller.signal) : await this.quitBackup(controller)
-        check(receipt?.id || (!receipt && stop.reason === "quit"), "Falta el respaldo de la actualización.", 409)
+        check(receipt?.id, "Falta el identificador del respaldo.", 409)
         return { receipt }
       } catch (error) { return { error } }
     })
@@ -581,10 +581,6 @@ export class HubStopCoordinator {
   private async recordBackup(stop: StopRow, result: BackupResult): Promise<void> {
     if ("receipt" in result) {
       const backup = result.receipt
-      if (!backup) {
-        this.log(stop.id, "backup_skipped", { reason: "empty_memory" })
-        return
-      }
       await this.deps.db.transaction(async sql => {
         await sql.query("UPDATE hub_stops SET backup_id=$2,updated_at=now() WHERE id=$1", [stop.id, backup.id])
         await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
