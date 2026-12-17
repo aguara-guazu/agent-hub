@@ -37,6 +37,7 @@ export interface HubStopView {
   force_at: string | null
   grace_started_at: string | null
   backup_id: string | null
+  backup_pending: boolean
   retry_not_before: string | null
   ready: boolean
   forced: boolean
@@ -48,6 +49,8 @@ export interface HubStopView {
 
 type StopRow = Record<string, any> & { id: string; reason: HubStopReason; state: HubStopState }
 type BackupReceipt = { id: string }
+type BackupResult = { receipt: BackupReceipt | null } | { error: unknown }
+type PendingBackup = { controller: AbortController; task: Promise<BackupResult>; result?: BackupResult }
 
 /** Durable protocol that keeps MCP open while leaders coordinate and owns the non-MCP gate until UpdateDrain adopts it. */
 export class HubStopCoordinator {
@@ -56,6 +59,7 @@ export class HubStopCoordinator {
   private drain: UpdateDrain | null = null
   private timer: ReturnType<typeof setTimeout> | undefined
   private tail: Promise<void> = Promise.resolve()
+  private readonly backups = new Map<string, PendingBackup>()
 
   constructor(private readonly deps: {
     db: MemoryDatabase
@@ -144,7 +148,8 @@ export class HubStopCoordinator {
         }
         return
       }
-      if (stop.reason === "quit" || this.deps.startupTransaction ||
+      // A backup without a receipt belonged to the previous core. Its promise cannot be resumed.
+      if (!stop.backup_id || stop.reason === "quit" || this.deps.startupTransaction ||
           (stop.source_id && stop.source_id === process.env.AGENTHUB_PREVIOUS_STOP_SOURCE)) {
         await this.cancelInherited(stop)
         return
@@ -473,8 +478,7 @@ export class HubStopCoordinator {
   }
 
   /** The quit budget applies only to the optional backup, never to the leaders' coordination time. */
-  private async quitBackup(): Promise<BackupReceipt | null> {
-    const controller = new AbortController()
+  private async quitBackup(controller: AbortController): Promise<BackupReceipt | null> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       return await Promise.race([
@@ -540,36 +544,65 @@ export class HubStopCoordinator {
     })
     this.deps.chat.events.emit("change")
     this.log(stop.id, "notified", { plans: livePlanIds.length })
-    if (!stop.backup_id) {
+    if (!stop.backup_id) this.startBackup(stop)
+  }
+
+  private startBackup(stop: StopRow): void {
+    const id = stop.id
+    if (this.backups.has(id)) return
+    const controller = new AbortController()
+    // Start after the current serial operation returns its view. Never chain the copy into the tail.
+    const task = this.tail.then(async (): Promise<BackupResult> => {
       try {
-        const backup = stop.reason === "update" ? await this.deps.backup("update") : await this.quitBackup()
-        if (!backup && stop.reason === "quit") {
-          this.log(stop.id, "backup_skipped", { reason: "empty_memory" })
-          return
-        }
-        check(backup?.id, "Falta el respaldo de la actualización.", 409)
-        await this.deps.db.transaction(async sql => {
-          await sql.query("UPDATE hub_stops SET backup_id=$2,last_error_code=NULL,last_error_detail=NULL,updated_at=now() WHERE id=$1", [stop.id, backup.id])
-          await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
-        })
-        this.log(stop.id, "backup_completed", { backup_id: backup.id })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        const cause = (error as { code?: unknown } | null)?.code
-        const fields = { error_code: "backup_failed", message, ...(typeof cause === "string" ? { cause_code: cause } : {}) }
-        this.log(stop.id, "backup_failed", fields)
-        // Keep the state selected by notification on quit. Status checks must not restart the backup.
-        if (stop.reason === "quit") {
-          await this.deps.db.transaction(sql => this.event(sql, stop.id, "backup_failed", fields))
-          return
-        }
-        await this.deps.db.transaction(async sql => {
-          await sql.query("UPDATE hub_stops SET last_error_code='backup_failed',last_error_detail=$2,updated_at=now() WHERE id=$1", [stop.id, message])
-          await this.event(sql, stop.id, "blocked", fields)
-        })
-        await this.terminal(await this.requireStop(stop.id), "postponed", "backup_failed")
+        controller.signal.throwIfAborted()
+        const receipt = stop.reason === "update" ? await this.deps.backup("update", controller.signal) : await this.quitBackup(controller)
+        check(receipt?.id || (!receipt && stop.reason === "quit"), "Falta el respaldo de la actualización.", 409)
+        return { receipt }
+      } catch (error) { return { error } }
+    })
+    const pending: PendingBackup = { controller, task }
+    this.backups.set(id, pending)
+    void task.then(result => this.exclusive(async () => {
+      if (this.backups.get(id) !== pending) return
+      pending.result = result
+      try { await this.advance(id) }
+      finally { this.arm(await this.requireStop(id)) }
+    })).catch(error => {
+      this.log(id, "blocked", { error_code: "backup_completion_failed", message: error instanceof Error ? error.message : String(error) })
+    })
+  }
+
+  private abandonBackup(id: string): void {
+    const pending = this.backups.get(id)
+    this.backups.delete(id)
+    pending?.controller.abort()
+  }
+
+  private async recordBackup(stop: StopRow, result: BackupResult): Promise<void> {
+    if ("receipt" in result) {
+      const backup = result.receipt
+      if (!backup) {
+        this.log(stop.id, "backup_skipped", { reason: "empty_memory" })
+        return
       }
+      await this.deps.db.transaction(async sql => {
+        await sql.query("UPDATE hub_stops SET backup_id=$2,updated_at=now() WHERE id=$1", [stop.id, backup.id])
+        await this.event(sql, stop.id, "backup_completed", { backup_id: backup.id })
+      })
+      this.log(stop.id, "backup_completed", { backup_id: backup.id })
+      return
     }
+    const { error } = result
+    const message = error instanceof Error ? error.message : String(error)
+    const cause = (error as { code?: unknown } | null)?.code
+    const fields = { error_code: "backup_failed", message, ...(typeof cause === "string" ? { cause_code: cause } : {}) }
+    this.log(stop.id, "backup_failed", fields)
+    await this.deps.db.transaction(async sql => {
+      if (stop.reason === "update") {
+        await sql.query("UPDATE hub_stops SET last_error_code='backup_failed',last_error_detail=$2,updated_at=now() WHERE id=$1", [stop.id, message])
+      }
+      await this.event(sql, stop.id, stop.reason === "update" ? "blocked" : "backup_failed", fields)
+    })
   }
 
   /** Finds launches admitted before the gate closed, including new members of an already confirmed plan. */
@@ -733,16 +766,25 @@ export class HubStopCoordinator {
       this.log(stop.id, "grace_started", { force_at: stop.force_at })
     }
     stop = await this.requireStop(stopId)
-    if (stop.reason === "update" && stop.last_error_code === "backup_failed") {
-      await this.terminal(stop, "postponed", "backup_failed")
-      return
-    }
     if (["requested", "notifying"].includes(stop.state)) {
       await this.prepare(stop)
       stop = await this.requireStop(stopId)
       if (stop.reason === "quit" && this.now() >= forceAt) return this.advance(stopId)
       if (stop.last_error_code || TERMINAL_STATES.includes(stop.state as typeof TERMINAL_STATES[number])) return
       if (this.now() >= deadline && now < deadline) return this.advance(stopId)
+    }
+    // Deadlines and grace take precedence. Keep admission open for leaders while the copy runs.
+    const backup = this.backups.get(stopId)
+    if (backup) {
+      if (!backup.result) return
+      // A failed database write retries only persistence on the next status, never the copy.
+      await this.recordBackup(stop, backup.result)
+      this.backups.delete(stopId)
+      stop = await this.requireStop(stopId)
+    }
+    if (stop.reason === "update" && !stop.backup_id) {
+      await this.terminal(stop, "postponed", "backup_failed")
+      return
     }
     let snapshot = await this.deps.fleet?.coordinatedSnapshot()
     await this.reconcile(stop, snapshot)
@@ -832,6 +874,7 @@ export class HubStopCoordinator {
   }
 
   private async forceStop(stop: StopRow, snapshot: Awaited<ReturnType<HubTeamRuntime["coordinatedSnapshot"]>> | undefined): Promise<void> {
+    this.abandonBackup(stop.id)
     if (stop.force_next_at && this.now() < Date.parse(stop.force_next_at)) return
     if (!await this.ensureGate(stop)) {
       const failures = Number(stop.force_gate_failures ?? 0) + 1
@@ -905,6 +948,7 @@ export class HubStopCoordinator {
       await this.event(sql, stop.id, state, { reason, reopened })
     })
     this.deps.chat.events.emit("change")
+    this.abandonBackup(stop.id)
     this.log(stop.id, state, { reason, reopened })
   }
 
@@ -934,6 +978,7 @@ export class HubStopCoordinator {
       transaction_id: stop.apply_transaction_id ?? null,
       requested_at: String(stop.requested_at), deadline_at: String(stop.deadline_at), force_at: stop.force_at ? String(stop.force_at) : null,
       grace_started_at: stop.grace_started_at ? String(stop.grace_started_at) : null, backup_id: stop.backup_id ?? null,
+      backup_pending: this.backups.has(stopId),
       retry_not_before: stop.retry_not_before ? String(stop.retry_not_before) : null,
       ready: stop.state === "ready", forced: stop.reason === "quit" && Boolean(stop.force_at) && this.now() >= Date.parse(stop.force_at),
       waiting_for: {
