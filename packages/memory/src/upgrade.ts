@@ -1,7 +1,7 @@
 import { promisify } from "node:util"
 import { execFile, spawnSync } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
-import { constants, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, constants, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { pipeline } from "node:stream/promises"
 import { join, resolve } from "node:path"
@@ -44,8 +44,28 @@ function origin(file: string) {
   return JSON.stringify([stamp(file), stamp(file + "-wal")])
 }
 
+// A connection that has read a WAL database keeps shared locks on the file and
+// its -shm until it closes. /proc/locks lists them even for processes whose
+// descriptors are private. Other files, or an idle rollback-journal database,
+// hold no lock and prove nothing. Only the inode is compared: on btrfs the
+// device differs from stat, and a coincidence only delays the cut.
+// Call only after ruling out this process: closing the file drops its own locks.
+function walLockUse(path: string): "busy" | "free" | "unknown" {
+  const header = Buffer.alloc(20)
+  const fd = openSync(path, "r")
+  try { readSync(fd, header, 0, header.length, 0) } finally { closeSync(fd) }
+  if (header.toString("latin1", 0, 16) !== "SQLite format 3\0" || header[18] !== 2 || header[19] !== 2) return "unknown"
+  const inodes = new Set(["", ...auxiliaries].flatMap(suffix => stat(path + suffix)?.ino.toString() ?? []))
+  for (const line of readFileSync("/proc/locks", "utf8").split("\n")) {
+    const inode = /\s[0-9a-f]+:[0-9a-f]+:(\d+)\s/.exec(line)?.[1]
+    if (inode && inodes.has(inode)) return "busy"
+  }
+  return "free"
+}
+
 // The profile is local to this user. Ignore only processes and descriptors
-// which vanished during enumeration. A permission error is not proof of idleness.
+// which vanished during enumeration. A permission error is not proof of idleness:
+// systemd --user, (sd-pam) or ssh-agent are never readable, so ask the kernel locks.
 function linuxFileUse(file: string): "busy" | "free" | "unknown" {
   try {
     const uid = process.geteuid?.()
@@ -53,23 +73,28 @@ function linuxFileUse(file: string): "busy" | "free" | "unknown" {
     const paths = new Set([path, ...auxiliaries.map(suffix => path + suffix)])
     const pids = readdirSync("/proc").filter(name => /^\d+$/.test(name))
     if (uid === undefined || !pids.includes(String(process.pid))) return "unknown"
+    let hidden = false
     for (const pid of pids) {
       const root = join("/proc", pid)
+      const skip = (error: unknown) => {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === "EACCES" && pid !== String(process.pid)) hidden = true
+        else if (code !== "ENOENT") throw error
+      }
       try {
         if (lstatSync(root).uid !== uid) continue
         const fds = join(root, "fd")
         for (const fd of readdirSync(fds)) {
           try {
             if (paths.has(readlinkSync(join(fds, fd)))) return "busy"
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-          }
+          } catch (error) { skip(error) }
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || pid === String(process.pid)) throw error
+        if (pid === String(process.pid)) throw error
+        skip(error)
       }
     }
-    return "free"
+    return hidden ? walLockUse(path) : "free"
   } catch { return "unknown" }
 }
 
