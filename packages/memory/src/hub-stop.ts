@@ -60,6 +60,7 @@ export class HubStopCoordinator {
   private timer: ReturnType<typeof setTimeout> | undefined
   private tail: Promise<void> = Promise.resolve()
   private readonly backups = new Map<string, PendingBackup>()
+  private readonly pendingCancellations = new Map<string, string>()
 
   constructor(private readonly deps: {
     db: MemoryDatabase
@@ -94,7 +95,9 @@ export class HubStopCoordinator {
       : stop.reason === "quit" && stop.grace_started_at && stop.force_at ? Date.parse(stop.force_at) : deadline)
     const renewalAt = stop.gate_owner === "coordinator" ? this.now() + GATE_RENEW_MS : Infinity
     const drainCheckAt = stop.gate_owner === "drain" ? this.now() + 60_000 : Infinity
-    const at = Math.min(protocolAt, renewalAt, drainCheckAt)
+    // Also finish a cancellation if the desktop stops retrying before the backup releases its barrier.
+    const cancelCheckAt = this.pendingCancellations.has(stop.id) ? this.now() + 2_000 : Infinity
+    const at = Math.min(protocolAt, renewalAt, drainCheckAt, cancelCheckAt)
     if (!Number.isFinite(at)) return
     const delay = Math.max(1_000, at - this.now())
     this.timer = setTimeout(() => {
@@ -283,9 +286,17 @@ export class HubStopCoordinator {
   async cancel(stopId: string, reason: string): Promise<HubStopView> {
     return this.exclusive(async () => {
       const stop = await this.requireStop(stopId)
-      check(!["applied", "resumed", "postponed", "cancelled"].includes(stop.state), "La parada ya no se puede cancelar.", 409)
+      if (stop.state === "cancelled") return this.view(stopId)
+      check(!["applied", "resumed", "postponed"].includes(stop.state), "La parada ya no se puede cancelar.", 409)
+      if (stop.reason === "quit" && stop.force_at && this.now() >= Date.parse(stop.force_at)) {
+        await this.advance(stopId)
+        this.arm(await this.requireStop(stopId))
+        throw new MemoryError(409, "Ya venció el plazo para cancelar el cierre forzado.")
+      }
       if (stop.gate_owner === "drain") await this.releaseDrain(stop)
-      await this.terminal(await this.requireStop(stopId), "cancelled", reason)
+      // Preserve the first reason even if a foreign gate delays confirmation past the HTTP response.
+      if (!this.pendingCancellations.has(stopId)) this.pendingCancellations.set(stopId, reason)
+      await this.advance(stopId)
       const result = await this.requireStop(stopId)
       check(result.state === "cancelled", "La reapertura no quedó confirmada; la parada sigue activa.", 409)
       return this.view(stopId)
@@ -348,6 +359,7 @@ export class HubStopCoordinator {
       await this.advance(stopId)
       this.drain = drain
       const stop = await this.requireStop(stopId)
+      check(!this.pendingCancellations.has(stopId), "La cancelación de la parada está pendiente.", 409)
       check(stop.state === "ready", "La flota todavía no confirmó una parada segura.", 409)
       check(stop.reason !== "update" || stop.backup_id, "Falta el respaldo de la actualización.", 409)
       if (stop.gate_owner === "drain") {
@@ -386,6 +398,7 @@ export class HubStopCoordinator {
     return this.exclusive(async () => {
       this.drain = drain
       let stop = await this.requireStop(stopId)
+      check(!this.pendingCancellations.has(stopId), "La cancelación de la parada está pendiente.", 409)
       check(stop.state === "ready" || stop.state === "applied", "La parada no está lista para aplicar.", 409)
       check(stop.drain_boot_id && stop.drain_lease && stop.drain_generation !== null && stop.drain_generation !== undefined,
         "La parada no tiene un lease verificable para aplicar.", 409)
@@ -719,8 +732,17 @@ export class HubStopCoordinator {
     if (TERMINAL_STATES.includes(stop.state as typeof TERMINAL_STATES[number]) || stop.state === "applied") return
     const now = this.now(), deadline = Date.parse(stop.deadline_at), forceAt = stop.force_at ? Date.parse(stop.force_at) : Infinity
     // Manual quit is irreversible at force_at by explicit contract; it outranks backup, authority and liveness blockers.
-    if (stop.reason === "quit" && now >= forceAt && stop.state !== "ready") {
-      await this.forceStop(stop, await this.deps.fleet?.coordinatedSnapshot())
+    if (stop.reason === "quit" && now >= forceAt) {
+      this.pendingCancellations.delete(stopId)
+      if (stop.state !== "ready") {
+        await this.forceStop(stop, await this.deps.fleet?.coordinatedSnapshot())
+        return
+      }
+    }
+    // All paths, including backup completion, must settle cancellation before touching the fleet.
+    const cancellation = this.pendingCancellations.get(stopId)
+    if (cancellation !== undefined) {
+      await this.terminal(stop, "cancelled", cancellation)
       return
     }
     const drainActive = stop.gate_owner === "drain" && (this.drainCommitted(stop) || this.drainLeaseValid(stop) || Boolean(this.drain?.hasPendingAttempt))
@@ -943,8 +965,9 @@ export class HubStopCoordinator {
       await sql.query("UPDATE chat_status_notices SET cancelled_at=COALESCE(cancelled_at,now()),error=$2 WHERE turn_id LIKE $1 AND handled_at IS NULL", [`%:${stop.id}:%`, `Parada ${state}`])
       await this.event(sql, stop.id, state, { reason, reopened })
     })
-    this.deps.chat.events.emit("change")
+    this.pendingCancellations.delete(stop.id)
     this.abandonBackup(stop.id)
+    this.deps.chat.events.emit("change")
     this.log(stop.id, state, { reason, reopened })
   }
 
