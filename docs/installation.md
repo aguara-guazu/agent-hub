@@ -26,7 +26,9 @@ El instalador no pide permisos de administrador y deja la app en el menú Inicio
 curl -fL "https://github.com/aguara-guazu/agent-hub/releases/latest/download/AgentHub-$(uname -m | sed 's/aarch64/arm64/').AppImage" -o ~/AgentHub.AppImage && chmod +x ~/AgentHub.AppImage && ~/AgentHub.AppImage
 ```
 
-Es la versión portable, sin instalar nada. Para Debian y Ubuntu hay `.deb` (`AgentHub-amd64.deb` y `AgentHub-arm64.deb`) que se instalan con `sudo apt install ./AgentHub-amd64.deb`. El ícono queda en la bandeja del sistema.
+La AppImage es portable. En Linux ARM64 necesita `libz.so`. Si al abrirla aparece `libz.so: cannot open shared object file`, en Debian ejecutá `sudo apt install zlib1g-dev` y volvé a abrirla.
+
+En Debian y Ubuntu también podés descargar el paquete `.deb` e instalarlo con `sudo apt install ./AgentHub-amd64.deb` en x64 o `sudo apt install ./AgentHub-arm64.deb` en ARM64. El ícono queda en la bandeja del sistema.
 
 **Primer arranque.** La app deja un catálogo inicial de MCP servers públicos listos para «Conectar cuenta», detecta los clientes instalados (Claude Code, Codex CLI, Gemini CLI, Kiro, OpenCode, Antigravity y Claude Desktop) y escribe en cada uno una única entrada `hub`. No hace falta cuenta ni otro equipo.
 
