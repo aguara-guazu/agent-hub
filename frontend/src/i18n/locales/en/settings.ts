@@ -120,6 +120,7 @@ const settings = {
         transaction_required: "the coordinated stop could not be completed; it will be retried",
         stop_resumed: "the coordinated stop could not be completed; it will be retried",
         unexpected: "the coordinated stop could not be completed; it will be retried",
+        backup_pending: "creating the backup before the update",
         backup_failed: "the backup before the stop could not be created",
         coordinator_authority_changed: "a team leader changed during the stop",
         drain_not_ready: "the hub still has work in progress",

@@ -118,6 +118,7 @@ const settings = {
         transaction_required: "no se pudo completar la parada coordinada; se reintentará",
         stop_resumed: "no se pudo completar la parada coordinada; se reintentará",
         unexpected: "no se pudo completar la parada coordinada; se reintentará",
+        backup_pending: "creando la copia de seguridad previa",
         backup_failed: "no se pudo crear la copia de seguridad previa",
         coordinator_authority_changed: "cambió el líder de un equipo durante la parada",
         drain_not_ready: "el hub todavía tiene trabajo en curso",
