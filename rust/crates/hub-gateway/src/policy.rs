@@ -117,7 +117,7 @@ pub fn unknown_tool_message(exposed_name: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidSnapshot;
 
-fn entries<'a>(value: Option<&'a Value>) -> Result<&'a [Value], InvalidSnapshot> {
+fn entries(value: Option<&Value>) -> Result<&[Value], InvalidSnapshot> {
     match value {
         None | Some(Value::Null) => Ok(&[]),
         Some(Value::Array(items)) if items.iter().all(|item| !item.is_null()) => Ok(items),
