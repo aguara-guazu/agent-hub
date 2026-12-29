@@ -14,11 +14,13 @@ getrandom.workspace = true
 flate2.workspace = true
 half.workspace = true
 hex.workspace = true
+hmac.workspace = true
 md-5.workspace = true
 regress.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 uuid.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

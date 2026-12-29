@@ -38,6 +38,12 @@ pub fn locale_compare(a: &str, b: &str) -> Ordering {
 }
 
 /// `String.prototype.length`.
+/// The order of `Array.prototype.sort` without a comparator: UTF-16 code units, where a
+/// supplementary character sorts before the private use area.
+pub fn sort_compare(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
 pub fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
