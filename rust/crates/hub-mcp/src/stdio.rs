@@ -5,7 +5,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::framing::ReadBuffer;
-use crate::peer::{CHANNEL_CAPACITY, Channels};
+use crate::peer::CHANNEL_CAPACITY;
+use crate::transport::{Channels, Incoming};
 
 /// Channels of a transport and the task that writes; awaiting it flushes what was queued.
 pub struct Stdio {
@@ -47,7 +48,7 @@ where
             }
             while let Some(message) = buffer.next_message() {
                 if let Ok(message) = message
-                    && deliver.send(message).await.is_err()
+                    && deliver.send(Incoming::Message(message)).await.is_err()
                 {
                     return;
                 }

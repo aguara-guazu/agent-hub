@@ -9,8 +9,8 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
-use crate::peer::Channels;
 use crate::stdio::{Stdio, stdio};
+use crate::transport::Channels;
 
 /// Grace given to each step of the shutdown.
 const CLOSE_GRACE: Duration = Duration::from_millis(2000);

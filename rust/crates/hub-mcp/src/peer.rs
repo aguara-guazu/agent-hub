@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::jsonrpc::{Message, RequestId, RpcError};
 use crate::protocol::error_code;
+use crate::transport::{Channels, Incoming, TransportError};
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(60_000);
 /// Messages a transport may queue in each direction before the producer waits.
@@ -33,14 +34,33 @@ pub trait Handler: Send + Sync + 'static {
 
 impl Handler for () {}
 
-/// The two directions of a connected transport. Closing `incoming` ends the peer; the transport
-/// stops writing when `outgoing` has no senders left.
-pub struct Channels {
-    pub outgoing: mpsc::Sender<Message>,
-    pub incoming: mpsc::Receiver<Message>,
+/// Why a request has no result.
+#[derive(Debug, PartialEq)]
+pub enum RequestError {
+    /// The server answered an error, the request timed out or the connection closed.
+    Rpc(RpcError),
+    Transport(TransportError),
 }
 
-type Pending = Option<HashMap<i64, oneshot::Sender<Result<JsValue, RpcError>>>>;
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rpc(error) => error.fmt(formatter),
+            Self::Transport(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+impl From<RpcError> for RequestError {
+    fn from(error: RpcError) -> Self {
+        Self::Rpc(error)
+    }
+}
+
+type Reply = Result<JsValue, RequestError>;
+type Pending = Option<HashMap<i64, oneshot::Sender<Reply>>>;
 
 struct State {
     /// `None` once the connection is closed.
@@ -90,7 +110,7 @@ impl State {
         lock(&self.outgoing).take();
         if let Some(pending) = lock(&self.pending).take() {
             for reply in pending.into_values() {
-                let _ = reply.send(Err(closed_error()));
+                let _ = reply.send(Err(closed_error().into()));
             }
         }
         lock(&self.active).clear();
@@ -121,8 +141,17 @@ impl Peer {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    message = incoming.recv() => match message {
-                        Some(message) => receive(&reader, handler.as_ref(), message),
+                    received = incoming.recv() => match received {
+                        Some(Incoming::Message(message)) => {
+                            receive(&reader, handler.as_ref(), message);
+                        }
+                        // A negative id marks a failure of the connection itself.
+                        Some(Incoming::Failed { id: RequestId::Number(id), .. }) if id < 0.0 => {
+                            break;
+                        }
+                        Some(Incoming::Failed { id, error }) => {
+                            resolve(&reader, &id, Err(RequestError::Transport(error)));
+                        }
                         None => break,
                     },
                     _ = closed.wait_for(|closed| *closed) => break,
@@ -139,7 +168,7 @@ impl Peer {
         method: &str,
         params: Option<JsValue>,
         timeout: Duration,
-    ) -> Result<JsValue, RpcError> {
+    ) -> Result<JsValue, RequestError> {
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = oneshot::channel();
         lock(&self.0.pending)
@@ -154,7 +183,9 @@ impl Peer {
                     params,
                 })
                 .await?;
-            response.await.map_err(|_| closed_error())?
+            response
+                .await
+                .map_err(|_| RequestError::from(closed_error()))?
         };
         match tokio::time::timeout(timeout, exchange).await {
             Ok(result) => result,
@@ -171,7 +202,7 @@ impl Peer {
                     ),
                 ]);
                 let _ = self.notify("notifications/cancelled", Some(params)).await;
-                Err(error)
+                Err(error.into())
             }
         }
     }
@@ -206,7 +237,7 @@ fn receive(state: &Arc<State>, handler: &dyn Handler, message: Message) {
         Message::Response { id, result } => resolve(state, &id, Ok(result)),
         Message::Error { id, error } => {
             if let Some(id) = id {
-                resolve(state, &id, Err(error));
+                resolve(state, &id, Err(error.into()));
             }
         }
         Message::Notification { method, params } => {
@@ -260,7 +291,7 @@ fn receive(state: &Arc<State>, handler: &dyn Handler, message: Message) {
 }
 
 /// Response ids are matched as `Number(id)`.
-fn resolve(state: &State, id: &RequestId, outcome: Result<JsValue, RpcError>) {
+fn resolve(state: &State, id: &RequestId, outcome: Reply) {
     let number = match id {
         RequestId::Number(number) => Some(*number),
         RequestId::String(text) => text.to_string_lossy().trim().parse::<f64>().ok(),

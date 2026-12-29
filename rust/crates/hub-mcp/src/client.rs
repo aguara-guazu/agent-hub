@@ -7,14 +7,16 @@ use std::time::Duration;
 use hub_js::JsValue;
 
 use crate::jsonrpc::RpcError;
-use crate::peer::{Channels, Handler, Peer, object};
+use crate::peer::{Handler, Peer, RequestError, object};
 use crate::protocol::{LATEST_PROTOCOL_VERSION, error_code, is_supported};
 use crate::shapes;
+use crate::transport::{Channels, TransportError};
 
 #[derive(Debug)]
 pub enum ClientError {
     /// The server answered an error, the request timed out or the connection closed.
     Rpc(RpcError),
+    Transport(TransportError),
     UnsupportedProtocol(String),
     /// The result does not satisfy the SDK schema of the method.
     InvalidResult(&'static str),
@@ -24,6 +26,7 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rpc(error) => error.fmt(formatter),
+            Self::Transport(error) => error.fmt(formatter),
             Self::UnsupportedProtocol(version) => {
                 write!(
                     formatter,
@@ -38,6 +41,15 @@ impl std::fmt::Display for ClientError {
 }
 
 impl std::error::Error for ClientError {}
+
+impl From<RequestError> for ClientError {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Rpc(error) => Self::Rpc(error),
+            RequestError::Transport(error) => Self::Transport(error),
+        }
+    }
+}
 
 impl From<RpcError> for ClientError {
     fn from(error: RpcError) -> Self {

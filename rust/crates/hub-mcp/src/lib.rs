@@ -3,9 +3,13 @@
 pub mod child;
 pub mod client;
 pub mod framing;
+pub mod http;
 pub mod jsonrpc;
+pub mod network;
 pub mod peer;
 pub mod protocol;
 pub mod server;
 pub mod shapes;
+pub mod sse;
 pub mod stdio;
+pub mod transport;

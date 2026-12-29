@@ -6,9 +6,10 @@ use std::time::Duration;
 use hub_js::JsValue;
 
 use crate::jsonrpc::RpcError;
-use crate::peer::{Channels, Handler, HandlerFuture, Peer, object};
+use crate::peer::{Handler, HandlerFuture, Peer, RequestError, object};
 use crate::protocol::{error_code, negotiate};
 use crate::shapes;
+use crate::transport::Channels;
 
 /// The tools a server exposes.
 pub trait Tools: Send + Sync + 'static {
@@ -160,7 +161,7 @@ impl Server {
     }
 
     /// The `uri` of each root the client declares.
-    pub async fn list_roots(&self, timeout: Duration) -> Result<Vec<String>, RpcError> {
+    pub async fn list_roots(&self, timeout: Duration) -> Result<Vec<String>, RequestError> {
         let result = self.peer.request("roots/list", None, timeout).await?;
         let result = shapes::list_roots_result(&result).ok_or_else(|| {
             RpcError::new(error_code::INVALID_PARAMS, "Invalid roots/list result")

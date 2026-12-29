@@ -1,10 +1,12 @@
 //! Lifecycle of requests between two peers over in-memory stdio.
 
+#![allow(clippy::panic)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use hub_js::JsValue;
-use hub_mcp::peer::{Handler, HandlerFuture, Peer};
+use hub_mcp::peer::{Handler, HandlerFuture, Peer, RequestError};
 use hub_mcp::protocol::error_code;
 use hub_mcp::stdio::stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
@@ -30,6 +32,13 @@ fn pair() -> (Peer, Peer) {
     (start(near, Arc::new(())), start(far, Arc::new(Echo)))
 }
 
+fn code(error: RequestError) -> i64 {
+    match error {
+        RequestError::Rpc(error) => error.code,
+        RequestError::Transport(error) => panic!("{error}"),
+    }
+}
+
 const LONG: Duration = Duration::from_secs(5);
 
 #[tokio::test]
@@ -41,7 +50,7 @@ async fn answers_ping_results_and_unknown_methods() {
     let pong = client.request("ping", None, LONG).await;
     assert_eq!(pong, Ok(JsValue::Object(Vec::new())));
     let unknown = client.request("nope", None, LONG).await.unwrap_err();
-    assert_eq!(unknown.code, error_code::METHOD_NOT_FOUND);
+    assert_eq!(code(unknown), error_code::METHOD_NOT_FOUND);
 }
 
 #[tokio::test]
@@ -56,7 +65,7 @@ async fn a_timeout_cancels_and_a_close_fails_what_is_pending() {
         .request("slow", None, Duration::from_millis(20))
         .await
         .unwrap_err();
-    assert_eq!(timed_out.code, error_code::REQUEST_TIMEOUT);
+    assert_eq!(code(timed_out), error_code::REQUEST_TIMEOUT);
     assert_eq!(
         lines.next_line().await.unwrap().unwrap(),
         r#"{"method":"slow","jsonrpc":"2.0","id":0}"#
@@ -73,7 +82,7 @@ async fn a_timeout_cancels_and_a_close_fails_what_is_pending() {
     lines.next_line().await.unwrap().unwrap();
     far_write.shutdown().await.unwrap();
     let closed = waiting.await.unwrap().unwrap_err();
-    assert_eq!(closed.code, error_code::CONNECTION_CLOSED);
+    assert_eq!(code(closed), error_code::CONNECTION_CLOSED);
     assert!(client.is_closed());
 }
 
