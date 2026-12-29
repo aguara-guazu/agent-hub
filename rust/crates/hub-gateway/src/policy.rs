@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use hub_contracts::core::{build_exposed_name, digest_json};
-use hub_js::locale_compare;
+use hub_contracts::core::{build_exposed_name, sha256};
+use hub_js::{JsValue, KeyOrder, locale_compare};
 use serde_json::{Value, json};
 
 use crate::spec::{UpstreamSpec, text_or};
@@ -22,11 +22,12 @@ pub const DECISION_DENY: &str = "deny";
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Digest of the arguments of a call, reported in their place.
-pub fn args_digest(arguments: Option<&Value>) -> String {
-    match arguments {
-        None | Some(Value::Null) => digest_json(&json!({})),
-        Some(arguments) => digest_json(arguments),
-    }
+pub fn args_digest(arguments: Option<&JsValue>) -> String {
+    let empty = JsValue::Object(Vec::new());
+    let arguments = arguments
+        .filter(|value| **value != JsValue::Null)
+        .unwrap_or(&empty);
+    sha256(hub_js::canonical(arguments, KeyOrder::Locale).as_bytes())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -469,8 +470,10 @@ impl PolicyStore {
         if raw == disk.content {
             return false;
         }
-        let Some(view) = serde_json::from_str(&raw)
+        // Parsed as JavaScript does, which admits the lone surrogates `serde_json` refuses.
+        let Some(view) = hub_js::parse(&raw)
             .ok()
+            .map(|payload| payload.to_serde())
             .and_then(|payload| SnapshotView::from_snapshot(&payload).ok())
         else {
             return false;
