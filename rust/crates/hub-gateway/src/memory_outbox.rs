@@ -39,6 +39,14 @@ pub(crate) fn now_ms() -> u64 {
         })
 }
 
+/// `new Date().toISOString()`.
+pub(crate) fn now_iso() -> String {
+    i64::try_from(now_ms())
+        .ok()
+        .and_then(hub_js::iso_string)
+        .unwrap_or_default()
+}
+
 /// An upstream call that completes a delivery when it runs.
 pub struct Reread {
     pub server: String,

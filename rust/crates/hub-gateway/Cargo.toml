@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "agenthub-gateway"
+path = "src/main.rs"
+
 [dependencies]
 base64.workspace = true
 getrandom.workspace = true
@@ -13,7 +17,7 @@ hub-contracts.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
 reqwest.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "macros", "process", "rt", "signal", "sync", "time"] }
 serde_json.workspace = true
 url.workspace = true
 
