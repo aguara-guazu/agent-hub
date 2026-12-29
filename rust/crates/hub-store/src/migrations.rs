@@ -17,6 +17,8 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MIGRATIONS_JSON: &str = include_str!("../assets/migrations.json");
@@ -269,6 +271,17 @@ pub fn migrate_engine(engine: &Engine, options: MigrationOptions) -> Result<usiz
         }
         Ok(())
     };
+    // The checkpoints run between statements; this also stops the one in progress.
+    let interrupt = engine.connection().get_interrupt_handle();
+    let (finished, expired) = channel::<()>();
+    let timeout = options.timeout;
+    let watchdog = thread::Builder::new()
+        .name("hub-store-migration-watchdog".to_owned())
+        .spawn(move || {
+            if expired.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+                interrupt.interrupt();
+            }
+        })?;
     engine.exec("BEGIN IMMEDIATE")?;
     let mut run = || -> Result<usize> {
         engine.exec(VERSIONS_TABLE)?;
@@ -306,7 +319,11 @@ pub fn migrate_engine(engine: &Engine, options: MigrationOptions) -> Result<usiz
         checkpoint()?;
         Ok(applied)
     };
-    match run().and_then(|applied| engine.exec("COMMIT").map(|()| applied)) {
+    let outcome = run().and_then(|applied| engine.exec("COMMIT").map(|()| applied));
+    drop(finished);
+    // The thread only waits and interrupts: nothing to recover from it.
+    let _ = watchdog.join();
+    match outcome {
         Ok(applied) => Ok(applied),
         Err(error) => {
             // The original failure is reported; a finished transaction rejects the rollback.
@@ -316,9 +333,26 @@ pub fn migrate_engine(engine: &Engine, options: MigrationOptions) -> Result<usiz
     }
 }
 
+/// What a failed migration reports outside the crate; the raw failure goes to the log.
+pub(crate) fn migration_error(error: Error) -> Error {
+    let code = error.to_string();
+    if matches!(
+        code.as_str(),
+        "memory_migration_failed" | "memory_schema_newer" | "database_hardlink_unsupported"
+    ) {
+        return error;
+    }
+    crate::log::report("migration", &error);
+    Error::rejected("memory_migration_failed")
+}
+
 /// Migrates a database file under its exclusive data lock. A newer or inconsistent schema is
 /// refused without being modified.
 pub fn migrate_file(file: &Path, options: MigrationOptions) -> Result<usize> {
+    migrate_locked(file, options).map_err(migration_error)
+}
+
+fn migrate_locked(file: &Path, options: MigrationOptions) -> Result<usize> {
     if validate_versions(&read_versions(file)?)? == VersionState::Current {
         return Ok(0);
     }

@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
+use hub_store::database_files;
 use hub_store::gate::{GateOptions, GatedDatabase};
 use hub_store::locks::{
     Admission, DataHandleProvider, LockOptions, LockProbe, acquire_file_lock, acquire_file_locks,
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 struct Scratch(PathBuf);
@@ -193,6 +195,11 @@ fn providers_and_restore_markers() {
     assert!(restore_state_block(&file).unwrap().is_some());
     clear_restore_markers(&files, "g1").unwrap();
     assert_eq!(restore_state_block(&file).unwrap(), None);
+    // A marker holding only its generation is cleared too.
+    let marker = hub_store::restore::restore_marker_path(&file).unwrap();
+    std::fs::write(&marker, r#"{"generation":"g3"}"#).unwrap();
+    clear_restore_markers(&files, "g3").unwrap();
+    assert!(!marker.exists());
     drop(registration);
 }
 
@@ -324,4 +331,52 @@ fn several_locks_are_taken_in_the_order_of_the_reference() {
         order,
         ["memory 2", "memory-2", "memory", "\u{1f600}", "\u{e000}"]
     );
+}
+
+/// Size, copy and hash of a database while this process holds its data lock.
+#[test]
+fn file_operations_keep_the_lock_of_this_process() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("memory-v1.sqlite");
+    let live = rusqlite::Connection::open(&file).unwrap();
+    live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1);")
+        .unwrap();
+    let lock = database_lock_path(&file).unwrap();
+    let held = acquire_shared_lock(&lock, short()).unwrap();
+    assert!(database_files::exists(&file).unwrap());
+    assert!(database_files::size(&file).unwrap() > 0);
+    let target = scratch.0.join("copy.sqlite");
+    database_files::copy(&file, &target).unwrap();
+    let copied: i64 = rusqlite::Connection::open(&target)
+        .unwrap()
+        .query_row("SELECT x FROM t", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(copied, 1);
+    assert_eq!(database_files::sha256(&file, &scratch.0).unwrap().len(), 64);
+    // A copy taken while another thread writes finishes and is whole.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (stop, file) = (stop.clone(), file.clone());
+        thread::spawn(move || {
+            let other = rusqlite::Connection::open(file).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                other
+                    .execute("INSERT INTO t VALUES(zeroblob(4096))", [])
+                    .unwrap();
+            }
+        })
+    };
+    thread::sleep(Duration::from_millis(200));
+    let busy = scratch.0.join("busy.sqlite");
+    database_files::copy(&file, &busy).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let check: String = rusqlite::Connection::open(&busy)
+        .unwrap()
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    assert!(!free_for_another_process(&lock));
+    drop(held);
 }

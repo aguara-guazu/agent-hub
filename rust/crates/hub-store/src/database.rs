@@ -11,8 +11,8 @@ use crate::locks::{
     acquire_shared_lock, admission_for_lock, register_data_handle_provider,
 };
 use crate::migrations::{
-    MigrationOptions, VersionState, migrate_engine, migrate_file, migration_count, read_versions,
-    validate_versions,
+    MigrationOptions, VersionState, migrate_engine, migrate_file, migration_count, migration_error,
+    read_versions, validate_versions,
 };
 use crate::paths::{
     FileIdentity, database_file_identity, database_lock_path, verify_database_identity,
@@ -546,7 +546,8 @@ impl Database {
         let _startup = acquire_file_lock(
             &directory.join("backups").join(".migration.lock"),
             LockOptions::with_timeout(migration.timeout),
-        )?;
+        )
+        .map_err(migration_error)?;
         if probe()? == VersionState::Pending {
             migrate_file(file, migration)?;
         }

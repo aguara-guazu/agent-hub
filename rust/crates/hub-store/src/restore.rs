@@ -21,7 +21,7 @@ const TERMINAL: [&str; 4] = ["restore_complete", "closed", "rolled_back", "faile
 enum Marker {
     Absent,
     Invalid,
-    Generation(String),
+    Pending,
 }
 
 pub fn restore_marker_path(file: &Path) -> Result<PathBuf> {
@@ -48,7 +48,7 @@ fn read_marker(path: &Path) -> Marker {
             if string(&value, "journal").is_some()
                 && matches!(value.get("targets"), Some(JsValue::Array(_))) =>
         {
-            string(&value, "generation").map_or(Marker::Invalid, Marker::Generation)
+            string(&value, "generation").map_or(Marker::Invalid, |_| Marker::Pending)
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Marker::Absent,
         _ => Marker::Invalid,
@@ -61,7 +61,7 @@ fn parent(path: &Path) -> &Path {
 
 pub fn remove_restore_marker(file: &Path) -> Result<bool> {
     let marker = restore_marker_path(file)?;
-    if !matches!(read_marker(&marker), Marker::Generation(_)) {
+    if !matches!(read_marker(&marker), Marker::Pending) {
         return Ok(false);
     }
     fs::remove_file(&marker)?;
@@ -108,7 +108,13 @@ pub fn clear_restore_markers(files: &[PathBuf], generation: &str) -> Result<()> 
     let mut directories = Vec::new();
     for file in files {
         let marker = restore_marker_path(file)?;
-        if !matches!(read_marker(&marker), Marker::Generation(found) if found == generation) {
+        // Only the generation decides, whatever else the marker holds.
+        let current = read_json(&marker).ok().flatten();
+        if current
+            .and_then(|value| string(&value, "generation"))
+            .as_deref()
+            != Some(generation)
+        {
             continue;
         }
         fs::remove_file(&marker)?;
@@ -234,7 +240,7 @@ pub fn restore_published_pending_reason(directory: &Path) -> Result<Option<Strin
 fn blocked(file: &Path, pending: fn(&Path) -> Result<Option<String>>) -> Result<Option<String>> {
     match read_marker(&restore_marker_path(file)?) {
         Marker::Invalid => return Ok(Some("journal_invalid".into())),
-        Marker::Generation(_) => return Ok(Some("restore_pending".into())),
+        Marker::Pending => return Ok(Some("restore_pending".into())),
         Marker::Absent => {}
     }
     let absolute = resolve(file)?;

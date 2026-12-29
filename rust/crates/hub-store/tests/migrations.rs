@@ -183,3 +183,45 @@ fn unknown_versions_leave_the_file_untouched() {
         assert!(!file.with_extension("sqlite-wal").exists());
     }
 }
+
+/// The deadline also stops a statement that is running, and the transaction is undone.
+#[test]
+fn the_deadline_interrupts_the_statement_in_progress() {
+    let scratch = std::env::temp_dir().join(format!("hub-slow-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let file = scratch.join("memory-v1.sqlite");
+    let setup = rusqlite::Connection::open(&file).unwrap();
+    setup
+        .execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP);
+             CREATE TRIGGER slow AFTER INSERT ON schema_versions BEGIN
+               SELECT count(*) FROM (
+                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<300000000)
+                 SELECT x FROM c);
+             END;",
+        )
+        .unwrap();
+    let options = MigrationOptions {
+        timeout: std::time::Duration::from_millis(400),
+        ..MigrationOptions::default()
+    };
+    let started = std::time::Instant::now();
+    let error = migrate_file(&file, options).unwrap_err();
+    assert_eq!(error.to_string(), "memory_migration_failed");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let tables: i64 = setup
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tables, 2);
+    assert_eq!(tables, 2);
+    // An engine failure leaves as the code of 1.0.1.
+    let damaged = scratch.join("damaged.sqlite");
+    std::fs::write(&damaged, vec![7u8; 8192]).unwrap();
+    let error = migrate_file(&damaged, MigrationOptions::default()).unwrap_err();
+    assert_eq!(error.to_string(), "memory_migration_failed");
+    std::fs::remove_dir_all(scratch).unwrap();
+}
