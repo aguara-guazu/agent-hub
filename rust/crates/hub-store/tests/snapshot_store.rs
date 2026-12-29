@@ -120,8 +120,19 @@ fn creation_sanitizing_retention_and_confirmation() {
         assert_eq!(error.status(), 409);
         fs::remove_file(link).unwrap();
     }
+    // A hard link to a database or lock of the profile is refused without opening it.
+    #[cfg(unix)]
+    {
+        let link = root.join("memory/originals/link");
+        for held in ["hub.db-shm", "hub.db-wal"] {
+            fs::hard_link(root.join(held), &link).unwrap();
+            let error = store.create(CreateOptions::default()).unwrap_err();
+            assert_eq!(error.to_string(), "snapshot_profile_file_in_tree");
+            fs::remove_file(&link).unwrap();
+        }
+    }
     let failed = store.journals().unwrap();
-    assert_eq!(failed.iter().filter(|j| j.state == "failed").count(), 1);
+    assert_eq!(failed.iter().filter(|j| j.state == "failed").count(), 3);
     let backups = root.join("memory/backups");
     let leftovers: Vec<String> = fs::read_dir(&backups)
         .unwrap()
