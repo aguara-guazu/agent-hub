@@ -8,11 +8,16 @@ const PORT_KEY = /(^|_)port$/i
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
-function normalizeScalar(value, key) {
+function alias(value, kind, aliases) {
+  if (!aliases.has(value)) aliases.set(value, `${kind}-${aliases.size + 1}`)
+  return aliases.get(value)
+}
+
+function normalizeScalar(value, key, aliases) {
   if (typeof value === "string") {
-    if (UUID.test(value)) return "<identifier>"
-    if (value.startsWith("file:///") && value.includes("agenthub-parity-")) return "<isolated-path>"
-    if (IDENTIFIER_KEY.test(key) && value.length >= 16) return "<identifier>"
+    if (UUID.test(value)) return alias(value, "uuid", aliases)
+    if (value.startsWith("file:///") && value.includes("agenthub-parity-")) return alias(value, "isolated-path", aliases)
+    if (IDENTIFIER_KEY.test(key) && value.length >= 16) return alias(value, "identifier", aliases)
     if (DATE_KEY.test(key) && ISO_DATE.test(value)) return "<timestamp>"
     if (PORT_KEY.test(key) && /^\d+$/.test(value)) return "<port>"
     return value
@@ -21,12 +26,12 @@ function normalizeScalar(value, key) {
   return value
 }
 
-export function normalizeValue(value, key = "") {
-  if (Array.isArray(value)) return value.map(item => normalizeValue(item, key))
+export function normalizeValue(value, key = "", aliases = new Map()) {
+  if (Array.isArray(value)) return value.map(item => normalizeValue(item, key, aliases))
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.keys(value).sort().map(name => [name, normalizeValue(value[name], name)]))
+    return Object.fromEntries(Object.keys(value).sort().map(name => [name, normalizeValue(value[name], name, aliases)]))
   }
-  return normalizeScalar(value, key)
+  return normalizeScalar(value, key, aliases)
 }
 
 export function normalizeHeaders(headers = {}) {
