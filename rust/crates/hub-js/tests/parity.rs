@@ -1,8 +1,9 @@
 //! Differential cases recorded from the runtime of 1.0.1 (Electron 44.3.0, Node 24.20.0).
 
 use hub_js::{
-    Error, JsString, JsValue, KeyOrder, MAX_DEPTH, canonical, iso_string, locale_compare, lower,
-    normalize_timestamp, parse, parse_date, parse_date_in, stringify, upper, utf16_len, zone,
+    Error, JSON_THREAD_STACK, JsString, JsValue, KeyOrder, MAX_DEPTH, canonical, iso_string,
+    locale_compare, lower, normalize_timestamp, parse, parse_date, parse_date_in, stringify, upper,
+    utf16_len, zone,
 };
 use serde_json::Value;
 
@@ -40,17 +41,28 @@ fn nesting_is_bounded() {
 }
 
 #[test]
-fn deepest_value_fits_a_default_thread_stack() {
-    let text = "{\"a\":".repeat(MAX_DEPTH) + "1" + &"}".repeat(MAX_DEPTH);
+fn deepest_values_fit_the_json_thread_stack() {
+    let object = "{\"a\":".repeat(999) + "1" + &"}".repeat(999);
+    let array = "[".repeat(MAX_DEPTH) + &"]".repeat(MAX_DEPTH);
     let handle = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(JSON_THREAD_STACK)
         .spawn(move || {
-            let value = parse(&text).unwrap();
-            canonical(&value, KeyOrder::Locale);
-            JsValue::from(&value.to_serde()).clone()
+            for text in [object, array] {
+                let value = parse(&text).unwrap();
+                canonical(&value, KeyOrder::Locale);
+                assert_eq!(JsValue::from(&value.to_serde()), value.clone());
+            }
         })
         .unwrap();
     handle.join().unwrap();
+}
+
+#[test]
+fn out_of_range_numbers_stay_numbers() {
+    let value = parse(r#"{"a":1e400,"b":-1e400}"#).unwrap();
+    let converted = value.to_serde();
+    assert!(converted["a"].is_number() && converted["b"].is_number());
+    assert_eq!(JsValue::from(&converted), value);
 }
 
 #[test]

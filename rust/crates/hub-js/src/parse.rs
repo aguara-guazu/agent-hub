@@ -4,6 +4,10 @@ use std::collections::HashMap;
 /// Deepest accepted nesting; bounds the recursion of parsing, serialization and drop.
 pub const MAX_DEPTH: usize = 1000;
 
+/// Stack size for any thread that handles outside JSON. Parsing, converting, validating,
+/// writing and dropping a value all recurse once per level, up to [`MAX_DEPTH`].
+pub const JSON_THREAD_STACK: usize = 8 * 1024 * 1024;
+
 /// `JSON.parse` over text already decoded as Node decodes it.
 pub fn parse(text: &str) -> Result<JsValue, Error> {
     let mut parser = Parser {
