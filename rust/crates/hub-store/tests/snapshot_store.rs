@@ -7,6 +7,8 @@ use hub_store::{Database, DatabaseOptions};
 use rusqlite::Connection;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 struct Scratch(PathBuf);
@@ -159,4 +161,75 @@ fn creation_sanitizing_retention_and_confirmation() {
     fs::write(&damaged.path, bytes).unwrap();
     create(&store, None);
     assert!(damaged.path.exists());
+
+    prepare_with_a_database_in_use(&store, &root);
+}
+
+/// A restore staged while another thread queries the memory database of this process.
+fn prepare_with_a_database_in_use(store: &SnapshotStore, root: &Path) {
+    let chosen = create(store, None);
+    let outside = root.join("chosen.ahb");
+    fs::copy(&chosen.path, &outside).unwrap();
+    let database = Arc::new(
+        Database::open(
+            &root.join("memory/memory-v1.sqlite"),
+            DatabaseOptions::default(),
+        )
+        .unwrap(),
+    );
+    let reader = {
+        let database = database.clone();
+        thread::spawn(move || {
+            loop {
+                if let Err(error) = database.query("SELECT 1", Vec::new()).wait()
+                    && error.to_string() == "restart_required"
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let expecting = |id: &str| {
+        let options = PrepareOptions {
+            expected_id: Some(id),
+            ..PrepareOptions::default()
+        };
+        store.prepare_restore(&outside, options)
+    };
+    let refused = expecting("00000000-0000-4000-8000-000000000000").unwrap_err();
+    assert_eq!(refused.to_string(), "snapshot_identity_changed");
+    let backups = root.join("memory/backups");
+    let copies = || {
+        fs::read_dir(&backups)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".restore-")
+            })
+            .count()
+    };
+    assert_eq!(copies(), 0);
+
+    let prepared = expecting(&chosen.id).unwrap();
+    reader.join().unwrap();
+    assert!(prepared.staging.join("databases/memory.sqlite").is_file());
+    assert_eq!(
+        fs::read(prepared.staging.join("originals/note.txt")).unwrap(),
+        fs::read(root.join("memory/originals/note.txt")).unwrap()
+    );
+    let journal = fs::read_to_string(store.journal_path(&prepared.generation)).unwrap();
+    assert!(journal.contains(r#""state":"restore_prepared""#));
+    assert_eq!(
+        store
+            .create(CreateOptions::default())
+            .unwrap_err()
+            .to_string(),
+        // The shared lock refuses first: admission stays closed until the restart.
+        "restart_required"
+    );
+    assert_eq!(
+        expecting(&chosen.id).unwrap_err().to_string(),
+        "snapshot_restore_pending"
+    );
 }

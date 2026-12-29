@@ -7,6 +7,7 @@ mod archive;
 mod capture;
 mod format;
 mod journal;
+mod prepare;
 mod space;
 mod store;
 
@@ -20,6 +21,7 @@ pub use format::{
     safe_entry_name, sign,
 };
 pub use journal::{Journal, journal_file, read_journals, write_journal};
+pub use prepare::{PrepareOptions, Prepared};
 pub use store::{
     Barrier, CreateOptions, DEFAULT_CAP, Listed, Receipt, Resume, Retention, SnapshotOptions,
     SnapshotStore,

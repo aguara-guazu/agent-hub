@@ -297,9 +297,9 @@ struct Captured {
 
 #[derive(Debug)]
 pub struct SnapshotStore {
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
     vault: PathBuf,
-    targets: Targets,
+    pub(super) targets: Targets,
     options: SnapshotOptions,
 }
 
@@ -331,15 +331,15 @@ impl SnapshotStore {
         &self.targets
     }
 
-    fn backups(&self) -> PathBuf {
+    pub(super) fn backups(&self) -> PathBuf {
         self.directory.join("backups")
     }
 
-    fn vault(&self) -> Vault {
+    pub(super) fn vault(&self) -> Vault {
         Vault::new(&self.vault)
     }
 
-    fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         private_directory(&self.backups(), true)?;
         let lock = self.backups().join(".snapshot.lock");
         let _lock = acquire_file_lock(&lock, LockOptions::default())?;
