@@ -73,6 +73,16 @@ impl UdxAsyncStream {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).mtu
     }
 
+    /// Close an otherwise idle connected stream after `timeout` without any
+    /// packet from its peer. `None` keeps the transport's default of no idle
+    /// deadline. Swarms use this with heartbeats to detect abrupt peer death.
+    pub fn set_idle_timeout(&self, timeout: Option<std::time::Duration>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_idle_timeout(timeout);
+    }
+
     /// Limit what the stream holds for its reader, in bytes, or lift the
     /// limit with `None`. See
     /// [`UdxStream::set_read_buffer_limit`](crate::UdxStream::set_read_buffer_limit).
@@ -126,9 +136,11 @@ impl AsyncRead for UdxAsyncStream {
         }
         let outcome = self.reader.lock().poll_read(cx, buf);
         match outcome {
-            Poll::Ready(ReadOutcome::Read(_)) => {
+            Poll::Ready(ReadOutcome::Read(bytes)) => {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.record_read(bytes);
                 if self.reader.limited() {
-                    self.inner.lock().unwrap_or_else(|e| e.into_inner()).reader_took();
+                    inner.reader_took();
                 }
                 Poll::Ready(Ok(()))
             }
@@ -158,7 +170,10 @@ impl AsyncWrite for UdxAsyncStream {
     ) -> Poll<io::Result<usize>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.write_some(buf, cx.waker()) {
-            Ok(Some(len)) => Poll::Ready(Ok(len)),
+            Ok(Some(len)) => {
+                inner.record_write(len);
+                Poll::Ready(Ok(len))
+            }
             Ok(None) => Poll::Pending,
             Err(error) => Poll::Ready(Err(into_io(error))),
         }

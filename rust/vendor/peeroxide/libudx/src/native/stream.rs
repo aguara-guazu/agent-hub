@@ -78,8 +78,9 @@ const MAX_RTO_MS: u32 = 30_000;
 /// stream fails — matches C libudx `UDX_MAX_RTO_TIMEOUTS`.
 const MAX_RTO_TIMEOUTS: u32 = 6;
 
-/// Heartbeat interval when stream is idle (ms).
-const HEARTBEAT_INTERVAL_MS: u64 = 1_000;
+/// Heartbeat interval when stream is idle (ms), matching Hyperswarm's
+/// encrypted-stream keepalive cadence.
+const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 
 /// Bytes a SACK range takes in an acknowledgement: where it starts and where
 /// it ends.
@@ -442,6 +443,13 @@ pub(crate) struct StreamInner {
     tlp_wanted: bool,
 
     // ── Timers ──
+    /// Last authenticated UDX packet received from the connected peer.
+    last_received_at: Instant,
+    /// Optional bound for an idle peer that stops sending heartbeats.
+    idle_timeout: Option<Duration>,
+    /// Bytes accepted from and delivered to the stream owner.
+    raw_bytes_read: u64,
+    raw_bytes_written: u64,
     /// When the retransmission timer fires.
     rto_deadline: Option<Instant>,
     /// When the tail loss probe is due.
@@ -579,6 +587,10 @@ impl StreamInner {
             tlp_is_retrans: false,
             tlp_permitted: false,
             tlp_wanted: false,
+            last_received_at: epoch,
+            idle_timeout: None,
+            raw_bytes_read: 0,
+            raw_bytes_written: 0,
             rto_deadline: None,
             tlp_deadline: None,
             rack_reo_deadline: None,
@@ -1066,6 +1078,24 @@ impl StreamInner {
     /// Whether both ends have ended, and ours has been acknowledged.
     fn ended_both_ways(&self) -> bool {
         self.ended && self.remote_ended && self.drained()
+    }
+
+    /// Enable or disable a deadline for an idle connected peer.
+    pub(crate) fn set_idle_timeout(&mut self, timeout: Option<Duration>) {
+        self.idle_timeout = timeout;
+        self.notify_processor();
+    }
+
+    pub(crate) fn record_read(&mut self, bytes: usize) {
+        self.raw_bytes_read = self.raw_bytes_read.saturating_add(bytes as u64);
+    }
+
+    pub(crate) fn record_write(&mut self, bytes: usize) {
+        self.raw_bytes_written = self.raw_bytes_written.saturating_add(bytes as u64);
+    }
+
+    pub(crate) fn transferred_both_ways(&self) -> bool {
+        self.raw_bytes_read > 0 && self.raw_bytes_written > 0
     }
 
     // ── Flow control ─────────────────────────────────────────────────────────
@@ -2024,6 +2054,9 @@ impl StreamInner {
     /// The earliest moment one of the stream's timers is due.
     fn next_deadline(&self) -> Option<Instant> {
         [
+            self.idle_timeout
+                .filter(|_| self.connected)
+                .map(|timeout| self.last_received_at + timeout),
             self.rto_deadline,
             self.tlp_deadline,
             self.rack_reo_deadline,
@@ -2041,6 +2074,13 @@ impl StreamInner {
     fn on_timers(&mut self, now: Instant) -> bool {
         let due = |deadline: Option<Instant>| deadline.is_some_and(|at| at <= now);
 
+        if self.connected
+            && self
+                .idle_timeout
+                .is_some_and(|timeout| now >= self.last_received_at + timeout)
+        {
+            return true;
+        }
         if due(self.rto_deadline) && self.on_rto_timeout(now) {
             return true;
         }
@@ -2079,6 +2119,7 @@ impl StreamInner {
     /// As [`receive_packet`](Self::receive_packet), for a packet that
     /// arrived at `now`.
     fn receive_packet_at(&mut self, header: &Header, data: &[u8], now: Instant) {
+        self.last_received_at = now;
         let is_data = header.has_flag(FLAG_DATA);
         let is_end = header.has_flag(FLAG_END);
 
@@ -3186,6 +3227,13 @@ impl UdxStreamHandle {
         }
     }
 
+    /// Whether the stream owner has both read and written bytes.
+    pub fn transferred_both_ways(&self) -> bool {
+        self.inner
+            .upgrade()
+            .is_some_and(|inner| inner.lock().unwrap_or_else(|e| e.into_inner()).transferred_both_ways())
+    }
+
     /// Whether the stream is over: destroyed by either end, given up on, or
     /// let go of by its owner and done delivering what it was given.
     pub fn is_closed(&self) -> bool {
@@ -4287,6 +4335,40 @@ mod engine_tests {
         inner.set_remote_addr(REMOTE.parse().unwrap());
         inner.mtu_state = MtuState::SearchComplete;
         (inner, read_rx)
+    }
+
+    #[test]
+    fn idle_peer_liveness_resets_on_heartbeat_and_expires_after_four_intervals() {
+        let mut inner = connected();
+        let timeout = Duration::from_secs(20);
+        inner.idle_timeout = Some(timeout);
+        let started = inner.last_received_at;
+        assert_eq!(inner.next_deadline(), Some(started + timeout));
+        assert!(!inner.on_timers(started + timeout - Duration::from_millis(1)));
+
+        let heartbeat = Header {
+            type_flags: FLAG_HEARTBEAT,
+            data_offset: 0,
+            remote_id: 1,
+            recv_window: DEFAULT_RWND,
+            seq: 0,
+            ack: 0,
+        };
+        let received = started + Duration::from_secs(7);
+        inner.receive_packet_at(&heartbeat, &[], received);
+        assert_eq!(inner.next_deadline(), Some(received + timeout));
+        assert!(!inner.on_timers(received + timeout - Duration::from_millis(1)));
+        assert!(inner.on_timers(received + timeout));
+    }
+
+    #[test]
+    fn transferred_both_ways_requires_read_and_write_bytes() {
+        let mut inner = connected();
+        assert!(!inner.transferred_both_ways());
+        inner.record_read(1);
+        assert!(!inner.transferred_both_ways());
+        inner.record_write(1);
+        assert!(inner.transferred_both_ways());
     }
 
     /// The bytes the reader has been handed so far, and whether it has been
@@ -7915,7 +7997,7 @@ mod engine_tests {
         assert_eq!((last.ack, last.recv_window, last.seq), (full, 0, 1));
 
         // Its heartbeat says the same.
-        let heartbeat = next(&remote, FLAG_HEARTBEAT, millis(1_500)).await.expect("a heartbeat");
+        let heartbeat = next(&remote, FLAG_HEARTBEAT, millis(5_500)).await.expect("a heartbeat");
         assert_eq!((heartbeat.ack, heartbeat.recv_window, heartbeat.seq), (full, 0, 1));
 
         // The reader takes what there is, and the remote hears of the room
