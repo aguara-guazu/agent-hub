@@ -626,7 +626,7 @@ export class HubTeamRuntime implements TeamOrca {
       if (runtime.state === 'failed' && runtime.error_cause === 'login_required') {
         const owner = (await this.chat.db.query('SELECT team_id,worktree_name FROM chat_team_members WHERE id=$1', [event.id]))[0]
         if (owner) await this.session.require({ member_id: event.id, team_id: String(owner.team_id), name: String(owner.worktree_name) })
-      } else if (previous?.generation === generation && previous.state === 'busy' && runtime.state === 'idle') await this.session.confirm()
+      } else if (previous?.generation === generation && previous.state === 'busy' && runtime.state === 'idle') await this.session.confirm("agents")
     }
     if (runtime.questions) await (this.chat as ManagedChat).managedQuestions(event.id, runtime.questions, generation)
     if (member.session_id) await this.lifecycle(String(member.session_id), runtime)

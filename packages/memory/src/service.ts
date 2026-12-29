@@ -327,7 +327,7 @@ export class MemoryService {
     if (operations.fleet instanceof HubTeamRuntime) {
       const session = operations.fleet.session
       this.claudeLogin = (state, source) => {
-        if (state === 'working') void session.confirm()
+        if (state === 'working') void session.confirm(source)
         else if (source === 'assistant') session.requireAssistant()
         else session.requireProcessing()
       }
