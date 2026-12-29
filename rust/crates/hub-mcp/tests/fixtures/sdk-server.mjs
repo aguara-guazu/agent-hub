@@ -13,10 +13,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     { name: "echo", inputSchema },
     { name: "structured", inputSchema, outputSchema: { type: "object" } },
     { name: "boom", inputSchema },
+    { name: "mismatch", inputSchema, outputSchema: { type: "object", required: ["n"] } },
+    { name: "tasked", inputSchema, execution: { taskSupport: "required" } },
   ],
 }))
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   if (params.name === "boom") throw new Error("boom")
+  if (params.name === "mismatch") return { content: [], structuredContent: { other: 1 } }
   return { content: [{ type: "text", text: JSON.stringify(params) }], extra: true }
 })
 await server.connect(new StdioServerTransport())

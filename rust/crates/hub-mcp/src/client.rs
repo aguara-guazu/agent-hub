@@ -1,6 +1,6 @@
 //! The client the gateway uses against an upstream server, as `client/index.js`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -45,16 +45,10 @@ impl From<RpcError> for ClientError {
     }
 }
 
-/// What `tools/list` said about a tool that constrains its later calls.
-#[derive(Default)]
-struct ToolRules {
-    task_required: HashSet<String>,
-    output_schemas: HashMap<String, JsValue>,
-}
-
 pub struct Client {
     peer: Peer,
-    rules: Mutex<ToolRules>,
+    /// Tools that `tools/list` marked as runnable only through tasks.
+    task_required: Mutex<HashSet<String>>,
 }
 
 fn string(text: &str) -> JsValue {
@@ -72,7 +66,7 @@ impl Client {
         let handler: Arc<dyn Handler> = Arc::new(());
         let client = Self {
             peer: Peer::start(channels, handler),
-            rules: Mutex::default(),
+            task_required: Mutex::default(),
         };
         match client.initialize(name, version, timeout).await {
             Ok(()) => Ok(client),
@@ -123,26 +117,24 @@ impl Client {
         let Some(JsValue::Array(tools)) = result.get("tools") else {
             return Err(ClientError::InvalidResult("tools/list"));
         };
-        let mut rules = ToolRules::default();
-        for tool in tools {
-            let Some(name) = tool.get("name").and_then(JsValue::as_str_units) else {
-                continue;
-            };
-            let name = name.to_string_lossy();
-            if let Some(schema) = tool.get("outputSchema") {
-                rules.output_schemas.insert(name.clone(), schema.clone());
-            }
-            let support = tool.get("execution").and_then(|x| x.get("taskSupport"));
-            if support == Some(&string("required")) {
-                rules.task_required.insert(name);
-            }
-        }
-        *self.rules.lock().unwrap_or_else(PoisonError::into_inner) = rules;
+        let required = tools
+            .iter()
+            .filter(|tool| {
+                let support = tool.get("execution").and_then(|x| x.get("taskSupport"));
+                support == Some(&string("required"))
+            })
+            .filter_map(|tool| tool.get("name").and_then(JsValue::as_str_units))
+            .map(|name| name.to_string_lossy())
+            .collect();
+        *self
+            .task_required
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = required;
         Ok(tools.clone())
     }
 
-    /// Calls a tool. A tool that declared `outputSchema` must answer `structuredContent` unless
-    /// the result is an error; its contents are not validated against the schema.
+    /// Calls a tool. `outputSchema` is not enforced: the tool has already run, and rejecting its
+    /// result would invite the caller to run it again.
     pub async fn call_tool(
         &self,
         name: &str,
@@ -150,17 +142,18 @@ impl Client {
         meta: Option<JsValue>,
         timeout: Duration,
     ) -> Result<JsValue, ClientError> {
-        let declares_output = {
-            let rules = self.rules.lock().unwrap_or_else(PoisonError::into_inner);
-            if rules.task_required.contains(name) {
-                return Err(RpcError::new(
-                    error_code::INVALID_REQUEST,
-                    format!("Tool \"{name}\" requires task-based execution. Use client.experimental.tasks.callToolStream() instead."),
-                )
-                .into());
-            }
-            rules.output_schemas.contains_key(name)
-        };
+        let task_required = self
+            .task_required
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name);
+        if task_required {
+            return Err(RpcError::new(
+                error_code::INVALID_REQUEST,
+                format!("Tool \"{name}\" requires task-based execution. Use client.experimental.tasks.callToolStream() instead."),
+            )
+            .into());
+        }
         let mut params = vec![
             ("name".into(), string(name)),
             ("arguments".into(), arguments),
@@ -172,19 +165,7 @@ impl Client {
             .peer
             .request("tools/call", Some(JsValue::Object(params)), timeout)
             .await?;
-        let result =
-            shapes::call_tool_result(&result).ok_or(ClientError::InvalidResult("tools/call"))?;
-        if declares_output
-            && result.get("structuredContent").is_none()
-            && result.get("isError") != Some(&JsValue::Bool(true))
-        {
-            return Err(RpcError::new(
-                error_code::INVALID_REQUEST,
-                format!("Tool {name} has an output schema but did not return structured content"),
-            )
-            .into());
-        }
-        Ok(result)
+        shapes::call_tool_result(&result).ok_or(ClientError::InvalidResult("tools/call"))
     }
 
     pub fn is_closed(&self) -> bool {

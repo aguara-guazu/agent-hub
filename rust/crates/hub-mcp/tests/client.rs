@@ -28,7 +28,7 @@ async fn talks_to_the_sdk_server() {
         .unwrap();
 
     let tools = client.list_tools(LIMIT).await.unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 5);
 
     let arguments = hub_js::parse(r#"{"b":1.0,"a":"\ud800"}"#).unwrap();
     let meta = hub_js::parse(r#"{"trace":"t"}"#).unwrap();
@@ -43,14 +43,28 @@ async fn talks_to_the_sdk_server() {
     );
 
     let empty = JsValue::Object(Vec::new());
-    let missing = client
-        .call_tool("structured", empty.clone(), None, LIMIT)
+    // Declared `outputSchema`, missing or nonconforming `structuredContent`: both are forwarded.
+    for (name, expected) in [
+        (
+            "structured",
+            r#"{"content":[{"type":"text","text":"{\"name\":\"structured\",\"arguments\":{}}"}],"extra":true}"#,
+        ),
+        (
+            "mismatch",
+            r#"{"content":[],"structuredContent":{"other":1}}"#,
+        ),
+    ] {
+        let result = client.call_tool(name, empty.clone(), None, LIMIT).await;
+        assert_eq!(stringify(&result.unwrap()), expected);
+    }
+    let tasked = client
+        .call_tool("tasked", empty.clone(), None, LIMIT)
         .await
         .unwrap_err();
-    let ClientError::Rpc(missing) = missing else {
+    let ClientError::Rpc(tasked) = tasked else {
         panic!("expected an MCP error");
     };
-    assert_eq!(missing.code, error_code::INVALID_REQUEST);
+    assert_eq!(tasked.code, error_code::INVALID_REQUEST);
 
     let failed = client
         .call_tool("boom", empty, None, LIMIT)
