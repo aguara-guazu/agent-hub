@@ -306,3 +306,16 @@ fn suspensions_alongside_queries_never_hang() {
     suspender.join().unwrap();
     database.query("SELECT 1", vec![]).wait().unwrap();
 }
+
+#[test]
+fn deepest_json_runs_through_the_database_threads() {
+    let scratch = Scratch::new();
+    let database = open(&scratch);
+    let deep = "{\"a\":".repeat(999) + "1" + &"}".repeat(999);
+    let merged = format!(
+        "SELECT jsonb_merge('{deep}','{deep}') AS v, jsonb_contains('{deep}','{deep}') AS c"
+    );
+    let rows = database.query(&merged, vec![]).wait().unwrap();
+    assert_eq!(rows[0].number("c").unwrap(), 1.0);
+    database.close();
+}
