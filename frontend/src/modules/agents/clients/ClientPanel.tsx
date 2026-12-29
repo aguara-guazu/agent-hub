@@ -10,6 +10,7 @@ import { useCopy } from "./EnrollDialog"
 import { UnmanagedSection } from "./UnmanagedSection"
 import { UsageSection } from "./UsageSection"
 import { ClientChip, shortenPath } from "./state"
+import { ClaudeSessionButton, ClaudeSessionStatus, useClaudeSession } from "../claude-session"
 
 function pendingCount(client: LocalClient): number | null {
   const pending = client.pending
@@ -24,6 +25,8 @@ export function ClientPanel({ client, machine, showPerson, onClose, onRevoke }: 
   const format = useFormat()
   const toast = useToast()
   const copy = useCopy()
+  const claudeSession = useClaudeSession()
+  const expired = client.cli_kind === "claude_code" && claudeSession && claudeSession.state !== "ok" ? claudeSession : null
   const name = status(`client.${client.cli_kind}`)
   const desktop = client.cli_kind === "claude_desktop"
   const canRestart = desktop && Boolean(window.agentHub)
@@ -46,6 +49,12 @@ export function ClientPanel({ client, machine, showPerson, onClose, onRevoke }: 
     <Panel label={name} onClose={onClose}>
       <PanelHeader lead={<Avatar name={name} />} title={name} status={<ClientChip client={client} />} actions={<MoreMenu items={menu} small ghost />} />
       <PanelBody>
+        {expired && (
+          <div className="card" style={{ padding: "var(--sp-3)", display: "flex", flexDirection: "column", gap: "var(--sp-2)", background: "var(--surface-2)" }}>
+            <ClaudeSessionStatus session={expired} />
+            <div style={{ alignSelf: "flex-start" }}><ClaudeSessionButton session={expired} primary={!client.restart_pending} /></div>
+          </div>
+        )}
         {client.restart_pending && client.enabled && (
           <div className="card" style={{ padding: "var(--sp-3)", display: "flex", flexDirection: "column", gap: "var(--sp-2)", background: "var(--surface-2)" }}>
             <span>{restartText}</span>

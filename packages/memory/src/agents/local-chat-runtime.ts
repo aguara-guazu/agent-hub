@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
-import { UsageNotices, usageWakeText } from './usage-notices.js'
+import { UsageNotices, noticeWakeText } from './usage-notices.js'
 import { inspectNativeProcess, isStableProcessStart } from '@agenthub/gateway'
 import { codexNativeLaunch } from '@agenthub/gateway/platform'
 import { execFile } from 'node:child_process'
@@ -238,7 +238,7 @@ export class LocalChatRuntime {
       if (!deliveries.length && !notices.length) continue
       try {
         if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) continue
-        await this.dispatch(s,[deliveries.length?chatWakeText(deliveries.map(d=>d.message_id)):'',notices.length?usageWakeText:''].filter(Boolean).join('\n'))
+        await this.dispatch(s,[deliveries.length?chatWakeText(deliveries.map(d=>d.message_id)):'',notices.length?noticeWakeText(notices):''].filter(Boolean).join('\n'))
         await quota.notified(s.id,notices.map(n=>String(n.id)))
         await this.notified(s.id,deliveries.map(d=>d.message_id))
         this.report({ event: "delivery_notified", step: "deliveries", duration_ms: 0, session_id: String(s.id), count: deliveries.length + notices.length })
@@ -400,7 +400,7 @@ export class LocalChatRuntime {
               if (!this.collaborationEnabled() || !this.enabled(s.agent_id)) return { closed:true, messages:[] }
               const ids = deliveries.map(d=>String(d.message_id)); await this.notified(sid,ids)
               await quota.notified(sid,notices.map(n=>String(n.id)))
-              return { messages:[...ids,...notices.map(n=>String(n.id))], context:[ids.length?chatWakeText(ids):'',notices.length?usageWakeText:''].filter(Boolean).join('\n') }
+              return { messages:[...ids,...notices.map(n=>String(n.id))], context:[ids.length?chatWakeText(ids):'',notices.length?noticeWakeText(notices):''].filter(Boolean).join('\n') }
             }
           }
           await change

@@ -1,4 +1,5 @@
 import { isArchived, projectReadScope } from './projects/archive.js'
+import { HubTeamRuntime } from './agents/team-hub.js'
 import { scheduleContext } from './schedules/context.js'
 import { mediaCapabilities } from './transcriptions/context.js'
 import { ConnectionOperations, connectionDefinitions, connectionReadOperations } from './connectors/operations.js'
@@ -128,6 +129,12 @@ export class MemoryOperations {
     this.usage = new UsageQuotas(store.db)
     this.usageNotices = new UsageNotices(this.chat)
     this.fleet = typeof teamRuntime?.orca === 'function' ? teamRuntime.orca(this.chat) : teamRuntime?.orca
+    if (this.fleet instanceof HubTeamRuntime) {
+      const session = this.fleet.session
+      session.enabled = () => this.moduleEnabled('agents')
+      session.notify = notice => this.usageNotices.publishSession(notice)
+      session.onChange = () => this.onChanged()
+    }
     this.teams = teamRuntime && this.fleet ? new TeamOrchestration(this.chat, teamRuntime.catalog, this.fleet, this.usage, () => this.collaborationEnabled(), async (sql, projectId, delegate) => {
       check(operationModules("resident_team").every(this.moduleEnabled) && this.collaborationEnabled(),
         "Los equipos del asistente están pausados.", 409)

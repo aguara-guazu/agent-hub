@@ -1,6 +1,7 @@
 import { Chip } from "../../../components/ui"
 import type { ChipTone } from "../../../components/ui"
 import { useT } from "../../../i18n"
+import { useClaudeSession } from "../claude-session"
 import type { LocalClient } from "../../../lib/local"
 
 type ClientState = "paused" | "drift" | "restart" | "synced" | "syncing"
@@ -17,7 +18,10 @@ export function clientState(client: LocalClient): ClientState {
 
 export function ClientChip({ client }: { client: LocalClient }) {
   const { t } = useT("clients")
+  const status = useT("status").t
+  const session = useClaudeSession()
   const state = clientState(client)
+  if (client.cli_kind === "claude_code" && client.enabled && session && session.state !== "ok") return <Chip tone="warn">{status("chip.sessionExpired")}</Chip>
   return <Chip tone={TONE[state]}>{t(`state.${state}`)}</Chip>
 }
 

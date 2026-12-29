@@ -1,4 +1,5 @@
 import { agentHubPriorityContext } from '@agenthub/shared'
+import { LOGIN_REQUIRED_MESSAGE } from './team-hub.js'
 import { fleetDiagnostics } from "./fleet-process.js"
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, realpath } from 'node:fs/promises'
@@ -613,7 +614,7 @@ export class TeamOrchestration {
   }
   private async unknown(plan:Record<string,any>,member:Record<string,any>,phase:'workspace'|'launch',who:Record<string,any>,cause:unknown) {
     this.pendingUnjoinedIdle.delete(String(member.id))
-    const error=publicError(phase),receipt=this.recoveryReceipt(cause)
+    const error=(cause as {error_cause?:unknown})?.error_cause==='login_required'?LOGIN_REQUIRED_MESSAGE:publicError(phase),receipt=this.recoveryReceipt(cause)
     await this.db.query(`UPDATE chat_team_members SET state=CASE WHEN state IN ('joined','closed') THEN state ELSE 'unknown' END,
       error=$2,operation_id=COALESCE($3,operation_id),launch_handle=COALESCE($4,launch_handle),updated_at=now() WHERE id=$1`,
       [member.id,error,receipt.operation_id ?? null,receipt.launch_handle ?? null])
@@ -1388,6 +1389,7 @@ export class TeamOrchestration {
     for(const item of members) {
       if(!item.session_id)item.channel_id=null
       if(item.runtime)item.runtime=this.publicRuntime(item.runtime)
+      if(item.runtime?.error_cause==='login_required' && item.runtime.state==='failed')item.error=LOGIN_REQUIRED_MESSAGE
       const session=item.session_id?(await sql.query('SELECT nickname FROM chat_sessions WHERE id=$1',[item.session_id]))[0]:null
       item.nickname=session?.nickname ?? null
       item.work=(await sql.query(`SELECT status,waiting_for,summary,updated_at,report_message_id FROM chat_work_state

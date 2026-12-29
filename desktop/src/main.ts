@@ -1,5 +1,6 @@
 import { createDesktopSchedules } from './modules/schedules/desktop.js'
 import { assistantFeed } from './modules/assistants/desktop.js'
+import { claudeSessionFeed } from './modules/agents/desktop.js'
 import { createDesktopRecording } from './modules/transcriptions/desktop.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -459,6 +460,7 @@ const schedules = createDesktopSchedules({
   offerAutostart: async events => { if (!isolatedInstance) await autostartOffer.consider(events) },
 })
 const assistants = assistantFeed(coreFetch, notifyOpening, () => !quitting && coreSupervisor.state === "running")
+const claudeSession = claudeSessionFeed(coreFetch, notifyOpening, () => !quitting && coreSupervisor.state === "running")
 
 let updateReport: UpdateReport = { phase: 'idle' }
 function setUpdateReport(next: UpdateReport): void {
@@ -1689,6 +1691,7 @@ async function quit(): Promise<void> {
   else await recordings.stopForQuit()
   schedules.close()
   assistants.close()
+  claudeSession.close()
   try {
     if (!forceQuit) {
       await maintenance?.catch(() => undefined)
@@ -1810,6 +1813,7 @@ else {
     setInterval(() => void pollPendingRestarts(), PENDING_RESTART_POLL_MS).unref()
     schedules.start()
     assistants.start()
+    claudeSession.start()
     recordings.start()
     // `resume` sale de la suspensión; `unlock-screen` sólo existe en macOS y Windows.
     powerMonitor.on('resume', () => { recordings.onWake(true); schedules.wake(); void assistants.poll() })

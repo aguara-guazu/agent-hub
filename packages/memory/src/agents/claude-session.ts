@@ -1,0 +1,213 @@
+import { randomUUID } from "node:crypto"
+import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import { launchFleet, signalFleet } from "./fleet-launcher.js"
+import { fleetEnvironment, resolveExecutable, type FleetLauncherOptions } from "./fleet-process.js"
+
+export type ClaudeSessionState = "ok" | "required" | "waiting_browser" | "cancelled" | "expired" | "failed"
+
+export interface StoppedAgent {
+  member_id: string
+  team_id: string
+  name: string
+}
+
+export interface ClaudeSessionView {
+  state: ClaudeSessionState
+  /** Identifies one expiry; consumers use it to notify once. */
+  episode?: string
+  since?: string
+  agents: StoppedAgent[]
+}
+
+export interface ClaudeSessionNotice {
+  key: string
+  state: "required" | "restored"
+  team_id: string
+  observed_at: string
+  members: string[]
+}
+
+export interface ClaudeSessionOptions {
+  env: NodeJS.ProcessEnv
+  launcher?: (command: string, args: string[], options: FleetLauncherOptions) => ChildProcessWithoutNullStreams
+  binaryPath?: string | undefined
+  cwd: string
+  loginTimeoutMs?: number
+  statusTimeoutMs?: number
+}
+
+interface Episode {
+  id: string
+  since: string
+  state: Exclude<ClaudeSessionState, "ok">
+  agents: Map<string, StoppedAgent>
+  /** False when `auth status` still reported a session at expiry time: a passive check cannot close the episode. */
+  statusTrusted: Promise<boolean>
+}
+
+const LOGIN_TIMEOUT_MS = 10 * 60_000
+const STATUS_TIMEOUT_MS = 15_000
+const PASSIVE_CHECK_INTERVAL_MS = 30_000
+const OUTPUT_LIMIT = 65_536
+
+/**
+ * Claude Code login of the profile used by the fleet. CLI output may contain authorization URLs and account
+ * data: it is never logged, stored or returned; only the `loggedIn` flag is read.
+ */
+export class ClaudeSession {
+  notify: (notice: ClaudeSessionNotice) => Promise<unknown> = async () => undefined
+  onChange: () => void = () => {}
+  enabled: () => boolean = () => true
+  private episode: Episode | undefined
+  private login: { child: ChildProcessWithoutNullStreams; cancel: (state: "cancelled" | "expired") => void } | undefined
+  private checking: Promise<void> | undefined
+  private checkedAt = 0
+
+  constructor(private readonly options: ClaudeSessionOptions) {}
+
+  view(): ClaudeSessionView {
+    const episode = this.episode
+    if (!episode) return { state: "ok", agents: [] }
+    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()] }
+  }
+
+  /** Opens the episode or adds the agent to the open one. */
+  async require(agent: StoppedAgent): Promise<void> {
+    if (!this.enabled()) return
+    let episode = this.episode
+    if (!episode) {
+      episode = this.episode = {
+        id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(),
+        statusTrusted: this.loggedIn().then(value => value === false),
+      }
+    }
+    episode.agents.set(agent.member_id, agent)
+    this.onChange()
+    await this.publish(episode, "required", agent.team_id)
+  }
+
+  /** Protocol evidence of a working session: a Claude Code turn ended successfully. */
+  async confirm(): Promise<void> {
+    if (this.episode && !this.login) await this.close(this.episode)
+  }
+
+  /** Detects a renewal made outside the Hub. Runs on demand, never on a timer. */
+  async refresh(): Promise<void> {
+    const episode = this.episode
+    if (!episode || this.login || Date.now() - this.checkedAt < PASSIVE_CHECK_INTERVAL_MS) return
+    this.checkedAt = Date.now()
+    this.checking ??= (async () => {
+      if (await episode.statusTrusted && await this.loggedIn() === true && !this.login) await this.close(episode)
+    })().finally(() => { this.checking = undefined })
+    await this.checking
+  }
+
+  /** Starts `claude auth login`, which opens the system browser. A login already running is returned as is. */
+  start(): ClaudeSessionView {
+    const episode = this.episode
+    if (!episode || this.login || !this.enabled()) return this.view()
+    let outcome: "cancelled" | "expired" | undefined
+    let child: ChildProcessWithoutNullStreams
+    try { child = this.spawn(["auth", "login"]) }
+    catch { this.settle(episode, "failed"); return this.view() }
+    const cancel = (state: "cancelled" | "expired") => {
+      outcome ??= state
+      void signalFleet(child, "SIGTERM").then(sent => { if (!sent) child.kill("SIGTERM") }).catch(() => {})
+    }
+    const timer = setTimeout(() => cancel("expired"), this.options.loginTimeoutMs ?? LOGIN_TIMEOUT_MS)
+    this.login = { child, cancel }
+    child.stdout.resume()
+    child.stderr.resume()
+    child.stdin.on("error", () => {})
+    void this.exit(child).then(async code => {
+      clearTimeout(timer)
+      if (this.login?.child !== child) return
+      const confirmed = !outcome && code === 0 && await this.loggedIn() === true
+      this.login = undefined
+      if (this.episode !== episode) return
+      if (confirmed) await this.close(episode)
+      else this.settle(episode, outcome ?? "failed")
+    })
+    this.settle(episode, "waiting_browser")
+    return this.view()
+  }
+
+  cancel(): ClaudeSessionView {
+    this.login?.cancel("cancelled")
+    return this.view()
+  }
+
+  /** Writes the code shown by the browser to the CLI prompt. Returns false when no login is waiting. */
+  submitCode(code: string): boolean {
+    if (!this.login?.child.stdin.writable) return false
+    this.login.child.stdin.write(code + "\n")
+    return true
+  }
+
+  /** Stops the login process and forgets the episode: Hub shutdown or Agents module off. */
+  suspend(): void {
+    const login = this.login
+    this.login = undefined
+    this.episode = undefined
+    login?.cancel("cancelled")
+  }
+
+  private settle(episode: Episode, state: Episode["state"]): void {
+    episode.state = state
+    this.onChange()
+  }
+
+  private async close(episode: Episode): Promise<void> {
+    if (this.episode !== episode) return
+    this.episode = undefined
+    this.onChange()
+    for (const team of new Set([...episode.agents.values()].map(agent => agent.team_id))) await this.publish(episode, "restored", team)
+  }
+
+  /** One notice per team, episode and state; the key makes repeated calls idempotent. */
+  private async publish(episode: Episode, state: ClaudeSessionNotice["state"], teamId: string): Promise<void> {
+    const members = [...episode.agents.values()].filter(agent => agent.team_id === teamId).map(agent => agent.name)
+    await this.notify({ key: `claude_session:${episode.id}:${teamId}:${state}`, state, team_id: teamId, observed_at: new Date().toISOString(), members })
+      .catch(() => undefined)
+  }
+
+  private spawn(args: string[]): ChildProcessWithoutNullStreams {
+    const env = fleetEnvironment(this.options.env)
+    const binaryPath = this.options.binaryPath ?? resolveExecutable("claude", env)
+    return (this.options.launcher ?? launchFleet)("claude", args, {
+      cwd: this.options.cwd, env, detached: process.platform !== "win32", windowsHide: true, ...(binaryPath ? { binaryPath } : {}),
+    })
+  }
+
+  /** The fleet host reports the CLI exit code by IPC before terminating its own process group. */
+  private exit(child: ChildProcessWithoutNullStreams): Promise<number | null> {
+    return new Promise(resolve => {
+      let reported: number | null | undefined
+      child.on("message", message => {
+        if (typeof message === "object" && message && "type" in message && message.type === "fleet_exit") reported = (message as { code?: number }).code ?? null
+      })
+      child.once("error", () => resolve(null))
+      child.once("close", code => resolve(reported === undefined ? code : reported))
+    })
+  }
+
+  /** `undefined` when the CLI gave no readable answer. */
+  private async loggedIn(): Promise<boolean | undefined> {
+    let child: ChildProcessWithoutNullStreams
+    try { child = this.spawn(["auth", "status", "--json"]) } catch { return undefined }
+    let output = ""
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (chunk: string) => { if (output.length < OUTPUT_LIMIT) output += chunk })
+    child.stderr.resume()
+    child.stdin.on("error", () => {})
+    child.stdin.end()
+    const timer = setTimeout(() => { void signalFleet(child, "SIGKILL").then(sent => { if (!sent) child.kill("SIGKILL") }).catch(() => {}) },
+      this.options.statusTimeoutMs ?? STATUS_TIMEOUT_MS)
+    await this.exit(child)
+    clearTimeout(timer)
+    try {
+      const value = (JSON.parse(output) as { loggedIn?: unknown }).loggedIn
+      return typeof value === "boolean" ? value : undefined
+    } catch { return undefined }
+  }
+}

@@ -11,6 +11,7 @@ import { Menu, type MenuItem } from "../../components/ui/Menu"
 import { useToast } from "../../components/ui/Toast"
 import { relativeTime } from "../../components/ui/time"
 import { errorKey } from "../../i18n/errors"
+import { ClaudeSessionPendingRow, useClaudeSession, useClaudeSessionRenewed } from "../../modules/agents/claude-session"
 import { useFormat, useT } from "../../i18n"
 import type { PendingInbox, ProjectSuggestion } from "../../lib/home"
 import { memoryCall, type MemoryEntity } from "../../lib/memory"
@@ -154,6 +155,7 @@ export function usePendingRows(inbox: PendingInbox, projectNames: Map<string, st
   const [confirm, setConfirm] = useState<MergeConfirm | null>(null)
   const [assignVoice, setAssignVoice] = useState<PendingVoice | null>(null)
   const toast = useToast()
+  useClaudeSessionRenewed(useClaudeSession())
   const clock = (instant: string) => new Intl.DateTimeFormat(format.language, { timeStyle: "short" }).format(new Date(instant))
   const startRecording = async (key: string) => {
     const status = await window.agentHub?.startRecording?.(key)
@@ -239,6 +241,8 @@ export function usePendingRows(inbox: PendingInbox, projectNames: Map<string, st
       />
     ) })
   }
+
+  if (a.claudeSession) rows.push({ id: "claude-session", group: "agents", node: <ClaudeSessionPendingRow key="claude-session" session={a.claudeSession} /> })
 
   if (a.unreadOther > 0) {
     rows.push({ id: "unread", group: "agents", node: (

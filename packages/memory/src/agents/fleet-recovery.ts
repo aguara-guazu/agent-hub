@@ -55,7 +55,7 @@ export async function classifyQuotaFailure(runtime: HubTeamStatus, usage: Pick<U
   if (runtime.state !== 'failed') return undefined
   const pool = () => usage.exhaustedAt(runtime.cli, runtime.model, runtime.updated_at, QUOTA_EVIDENCE_WINDOW_MS)
   if (runtime.cli === 'codex_cli' && runtime.error_cause === 'quota_exhausted') return { evidence: 'protocol', pool_key: (await pool())?.pool_key ?? null }
-  if (runtime.cli === 'claude_code' && runtime.error_code === 'fleet_turn_failed') {
+  if (runtime.cli === 'claude_code' && runtime.error_code === 'fleet_turn_failed' && runtime.error_cause !== 'login_required') {
     const exhausted = await pool()
     return exhausted ? { evidence: 'protocol+quota_observation', pool_key: exhausted.pool_key } : undefined
   }

@@ -120,6 +120,7 @@ const status = {
     rejected: "Discarded",
   },
   chip: {
+    sessionExpired: "Session expired",
     connected: "Connected",
     synced: "Synced",
     upToDate: "Up to date",

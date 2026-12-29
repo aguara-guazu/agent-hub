@@ -1,4 +1,5 @@
 import { cloneWorktreeDependencies, matchesTemplate } from "./worktree-dependencies.js"
+import { ClaudeSession } from './claude-session.js'
 import { residentApproval, residentAgent } from './resident-team.js'
 import { hubLog } from "../report.js"
 import { unavailableActivity, type FleetActivity } from './fleet-activity.js'
@@ -86,6 +87,7 @@ export interface HubResumeRequest {
   pool_key: string
 }
 export interface HubTeamLaunchReceipt extends TeamLaunchReceipt { runtime: HubTeamStatus; continuity?: ResumePlan }
+export const LOGIN_REQUIRED_MESSAGE = 'La sesión de Claude Code venció. Iniciá sesión desde Inicio y volvé a iniciar el agente.'
 type ManagedChat = LocalChat & {
   managedLifecycle(sessionId: string, event: string, at: string, turnId?: string): Promise<unknown>
   managedQuestions(senderId: string, questions: FleetPendingQuestion[], generation: string): Promise<unknown>
@@ -99,6 +101,8 @@ export class HubTeamRuntime implements TeamOrca {
   readonly provider = 'hub' as const
   readonly supportsProfiles: boolean = false
   private readonly manager: FleetProcessManager
+  /** Claude Code login of the profile the fleet launches with. */
+  readonly session: ClaudeSession
   requireResidentProject?: (projectId: string) => Promise<void>
   onUnjoinedIdle?: (memberId: string, generation: string) => Promise<void>
   private readonly generations = new Map<string, string>()
@@ -110,6 +114,7 @@ export class HubTeamRuntime implements TeamOrca {
   constructor(private readonly chat: LocalChat, readonly directory: string,
     private readonly enabled: () => boolean = () => true, private readonly options: HubTeamOptions = {}) {
     this.env = this.cleanEnv(process.env)
+    this.session = this.createSession()
     this.manager = new FleetProcessManager(directory, {
       ...options,
       onKiroSessionInfo: info => {
@@ -135,6 +140,10 @@ export class HubTeamRuntime implements TeamOrca {
         await options.onEvent?.(event)
       }),
     })
+  }
+  private createSession(): ClaudeSession {
+    return new ClaudeSession({ env: this.env, cwd: this.directory, binaryPath: this.options.binaryPath,
+      launcher: (command, args, launchOptions) => (this.options.launcher ?? launchFleet)(command, args, { ...launchOptions, env: this.cleanEnv(launchOptions.env ?? this.env) }) })
   }
   private readonly kiroContextPct = new Map<string, number | null>()
   private readonly kiroConsumptionWarned = new Set<string>()
@@ -402,6 +411,7 @@ export class HubTeamRuntime implements TeamOrca {
     this.launching.add(id)
     let attempted = false, plan: ResumePlan | undefined
     try {
+      if (member.cli === 'claude_code') await this.session.refresh()
       await this.preflight([member])
       const current = await this.unchanged(workspace, member.resume_worktree === true)
       await member.authorize?.()
@@ -423,6 +433,7 @@ export class HubTeamRuntime implements TeamOrca {
         ...(member.profile ? { isolate_connectors: true } : {}) }, { admitted: true })
       await this.verifyLaunchEnabled(id)
       if (!['busy', 'idle', 'waiting_input'].includes(result.state)) {
+        if (result.error_cause === 'login_required') throw Object.assign(new MemoryError(409, LOGIN_REQUIRED_MESSAGE), { error_cause: result.error_cause })
         if (result.error_code === "fleet_kiro_auth_required") {
           throw new MemoryError(409, "Iniciá sesión en Kiro CLI antes de volver a lanzar el agente.")
         }
@@ -512,6 +523,7 @@ export class HubTeamRuntime implements TeamOrca {
       check(evaluated.kind !== 'unavailable', 'El Hub no pudo verificar el espacio de trabajo ni la CLI instalada.', 503)
       plan = 'plan' in evaluated ? evaluated.plan : undefined
       this.requireEnabled()
+      if ('runtime' in evaluated && evaluated.runtime?.cli === 'claude_code') await this.session.refresh()
       if (evaluated.kind !== 'ready') throw Object.assign(new MemoryError(409, 'El Hub no puede reanudar la misma conversación con evidencia suficiente; no se lanzó nada.'), { continuity: plan })
       // Only the auth-recovery path resumes without a prompt: pending deliveries stay queued and are not repeated.
       check(request.prompt.length > 0 || plan?.reason === "kiro_auth_recovery", "La instrucción de reanudación no puede estar vacía.", 400)
@@ -610,6 +622,12 @@ export class HubTeamRuntime implements TeamOrca {
       hub_signal: runtime.hub_signal, hub_signal_at: runtime.hub_signal_at, stderr_category: runtime.stderr_category,
       binary_path: runtime.binary_path, binary_version: runtime.binary_version, recovery_state: runtime.recovery_state,
       recovery_instruction_sent: runtime.recovery_instruction_sent })
+    if (runtime.cli === 'claude_code') {
+      if (runtime.state === 'failed' && runtime.error_cause === 'login_required') {
+        const owner = (await this.chat.db.query('SELECT team_id,worktree_name FROM chat_team_members WHERE id=$1', [event.id]))[0]
+        if (owner) await this.session.require({ member_id: event.id, team_id: String(owner.team_id), name: String(owner.worktree_name) })
+      } else if (previous?.generation === generation && previous.state === 'busy' && runtime.state === 'idle') await this.session.confirm()
+    }
     if (runtime.questions) await (this.chat as ManagedChat).managedQuestions(event.id, runtime.questions, generation)
     if (member.session_id) await this.lifecycle(String(member.session_id), runtime)
     // Outside this member's event queue: the hook sends the onboarding prompt again, which publishes on this same queue.
@@ -843,6 +861,6 @@ export class HubTeamRuntime implements TeamOrca {
   }
 
   async stop(handle: string): Promise<FleetStatus> { return this.manager.stop(handle) }
-  async suspend(): Promise<void> { await Promise.all(this.manager.list().map(member => this.manager.stop(member.id))) }
-  async close(): Promise<string[]> { return this.manager.close() }
+  async suspend(): Promise<void> { this.session.suspend(); await Promise.all(this.manager.list().map(member => this.manager.stop(member.id))) }
+  async close(): Promise<string[]> { this.session.suspend(); return this.manager.close() }
 }

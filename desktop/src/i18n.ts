@@ -40,6 +40,10 @@ const es = {
     recordStop: "Detener grabación",
     recording: "Grabando: {title}",
   },
+  claudeSession: {
+    title: "La sesión de Claude Code venció",
+    body: "Se detuvieron: {agents}. Abrí Agent Hub para iniciar sesión.",
+  },
   recording: {
     noWindow: "No se pudo leer la ventana de la llamada. Revisá los permisos de pantalla y el módulo OCR en Ajustes. El audio sigue grabándose.",
     autoSpeaker: "Detectar el indicador automáticamente",
@@ -227,6 +231,10 @@ const en: Messages<typeof es> = {
     recordTab: "Choose web meeting tab",
     recordStop: "Stop recording",
     recording: "Recording: {title}",
+  },
+  claudeSession: {
+    title: "The Claude Code session expired",
+    body: "Stopped: {agents}. Open Agent Hub to sign in.",
   },
   recording: {
     noWindow: "Could not read the call window. Check screen permissions and the OCR module in Settings. Audio recording continues.",

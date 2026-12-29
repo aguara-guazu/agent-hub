@@ -1,5 +1,6 @@
 import { usePreviousData, type PreviousBackup } from "../modules/memory/previousData"
 import { useModules } from '../modules/state'
+import { useClaudeSession, type ClaudeSessionView } from '../modules/agents/claude-session'
 import type { RecordingStatusView } from "../electron"
 import { usePendingVoices, useRecordingStatus, type PendingVoice } from "../modules/transcriptions/recording"
 import { useRuns, useSchedules, type RunListItem } from "../modules/schedules/automations"
@@ -48,6 +49,8 @@ export interface PendingInbox {
   agents: {
     decisions: RunListItem[]
     unreadOther: number
+    /** Expired Claude Code login of the fleet; `null` while it works. */
+    claudeSession: ClaudeSessionView | null
   }
   memory: {
     previous?: PreviousBackup
@@ -102,6 +105,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
   const suggestions = useMemory<Page<ProjectSuggestion>>("list_project_suggestions", { limit: PENDING_PAGE, offset: 0 }, full && ready)
   const review = useMemory<{ items: MemoryEntity[]; facts?: MemoryEntity[]; people?: MemoryEntity[]; sources?: MemoryEntity[] }>("review", { limit: REVIEW_PAGE, offset: 0 }, full && ready)
   const recording = useRecordingStatus()
+  const claudeSession = useClaudeSession()
   const showVoices = modules?.transcriptions !== false && memoryStatus.data?.ready === true && recording?.enabled !== false
   const voices = usePendingVoices(showVoices)
 
@@ -125,7 +129,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
       gmailScopeMissing: gmail?.reason === "scope_missing" ? { destination: gmail.destination ?? null } : null,
       failingConnectors: (summaryOnly || modules?.connections === false ? [] : connectors.data ?? []).filter(connector => connector.enabled && Boolean(connector.last_error)),
     },
-    agents: { decisions, unreadOther },
+    agents: { decisions, unreadOther, claudeSession: claudeSession && claudeSession.state !== 'ok' ? claudeSession : null },
     memory: {
       ...(ready && modules?.memory && previous.data && "attempt" in previous.data && previous.data.warn && !previous.data.retiring ? { previous: previous.data } : {}),
       duplicates: ready && full ? duplicates.data?.items ?? [] : [],
@@ -149,7 +153,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
 
 function pendingRows({ connections: c, agents: a, memory: m }: Omit<PendingInbox, "count" | "refetch">): number {
   return (c.oauthServers.length > 0 ? 1 : 0) + c.restartClients.length + (c.gmailScopeMissing ? 1 : 0) + c.failingConnectors.length
-    + a.decisions.length + (a.unreadOther > 0 ? 1 : 0)
+    + a.decisions.length + (a.unreadOther > 0 ? 1 : 0) + (a.claudeSession ? 1 : 0)
     + (m.previous ? 1 : 0) + m.duplicates.length + m.identities.length + m.suggestions.length + m.facts.length
     + (m.unresolvedPeople > 0 ? 1 : 0) + (m.unassignedSources > 0 ? 1 : 0)
     + (m.recording && m.recording.phase !== "idle" ? 1 : 0) + (m.recording?.calendar ? 1 : 0) + (m.recording?.offers.length ?? 0) + m.voices.length

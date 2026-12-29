@@ -118,6 +118,7 @@ const status = {
     rejected: "Descartada",
   },
   chip: {
+    sessionExpired: "Sesión vencida",
     connected: "Conectado",
     synced: "Sincronizado",
     upToDate: "Al día",

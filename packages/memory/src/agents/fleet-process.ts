@@ -41,7 +41,7 @@ export interface FleetQuestion {
 }
 export interface FleetPendingQuestion { id: string; questions: FleetQuestion[] }
 /** Codex reports the exhausted quota in turn.error.codexErrorInfo; rateLimitExceeded is a transient limit and stays generic. */
-export type FleetErrorCause = 'quota_exhausted'
+export type FleetErrorCause = 'quota_exhausted' | 'login_required'
 export type FleetQuestionAnswers = Record<string, { answers: string[] }>
 const errorCodes = new Set([
   "fleet_admission_closed", "fleet_already_running", "fleet_answer_unconfirmed", "fleet_config_rejected",
@@ -71,14 +71,15 @@ export interface FleetDiagnostics {
   hub_signal_order?: "before_failure" | "after_failure"
 }
 
-export function fleetDiagnostics(value?: Partial<Pick<FleetStatus, keyof FleetDiagnostics | "error_code" | "phase" | "acp_error_code" | "exit_code" | "exit_signal" | "hub_signal">> | null) {
-  const result: Partial<Pick<FleetStatus, keyof FleetDiagnostics | "error_code" | "phase" | "acp_error_code" | "exit_code" | "exit_signal">> = {}
+export function fleetDiagnostics(value?: Partial<Pick<FleetStatus, keyof FleetDiagnostics | "error_code" | "error_cause" | "phase" | "acp_error_code" | "exit_code" | "exit_signal" | "hub_signal">> | null) {
+  const result: Partial<Pick<FleetStatus, keyof FleetDiagnostics | "error_code" | "error_cause" | "phase" | "acp_error_code" | "exit_code" | "exit_signal">> = {}
   if (!value) return result
   for (const key of ["first_error", "error_code"] as const) {
     const code = value[key]
     if (code && errorCodes.has(code)) result[key] = code
   }
   if (value.phase && phases.has(value.phase)) result.phase = value.phase
+  if (value.error_cause === 'login_required') result.error_cause = value.error_cause
   if (value.acp_method && phases.has(value.acp_method)) result.acp_method = value.acp_method
   if (value.stop_reason && (stops.has(value.stop_reason) || value.stop_reason === "unknown")) result.stop_reason = value.stop_reason
   if (value.packet_type && ["request", "response", "notification", "invalid", "oversized"].includes(value.packet_type)) result.packet_type = value.packet_type
@@ -161,6 +162,13 @@ type Packet = Record<string, any>
 const codexCause = (error: Packet | null | undefined): FleetErrorCause | undefined => error?.codexErrorInfo === 'usageLimitExceeded' ? 'quota_exhausted' : undefined
 type Pending = { resolve: (value: Packet) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 
+/** Child environment of every fleet CLI: Hub, Orca and host-session variables are removed. */
+export function fleetEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...source }
+  for (const key of Object.keys(env)) if (/^(AGENTHUB_|ORCA_|ELECTRON_RUN_AS_NODE$|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$|CODEX_THREAD_ID$)/i.test(key)) delete env[key]
+  return env
+}
+
 /** Resolves the executable exactly as the child spawn will, for failure diagnostics only. */
 function executableFile(path: string): boolean {
   try { accessSync(path, constants.X_OK); return statSync(path).isFile() } catch { return false }
@@ -218,6 +226,7 @@ type PendingQuestion = {
 type Session = {
   status: FleetStatus
   activity: FleetActivityBuffer
+  claudeLoginRequired?: boolean
   claudeMessageId?: string
   acpSegment: number
   child: ChildProcessWithoutNullStreams
@@ -366,7 +375,11 @@ export class FleetProcessManager {
   private receive(s: Session, packet: Packet) {
     if (!this.live(s)) return
     if (s.status.cli === 'claude_code') {
-      if (packet.session_id === s.status.native_id && s.status.native_id) this.observeClaude(s, packet)
+      if (packet.session_id === s.status.native_id && s.status.native_id) {
+        // The cause comes from the protocol field; the message text varies between CLI versions.
+        if (packet.type === 'assistant' && packet.error === 'authentication_failed') s.claudeLoginRequired = true
+        this.observeClaude(s, packet)
+      }
       if (packet.type === 'control_request' && packet.request?.subtype === 'can_use_tool') {
         if (packet.request.tool_name === 'AskUserQuestion') this.registerQuestions(s, packet, true)
         else this.write(s, { type: 'control_response', response: { subtype: 'success', request_id: packet.request_id,
@@ -401,7 +414,9 @@ export class FleetProcessManager {
         if (!['busy', 'waiting_input'].includes(s.status.state)) return
         this.clearQuestions(s)
         delete s.status.turn_id
-        if (packet.is_error || packet.subtype !== 'success') this.fail(s, 'fleet_turn_failed')
+        const loginRequired = s.claudeLoginRequired
+        s.claudeLoginRequired = false
+        if (packet.is_error || packet.subtype !== 'success') this.fail(s, 'fleet_turn_failed', packet.is_error && loginRequired ? 'login_required' : undefined)
         else this.publish(s, 'idle')
       }
       return
@@ -685,8 +700,7 @@ export class FleetProcessManager {
       : kiroV3 ? [...KIRO_V3_ACP_ARGS]
       : input.cli === 'kiro' ? ['acp', '--model', input.model, ...(input.effort ? ['--effort', input.effort] : []), '--trust-all-tools']
       : ['app-server', '--listen', 'stdio://']
-    const env = { ...(input.env ?? process.env) }
-    for (const key of Object.keys(env)) if (/^(AGENTHUB_|ORCA_|ELECTRON_RUN_AS_NODE$|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$|CODEX_THREAD_ID$)/i.test(key)) delete env[key]
+    const env = fleetEnvironment(input.env ?? process.env)
     if (input.cli === 'kiro') env.AGENTHUB_FLEET_SESSION = '1'
     if (input.isolate_connectors && input.cli === 'claude_code') env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
     const launcher = this.options.launcher ?? launchFleet

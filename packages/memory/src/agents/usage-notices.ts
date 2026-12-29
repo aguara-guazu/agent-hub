@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { LocalChat } from './local-chat.js'
+import type { ClaudeSessionNotice } from './claude-session.js'
 
 export interface QuotaNoticeEvent {
   key:string; cli:string; provider:string; pool_id:string; state:string; previous_state:string;
@@ -82,6 +83,27 @@ export class UsageNotices {
     if(notify)this.chat.events.emit('change')
     return true
   }
+  /** Stop and recovery of members whose Claude Code login expired, addressed to the current team leader. The Hub restarts nobody. */
+  async publishSession(event:ClaudeSessionNotice) {
+    const team=(await this.db.query(`SELECT t.created_by,t.master_channel_id FROM chat_team_plans t
+      JOIN chat_channels c ON c.id=t.master_channel_id AND c.leader_id=t.created_by AND c.closed_at IS NULL
+      JOIN chat_sessions leader ON leader.id=t.created_by AND leader.closed_at IS NULL AND leader.removed_at IS NULL
+      WHERE t.id=$1 AND t.state IN ${activeTeam}`,[event.team_id]))[0]
+    if(!team)return false
+    const names=event.members.join(', ')
+    const message=event.state==='required'
+      ?`Claude Code session expired. Stopped so far: ${names}; team status lists any later ones with the same cause. The Hub asked the person to sign in; wait for the restored notice before starting them.`
+      :`Claude Code session restored. Members stopped by the expiry: ${names}. The Hub restarted none of them: start the ones you still need.`
+    const payload={kind:'claude_session',key:event.key,state:event.state,observed_at:event.observed_at,members:event.members,message,
+      routing:{direct_channel:false,team_ids:[event.team_id]}}
+    const inserted=await this.db.query(`INSERT INTO usage_quota_notices(id,event_key,recipient_id,channel_id,team_id,payload)
+      VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(event_key,recipient_id) DO NOTHING RETURNING id`,
+    [randomUUID(),event.key,team.created_by,team.master_channel_id,event.team_id,JSON.stringify(payload)])
+    if(inserted.length)this.chat.events.emit('change')
+    return inserted.length>0
+  }
+  /** With quota lookup off for a client, only session notices reach it. */
+  private scope(agentId:string) { return this.chat.usageEnabled(agentId)?'':` AND json_extract(payload,'$.kind')='claude_session'` }
   private valid = `EXISTS(SELECT 1 FROM chat_sessions s JOIN chat_channels c ON c.id=s.channel_id
     WHERE s.id=usage_quota_notices.recipient_id AND s.closed_at IS NULL AND s.removed_at IS NULL
     AND c.id=usage_quota_notices.channel_id AND c.closed_at IS NULL AND c.leader_id=s.id)
@@ -92,22 +114,27 @@ export class UsageNotices {
         AND t.created_by=usage_quota_notices.recipient_id AND t.state IN ${activeTeam}))))`
   async pending(recipient:string,read=false) {
     const agent=(await this.db.query('SELECT agent_id FROM chat_sessions WHERE id=$1',[recipient]))[0]
-    if(!agent || !this.chat.usageEnabled(agent.agent_id))return []
+    if(!agent)return []
     const rows=await this.db.query(`SELECT id,payload,created_at FROM usage_quota_notices WHERE recipient_id=$1
-      AND read_at IS NULL AND ${this.valid} ORDER BY created_at,id LIMIT 50`,[recipient])
+      AND read_at IS NULL AND ${this.valid}${this.scope(agent.agent_id)} ORDER BY created_at,id LIMIT 50`,[recipient])
     if(read)for(const row of rows)await this.db.query('UPDATE usage_quota_notices SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND recipient_id=$2',[row.id,recipient])
     return rows
   }
   async claim(recipient:string) {
     const agent=(await this.db.query('SELECT agent_id FROM chat_sessions WHERE id=$1',[recipient]))[0]
-    if(!agent || !this.chat.usageEnabled(agent.agent_id))return []
+    if(!agent)return []
     return this.db.query(`UPDATE usage_quota_notices SET attempts=attempts+1,
       next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+'||min(300,30*(attempts+1))||' seconds')
-      WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND attempts<5 AND next_attempt_at<=now() AND ${this.valid}
+      WHERE recipient_id=$1 AND read_at IS NULL AND notified_at IS NULL AND attempts<5 AND next_attempt_at<=now() AND ${this.valid}${this.scope(agent.agent_id)}
       RETURNING id,payload,created_at`,[recipient])
   }
   async notified(recipient:string,ids:string[]) {
     for(const id of ids)await this.db.query('UPDATE usage_quota_notices SET notified_at=COALESCE(notified_at,now()) WHERE id=$1 AND recipient_id=$2',[id,recipient])
   }
+}
+export const noticeWakeText = (notices:Record<string,any>[]) => {
+  const kinds=notices.map(notice=>String(notice.payload?.kind ?? (typeof notice.payload==='string'?JSON.parse(notice.payload).kind:'')))
+  return [kinds.some(kind=>kind!=='claude_session')?usageWakeText:'',
+    kinds.includes('claude_session')?'Agent Hub: Claude Code session notice for your team. Read memory_chat_inbox with your session_key (usage_notices). No polling.':''].filter(Boolean).join('\n')
 }
 export const usageWakeText = 'Agent Hub: team quota availability changed. Read memory_usage_status with your session_key for state and notices. Save progress before reassigning; notices do not authorize account, model or spend changes. No polling.'

@@ -5,6 +5,7 @@ import { registerUsageRoutes } from './usage-routes.js'
 import { registerConsumptionRoutes } from './usage-consumption/routes.js'
 import { chatKickInput, chatCoordinatorInput, chatDeleteChannelInput } from './local-chat.js'
 import { LocalChatRuntime } from './local-chat-runtime.js'
+import { HubTeamRuntime } from './team-hub.js'
 import { listAuthorityEvents } from './chat-access.js'
 import { LocalWatchdog } from './local-watchdog.js'
 import { nativeSession } from '@agenthub/gateway'
@@ -64,6 +65,26 @@ export function registerAgentRuntime(app: FastifyInstance, service: MemoryServic
     reply.raw.once('close',abort)
     try { return { ...bridge.chat.enrollmentView(result), ...await bridge.wait(result.session.id,controller.signal,input.watch_started) } }
     finally { reply.raw.off('close',abort) }
+  })
+  // Claude Code login of the fleet profile. Responses carry state, date and affected agents; never CLI output.
+  const claudeSession = async () => {
+    const { operations } = await service.get()
+    check(operations.fleet instanceof HubTeamRuntime, 'La flota del Hub no está disponible.', 409)
+    return operations.fleet.session
+  }
+  // `check` asks the CLI whether the session was renewed elsewhere: sent when the notice is opened.
+  app.get('/api/memory/teams/claude-session', { preHandler: auth }, async (request, reply) => {
+    const session = await claudeSession()
+    if ((request.query as { check?: string }).check === '1') await session.refresh()
+    reply.header('Cache-Control','no-store')
+    return session.view()
+  })
+  app.post('/api/memory/teams/claude-session/login', { preHandler: auth, bodyLimit: 256 }, async () => (await claudeSession()).start())
+  app.post('/api/memory/teams/claude-session/cancel', { preHandler: auth, bodyLimit: 256 }, async () => (await claudeSession()).cancel())
+  app.post('/api/memory/teams/claude-session/code', { preHandler: auth, bodyLimit: 4096 }, async request => {
+    const { code } = parse(z.object({ code: z.string().trim().min(1).max(2048).regex(/^[^\x00-\x1f\x7f]+$/) }).strict(), request.body)
+    check((await claudeSession()).submitCode(code), 'No hay un inicio de sesión esperando un código.', 409)
+    return { accepted: true }
   })
   app.post('/api/memory/chat/kick', {bodyLimit:4096}, async request=>{
     const user=await options.authorize(request)
