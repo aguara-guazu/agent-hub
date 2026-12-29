@@ -1,7 +1,11 @@
 import { NIL } from "../session.mjs"
 
-const idle = feed => feed.active_runs.length === 0
-const settled = s => s.settle("scheduled runs", "/api/memory/schedules/feed", idle)
+// A run is pending before it shows in `active_runs`, so completion is read from its events: one `run.started` is written by `run_now` itself.
+function finished({ events, active_runs }) {
+  const done = new Set(events.filter(event => event.type === "run.finished").map(event => event.run_id))
+  return active_runs.length === 0 && events.every(event => event.type !== "run.started" || done.has(event.run_id))
+}
+const settled = s => s.settle("scheduled runs", "/api/memory/schedules/feed?after=0", finished)
 
 export default {
   id: "schedules",
