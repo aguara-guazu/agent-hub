@@ -4,4 +4,5 @@ pub mod framing;
 pub mod jsonrpc;
 pub mod peer;
 pub mod protocol;
+pub mod shapes;
 pub mod stdio;
