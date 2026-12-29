@@ -41,8 +41,10 @@ const es = {
     recording: "Grabando: {title}",
   },
   claudeSession: {
-    title: "La sesión de Claude Code venció",
+    title: "Iniciá sesión en Claude Code",
     body: "Se detuvieron: {agents}. Abrí Agent Hub para iniciar sesión.",
+    memory: "Se detuvo el procesamiento de la memoria. Abrí Agent Hub para iniciar sesión.",
+    both: "Se detuvieron: {agents} y el procesamiento de la memoria. Abrí Agent Hub para iniciar sesión.",
   },
   recording: {
     noWindow: "No se pudo leer la ventana de la llamada. Revisá los permisos de pantalla y el módulo OCR en Ajustes. El audio sigue grabándose.",
@@ -233,8 +235,10 @@ const en: Messages<typeof es> = {
     recording: "Recording: {title}",
   },
   claudeSession: {
-    title: "The Claude Code session expired",
+    title: "Sign in to Claude Code",
     body: "Stopped: {agents}. Open Agent Hub to sign in.",
+    memory: "Memory processing stopped. Open Agent Hub to sign in.",
+    both: "Stopped: {agents} and memory processing. Open Agent Hub to sign in.",
   },
   recording: {
     noWindow: "Could not read the call window. Check screen permissions and the OCR module in Settings. Audio recording continues.",

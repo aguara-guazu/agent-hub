@@ -1,3 +1,4 @@
+import { CLAUDE_LOGIN_EXPIRED } from './cli-extraction.js'
 import { isArchived, projectReadScope } from './projects/archive.js'
 import { HubTeamRuntime } from './agents/team-hub.js'
 import { scheduleContext } from './schedules/context.js'
@@ -134,6 +135,12 @@ export class MemoryOperations {
       session.enabled = () => this.moduleEnabled('agents')
       session.notify = notice => this.usageNotices.publishSession(notice)
       session.onChange = () => this.onChanged()
+      // OR IGNORE: a newer active job with the same dedupe key already covers the stopped one.
+      session.onRestored = async () => {
+        await store.db.query(`UPDATE OR IGNORE jobs SET state='queued',attempts=0,error=NULL,available_at=now(),updated_at=now()
+          WHERE state='failed' AND error=$1`, [CLAUDE_LOGIN_EXPIRED])
+        this.jobsChanged()
+      }
     }
     this.teams = teamRuntime && this.fleet ? new TeamOrchestration(this.chat, teamRuntime.catalog, this.fleet, this.usage, () => this.collaborationEnabled(), async (sql, projectId, delegate) => {
       check(operationModules("resident_team").every(this.moduleEnabled) && this.collaborationEnabled(),

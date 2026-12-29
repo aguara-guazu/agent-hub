@@ -41,6 +41,8 @@ export interface PendingInbox {
   memoryReady: boolean
   memoryState: string | null
   connections: {
+    /** Expired Claude Code login used by the Hub; `null` while it works. */
+    claudeSession: ClaudeSessionView | null
     oauthServers: McpServer[]
     restartClients: LocalClient[]
     gmailScopeMissing: { destination: string | null } | null
@@ -49,8 +51,6 @@ export interface PendingInbox {
   agents: {
     decisions: RunListItem[]
     unreadOther: number
-    /** Expired Claude Code login of the fleet; `null` while it works. */
-    claudeSession: ClaudeSessionView | null
   }
   memory: {
     previous?: PreviousBackup
@@ -124,12 +124,13 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
     memoryReady: ready,
     memoryState: memoryStatus.data?.state ?? (memoryStatus.isError ? "error" : null),
     connections: {
+      claudeSession: claudeSession && claudeSession.state !== 'ok' ? claudeSession : null,
       oauthServers: (modules?.mcp === false ? [] : servers.data ?? []).filter(server => server.oauth_status === "required"),
       restartClients: (modules?.agents === false ? [] : overview.data?.clients ?? []).filter(client => client.cli_kind === "claude_desktop" && client.restart_pending),
       gmailScopeMissing: gmail?.reason === "scope_missing" ? { destination: gmail.destination ?? null } : null,
       failingConnectors: (summaryOnly || modules?.connections === false ? [] : connectors.data ?? []).filter(connector => connector.enabled && Boolean(connector.last_error)),
     },
-    agents: { decisions, unreadOther, claudeSession: claudeSession && claudeSession.state !== 'ok' ? claudeSession : null },
+    agents: { decisions, unreadOther },
     memory: {
       ...(ready && modules?.memory && previous.data && "attempt" in previous.data && previous.data.warn && !previous.data.retiring ? { previous: previous.data } : {}),
       duplicates: ready && full ? duplicates.data?.items ?? [] : [],
@@ -153,7 +154,7 @@ export function usePendingInbox(options: { summaryOnly?: boolean } = {}): Pendin
 
 function pendingRows({ connections: c, agents: a, memory: m }: Omit<PendingInbox, "count" | "refetch">): number {
   return (c.oauthServers.length > 0 ? 1 : 0) + c.restartClients.length + (c.gmailScopeMissing ? 1 : 0) + c.failingConnectors.length
-    + a.decisions.length + (a.unreadOther > 0 ? 1 : 0) + (a.claudeSession ? 1 : 0)
+    + a.decisions.length + (a.unreadOther > 0 ? 1 : 0) + (c.claudeSession ? 1 : 0)
     + (m.previous ? 1 : 0) + m.duplicates.length + m.identities.length + m.suggestions.length + m.facts.length
     + (m.unresolvedPeople > 0 ? 1 : 0) + (m.unassignedSources > 0 ? 1 : 0)
     + (m.recording && m.recording.phase !== "idle" ? 1 : 0) + (m.recording?.calendar ? 1 : 0) + (m.recording?.offers.length ?? 0) + m.voices.length

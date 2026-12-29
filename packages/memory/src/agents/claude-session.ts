@@ -17,6 +17,8 @@ export interface ClaudeSessionView {
   episode?: string
   since?: string
   agents: StoppedAgent[]
+  /** Memory extraction uses the same login and stopped on it. */
+  processing?: boolean
 }
 
 export interface ClaudeSessionNotice {
@@ -41,6 +43,7 @@ interface Episode {
   since: string
   state: Exclude<ClaudeSessionState, "ok">
   agents: Map<string, StoppedAgent>
+  processing: boolean
   /** False when `auth status` still reported a session at expiry time: a passive check cannot close the episode. */
   statusTrusted: Promise<boolean>
 }
@@ -57,6 +60,7 @@ const OUTPUT_LIMIT = 65_536
 export class ClaudeSession {
   notify: (notice: ClaudeSessionNotice) => Promise<unknown> = async () => undefined
   onChange: () => void = () => {}
+  onRestored: () => Promise<unknown> = async () => undefined
   enabled: () => boolean = () => true
   private episode: Episode | undefined
   private login: { child: ChildProcessWithoutNullStreams; cancel: (state: "cancelled" | "expired") => void } | undefined
@@ -68,25 +72,26 @@ export class ClaudeSession {
   view(): ClaudeSessionView {
     const episode = this.episode
     if (!episode) return { state: "ok", agents: [] }
-    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()] }
+    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()], processing: episode.processing }
   }
 
   /** Opens the episode or adds the agent to the open one. */
   async require(agent: StoppedAgent): Promise<void> {
     if (!this.enabled()) return
-    let episode = this.episode
-    if (!episode) {
-      episode = this.episode = {
-        id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(),
-        statusTrusted: this.loggedIn().then(value => value === false),
-      }
-    }
+    const episode = this.open()
     episode.agents.set(agent.member_id, agent)
     this.onChange()
     await this.publish(episode, "required", agent.team_id)
   }
 
-  /** Protocol evidence of a working session: a Claude Code turn ended successfully. */
+  /** Same episode for memory extraction, which has no team to notify. */
+  requireProcessing(): void {
+    if (!this.enabled()) return
+    this.open().processing = true
+    this.onChange()
+  }
+
+  /** Protocol evidence of a working session: a Claude Code turn or extraction ended successfully. */
   async confirm(): Promise<void> {
     if (this.episode && !this.login) await this.close(this.episode)
   }
@@ -152,6 +157,13 @@ export class ClaudeSession {
     login?.cancel("cancelled")
   }
 
+  private open(): Episode {
+    return this.episode ??= {
+      id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(), processing: false,
+      statusTrusted: this.loggedIn().then(value => value === false),
+    }
+  }
+
   private settle(episode: Episode, state: Episode["state"]): void {
     episode.state = state
     this.onChange()
@@ -161,6 +173,7 @@ export class ClaudeSession {
     if (this.episode !== episode) return
     this.episode = undefined
     this.onChange()
+    await this.onRestored().catch(() => undefined)
     for (const team of new Set([...episode.agents.values()].map(agent => agent.team_id))) await this.publish(episode, "restored", team)
   }
 

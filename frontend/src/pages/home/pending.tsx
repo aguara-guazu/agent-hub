@@ -242,7 +242,7 @@ export function usePendingRows(inbox: PendingInbox, projectNames: Map<string, st
     ) })
   }
 
-  if (a.claudeSession) rows.push({ id: "claude-session", group: "agents", node: <ClaudeSessionPendingRow key="claude-session" session={a.claudeSession} /> })
+  if (c.claudeSession) rows.push({ id: "claude-session", group: "connections", node: <ClaudeSessionPendingRow key="claude-session" session={c.claudeSession} /> })
 
   if (a.unreadOther > 0) {
     rows.push({ id: "unread", group: "agents", node: (

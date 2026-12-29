@@ -243,7 +243,7 @@ it('la síntesis programada informa el proceso anfitrión y el de la CLI y conse
   const result = await runtime.synthesize('claude_code', 'fixture', 'Resumí.', { text: 'dato' }, schema, { onSpawn: info => reports.push(info) })
   expect(result.value).toBeTruthy()
   const call = launch.mock.calls.findLast(c => c[1].includes('--model'))!
-  expect(call[1].slice(2)).toEqual(['-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--safe-mode', '--no-session-persistence', '--model', 'fixture'])
+  expect(call[1].slice(2)).toEqual(['-p', '--output-format', 'stream-json', '--verbose', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--safe-mode', '--no-session-persistence', '--model', 'fixture'])
   expect(call[2].stdio).toHaveLength(4)
   expect(call[2].env.AGENTHUB_CONTROL_FD).toBe('3')
   await vi.waitFor(() => { expect(Object.assign({}, ...reports)).toMatchObject({ host_pid: expect.any(Number), cli_pid: expect.any(Number) }) })

@@ -65,8 +65,10 @@ const home = {
     detailExpires: "{{when}} · expires {{expires}}",
   },
   claudeSession: {
-    title: "Agent Hub’s Claude Code",
+    title: "Sign in to Claude Code",
     stopped: "Stopped: {{agents}}. Sign in to start them again.",
+    stoppedMemory: "Memory processing stopped. It resumes on its own once you sign in.",
+    stoppedBoth: "Stopped: {{agents}} and memory processing. Memory resumes on its own; start the agents again.",
     waiting: "Finish signing in in your browser.",
     cancelled: "You cancelled the sign-in.",
     expired: "The sign-in timed out.",

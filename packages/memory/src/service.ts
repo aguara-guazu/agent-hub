@@ -123,6 +123,7 @@ export class MemoryService {
   get admissionGate(): AdmissionGate { return this.admission }
   readonly openCode: OpenCodeRuntime
   readonly cliExtraction: CliExtractionRuntime
+  private claudeSessionEvidence: ((state: 'required' | 'working') => void) | undefined
   private current: { db: MemoryDatabase; store: MemoryStore; snapshots: SnapshotStore; ai: MemoryAI; operations: MemoryOperations; runner: JobRunner; network: SharedNetwork; hints: UpdateHints; stop: HubStopCoordinator; schedules?: { store: ScheduleStore; admin: ScheduleAdmin; runtime: ScheduleRuntime; attention: () => AttentionReaders } } | null = null
   private initializing: Promise<NonNullable<MemoryService['current']>> | null = null
   private admissionDb: MemoryDatabase | null = null
@@ -142,7 +143,8 @@ export class MemoryService {
     this.media = new MediaRuntime(directory)
     this.openCode = new OpenCodeRuntime(directory)
     this.vault = new Vault(directory)
-    this.cliExtraction = new CliExtractionRuntime(directory, { kiroApiKey: () => this.vault.read<{ api_key: string }>('kiro')?.api_key })
+    this.cliExtraction = new CliExtractionRuntime(directory, { kiroApiKey: () => this.vault.read<{ api_key: string }>('kiro')?.api_key,
+      claudeSession: state => this.claudeSessionEvidence?.(state) })
     this.google = new GoogleAuth(this.vault, redirectUrl, fetcher)
   }
   /** Refreshes one project's Jira mirror with the same connector or MCP reader as sync_tasks. */
@@ -321,6 +323,10 @@ export class MemoryService {
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
       { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled, this.agentHubPriorityEnabled)
+    if (operations.fleet instanceof HubTeamRuntime) {
+      const session = operations.fleet.session
+      this.claudeSessionEvidence = state => { if (state === 'required') session.requireProcessing(); else void session.confirm() }
+    }
     this.sharingChanged = () => operations.sharing.markDirty()
     operations.jobsChanged = () => this.jobs?.kick()
     operations.onChanged = () => this.noteRevision()

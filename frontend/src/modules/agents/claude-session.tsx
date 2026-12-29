@@ -10,6 +10,7 @@ export interface ClaudeSessionView {
   episode?: string
   since?: string
   agents: { member_id: string; team_id: string; name: string }[]
+  processing?: boolean
 }
 
 const KEY = ["memory", "claude-session"] as const
@@ -62,7 +63,9 @@ export function ClaudeSessionStatus({ session }: { session: ClaudeSessionView })
   if (session.state === "ok") return null
   const names = [...new Set(session.agents.map(agent => agent.name))].join(", ")
   if (session.state !== "waiting_browser") {
-    return <span>{session.state === "required" ? t("claudeSession.stopped", { agents: names }) : `${t(`claudeSession.${session.state}`)} ${t("claudeSession.stopped", { agents: names })}`}</span>
+    const stopped = !names ? t("claudeSession.stoppedMemory")
+      : t(session.processing ? "claudeSession.stoppedBoth" : "claudeSession.stopped", { agents: names })
+    return <span>{session.state === "required" ? stopped : `${t(`claudeSession.${session.state}`)} ${stopped}`}</span>
   }
   return (
     <form style={{ display: "flex", flexDirection: "column", gap: "var(--sp-2)" }}

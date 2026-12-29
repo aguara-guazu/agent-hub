@@ -10,10 +10,10 @@ export function claudeSessionFeed(
   async function read() {
     const response = await coreFetch("/api/memory/teams/claude-session")
     if (!response.ok) return
-    const session = (await response.json()) as { state: string; episode?: string; agents: { name: string }[] }
+    const session = (await response.json()) as { state: string; episode?: string; agents: { name: string }[]; processing?: boolean }
     if (session.state === "ok" || !session.episode || session.episode === notified) return
     const agents = [...new Set(session.agents.map(agent => agent.name))].join(", ")
-    if (show({ title: t("claudeSession.title"), body: t("claudeSession.body", { agents }), route: "/home" })) notified = session.episode
+    if (show({ title: t("claudeSession.title"), body: t(!agents ? "claudeSession.memory" : session.processing ? "claudeSession.both" : "claudeSession.body", { agents }), route: "/home" })) notified = session.episode
   }
   function poll() {
     if (!available()) return Promise.resolve()

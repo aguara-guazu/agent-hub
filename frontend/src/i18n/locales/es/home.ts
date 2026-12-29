@@ -63,8 +63,10 @@ const home = {
     detailExpires: "{{when}} · vence {{expires}}",
   },
   claudeSession: {
-    title: "Claude Code de Agent Hub",
+    title: "Iniciá sesión en Claude Code",
     stopped: "Se detuvieron: {{agents}}. Iniciá sesión para volver a iniciarlos.",
+    stoppedMemory: "Se detuvo el procesamiento de la memoria. Cuando inicies sesión sigue solo.",
+    stoppedBoth: "Se detuvieron: {{agents}} y el procesamiento de la memoria. La memoria sigue sola; los agentes hay que volver a iniciarlos.",
     waiting: "Terminá de iniciar sesión en el navegador.",
     cancelled: "Cancelaste el inicio de sesión.",
     expired: "Se agotó el tiempo para iniciar sesión.",
