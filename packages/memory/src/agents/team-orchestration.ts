@@ -1,3 +1,4 @@
+import { agentHubPriorityContext } from '@agenthub/shared'
 import { fleetDiagnostics } from "./fleet-process.js"
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, realpath } from 'node:fs/promises'
@@ -567,7 +568,7 @@ export class TeamOrchestration {
       AND EXISTS(SELECT 1 FROM chat_team_plans t WHERE t.id=team_id AND t.state='launching') RETURNING id`,[member.id])
     if(!launching.length)return false
     if(!await this.launchActive(plan,who))return false
-    const prompt=this.workerPrompt(token)
+    const prompt=this.workerPrompt(token,false,member.cli)
     let receipt:TeamLaunchReceipt
     try {
       const profile=plan.delegation_project_id?await this.derivedProfile(plan,member):undefined
@@ -1088,8 +1089,9 @@ export class TeamOrchestration {
     })
   }
 
-  private workerPrompt(token:string,relaunch=false) {
-    return `Agent Hub: pick a nickname; register with memory_chat_join and memory_chat_set_nick, keeping your received identity/session_key. Then memory_team_join with invitation=${token} returns your task and team context. Single-use; expires.`
+  /** Kiro members get the priority order here: their ACP session gets it from no hook. Other CLIs receive it from their hooks. */
+  private workerPrompt(token:string,relaunch=false,cli?:string) {
+    return (cli==='kiro' ? agentHubPriorityContext(this.agentHubPriorityEnabled(),true) : '')+`Agent Hub: pick a nickname; register with memory_chat_join and memory_chat_set_nick, keeping your received identity/session_key. Then memory_team_join with invitation=${token} returns your task and team context. Single-use; expires.`
       +(relaunch?" This relaunches an existing member: memory_team_join also returns resume (previous work and pending messages); continue from it instead of starting the task over.":"")
   }
   /**
@@ -1287,7 +1289,7 @@ export class TeamOrchestration {
         })
         // Revalidate authority immediately before the external launch; the per-member lock protects the rotated generation.
         await this.controlAuthority(plan.id,who)
-        const prompt=this.workerPrompt(token,Boolean(item.runtime))
+        const prompt=this.workerPrompt(token,Boolean(item.runtime),item.cli)
         try {
           const profile=plan.delegation_project_id?await this.derivedProfile(plan,item):undefined
           const receipt=await this.orca.launch({id:item.workspace_id,path:item.workspace_path,repo_id:item.workspace_repo_id,head:item.workspace_head},

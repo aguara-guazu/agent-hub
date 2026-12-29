@@ -231,6 +231,7 @@ export * from "./interhub.js"
 export * from "./interhub-chat.js"
 export * from "./interhub-transport.js"
 export * from './usage-consumption.js'
+export * from './agent-hub-order.js'
 
 export interface UpgradeStatus {
   phase: string
