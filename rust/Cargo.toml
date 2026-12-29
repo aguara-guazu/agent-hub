@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Exact versions, shared by every crate. Member manifests reference them with `workspace = true`.
+[workspace.dependencies]
+hub-contracts = { path = "crates/hub-contracts" }
+hub-js = { path = "crates/hub-js" }
+hub-store = { path = "crates/hub-store" }
+
+base64 = "=0.22.1"
+chrono = "=0.4.42"
+flate2 = "=1.1.5"
+half = "=2.7.1"
+hex = "=0.4.3"
+hmac = "=0.12.1"
+icu_casemap = "=2.1.1"
+icu_collator = "=2.1.1"
+icu_locale_core = "=2.1.1"
+md-5 = "=0.10.6"
+regress = "=0.12.0"
+rusqlite = { version = "=0.41.0", features = ["bundled", "functions", "backup"] }
+ryu-js = "=1.0.4"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["preserve_order", "arbitrary_precision", "unbounded_depth"] }
+sha2 = "=0.10.9"
+uuid = { version = "=1.18.1", features = ["v4"] }
+zstd = "=0.13.3"
+
+[workspace.lints.rust]
+# Native bindings opt out in their own module.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+
+[profile.release]
+debug = false
+strip = "symbols"

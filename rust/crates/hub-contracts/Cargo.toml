@@ -1,0 +1,13 @@
+[package]
+name = "hub-contracts"
+description = "Types, validation rules and module definitions shared by every Hub process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hub-js.workspace = true
+
+[lints]
+workspace = true

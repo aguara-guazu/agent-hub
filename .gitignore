@@ -28,3 +28,5 @@ coverage/
 *.swp
 .idea/
 .vscode/
+
+rust/target/
