@@ -11,7 +11,7 @@ use hub_js::JsValue;
 use super::json::{pretty, remove, set, string, text};
 
 /// How long a writer waits for the lock. It outlasts the longest request made while holding it.
-const LOCK_WAIT: Duration = Duration::from_secs(90);
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(90);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 /// Age from which a temporary file has no writer left, 1.0.1 included.
 #[cfg(unix)]

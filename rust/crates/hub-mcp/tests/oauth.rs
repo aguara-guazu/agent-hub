@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use hub_contracts::Secret;
 use hub_mcp::http::AuthProvider as _;
@@ -837,4 +838,46 @@ async fn a_refresh_token_stays_with_the_server_that_issued_it() {
         .to_string();
     assert!(refused.contains("Volvé a cargar"), "{refused}");
     assert_eq!(world.text(), saved);
+}
+
+#[tokio::test]
+async fn a_slow_server_never_holds_the_lock_past_the_deadline() {
+    let world = world("slow").await;
+    authorized(&world).await;
+    let deadline = Duration::from_millis(500);
+    let slow = |interactive: bool| {
+        let mut options = world.options(interactive);
+        options.store = OAuthStore::new(&world.dir).with_lock_wait(Duration::from_secs(3));
+        Provider::new(options)
+            .unwrap()
+            .with_request_deadline(deadline)
+    };
+    for step in [
+        "oauth-protected-resource",
+        "oauth-authorization-server",
+        "/register",
+        "/token",
+    ] {
+        if step == "/register" {
+            std::fs::remove_file(world.dir.join("server-1.json")).unwrap();
+        }
+        world.configure(json!({ "slow": step })).await;
+        let (first, second) = (slow(true), slow(true));
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            first.authorize(None, None, None),
+            second.authorize(None, None, None)
+        );
+        for outcome in [first, second] {
+            let text = outcome.map_or_else(|error| error.to_string(), |_| String::new());
+            assert!(!text.contains("ocupado"), "{step}: {text}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{step}");
+        let store = OAuthStore::new(&world.dir).with_lock_wait(Duration::from_millis(50));
+        store.delete("other-server").await.unwrap();
+        world.configure(json!({ "slow": null })).await;
+        if step == "/register" {
+            authorized(&world).await;
+        }
+    }
 }

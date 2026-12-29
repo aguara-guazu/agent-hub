@@ -23,7 +23,12 @@ use crate::protocol::LATEST_PROTOCOL_VERSION;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Whole exchange of one request, redirects and body included.
+use super::store::LOCK_WAIT;
+
+/// Total time of one request. A section that holds the lock of a server makes at most one request,
+/// so this is also the bound of the section and it stays below what another process waits for it.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+const _: () = assert!(REQUEST_DEADLINE.as_secs() < LOCK_WAIT.as_secs());
 const VERIFIER_CHARACTERS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
 const VERIFIER_LENGTH: usize = 43;
@@ -60,6 +65,7 @@ pub struct Provider {
     interactive: bool,
     client: Client,
     headers: HeaderMap,
+    deadline: Duration,
     authorization_url: Mutex<Option<Url>>,
     /// The access token of the latest request, to tell a stale refusal from a current one.
     handed: Mutex<Option<String>>,
@@ -346,9 +352,17 @@ impl Provider {
             interactive: options.interactive,
             client: options.client,
             headers,
+            deadline: REQUEST_DEADLINE,
             authorization_url: Mutex::default(),
             handed: Mutex::default(),
         })
+    }
+
+    /// Shortens the total time of each request.
+    #[must_use]
+    pub fn with_request_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline.min(REQUEST_DEADLINE);
+        self
     }
 
     /// Only interactive flows that ended in `Outcome::Redirect` have one.
@@ -505,12 +519,9 @@ impl Provider {
         body: Option<String>,
         follow: Follow,
     ) -> Result<Answer, Unanswered> {
-        tokio::time::timeout(
-            REQUEST_DEADLINE,
-            self.exchange(method, url, own, body, follow),
-        )
-        .await
-        .unwrap_or(Err(Unanswered::Unreachable))
+        tokio::time::timeout(self.deadline, self.exchange(method, url, own, body, follow))
+            .await
+            .unwrap_or(Err(Unanswered::Unreachable))
     }
 
     async fn exchange(

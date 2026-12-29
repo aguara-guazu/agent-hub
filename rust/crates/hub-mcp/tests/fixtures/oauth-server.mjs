@@ -51,6 +51,9 @@ async function handle(request, response) {
     authorization: request.headers.authorization ?? null,
     body,
   })
+  if (config.slow && url.pathname.includes(config.slow)) {
+    await new Promise((done) => setTimeout(done, 5_000))
+  }
   if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
     return send(response, 200, { resource: `${resource()}/mcp`, authorization_servers: [issuer()], scopes_supported: ["read"] })
   }
