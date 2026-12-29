@@ -57,6 +57,9 @@ pub fn zone(name: &str) -> Option<Tz> {
 }
 
 /// Offset east of UTC in milliseconds that an accepted name has at an instant.
+///
+/// `None` for names without rules (see [`zone`]). A caller that schedules work must report such a
+/// failure with the zone name: it must neither skip the run silently nor fall back to UTC.
 pub fn offset_millis(name: &str, utc: i64) -> Option<i64> {
     if let Some(known) = zone(name) {
         return hub_js::zone::offset_millis(known, utc);

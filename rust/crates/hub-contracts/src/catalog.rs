@@ -21,15 +21,18 @@ pub const UNMANAGED_MAX_PATH: usize = 1024;
 
 text_enum!(RestorePreviousState { Active = "active", Paused = "paused" });
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleRestoreInfo {
     pub previous_state: RestorePreviousState,
     pub constraint_lifted: bool,
     /// Runs the cancellation skipped or aborted; they are not resumed.
     pub aborted_runs: Vec<String>,
+    #[cfg_attr(feature = "ts", ts(type = "false"))]
     pub aborted_runs_resumed: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntityRef {
     pub id: String,
@@ -37,16 +40,19 @@ pub struct EntityRef {
     pub title: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TitledRef {
     pub id: String,
     pub title: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSummary {
     pub company: Option<TitledRef>,
     /// Linked content by kind, archived excluded.
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
     pub content_by_kind: Map<String, Value>,
     pub content_total: i64,
     /// People linked to the project or participating in its content.
@@ -54,16 +60,20 @@ pub struct ProjectSummary {
     pub people_count: i64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FactSummary {
     pub source: Option<EntityRef>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntitySummary {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub project: Option<ProjectSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub fact: Option<FactSummary>,
 }
 
@@ -81,6 +91,7 @@ pub struct UnmanagedSkill {
     pub linked: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnmanagedInventoryError {
     pub path: String,
@@ -98,6 +109,7 @@ pub struct UnmanagedInventory {
     pub truncated: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocalUnmanagedServer {
     pub name: String,
@@ -105,6 +117,7 @@ pub struct LocalUnmanagedServer {
     pub catalog_server_id: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocalUnmanagedSkill {
     pub slug: String,
@@ -114,6 +127,7 @@ pub struct LocalUnmanagedSkill {
 }
 
 /// `unmanaged` of each client in `GET /api/local/overview`.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocalUnmanaged {
     pub checked_at: String,

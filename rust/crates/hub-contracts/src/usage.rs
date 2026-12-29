@@ -442,6 +442,7 @@ text_enum!(UsageQuotaPoolScope { Account = "account", Binding = "binding" });
 text_enum!(UsageQuotaIdentityConfidence { Verified = "verified", UnknownAccount = "unknown_account" });
 text_enum!(UsageQuotaRejection { StaleBinding = "stale_binding", OutOfOrder = "out_of_order", Duplicate = "duplicate", ConflictingObservation = "conflicting_observation" });
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaWindow {
     pub id: String,
@@ -451,52 +452,65 @@ pub struct UsageQuotaWindow {
         serialize_with = "js::serialize_option",
         default
     )]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub used: Option<f64>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "js::serialize_option",
         default
     )]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub limit: Option<f64>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "js::serialize_option",
         default
     )]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub remaining: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub resets_at: Option<String>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "js::serialize_option",
         default
     )]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub duration_minutes: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub status: Option<UsageQuotaState>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaSource {
     /// Always `native`: only native observations exist.
+    #[cfg_attr(feature = "ts", ts(type = "\"native\""))]
     pub kind: String,
     pub adapter: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub reference: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaObservation {
     pub cli: String,
     pub provider: String,
     /// Opaque native identity, never an email, token or session id.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub account_ref: Option<String>,
     pub pool_id: String,
     /// Omitted by legacy and internal observations.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub model_scope: Option<UsageQuotaModelScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub model_ids: Option<Vec<String>>,
     pub observed_at: String,
     pub expires_at: String,
@@ -504,10 +518,13 @@ pub struct UsageQuotaObservation {
     pub windows: Vec<UsageQuotaWindow>,
     /// False when the native response omits a known constraint.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub status: Option<UsageQuotaState>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub reason: Option<String>,
 }
 
@@ -523,6 +540,7 @@ pub struct UsageQuotaBinding {
 }
 
 /// A constraint retained from an earlier native sample, with its original validity.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaWindowEvidence {
     pub window: UsageQuotaWindow,
@@ -531,19 +549,23 @@ pub struct UsageQuotaWindowEvidence {
     pub source: UsageQuotaSource,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaStatusEvidence {
+    #[cfg_attr(feature = "ts", ts(type = "Exclude<UsageQuotaState, \"unknown\">"))]
     pub status: UsageQuotaState,
     pub observed_at: String,
     pub expires_at: String,
     pub source: UsageQuotaSource,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaSnapshot {
     pub id: String,
     pub provider: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub account_ref: Option<String>,
     pub pool_id: String,
     pub scope: UsageQuotaPoolScope,
@@ -556,12 +578,15 @@ pub struct UsageQuotaSnapshot {
     pub observed_status: UsageQuotaState,
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub reason: Option<String>,
     pub observation: UsageQuotaObservation,
     pub last_known: Option<UsageQuotaObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub retained_windows: Option<Vec<UsageQuotaWindowEvidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub retained_status: Option<UsageQuotaStatusEvidence>,
 }
 
@@ -592,10 +617,12 @@ pub struct UsageQuotaFilter {
     pub now: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageQuotaAvailability {
     pub status: UsageQuotaState,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub reason: Option<String>,
     pub pools: Vec<UsageQuotaSnapshot>,
 }
