@@ -1,1 +1,18 @@
 //! JavaScript semantics embedded in stored data and wire formats.
+//!
+//! The reference is the V8 runtime of 1.0.1: hashes, signatures and stored JSON depend on its
+//! property order, number formatting, UTF-16 strings, case mappings, collation and dates.
+
+mod date;
+mod error;
+mod parse;
+mod stringify;
+mod text;
+mod value;
+
+pub use date::{iso_string, normalize_timestamp, parse_date};
+pub use error::Error;
+pub use parse::{MAX_DEPTH, parse};
+pub use stringify::{KeyOrder, canonical, format_number, stringify};
+pub use text::{locale_compare, lower, upper, utf16_len};
+pub use value::{JsString, JsValue};
