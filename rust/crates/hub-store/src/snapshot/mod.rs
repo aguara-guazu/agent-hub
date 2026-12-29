@@ -7,8 +7,14 @@ mod archive;
 mod capture;
 mod format;
 mod journal;
+mod plan;
+mod prepare;
+mod reconcile;
+mod recovery;
+mod sequences;
 mod space;
 mod store;
+mod warnings;
 
 pub use archive::{
     extract_entry, stage_entry, verify, verify_with_keys, write_archive, write_entry,
@@ -20,6 +26,8 @@ pub use format::{
     safe_entry_name, sign,
 };
 pub use journal::{Journal, journal_file, read_journals, write_journal};
+pub use prepare::{PrepareOptions, Prepared};
+pub use recovery::{Recovery, RecoveryAction};
 pub use store::{
     Barrier, CreateOptions, DEFAULT_CAP, Listed, Receipt, Resume, Retention, SnapshotOptions,
     SnapshotStore,

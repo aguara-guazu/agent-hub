@@ -106,7 +106,7 @@ pub struct Listed {
     pub verified: bool,
 }
 
-fn text(value: &str) -> JsValue {
+pub(super) fn text(value: &str) -> JsValue {
     JsValue::String(value.into())
 }
 
@@ -115,7 +115,7 @@ fn number(value: u64) -> JsValue {
     JsValue::Number(value as f64)
 }
 
-fn object(fields: Vec<(&str, JsValue)>) -> JsValue {
+pub(super) fn object(fields: Vec<(&str, JsValue)>) -> JsValue {
     JsValue::Object(
         fields
             .into_iter()
@@ -128,7 +128,7 @@ fn strings(values: impl IntoIterator<Item = impl AsRef<str>>) -> JsValue {
     JsValue::Array(values.into_iter().map(|v| text(v.as_ref())).collect())
 }
 
-fn put(value: &mut JsValue, key: &str, next: JsValue) {
+pub(super) fn put(value: &mut JsValue, key: &str, next: JsValue) {
     if let JsValue::Object(fields) = value {
         let key = JsString::from(key);
         match fields.iter_mut().find(|(name, _)| *name == key) {
@@ -151,7 +151,7 @@ fn entry_value(entry: &Entry) -> JsValue {
 }
 
 /// Identity of a temporary directory and the process that made it.
-struct Owner {
+pub(super) struct Owner {
     pid: u32,
     dev: String,
     ino: String,
@@ -187,7 +187,7 @@ impl Owner {
         ]
     }
 
-    fn read(value: &JsValue) -> Option<Self> {
+    pub(super) fn read(value: &JsValue) -> Option<Self> {
         let string = |key: &str| match value.get(key)? {
             JsValue::String(text) => text.to_utf8(),
             _ => None,
@@ -210,7 +210,7 @@ impl Owner {
 
     /// Whether `path` is still the directory this owner made and may be removed: by this process
     /// once finished, otherwise only when the owner is known to be gone.
-    fn may_remove(&self, path: &Path, finished: bool) -> bool {
+    pub(super) fn may_remove(&self, path: &Path, finished: bool) -> bool {
         let released = if finished {
             self.pid == std::process::id()
         } else {
@@ -227,12 +227,12 @@ impl Owner {
     }
 }
 
-fn verification_name(name: &str) -> bool {
+pub(super) fn verification_name(name: &str) -> bool {
     name.strip_prefix(".verify-").is_some_and(is_snapshot_id)
 }
 
 /// Removes a verification directory holding nothing but its owner file and database copy.
-fn remove_verification(path: &Path, finished: Option<&Owner>) -> bool {
+pub(super) fn remove_verification(path: &Path, finished: Option<&Owner>) -> bool {
     let attempt = || -> Option<()> {
         let name = path.file_name()?.to_str()?;
         if !verification_name(name) || !fs::symlink_metadata(path).ok()?.is_dir() {
@@ -297,9 +297,9 @@ struct Captured {
 
 #[derive(Debug)]
 pub struct SnapshotStore {
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
     vault: PathBuf,
-    targets: Targets,
+    pub(super) targets: Targets,
     options: SnapshotOptions,
 }
 
@@ -331,15 +331,15 @@ impl SnapshotStore {
         &self.targets
     }
 
-    fn backups(&self) -> PathBuf {
+    pub(super) fn backups(&self) -> PathBuf {
         self.directory.join("backups")
     }
 
-    fn vault(&self) -> Vault {
+    pub(super) fn vault(&self) -> Vault {
         Vault::new(&self.vault)
     }
 
-    fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         private_directory(&self.backups(), true)?;
         let lock = self.backups().join(".snapshot.lock");
         let _lock = acquire_file_lock(&lock, LockOptions::default())?;

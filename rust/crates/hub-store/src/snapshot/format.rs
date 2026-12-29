@@ -195,7 +195,7 @@ pub fn read_header(file: &mut File) -> Result<Manifest> {
     validate(value, data_start)
 }
 
-fn validate(value: JsValue, data_start: u64) -> Result<Manifest> {
+pub(super) fn validate(value: JsValue, data_start: u64) -> Result<Manifest> {
     let field = |key: &str| value.get(key);
     let list = |key: &str| match field(key) {
         Some(JsValue::Array(items)) => Ok(items.as_slice()),

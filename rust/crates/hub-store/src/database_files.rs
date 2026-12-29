@@ -38,6 +38,15 @@ pub fn copy(file: &Path, target: &Path) -> Result<()> {
     };
     let source = GatedDatabase::open(file, options)?;
     drop(durable::create_new(target)?);
+    let copied = backup_into(&source, target);
+    if copied.is_err() {
+        // The failure of the copy is the one reported.
+        let _ = fs::remove_file(target);
+    }
+    copied
+}
+
+fn backup_into(source: &GatedDatabase, target: &Path) -> Result<()> {
     let mut destination = Connection::open(target)?;
     let backup = Backup::new(source.connection()?, &mut destination)?;
     // A single step reads one snapshot: writers of a WAL database neither wait nor restart it.

@@ -353,6 +353,12 @@ fn file_operations_keep_the_lock_of_this_process() {
         .unwrap();
     assert_eq!(copied, 1);
     assert_eq!(database_files::sha256(&file, &scratch.0).unwrap().len(), 64);
+    let broken = scratch.0.join("broken.sqlite");
+    std::fs::write(&broken, vec![7u8; 8192]).unwrap();
+    let unfinished = scratch.0.join("unfinished.sqlite");
+    assert!(database_files::copy(&broken, &unfinished).is_err());
+    assert!(!unfinished.exists());
+
     // A copy taken while another thread writes finishes and is whole.
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
