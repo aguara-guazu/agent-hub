@@ -1769,6 +1769,16 @@ impl SwarmActor {
             return;
         }
 
+        let Some(remote_pk) = nw.remote_public_key().copied() else {
+            let _ = reply_tx.send(None);
+            return;
+        };
+        let can_setup = remote_payload.udx.is_some();
+        // A connected peer may establish a candidate beside its healthy stream;
+        // the byte-aware swap runs only after the candidate SecretStream completes.
+        let existing_connection = self.connections.has(&remote_pk);
+        let eligible = can_setup && (existing_connection || self.has_room_for(&remote_pk));
+
         let mut client_address = initial_client_address;
 
         let local_stream_id = next_stream_id();
@@ -1831,11 +1841,10 @@ impl SwarmActor {
         // reply with `holepunch: None` (the existing direct path); a
         // genuinely firewalled receiver will then time out and retry via
         // discovery rather than getting stuck on a broken half-state.
-        // A handshake without UDX info cannot establish a stream. Capacity
-        // is checked after Noise reveals whether this is a duplicate, since a
-        // replacement is allowed to finish setup beside the current slot.
-        let can_setup = remote_payload.udx.is_some();
-        let holepunch_setup = if path == ServerPath::Holepunch && can_setup {
+        // A handshake without UDX info cannot establish a stream. Capacity is
+        // checked with the authenticated initiator key before staging, while a
+        // replacement candidate for an already connected peer remains eligible.
+        let holepunch_setup = if path == ServerPath::Holepunch && eligible {
             match self
                 .try_setup_passive_holepunch(
                     remote_payload.firewall,
@@ -1934,26 +1943,12 @@ impl SwarmActor {
             }
         };
 
-        let remote_pk = nw_result.remote_public_key;
-
-        // A duplicate is allowed to finish setup beside the existing
-        // connection. The actor applies Hyperswarm's byte-aware swap rule
-        // only once the new encrypted stream is established.
-        let existing_connection = self.connections.has(&remote_pk);
+        // The actor applies Hyperswarm's byte-aware swap rule only once a
+        // duplicate candidate's encrypted stream is established.
         let expects_outgoing_tie = !existing_connection
             && self.topics.values().any(|topic| topic.is_client)
             && self.key_pair.public_key > remote_pk;
-        let eligible = can_setup
-            && (existing_connection || self.has_room_for(&remote_pk));
-        let holepunch_setup = match holepunch_setup {
-            Some(setup) if !eligible => {
-                tracing::debug!(pk = %short_hex(&remote_pk), "server: rejecting handshake, releasing staged holepunch");
-                setup.release();
-                None
-            }
-            setup => setup,
-        };
-        let reserved_slot = if eligible && !self.connections.has(&remote_pk) {
+        let reserved_slot = if eligible && !existing_connection {
             Some(self.connections.add(remote_pk))
         } else {
             None

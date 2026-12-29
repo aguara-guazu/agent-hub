@@ -415,13 +415,13 @@ async fn run_at_max_peers() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn handshake_from_connected_peer_releases_its_staged_holepunch() {
+async fn handshake_from_connected_peer_stages_a_replacement_candidate() {
     with_timeout("already-connected handshake test", run_already_connected()).await;
 }
 
-/// A peer that is already connected sends a new relayed handshake. The server
-/// can only tell after staging a holepunch (the peer's key comes out of the
-/// Noise handshake), so it must release that session and not cache the reply.
+/// A peer that is already connected may establish a candidate beside the healthy
+/// stream. Duplicate relayed copies reuse one reply and one staged session; the
+/// actor applies the byte-aware swap only after the candidate stream completes.
 async fn run_already_connected() -> Result<(), Box<dyn std::error::Error>> {
     let mut net = RelayedTestnet::start(64).await?;
     let peer = KeyPair::generate();
@@ -441,22 +441,22 @@ async fn run_already_connected() -> Result<(), Box<dyn std::error::Error>> {
     let mut nw = net.noise_initiator_as(&peer);
     let request = Router::encode_client_handshake(nw.send(&client_noise_payload())?, None, None)?;
     let replies = net.handshake_twice(&request).await?;
-    assert_ne!(
+    assert_eq!(
         replies[0], replies[1],
-        "a rejected handshake's reply must not be cached: each copy gets a fresh responder"
+        "duplicate relayed copies must reuse the replacement candidate"
     );
 
-    // Each copy staged, then released, its own session; nothing replaced it.
     let payload = nw.recv(&replies[1])?;
     let holepunch = payload
         .holepunch
-        .ok_or("the server only learns the peer is connected after staging")?;
+        .ok_or("a connected peer should be allowed to stage a replacement candidate")?;
     let noise = nw.finalize()?;
     let secure = SecurePayload::new(noise.holepunch_secret);
-    assert!(
-        net.probe_holepunch(holepunch.id, &secure).await?.is_none(),
-        "a rejected handshake must not keep a staged holepunch session"
-    );
+    let reply = net
+        .probe_holepunch(holepunch.id, &secure)
+        .await?
+        .ok_or("the replacement candidate's staged holepunch was released")?;
+    assert_eq!(reply.error, ERROR_NONE);
 
     net.destroy().await
 }

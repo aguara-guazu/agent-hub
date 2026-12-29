@@ -149,6 +149,11 @@ impl NoiseWrap {
         })
     }
 
+    /// Remote peer's authenticated static key once the first IK message was received.
+    pub fn remote_public_key(&self) -> Option<&[u8; 32]> {
+        self.handshake.remote_static_key()
+    }
+
     /// Whether the handshake is complete (both messages exchanged).
     pub fn complete(&self) -> bool {
         self.handshake.complete()
@@ -367,6 +372,20 @@ mod tests {
         expected_arr.copy_from_slice(&expected);
 
         assert_eq!(secret, expected_arr);
+    }
+
+    #[test]
+    fn responder_exposes_remote_key_after_first_message() {
+        let kp_init = generate_keypair();
+        let init_public = kp_init.public_key;
+        let kp_resp = generate_keypair();
+        let mut init = NoiseWrap::new_initiator(kp_init, kp_resp.public_key);
+        let mut resp = NoiseWrap::new_responder(kp_resp);
+
+        let m1 = init.send(&minimal_payload(1)).unwrap();
+        resp.recv(&m1).unwrap();
+
+        assert_eq!(resp.remote_public_key(), Some(&init_public));
     }
 
     #[test]
