@@ -1,7 +1,7 @@
 /* global URL, fetch */
 import { createServer } from "node:http"
 
-const VOLATILE_HEADERS = new Set(["connection", "date", "keep-alive", "transfer-encoding"])
+const VOLATILE_HEADERS = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"])
 const IDENTIFIER_KEY = /(^id$|_id$|^id_|token|session_key|secret|nonce|state)$/i
 const DATE_KEY = /(^|_)(at|date|time|timestamp|generated|expires|updated|created)(_|$)/i
 const PORT_KEY = /(^|_)port$/i
