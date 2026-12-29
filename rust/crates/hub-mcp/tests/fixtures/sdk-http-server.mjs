@@ -34,7 +34,7 @@ const serve = (json) => async (request, response) => {
 
 const json = await listen(serve(true))
 const stream = await listen(serve(false))
-// Refuses the first request as a draining core does, and redirects to another origin.
+// Refuses the first request as a draining core does.
 let drained = false
 const draining = await listen((request, response) => {
   if (!drained) {
@@ -44,11 +44,6 @@ const draining = await listen((request, response) => {
   }
   return serve(true)(request, response)
 })
-const echo = await listen((request, response) => response.end(JSON.stringify([request.headers.authorization ?? null, request.headers["x-key"] ?? null])))
-const redirect = await listen((_request, response) => {
-  response.writeHead(307, { location: `http://127.0.0.1:${echo}/` })
-  response.end()
-})
-process.stdout.write(`${JSON.stringify([json, stream, draining, redirect])}\n`)
+process.stdout.write(`${JSON.stringify([json, stream, draining])}\n`)
 process.stdin.on("end", () => process.exit(0))
 process.stdin.resume()

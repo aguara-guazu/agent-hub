@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 use hub_contracts::Secret;
 use hub_js::JsValue;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use tokio::sync::mpsc;
 
 use crate::jsonrpc::{Message, RequestId};
+use crate::network::{self, FetchError, Outbound, Reply, SESSION_HEADER};
 use crate::peer::CHANNEL_CAPACITY;
 use crate::sse::{Event, Parser};
 use crate::transport::{Channels, Incoming, TransportError};
 
-const SESSION_HEADER: &str = "mcp-session-id";
 const VERSION_HEADER: &str = "mcp-protocol-version";
 /// Largest body read as a whole.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -191,12 +191,35 @@ fn network(error: &reqwest::Error) -> TransportError {
         "tiempo de espera agotado"
     } else if error.is_connect() {
         "no se pudo conectar"
-    } else if error.is_redirect() {
-        "demasiadas redirecciones"
     } else {
         "se cortó la conexión"
     };
     TransportError::new(None, format!("fetch failed: {kind}"))
+}
+
+fn failed(error: &FetchError) -> TransportError {
+    match error {
+        FetchError::Transport(error) => network(error),
+        FetchError::TooManyRedirects => {
+            TransportError::new(None, "fetch failed: demasiadas redirecciones")
+        }
+        FetchError::InvalidUrl => TransportError::new(None, "fetch failed: la URL no es válida"),
+    }
+}
+
+/// A refusal after a redirect that dropped the credentials. It is not an invitation to authorize:
+/// the challenge belongs to another host.
+fn refused_elsewhere(reply: &Reply) -> Option<TransportError> {
+    let status = reply.response.status().as_u16();
+    let target = reply.left_for.as_ref()?;
+    matches!(status, 401 | 403).then(|| {
+        TransportError::new(
+            Some(status),
+            format!(
+                "el servidor redirigió a otro host, {target}, sin enviar tus encabezados. Configurá esa dirección en el server."
+            ),
+        )
+    })
 }
 
 /// Where a dropped stream resumes.
@@ -225,18 +248,20 @@ impl Shared {
         if let Some(version) = lock(&self.version).as_deref() {
             put(VERSION_HEADER, version, false);
         }
-        headers.extend(self.headers.clone());
         headers
     }
 
-    /// One exchange, repeated while a restarting local core has not taken it.
+    /// One exchange, repeated while a restarting local core has not taken it. The local core is
+    /// never redirected.
     async fn send(
         &self,
         method: Method,
         headers: HeaderMap,
         content: Option<String>,
         call: bool,
-    ) -> Result<Response, TransportError> {
+    ) -> Result<Reply, TransportError> {
+        let url = Url::parse(&self.url)
+            .map_err(|_| TransportError::new(None, "fetch failed: la URL no es válida"))?;
         let budget = self.retry.map(|retry| {
             if call {
                 retry.call_max_wait
@@ -247,22 +272,23 @@ impl Shared {
         let started = Instant::now();
         let mut backoff = Duration::from_millis(100);
         loop {
-            let mut request = self
-                .client
-                .request(method.clone(), &self.url)
-                .headers(headers.clone());
-            if let Some(content) = &content {
-                request = request.body(content.clone());
-            }
-            let outcome = request.send().await;
+            let request = Outbound {
+                method: method.clone(),
+                url: url.clone(),
+                own: headers.clone(),
+                configured: self.headers.clone(),
+                body: content.clone(),
+            };
+            let outcome = network::fetch(&self.client, request, self.retry.is_none()).await;
             let Some(budget) = budget else {
-                return outcome.map_err(|error| network(&error));
+                return outcome.map_err(|error| failed(&error));
             };
             match outcome {
-                Ok(response) => {
+                Ok(reply) => {
+                    let response = &reply.response;
                     let status = response.status();
                     let upgrading = matches!(status.as_u16(), 503 | 507)
-                        && header(&response, "x-agenthub-upgrading").as_deref() == Some("1");
+                        && header(response, "x-agenthub-upgrading").as_deref() == Some("1");
                     if upgrading {
                         let message = if status.as_u16() == 507 {
                             "Agent Hub necesita espacio para actualizar tus datos. Liberá espacio y reintentá desde la app."
@@ -272,13 +298,13 @@ impl Shared {
                         return Err(undelivered(message.to_owned()));
                     }
                     let draining = status == StatusCode::SERVICE_UNAVAILABLE
-                        && header(&response, "x-agenthub-draining").as_deref() == Some("1");
+                        && header(response, "x-agenthub-draining").as_deref() == Some("1");
                     if !draining {
-                        return Ok(response);
+                        return Ok(reply);
                     }
                 }
-                Err(error) if error.is_connect() => {}
-                Err(error) => return Err(network(&error)),
+                Err(FetchError::Transport(error)) if error.is_connect() => {}
+                Err(error) => return Err(failed(&error)),
             }
             let remaining = budget.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -332,10 +358,16 @@ impl Shared {
                 ACCEPT,
                 HeaderValue::from_static("application/json, text/event-stream"),
             );
-            let response = self
+            let reply = self
                 .send(Method::POST, headers, Some(content.clone()), call)
                 .await?;
-            if let Some(session) = header(&response, SESSION_HEADER).filter(|x| !x.is_empty()) {
+            if let Some(error) = refused_elsewhere(&reply) {
+                return Err(error);
+            }
+            let Reply { response, left_for } = reply;
+            if let Some(session) =
+                header(&response, SESSION_HEADER).filter(|x| !x.is_empty() && left_for.is_none())
+            {
                 *lock(&self.session) = Some(session);
             }
             let status = response.status();
@@ -441,7 +473,11 @@ impl Shared {
         if let Some(token) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
             headers.insert("last-event-id", token);
         }
-        let response = self.send(Method::GET, headers, None, false).await?;
+        let reply = self.send(Method::GET, headers, None, false).await?;
+        if let Some(error) = refused_elsewhere(&reply) {
+            return Err(error);
+        }
+        let response = reply.response;
         let status = response.status();
         if status.is_success() {
             Ok(Some(response))

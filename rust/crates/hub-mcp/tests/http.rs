@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// JSON, event stream, draining and redirecting endpoints, in that order.
+/// JSON, event stream and draining endpoints, in that order.
 async fn servers() -> (Child, Vec<String>) {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut child = Command::new("node")
@@ -85,18 +85,4 @@ async fn a_refusal_is_a_transport_error() {
         panic!("expected a transport error");
     };
     assert_eq!(error.status, Some(503));
-}
-
-#[tokio::test]
-async fn a_redirect_to_another_origin_drops_authorization() {
-    let (_child, urls) = servers().await;
-    let response = remote_client()
-        .unwrap()
-        .post(&urls[3])
-        .header("authorization", "Bearer synthetic")
-        .header("x-key", "synthetic")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.text().await.unwrap(), r#"[null,"synthetic"]"#);
 }
