@@ -32,7 +32,7 @@ struct Session {
     client_capabilities: Mutex<Option<JsValue>>,
 }
 
-struct Dispatch {
+pub(crate) struct Dispatch {
     info: ServerInfo,
     tools: Arc<dyn Tools>,
     session: Arc<Session>,
@@ -62,6 +62,15 @@ fn is_object(value: Option<&JsValue>) -> bool {
 }
 
 impl Dispatch {
+    /// A dispatcher for a server that lives for one request.
+    pub(crate) fn stateless(info: ServerInfo, tools: Arc<dyn Tools>) -> Self {
+        Self {
+            info,
+            tools,
+            session: Arc::default(),
+        }
+    }
+
     fn initialize(&self, params: Option<JsValue>) -> HandlerFuture {
         let params = params.unwrap_or(JsValue::Null);
         let client = params.get("clientInfo");

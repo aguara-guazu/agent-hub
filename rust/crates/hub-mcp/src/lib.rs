@@ -4,6 +4,7 @@ pub mod child;
 pub mod client;
 pub mod framing;
 pub mod http;
+pub mod http_server;
 pub mod jsonrpc;
 pub mod network;
 pub mod oauth;
