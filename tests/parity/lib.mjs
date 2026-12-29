@@ -9,13 +9,16 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?$/
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 function alias(value, kind, aliases) {
-  if (!aliases.has(value)) aliases.set(value, `${kind}-${aliases.size + 1}`)
-  return aliases.get(value)
+  if (!aliases.has(kind)) aliases.set(kind, new Map())
+  const values = aliases.get(kind)
+  if (!values.has(value)) values.set(value, `${kind}-${values.size + 1}`)
+  return values.get(value)
 }
 
 function normalizeScalar(value, key, aliases) {
   if (typeof value === "string") {
     if (UUID.test(value)) return alias(value, "uuid", aliases)
+    if (/^http:\/\/127\.0\.0\.1:\d+/.test(value)) return value.replace(/(http:\/\/127\.0\.0\.1:)(\d+)/, (_match, prefix, port) => `${prefix}${alias(port, "port", aliases)}`)
     if (value.startsWith("file:///") && value.includes("agenthub-parity-")) return alias(value, "isolated-path", aliases)
     if (IDENTIFIER_KEY.test(key) && value.length >= 16) return alias(value, "identifier", aliases)
     if (DATE_KEY.test(key) && ISO_DATE.test(value)) return "<timestamp>"
