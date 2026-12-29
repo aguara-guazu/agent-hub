@@ -49,6 +49,9 @@ pub struct PeerInfo {
     pub connecting: bool,
     /// Whether this peer was explicitly added (not discovered via DHT).
     pub explicit: bool,
+    /// One outgoing duplicate-resolution dial requested by an incoming handshake.
+    /// It never implies discovery through a topic and is cleared when the dial starts.
+    pub(crate) tie_breaker: bool,
     /// Topics this peer is associated with.
     pub topics: Vec<[u8; 32]>,
     /// Number of connection attempts since the last successful connection.
@@ -71,6 +74,7 @@ impl PeerInfo {
             queued: false,
             connecting: false,
             explicit: false,
+            tie_breaker: false,
             topics: Vec::new(),
             attempts: 0,
             priority: Priority::Normal,

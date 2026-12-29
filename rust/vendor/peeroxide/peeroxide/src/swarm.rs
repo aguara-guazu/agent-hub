@@ -1441,7 +1441,10 @@ impl SwarmActor {
                 .filter(|pk| {
                     self.connections.has(pk)
                         || self.peers.get(*pk).is_none_or(|info| {
-                            info.banned || (info.topics.is_empty() && !info.explicit)
+                            info.banned
+                                || (info.topics.is_empty()
+                                    && !info.explicit
+                                    && !info.tie_breaker)
                         })
                 })
                 .copied()
@@ -1472,6 +1475,7 @@ impl SwarmActor {
             let pk = self.queue.remove(next);
             let relay_addrs = if let Some(info) = self.peers.get_mut(&pk) {
                 info.queued = false;
+                info.tie_breaker = false;
                 info.connecting = true;
                 info.attempts += 1;
                 info.relay_addresses.clone()
@@ -1962,20 +1966,11 @@ impl SwarmActor {
             noise_reply,
         ));
         if expects_outgoing_tie && eligible {
-            let topics = self
-                .topics
-                .iter()
-                .filter_map(|(topic, state)| state.is_client.then_some(*topic))
-                .collect::<Vec<_>>();
             let info = self
                 .peers
                 .entry(remote_pk)
                 .or_insert_with(|| PeerInfo::new(remote_pk, Vec::new()));
-            for topic in topics {
-                if !info.topics.contains(&topic) {
-                    info.topics.push(topic);
-                }
-            }
+            info.tie_breaker = true;
             if !info.queued && !info.connecting && !info.banned && !info.is_waiting() {
                 info.queued = true;
                 info.priority = info.get_priority();
