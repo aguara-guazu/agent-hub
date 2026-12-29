@@ -147,6 +147,10 @@ fn shape(mut record: Value) -> String {
             *value = "?".into();
         }
     }
+    // Only Rust records it.
+    if let Some(Value::Object(tokens)) = record.get_mut("tokens") {
+        tokens.shift_remove("issuer_origin");
+    }
     record.to_string()
 }
 
@@ -772,5 +776,65 @@ async fn nothing_is_written_without_the_lock() {
             .await
             .is_err()
     );
+    assert_eq!(world.text(), saved);
+}
+
+#[tokio::test]
+async fn a_refresh_token_stays_with_the_server_that_issued_it() {
+    let world = world("issuer").await;
+    authorized(&world).await;
+    let issuer = world.origin.clone();
+    assert_eq!(world.file()["tokens"]["issuer_origin"], issuer.as_str());
+
+    // 1.0.1 reads the field, drops it on rewrite, and Rust takes it back on the next refresh.
+    assert_eq!(world.original(false, None).await["outcome"], "AUTHORIZED");
+    assert!(world.file()["tokens"].get("issuer_origin").is_none());
+    let outcome = world.provider(false).authorize(None, None, None).await;
+    assert_eq!(outcome.unwrap(), Outcome::Authorized);
+    assert_eq!(world.file()["tokens"]["issuer_origin"], issuer.as_str());
+
+    // The server now announces another authorization server.
+    let saved = world.text();
+    world.configure(json!({ "authServer": "host" })).await;
+    let refused = world
+        .provider(false)
+        .authorize(None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(&issuer), "{refused}");
+    assert!(refused.contains("http://localhost:"), "{refused}");
+    assert_eq!(world.text(), saved);
+    assert!(world.log().await.iter().all(|x| x["path"] != "/token"));
+
+    // Connecting the account again registers a new client there.
+    let interactive = world.provider(true);
+    assert_eq!(
+        interactive.authorize(None, None, None).await.unwrap(),
+        Outcome::Redirect
+    );
+    assert!(world.log().await.iter().any(|x| x["path"] == "/register"));
+    assert!(world.file().get("tokens").is_none());
+    let code = world.code(&interactive.authorization_url().unwrap()).await;
+    interactive
+        .authorize(Some(&code), None, None)
+        .await
+        .unwrap();
+    let moved = world.file()["tokens"]["issuer_origin"].clone();
+    assert!(moved.as_str().unwrap().starts_with("http://localhost:"));
+
+    // A client the person typed is not replaced nor sent to the new server.
+    world.configure(json!({ "authServer": "same" })).await;
+    let mut record = world.file();
+    record["client_information"] = json!({ "client_id": "typed", "client_secret": "typed-secret" });
+    std::fs::write(world.dir.join("server-1.json"), record.to_string()).unwrap();
+    let saved = world.text();
+    let refused = world
+        .provider(true)
+        .authorize(None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Volvé a cargar"), "{refused}");
     assert_eq!(world.text(), saved);
 }

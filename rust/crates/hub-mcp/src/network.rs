@@ -132,6 +132,11 @@ fn hop(from: &Url, to: &Url) -> Hop {
     }
 }
 
+/// The same origin, or its default upgrade to `https`.
+pub(crate) fn same_server(from: &Url, to: &Url) -> bool {
+    hop(from, to) != Hop::Foreign
+}
+
 fn accepted(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()

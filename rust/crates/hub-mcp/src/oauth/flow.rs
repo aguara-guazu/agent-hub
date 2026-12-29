@@ -27,6 +27,9 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const VERIFIER_CHARACTERS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
 const VERIFIER_LENGTH: usize = 43;
+/// Field of the saved tokens with the origin that issued them. 1.0.1 ignores it and drops it
+/// when it replaces the tokens.
+const ISSUER_FIELD: &str = "issuer_origin";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -110,6 +113,15 @@ struct Server {
     url: String,
     metadata: Option<JsValue>,
     resource_metadata: Option<JsValue>,
+}
+
+impl Server {
+    fn token_url(&self) -> Result<Url, OAuthError> {
+        match &self.metadata {
+            Some(metadata) => url_of(&string(metadata, "token_endpoint").unwrap_or_default()),
+            None => join(&url_of(&self.url)?, "/token"),
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -737,10 +749,8 @@ impl Provider {
         information: &JsValue,
         resource: Option<&Url>,
     ) -> Result<JsValue, OAuthError> {
-        let url = match &server.metadata {
-            Some(metadata) => url_of(&string(metadata, "token_endpoint").unwrap_or_default())?,
-            None => join(&url_of(&server.url)?, "/token")?,
-        };
+        let url = server.token_url()?;
+        let issuer = url.origin().ascii_serialization();
         let mut headers = HeaderMap::new();
         headers.insert(
             CONTENT_TYPE,
@@ -801,7 +811,46 @@ impl Provider {
                 .chain(authorization);
             return Err(refusal(&answer, &self.secrets(sent)));
         }
-        schema::tokens(&answer.json()?)
+        let mut tokens = schema::tokens(&answer.json()?)?;
+        set(&mut tokens, ISSUER_FIELD, text(&issuer));
+        Ok(tokens)
+    }
+
+    /// Why the saved tokens must not travel: another server issued them. Tokens saved by 1.0.1
+    /// do not say who did.
+    fn issued_elsewhere(&self, server: &Server) -> Result<Option<String>, OAuthError> {
+        let Some(issuer) = self.token(ISSUER_FIELD)? else {
+            return Ok(None);
+        };
+        let announced = server.token_url()?;
+        let same =
+            Url::parse(&issuer).is_ok_and(|issuer| network::same_server(&issuer, &announced));
+        Ok((!same).then(|| {
+            format!(
+                "los tokens guardados los emitió {issuer} y el server ahora anuncia {}",
+                announced.origin().ascii_serialization()
+            )
+        }))
+    }
+
+    /// Before a new authorization at another server: what the previous one issued is dropped. A
+    /// client the person typed is theirs to replace.
+    async fn leave_issuer(&self, note: &str) -> Result<(), OAuthError> {
+        let _lock = self.store.lock(&self.server_id).await?;
+        let registered = self.field("client_information")?;
+        if registered
+            .as_ref()
+            .is_some_and(|information| information.get("redirect_uris").is_none())
+        {
+            return Err(OAuthError::Failed(format!(
+                "{note}. Volvé a cargar el cliente OAuth de ese servidor en Agent Hub."
+            )));
+        }
+        self.update(|record| {
+            for key in ["client_information", "tokens", "tokens_saved_at"] {
+                remove(record, key);
+            }
+        })
     }
 
     /// Refreshes under the lock. `rejected` is the access token the server refused.
@@ -818,6 +867,9 @@ impl Provider {
         let current = self.token("access_token")?;
         if rejected.is_some() && current.is_some() && current.as_deref() != rejected {
             return Ok(());
+        }
+        if let Some(note) = self.issued_elsewhere(server)? {
+            return Err(OAuthError::AuthorizationRequired { note: Some(note) });
         }
         let Some(used) = self.token("refresh_token")? else {
             return Err(OAuthError::Failed("no hay un token de refresco".into()));
@@ -864,6 +916,12 @@ impl Provider {
                 let supported = server.resource_metadata.as_ref()?.get("scopes_supported");
                 Some(strings(supported).join(" ")).filter(|x| !x.is_empty())
             });
+        if self.interactive
+            && authorization_code.is_none()
+            && let Some(note) = self.issued_elsewhere(&server)?
+        {
+            self.leave_issuer(&note).await?;
+        }
         let information = match self.field("client_information")? {
             Some(information) => information,
             None => {
@@ -916,6 +974,7 @@ impl Provider {
                 .await
             {
                 Ok(()) => return Ok(Outcome::Authorized),
+                Err(OAuthError::AuthorizationRequired { note: moved }) => note = moved,
                 // Server errors and failures without an answer keep the credentials.
                 Err(error @ OAuthError::Refused { .. }) => match error {
                     OAuthError::Refused {
