@@ -1,13 +1,24 @@
 //! Durable publication of small state files.
 
 use crate::Result;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const RENAME_ATTEMPTS: u32 = 10;
+
+static RESTORE_NONCES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// Names a temporary file of a restore, remembered as belonging to this process.
+pub(crate) fn restore_temp_nonce() -> String {
+    let nonce = uuid::Uuid::new_v4().to_string();
+    crate::functions::locked(&RESTORE_NONCES).insert(nonce.clone());
+    nonce
+}
 
 pub(crate) fn create_new(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();

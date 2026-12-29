@@ -14,6 +14,10 @@ pub enum Error {
         status: u16,
     },
     Io(std::io::Error),
+    /// The volume cannot hold a backup; `missing_mib` is known only before writing.
+    Space {
+        missing_mib: Option<u128>,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -37,7 +41,25 @@ impl Error {
     pub fn status(&self) -> u16 {
         match self {
             Self::Rejected { status, .. } => *status,
+            Self::Space { .. } => 507,
             _ => 500,
+        }
+    }
+
+    /// The text 1.0.1 shows for a refusal that carries one besides its code.
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::Space {
+                missing_mib: Some(missing),
+            } => Some(format!(
+                "No hay espacio suficiente para el respaldo. Liberá al menos {missing} MiB y \
+                 volvé a intentarlo."
+            )),
+            Self::Space { missing_mib: None } => Some(
+                "Se agotó el espacio para el respaldo. Liberá espacio y volvé a intentarlo."
+                    .to_owned(),
+            ),
+            _ => None,
         }
     }
 
@@ -62,6 +84,7 @@ impl fmt::Display for Error {
             Self::Js(error) => error.fmt(f),
             Self::Rejected { code, .. } => f.write_str(code),
             Self::Io(error) => error.fmt(f),
+            Self::Space { .. } => f.write_str("snapshot_insufficient_space"),
         }
     }
 }
