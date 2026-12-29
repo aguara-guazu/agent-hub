@@ -8,7 +8,7 @@ mod json;
 mod schema;
 mod store;
 
-pub use flow::{Outcome, Provider, ProviderOptions};
+pub use flow::{Callback, Outcome, Provider, ProviderOptions};
 pub use store::{OAuthStore, StoreError};
 
 pub const AUTH_NONE: &str = "none";

@@ -47,9 +47,59 @@ impl From<io::Error> for StoreError {
     }
 }
 
-/// Advisory lock of one server among processes of this version, released on drop.
-pub(super) struct Lock {
+/// The only way to write or delete the file of a server: it holds the lock that other processes of
+/// this version respect, released on drop. 1.0.1 writes without it, so every change reads the file
+/// again.
+pub(super) struct Locked {
+    store: OAuthStore,
+    server_id: String,
+    server_url: String,
+    path: PathBuf,
     _held: File,
+}
+
+impl Locked {
+    /// The saved record or a new one.
+    pub(super) fn read(&self) -> Result<JsValue, StoreError> {
+        self.store.record(&self.server_id, &self.server_url)
+    }
+
+    /// Reads, changes and replaces the file atomically.
+    pub(super) async fn update(
+        &mut self,
+        change: impl FnOnce(&mut JsValue),
+    ) -> Result<(), StoreError> {
+        let mut record = self.read()?;
+        set(&mut record, "server_url", text(&self.server_url));
+        change(&mut record);
+        set(&mut record, "updated_at", text(&now()));
+        let mut suffix = [0; 4];
+        getrandom::fill(&mut suffix).map_err(|_| io::Error::other("no hay una fuente de azar"))?;
+        let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut temporary = self.path.clone().into_os_string();
+        temporary.push(format!(".{}.{suffix}.tmp", std::process::id()));
+        let temporary = PathBuf::from(temporary);
+        let filled = private_file(&temporary, true).and_then(|mut file| {
+            file.write_all(pretty(&record).as_bytes())?;
+            file.sync_all()
+        });
+        let written = match filled {
+            Ok(()) => rename(&temporary, &self.path).await,
+            Err(error) => Err(error),
+        };
+        if written.is_err() {
+            // The write error is the one to report.
+            let _ = fs::remove_file(&temporary);
+        }
+        Ok(written?)
+    }
+
+    pub(super) fn remove(&mut self) -> Result<(), StoreError> {
+        match fs::remove_file(&self.path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -97,47 +147,9 @@ impl OAuthStore {
             .filter(|record| record.get("version") == Some(&JsValue::Number(1.0))))
     }
 
-    /// Replaces the file atomically and stamps `updated_at`. The caller holds the lock.
-    pub(super) async fn write(
-        &self,
-        server_id: &str,
-        mut record: JsValue,
-    ) -> Result<(), StoreError> {
-        let path = self.path_for(server_id)?;
-        self.create_dir()?;
-        set(&mut record, "updated_at", text(&now()));
-        let mut suffix = [0; 4];
-        getrandom::fill(&mut suffix).map_err(|_| io::Error::other("no hay una fuente de azar"))?;
-        let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut temporary = path.clone().into_os_string();
-        temporary.push(format!(".{}.{suffix}.tmp", std::process::id()));
-        let temporary = PathBuf::from(temporary);
-        let filled = private_file(&temporary, true).and_then(|mut file| {
-            file.write_all(pretty(&record).as_bytes())?;
-            file.sync_all()
-        });
-        let written = match filled {
-            Ok(()) => rename(&temporary, &path).await,
-            Err(error) => Err(error),
-        };
-        if written.is_err() {
-            // The write error is the one to report.
-            let _ = fs::remove_file(&temporary);
-        }
-        Ok(written?)
-    }
-
     pub async fn delete(&self, server_id: &str) -> Result<(), StoreError> {
-        let _lock = self.lock(server_id).await?;
-        self.remove(server_id)
-    }
-
-    /// The caller holds the lock.
-    pub(super) fn remove(&self, server_id: &str) -> Result<(), StoreError> {
-        match fs::remove_file(self.path_for(server_id)?) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        // The URL only goes into a record that is written.
+        self.lock(server_id, "").await?.remove()
     }
 
     pub fn has_tokens(&self, server_id: &str) -> Result<bool, StoreError> {
@@ -171,19 +183,26 @@ impl OAuthStore {
         client_id: &str,
         client_secret: Option<&str>,
     ) -> Result<(), StoreError> {
-        let _lock = self.lock(server_id).await?;
-        self.update(server_id, server_url, |record| {
-            let mut information = JsValue::Object(Vec::new());
-            set(&mut information, "client_id", text(client_id));
-            if let Some(secret) = client_secret.filter(|secret| !secret.is_empty()) {
-                set(&mut information, "client_secret", text(secret));
-            }
-            set(record, "client_information", information);
-            for key in ["tokens", "tokens_saved_at", "code_verifier", "state"] {
-                remove(record, key);
-            }
-        })
-        .await
+        let mut locked = self.lock(server_id, server_url).await?;
+        locked
+            .update(|record| {
+                let mut information = JsValue::Object(Vec::new());
+                set(&mut information, "client_id", text(client_id));
+                if let Some(secret) = client_secret.filter(|secret| !secret.is_empty()) {
+                    set(&mut information, "client_secret", text(secret));
+                }
+                set(record, "client_information", information);
+                for key in [
+                    "tokens",
+                    "tokens_saved_at",
+                    "code_verifier",
+                    "state",
+                    "pending_issuer",
+                ] {
+                    remove(record, key);
+                }
+            })
+            .await
     }
 
     /// The saved record or a new one.
@@ -197,29 +216,27 @@ impl OAuthStore {
         }))
     }
 
-    /// Read, change and write. The caller holds the lock.
-    pub(super) async fn update(
+    pub(super) async fn lock(
         &self,
         server_id: &str,
         server_url: &str,
-        change: impl FnOnce(&mut JsValue),
-    ) -> Result<(), StoreError> {
-        let mut record = self.record(server_id, server_url)?;
-        set(&mut record, "server_url", text(server_url));
-        change(&mut record);
-        self.write(server_id, record).await
-    }
-
-    pub(super) async fn lock(&self, server_id: &str) -> Result<Lock, StoreError> {
-        let path = self.path_for(server_id)?.with_extension("lock");
+    ) -> Result<Locked, StoreError> {
+        let path = self.path_for(server_id)?;
+        let lock_path = path.with_extension("lock");
         self.create_dir()?;
-        let file = private_file(&path, false)?;
+        let file = private_file(&lock_path, false)?;
         let started = Instant::now();
         loop {
             match file.try_lock() {
                 Ok(()) => {
                     self.remove_abandoned(server_id);
-                    return Ok(Lock { _held: file });
+                    return Ok(Locked {
+                        store: self.clone(),
+                        server_id: server_id.to_owned(),
+                        server_url: server_url.to_owned(),
+                        path,
+                        _held: file,
+                    });
                 }
                 Err(TryLockError::WouldBlock) if started.elapsed() < self.lock_wait => {
                     tokio::time::sleep(LOCK_POLL).await;

@@ -15,7 +15,7 @@ use reqwest::{Client, Method, Url};
 use sha2::{Digest, Sha256};
 
 use super::json::{remove, set, string, text};
-use super::store::{OAuthStore, now};
+use super::store::{LOCK_WAIT, Locked, OAuthStore, now};
 use super::{CLIENT_NAME, OAuthError, schema};
 use crate::http::{AuthProvider, BoxFuture, InvalidHeader};
 use crate::network::{self, FetchError, Follow, Outbound};
@@ -23,8 +23,6 @@ use crate::protocol::LATEST_PROTOCOL_VERSION;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Whole exchange of one request, redirects and body included.
-use super::store::LOCK_WAIT;
-
 /// Total time of one request. A section that holds the lock of a server makes at most one request,
 /// so this is also the bound of the section and it stays below what another process waits for it.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
@@ -32,15 +30,26 @@ const _: () = assert!(REQUEST_DEADLINE.as_secs() < LOCK_WAIT.as_secs());
 const VERIFIER_CHARACTERS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
 const VERIFIER_LENGTH: usize = 43;
-/// Field of the saved tokens with the origin that issued them. 1.0.1 ignores it and drops it
-/// when it replaces the tokens.
+/// Field of the saved tokens and of the saved client with the origin of the authorization server
+/// they belong to. 1.0.1 ignores it and drops it when it replaces them.
 const ISSUER_FIELD: &str = "issuer_origin";
+/// Origin of the server a pending authorization was started at, tied to its verifier: 1.0.1 starts
+/// another one without touching this field.
+const PENDING_FIELD: &str = "pending_issuer";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Authorized,
     /// The person has to open `Provider::authorization_url`.
     Redirect,
+}
+
+/// What the browser brings back.
+#[derive(Clone, Copy, Debug)]
+pub struct Callback<'a> {
+    pub code: &'a str,
+    /// Names the authorization the code belongs to.
+    pub state: &'a str,
 }
 
 pub struct ProviderOptions {
@@ -71,11 +80,86 @@ pub struct Provider {
     handed: Mutex<Option<String>>,
 }
 
-/// The saved credentials a request was made with.
-#[derive(Default, PartialEq)]
-struct Used {
+/// The saved credentials a request is made with.
+#[derive(PartialEq)]
+struct Sent {
     client: Option<(String, Option<String>)>,
     refresh_token: Option<String>,
+}
+
+fn saved(record: &JsValue, key: &str, field: &str) -> Option<String> {
+    string(record.get(key)?, field).filter(|value| !value.is_empty())
+}
+
+fn sent_of(record: &JsValue) -> Sent {
+    Sent {
+        client: record.get("client_information").map(|information| {
+            (
+                string(information, "client_id").unwrap_or_default(),
+                string(information, "client_secret"),
+            )
+        }),
+        refresh_token: saved(record, "tokens", "refresh_token"),
+    }
+}
+
+fn elsewhere(what: &str, issuer: &str, announced: &Url) -> Option<String> {
+    let same = Url::parse(issuer).is_ok_and(|issuer| network::same_server(&issuer, announced));
+    (!same).then(|| {
+        format!(
+            "{what} {issuer} y el server ahora anuncia {}",
+            announced.origin().ascii_serialization()
+        )
+    })
+}
+
+/// Why the saved client or tokens must not travel to `announced`. Records of 1.0.1 do not say who
+/// issued them.
+fn moved(record: &JsValue, announced: &Url) -> Option<String> {
+    [
+        ("tokens", "los tokens guardados los emitió"),
+        ("client_information", "el cliente OAuth guardado es de"),
+    ]
+    .into_iter()
+    .find_map(|(key, what)| elsewhere(what, &saved(record, key, ISSUER_FIELD)?, announced))
+}
+
+/// Why the pending code and verifier must not travel to `announced`.
+fn pending_moved(record: &JsValue, verifier: &str, announced: &Url) -> Option<String> {
+    let started = (saved(record, PENDING_FIELD, "verifier_sha256")?
+        == URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
+    .then(|| saved(record, PENDING_FIELD, "origin"))
+    .flatten()
+    .and_then(|origin| elsewhere("la autorización pendiente empezó en", &origin, announced));
+    started.or_else(|| {
+        elsewhere(
+            "el cliente OAuth guardado es de",
+            &saved(record, "client_information", ISSUER_FIELD)?,
+            announced,
+        )
+    })
+}
+
+/// A client without a known server belongs to the first one it is used at.
+fn bind_client(record: &mut JsValue, issuer: &str) {
+    if let Some(mut information) = record.get("client_information").cloned()
+        && information.get(ISSUER_FIELD).is_none()
+    {
+        set(&mut information, ISSUER_FIELD, text(issuer));
+        set(record, "client_information", information);
+    }
+}
+
+/// The tokens of a successful request, with the client bound to the server that issued them.
+fn keep_tokens(record: &mut JsValue, tokens: JsValue) {
+    if let Some(issuer) = string(&tokens, ISSUER_FIELD) {
+        bind_client(record, &issuer);
+    }
+    set(record, "tokens", tokens);
+    set(record, "tokens_saved_at", text(&now()));
+    for key in ["code_verifier", "state", PENDING_FIELD] {
+        remove(record, key);
+    }
 }
 
 struct Answer {
@@ -379,70 +463,64 @@ impl Provider {
     /// the client or of the grant drops the matching credentials and tries once more.
     pub async fn authorize(
         &self,
-        authorization_code: Option<&str>,
+        callback: Option<Callback<'_>>,
         resource_metadata_url: Option<&str>,
         scope: Option<&str>,
     ) -> Result<Outcome, OAuthError> {
         let rejected = lock(&self.handed).clone();
-        let mut used = Used::default();
-        let error = match self
-            .attempt(
-                authorization_code,
+        let attempt = |discard| {
+            self.attempt(
+                callback,
                 resource_metadata_url,
                 scope,
                 rejected.as_deref(),
-                &mut used,
+                discard,
             )
-            .await
-        {
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => error,
         };
-        let OAuthError::Refused { code, .. } = &error else {
-            return Err(error);
+        match attempt(true).await {
+            // What was refused is already dropped; the second answer costs nothing.
+            Err(OAuthError::Refused { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "invalid_client" | "unauthorized_client" | "invalid_grant"
+                ) =>
+            {
+                attempt(false).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    async fn locked(&self) -> Result<Locked, OAuthError> {
+        Ok(self.store.lock(&self.server_id, &self.server_url).await?)
+    }
+
+    /// Drops what a refusal of the client or of the grant invalidates, unless a writer without the
+    /// lock replaced it since `sent` was read.
+    async fn discard_refused(
+        locked: &mut Locked,
+        sent: &Sent,
+        error: &OAuthError,
+    ) -> Result<(), OAuthError> {
+        let OAuthError::Refused { code, .. } = error else {
+            return Ok(());
         };
-        let everything = match code.as_str() {
-            "invalid_client" | "unauthorized_client" => true,
-            "invalid_grant" => false,
-            _ => return Err(error),
-        };
-        {
-            let _lock = self.store.lock(&self.server_id).await?;
-            // A refusal of credentials that another process has replaced says nothing about the
-            // saved ones.
-            if self.saved_credentials()? == used {
-                if everything {
-                    self.store.remove(&self.server_id)?;
-                } else {
-                    self.update(|record| {
+        if sent_of(&locked.read()?) != *sent {
+            return Ok(());
+        }
+        match code.as_str() {
+            "invalid_client" | "unauthorized_client" => locked.remove()?,
+            "invalid_grant" => {
+                locked
+                    .update(|record| {
                         remove(record, "tokens");
                         remove(record, "tokens_saved_at");
                     })
                     .await?;
-                }
             }
+            _ => {}
         }
-        self.attempt(
-            authorization_code,
-            resource_metadata_url,
-            scope,
-            rejected.as_deref(),
-            &mut used,
-        )
-        .await
-    }
-
-    fn saved_credentials(&self) -> Result<Used, OAuthError> {
-        let client = self.field("client_information")?.map(|information| {
-            (
-                string(&information, "client_id").unwrap_or_default(),
-                string(&information, "client_secret"),
-            )
-        });
-        Ok(Used {
-            client,
-            refresh_token: self.token("refresh_token")?,
-        })
+        Ok(())
     }
 
     fn record(&self) -> Result<JsValue, OAuthError> {
@@ -458,29 +536,6 @@ impl Provider {
             .field("tokens")?
             .and_then(|tokens| string(&tokens, key))
             .filter(|value| !value.is_empty()))
-    }
-
-    async fn update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
-        Ok(self
-            .store
-            .update(&self.server_id, &self.server_url, change)
-            .await?)
-    }
-
-    async fn locked_update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
-        let _lock = self.store.lock(&self.server_id).await?;
-        self.update(change).await
-    }
-
-    /// The caller holds the lock.
-    async fn save_tokens(&self, tokens: JsValue) -> Result<(), OAuthError> {
-        self.update(|record| {
-            set(record, "tokens", tokens);
-            set(record, "tokens_saved_at", text(&now()));
-            remove(record, "code_verifier");
-            remove(record, "state");
-        })
-        .await
     }
 
     /// What no error may repeat: the configured header values, the saved tokens and `sent`.
@@ -830,65 +885,63 @@ impl Provider {
         Ok(tokens)
     }
 
-    /// Why the saved tokens must not travel: another server issued them. Tokens saved by 1.0.1
-    /// do not say who did.
-    fn issued_elsewhere(&self, server: &Server) -> Result<Option<String>, OAuthError> {
-        let Some(issuer) = self.token(ISSUER_FIELD)? else {
-            return Ok(None);
-        };
-        let announced = server.token_url()?;
-        let same =
-            Url::parse(&issuer).is_ok_and(|issuer| network::same_server(&issuer, &announced));
-        Ok((!same).then(|| {
-            format!(
-                "los tokens guardados los emitió {issuer} y el server ahora anuncia {}",
-                announced.origin().ascii_serialization()
-            )
-        }))
-    }
-
     /// Before a new authorization at another server: what the previous one issued is dropped. A
     /// client the person typed is theirs to replace.
-    async fn leave_issuer(&self, note: &str) -> Result<(), OAuthError> {
-        let _lock = self.store.lock(&self.server_id).await?;
-        let registered = self.field("client_information")?;
-        if registered
-            .as_ref()
+    async fn leave_issuer(&self, announced: &Url) -> Result<(), OAuthError> {
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        let Some(note) = moved(&record, announced) else {
+            return Ok(());
+        };
+        if record
+            .get("client_information")
             .is_some_and(|information| information.get("redirect_uris").is_none())
         {
             return Err(OAuthError::Failed(format!(
                 "{note}. Volvé a cargar el cliente OAuth de ese servidor en Agent Hub."
             )));
         }
-        self.update(|record| {
-            for key in ["client_information", "tokens", "tokens_saved_at"] {
-                remove(record, key);
-            }
-        })
-        .await
+        Ok(locked
+            .update(|record| {
+                for key in [
+                    "client_information",
+                    "tokens",
+                    "tokens_saved_at",
+                    "code_verifier",
+                    "state",
+                    PENDING_FIELD,
+                ] {
+                    remove(record, key);
+                }
+            })
+            .await?)
     }
 
     /// Refreshes under the lock. `rejected` is the access token the server refused.
     async fn refresh(
         &self,
         server: &Server,
-        information: &JsValue,
         resource: Option<&Url>,
         rejected: Option<&str>,
-        sent: &mut Used,
+        discard: bool,
     ) -> Result<(), OAuthError> {
-        let _lock = self.store.lock(&self.server_id).await?;
-        *sent = self.saved_credentials()?;
-        let current = self.token("access_token")?;
+        let announced = server.token_url()?;
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        let current = saved(&record, "tokens", "access_token");
         if rejected.is_some() && current.is_some() && current.as_deref() != rejected {
             return Ok(());
         }
-        if let Some(note) = self.issued_elsewhere(server)? {
+        if let Some(note) = moved(&record, &announced) {
             return Err(OAuthError::AuthorizationRequired { note: Some(note) });
         }
-        let Some(used) = self.token("refresh_token")? else {
+        let information = record
+            .get("client_information")
+            .ok_or_else(|| OAuthError::Failed("no hay un cliente OAuth".into()))?;
+        let Some(used) = saved(&record, "tokens", "refresh_token") else {
             return Err(OAuthError::Failed("no hay un token de refresco".into()));
         };
+        let sent = sent_of(&record);
         let params = vec![
             ("grant_type".into(), "refresh_token".into()),
             ("refresh_token".into(), used.clone()),
@@ -905,23 +958,148 @@ impl Provider {
                         set(&mut tokens, &key.to_string_lossy(), value);
                     }
                 }
-                self.save_tokens(tokens).await
+                Ok(locked.update(|record| keep_tokens(record, tokens)).await?)
             }
             // A process without the lock, such as 1.0.1, rotated the token meanwhile.
-            Err(_) if self.token("refresh_token")?.is_some_and(|x| x != used) => Ok(()),
-            Err(error) => Err(error),
+            Err(_) if sent_of(&locked.read()?).refresh_token != sent.refresh_token => Ok(()),
+            Err(error) => {
+                if discard {
+                    Self::discard_refused(&mut locked, &sent, &error).await?;
+                }
+                Err(error)
+            }
         }
+    }
+
+    /// Exchanges the code of the browser under the lock.
+    async fn exchange_code(
+        &self,
+        server: &Server,
+        resource: Option<&Url>,
+        callback: Callback<'_>,
+        discard: bool,
+    ) -> Result<(), OAuthError> {
+        let announced = server.token_url()?;
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        let information = record.get("client_information").ok_or_else(|| {
+            OAuthError::Failed(
+                "Existing OAuth client information is required when exchanging an authorization code"
+                    .into(),
+            )
+        })?;
+        let verifier = string(&record, "code_verifier")
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| {
+                OAuthError::Failed("no hay una autorización pendiente para este server".into())
+            })?;
+        if string(&record, "state").as_deref() != Some(callback.state) {
+            return Err(OAuthError::Failed(
+                "el código es de otra autorización; volvé a conectar la cuenta".into(),
+            ));
+        }
+        if let Some(note) = pending_moved(&record, &verifier, &announced) {
+            return Err(OAuthError::AuthorizationRequired { note: Some(note) });
+        }
+        let sent = sent_of(&record);
+        let params = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), callback.code.to_owned()),
+            ("code_verifier".into(), verifier),
+            ("redirect_uri".into(), self.redirect_url.clone()),
+        ];
+        match self
+            .token_request(server, params, information, resource)
+            .await
+        {
+            Ok(tokens) => Ok(locked.update(|record| keep_tokens(record, tokens)).await?),
+            Err(error) => {
+                if discard {
+                    Self::discard_refused(&mut locked, &sent, &error).await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Registers outside the lock. A client another process saved meanwhile for the same server
+    /// stays.
+    async fn ensure_client(&self, server: &Server, scope: Option<&str>) -> Result<(), OAuthError> {
+        if self.field("client_information")?.is_some() {
+            return Ok(());
+        }
+        if !self.interactive {
+            return Err(OAuthError::Failed(
+                "OAuth client information must be saveable for dynamic registration".into(),
+            ));
+        }
+        let announced = server.token_url()?;
+        let mut information = self.register(server, scope).await?;
+        set(
+            &mut information,
+            ISSUER_FIELD,
+            text(&announced.origin().ascii_serialization()),
+        );
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        if record.get("client_information").is_none() || moved(&record, &announced).is_some() {
+            locked
+                .update(|record| set(record, "client_information", information))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Saves the state and the verifier of a new authorization and leaves its URL.
+    async fn start_authorization(
+        &self,
+        server: &Server,
+        resource: Option<&Url>,
+        scope: Option<&str>,
+    ) -> Result<(), OAuthError> {
+        let announced = server.token_url()?;
+        let state = URL_SAFE_NO_PAD.encode(random::<24>()?);
+        let code_verifier = verifier()?;
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        if let Some(note) = moved(&record, &announced) {
+            return Err(OAuthError::AuthorizationRequired { note: Some(note) });
+        }
+        let client_id = saved(&record, "client_information", "client_id").unwrap_or_default();
+        let url = authorization_url(
+            server,
+            &client_id,
+            &code_verifier,
+            &self.redirect_url,
+            &state,
+            scope,
+            resource,
+        )?;
+        let issuer = announced.origin().ascii_serialization();
+        let mut pending = JsValue::Object(Vec::new());
+        set(&mut pending, "origin", text(&issuer));
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+        set(&mut pending, "verifier_sha256", text(&digest));
+        locked
+            .update(|record| {
+                set(record, "state", text(&state));
+                set(record, "code_verifier", text(&code_verifier));
+                set(record, PENDING_FIELD, pending);
+                bind_client(record, &issuer);
+            })
+            .await?;
+        *lock(&self.authorization_url) = Some(url);
+        Ok(())
     }
 
     async fn attempt(
         &self,
-        authorization_code: Option<&str>,
+        callback: Option<Callback<'_>>,
         resource_metadata_url: Option<&str>,
         scope: Option<&str>,
         rejected: Option<&str>,
-        used: &mut Used,
+        discard: bool,
     ) -> Result<Outcome, OAuthError> {
-        *used = self.saved_credentials()?;
         let server = self.discover(resource_metadata_url).await?;
         let resource = self.resource(server.resource_metadata.as_ref())?;
         let scope = scope
@@ -931,61 +1109,20 @@ impl Provider {
                 let supported = server.resource_metadata.as_ref()?.get("scopes_supported");
                 Some(strings(supported).join(" ")).filter(|x| !x.is_empty())
             });
-        if self.interactive
-            && authorization_code.is_none()
-            && let Some(note) = self.issued_elsewhere(&server)?
-        {
-            self.leave_issuer(&note).await?;
-        }
-        let information = match self.field("client_information")? {
-            Some(information) => information,
-            None => {
-                if authorization_code.is_some() {
-                    return Err(OAuthError::Failed(
-                        "Existing OAuth client information is required when exchanging an authorization code"
-                            .into(),
-                    ));
-                }
-                if !self.interactive {
-                    return Err(OAuthError::Failed(
-                        "OAuth client information must be saveable for dynamic registration".into(),
-                    ));
-                }
-                let information = self.register(&server, scope.as_deref()).await?;
-                let saved = information.clone();
-                self.locked_update(|record| set(record, "client_information", saved))
-                    .await?;
-                information
-            }
-        };
-
-        if let Some(code) = authorization_code {
-            let _lock = self.store.lock(&self.server_id).await?;
-            *used = self.saved_credentials()?;
-            let verifier = self
-                .field("code_verifier")?
-                .and_then(|x| x.as_str_units().map(hub_js::JsString::to_string_lossy))
-                .filter(|x| !x.is_empty())
-                .ok_or_else(|| {
-                    OAuthError::Failed("no hay una autorización pendiente para este server".into())
-                })?;
-            let params = vec![
-                ("grant_type".into(), "authorization_code".into()),
-                ("code".into(), code.to_owned()),
-                ("code_verifier".into(), verifier),
-                ("redirect_uri".into(), self.redirect_url.clone()),
-            ];
-            let tokens = self
-                .token_request(&server, params, &information, resource.as_ref())
+        if let Some(callback) = callback {
+            self.exchange_code(&server, resource.as_ref(), callback, discard)
                 .await?;
-            self.save_tokens(tokens).await?;
             return Ok(Outcome::Authorized);
         }
+        if self.interactive {
+            self.leave_issuer(&server.token_url()?).await?;
+        }
+        self.ensure_client(&server, scope.as_deref()).await?;
 
         let mut note = None;
         if self.token("refresh_token")?.is_some() {
             match self
-                .refresh(&server, &information, resource.as_ref(), rejected, used)
+                .refresh(&server, resource.as_ref(), rejected, discard)
                 .await
             {
                 Ok(()) => return Ok(Outcome::Authorized),
@@ -1009,22 +1146,8 @@ impl Provider {
         if !self.interactive {
             return Err(OAuthError::AuthorizationRequired { note });
         }
-        let state = URL_SAFE_NO_PAD.encode(random::<24>()?);
-        self.locked_update(|record| set(record, "state", text(&state)))
+        self.start_authorization(&server, resource.as_ref(), scope.as_deref())
             .await?;
-        let code_verifier = verifier()?;
-        let url = authorization_url(
-            &server,
-            &string(&information, "client_id").unwrap_or_default(),
-            &code_verifier,
-            &self.redirect_url,
-            &state,
-            scope.as_deref(),
-            resource.as_ref(),
-        )?;
-        self.locked_update(|record| set(record, "code_verifier", text(&code_verifier)))
-            .await?;
-        *lock(&self.authorization_url) = Some(url);
         Ok(Outcome::Redirect)
     }
 }
