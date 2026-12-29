@@ -6,10 +6,11 @@
 
 use crate::durable;
 use crate::paths::{FileIdentity, database_lock_path, resolve};
-use crate::platform::{realpath, stat_file, stat_path};
+use crate::platform::{stat_file, stat_path};
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
 use hub_js::JsValue;
+use hub_js::path::realpath;
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};

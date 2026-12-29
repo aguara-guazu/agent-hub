@@ -1,14 +1,11 @@
-//! File identity and path resolution as Node reports them.
+//! File identity as Node reports it.
 //!
 //! On Windows libuv 1.52.1 fills `st_dev` with the low 32 bits of the volume serial number and
 //! `st_ino` with the 64 bit file index (`src/win/fs.c`, `fs__stat_assign_statbuf`).
 
-use crate::paths::resolve;
 use std::fs::{self, File};
 use std::io;
-use std::path::{Component, Path, PathBuf};
-
-const MAX_LINKS: u32 = 40;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stat {
@@ -90,45 +87,4 @@ fn unsupported() -> io::Error {
         io::ErrorKind::Unsupported,
         "file identity is not implemented on this platform",
     )
-}
-
-/// `fs.realpathSync`: follows links component by component and keeps the given letter case.
-///
-/// `fs::canonicalize` returns the case stored on disk and, on Windows, a verbatim prefix; both
-/// would change the paths that are recorded or hashed.
-pub(crate) fn realpath(path: &Path) -> io::Result<PathBuf> {
-    let mut pending = absolute(path)?;
-    let mut links = 0;
-    'restart: loop {
-        let mut current = PathBuf::new();
-        let mut parts = pending.components();
-        while let Some(part) = parts.next() {
-            current.push(part);
-            if !matches!(part, Component::Normal(_)) {
-                continue;
-            }
-            if !fs::symlink_metadata(&current)?.is_symlink() {
-                continue;
-            }
-            links += 1;
-            if links > MAX_LINKS {
-                return Err(io::Error::other("too many symbolic links"));
-            }
-            fs::metadata(&current)?;
-            let target = fs::read_link(&current)?;
-            current.pop();
-            let mut next = current.join(target);
-            next.extend(parts);
-            pending = absolute(&next)?;
-            continue 'restart;
-        }
-        if current.as_os_str().is_empty() {
-            return Err(io::Error::from(io::ErrorKind::NotFound));
-        }
-        return Ok(current);
-    }
-}
-
-fn absolute(path: &Path) -> io::Result<PathBuf> {
-    resolve(path).map_err(|error| io::Error::other(error.to_string()))
 }

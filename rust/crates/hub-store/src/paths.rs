@@ -1,10 +1,11 @@
 //! Physical identity of database files, as `database-path.ts` resolves it.
 
-use crate::platform::{Stat, realpath, stat_path};
+use crate::platform::{Stat, stat_path};
 use crate::{Error, Result};
+use hub_js::path::realpath;
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub const MEMORY_FILE: &str = "memory-v1.sqlite";
 pub const PREVIOUS_MEMORY_FILE: &str = "memory.sqlite";
@@ -27,19 +28,8 @@ impl FileIdentity {
     }
 }
 
-/// `path.resolve`: absolute and lexically normalized, without following links.
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
-    let mut out = PathBuf::new();
-    for part in std::path::absolute(path)?.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    Ok(out)
+    Ok(hub_js::path::resolve(path)?)
 }
 
 /// `realpath` of the longest existing prefix, so that a lock and a new file agree under symlinks.
