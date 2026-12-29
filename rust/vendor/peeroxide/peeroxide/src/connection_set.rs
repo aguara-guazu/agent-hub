@@ -5,9 +5,19 @@ use libudx::UdxStreamHandle;
 use tokio::sync::mpsc;
 
 pub(crate) struct ConnectionInfo {
-    pub is_initiator: bool,
     slot: u64,
     stream: Arc<Mutex<SlotStream>>,
+}
+
+impl ConnectionInfo {
+    pub fn transferred_both_ways(&self) -> bool {
+        self.stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .as_ref()
+            .is_some_and(UdxStreamHandle::transferred_both_ways)
+    }
 }
 
 /// The stream that holds a slot, once there is one, and whether a newer
@@ -99,14 +109,13 @@ impl ConnectionSet {
 
     /// Take a slot for a connection with `public_key`, replacing any it
     /// held. The slot is held until the returned guard is dropped.
-    pub fn add(&mut self, public_key: [u8; 32], is_initiator: bool) -> ConnectionSlot {
+    pub fn add(&mut self, public_key: [u8; 32]) -> ConnectionSlot {
         let id = self.next_slot;
         self.next_slot += 1;
         let stream = Arc::new(Mutex::new(SlotStream::default()));
         self.by_public_key.insert(
             public_key,
             ConnectionInfo {
-                is_initiator,
                 slot: id,
                 stream: Arc::clone(&stream),
             },
@@ -176,7 +185,7 @@ mod tests {
         let (mut set, _rx) = set();
         let pk = [1u8; 32];
         assert!(!set.has(&pk));
-        let _slot = set.add(pk, true);
+        let _slot = set.add(pk);
         assert!(set.has(&pk));
         assert_eq!(set.len(), 1);
     }
@@ -189,7 +198,7 @@ mod tests {
 
         // Set up already: destroyed at once, and counted until released.
         let stream = runtime.create_stream(1).await.unwrap();
-        let slot = set.add(pk, false);
+        let slot = set.add(pk);
         assert!(slot.attach(stream.handle()));
         assert!(set.supersede(&pk));
         assert!(stream.handle().is_closed());
@@ -200,7 +209,7 @@ mod tests {
         assert_eq!(set.len(), 0);
 
         // Still being set up: refused once it is, for its caller to destroy.
-        let slot = set.add(pk, false);
+        let slot = set.add(pk);
         assert!(set.supersede(&pk));
         let stream = runtime.create_stream(2).await.unwrap();
         assert!(!slot.attach(stream.handle()));
@@ -211,16 +220,16 @@ mod tests {
     fn get_info() {
         let (mut set, _rx) = set();
         let pk = [3u8; 32];
-        let _slot = set.add(pk, true);
+        let _slot = set.add(pk);
         let info = set.get(&pk).expect("should exist");
-        assert!(info.is_initiator);
+        assert!(!info.transferred_both_ways());
     }
 
     #[test]
     fn dropping_a_slot_releases_it() {
         let (mut set, mut rx) = set();
         let pk = [4u8; 32];
-        drop(set.add(pk, false));
+        drop(set.add(pk));
         assert_eq!(set.release(rx.try_recv().unwrap()), Released::Current);
         assert!(!set.has(&pk));
         assert_eq!(set.len(), 0);
@@ -230,8 +239,8 @@ mod tests {
     fn dropping_a_replaced_slot_keeps_the_newer_one() {
         let (mut set, mut rx) = set();
         let pk = [5u8; 32];
-        let old = set.add(pk, true);
-        let new = set.add(pk, false);
+        let old = set.add(pk);
+        let new = set.add(pk);
         drop(old);
         assert_eq!(set.release(rx.try_recv().unwrap()), Released::Stale);
         assert!(set.has(&pk));
