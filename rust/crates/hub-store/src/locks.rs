@@ -78,7 +78,7 @@ fn states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, State>> {
     crate::functions::locked(&STATES)
 }
 
-fn lock_database_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn lock_database_path(path: &Path) -> Result<PathBuf> {
     let absolute = resolve(path)?;
     let parent = absolute.parent().unwrap_or(&absolute);
     let directory = realpath_sync(parent).unwrap_or_else(|_| parent.to_path_buf());

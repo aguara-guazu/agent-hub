@@ -7,16 +7,19 @@
 use super::format::SNAPSHOT_DATABASES;
 use crate::locks::{
     LockOptions, SharedLock, acquire_shared_lock, is_reserved_recordings_lock_name,
+    lock_database_path,
 };
 use crate::paths::{
     FileIdentity, database_file_identity, database_lock_path, verify_database_identity,
 };
+use crate::platform::stat_path;
 use crate::restore::restore_state_block;
 use crate::{Error, Result};
 use hub_js::{JsString, JsValue, iso_string};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -332,7 +335,55 @@ pub(super) fn private_directory(path: &Path, recursive: bool) -> Result<()> {
     Ok(builder.create(path)?)
 }
 
-fn copy_tree(source: &Path, destination: &Path, deadline: Deadline) -> Result<()> {
+/// Device and inode of the databases and locks of the profile.
+type Identities = HashSet<(u64, u64)>;
+
+/// Read by `stat`: closing a descriptor of any of them would drop the locks of this process.
+fn profile_identities(databases: &[PathBuf], backups: &Path) -> Result<Identities> {
+    let with = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let mut files = Vec::new();
+    for database in databases {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            files.push(with(database, suffix));
+        }
+    }
+    let mut locks = vec![
+        backups.join(".snapshot.lock"),
+        backups.join(".migration.lock"),
+    ];
+    for database in databases {
+        locks.push(database_lock_path(database)?);
+    }
+    for lock in locks {
+        let held = lock_database_path(&lock)?;
+        for suffix in ["", "-journal"] {
+            files.push(with(&held, suffix));
+        }
+        files.push(lock);
+    }
+    let mut found = Identities::new();
+    for file in files {
+        match stat_path(&file) {
+            Ok(info) => {
+                found.insert((info.dev, info.ino));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(found)
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    profile: &Identities,
+    deadline: Deadline,
+) -> Result<()> {
     if !source.exists() {
         return Ok(());
     }
@@ -350,8 +401,12 @@ fn copy_tree(source: &Path, destination: &Path, deadline: Deadline) -> Result<()
             return Err(rejected("snapshot_symlink_unsupported"));
         }
         if kind.is_dir() {
-            copy_tree(&entry.path(), &to, deadline)?;
+            copy_tree(&entry.path(), &to, profile, deadline)?;
         } else if kind.is_file() {
+            let info = stat_path(&entry.path())?;
+            if profile.contains(&(info.dev, info.ino)) {
+                return Err(rejected("snapshot_profile_file_in_tree"));
+            }
             copy_file(&entry.path(), &to, deadline)?;
         }
     }
@@ -495,6 +550,13 @@ pub(super) fn cut(
     }
     // The read transactions hold the generation; the write barriers go, newest first.
     while writers.pop().is_some() {}
+    let databases: Vec<PathBuf> = present
+        .iter()
+        .map(|source| source.identity.path.clone())
+        .chain(targets.databases())
+        .collect();
+    let backups = temp.parent().unwrap_or(temp);
+    let profile = profile_identities(&databases, backups)?;
     let mut clones = Vec::new();
     for (source, prefix, original) in [
         (&targets.originals, "originals", true),
@@ -502,7 +564,7 @@ pub(super) fn cut(
     ] {
         let root = temp.join("cut").join(prefix);
         let exists = source.exists();
-        copy_tree(source, &root, deadline)?;
+        copy_tree(source, &root, &profile, deadline)?;
         if exists {
             clones.push(Clone {
                 root,
@@ -537,7 +599,7 @@ pub(super) fn cut(
             }
             let source = desktop.join(id);
             if source.exists() {
-                copy_tree(&source, &root.join(id), deadline)?;
+                copy_tree(&source, &root.join(id), &profile, deadline)?;
             }
         }
         if exists {
