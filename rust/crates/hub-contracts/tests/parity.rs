@@ -15,6 +15,7 @@ const SCHEMAS: &[u8] = include_bytes!("fixtures/schemas.json.gz");
 const FUNCTIONS: &str = include_str!("fixtures/functions.json");
 const MODULES: &str = include_str!("fixtures/modules.json");
 const ZONES: &str = include_str!("fixtures/zones.json");
+const OFFSETS: &[u8] = include_bytes!("fixtures/offsets.json.gz");
 
 fn schema(name: &str) -> &'static Schema {
     match name {
@@ -71,6 +72,14 @@ fn expand(value: Value) -> Value {
         }
         other => other,
     }
+}
+
+fn unpack(compressed: &[u8]) -> String {
+    let mut unpacked = String::new();
+    GzDecoder::new(compressed)
+        .read_to_string(&mut unpacked)
+        .unwrap();
+    unpacked
 }
 
 fn text(value: &Value) -> String {
@@ -132,11 +141,7 @@ impl Report {
 
 #[test]
 fn schemas_match_zod() {
-    let mut unpacked = String::new();
-    GzDecoder::new(SCHEMAS)
-        .read_to_string(&mut unpacked)
-        .unwrap();
-    let tables: Map<String, Value> = serde_json::from_str(&unpacked).unwrap();
+    let tables: Map<String, Value> = serde_json::from_str(&unpack(SCHEMAS)).unwrap();
     let mut report = Report::default();
     for (name, cases) in &tables {
         let schema = schema(name);
@@ -345,4 +350,75 @@ fn zone_names_match_intl() {
         );
     }
     report.finish(1_500);
+}
+
+/// Offset changes from 1970 to 2037, sampled daily and bisected to the second like the generator.
+fn transitions(offset: impl Fn(i64) -> i64) -> Vec<(i64, i64)> {
+    const DAY: i64 = 86_400;
+    let end = 2_145_916_800;
+    let mut previous = offset(0);
+    let mut found = vec![(0, previous)];
+    for day in (DAY..end).step_by(DAY as usize) {
+        if offset(day) == previous {
+            continue;
+        }
+        let (mut low, mut high) = (day - DAY, day);
+        while high - low > 1 {
+            let middle = (low + high) / 2;
+            if offset(middle) == previous {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        previous = offset(day);
+        found.push((high, offset(high)));
+    }
+    found
+}
+
+/// Names Electron 44.3.0 computes differently: tzdata 2025c changed Baja California before 1976
+/// and `chrono-tz` embeds 2025b.
+const NEWER_TZDATA: [&str; 4] = [
+    "America/Ensenada",
+    "America/Santa_Isabel",
+    "America/Tijuana",
+    "Mexico/BajaNorte",
+];
+
+/// Accepted names that only ICU has rules for.
+const WITHOUT_RULES: [&str; 6] = [
+    "SystemV/AST4ADT",
+    "SystemV/CST6CDT",
+    "SystemV/EST5EDT",
+    "SystemV/MST7MDT",
+    "SystemV/PST8PDT",
+    "SystemV/YST9YDT",
+];
+
+#[test]
+fn zone_offsets_match_icu() {
+    let table: Value = serde_json::from_str(&unpack(OFFSETS)).unwrap();
+    let lists: Vec<Vec<(i64, i64)>> = serde_json::from_value(table["lists"].clone()).unwrap();
+    let mut computed = std::collections::HashMap::new();
+    let mut differing = Vec::new();
+    for case in table["zones"].as_array().unwrap() {
+        let name = str_of(&case[0]);
+        let expected = &lists[case[1].as_u64().unwrap() as usize];
+        let Some(zone) = timezone::zone(name) else {
+            differing.push(name);
+            continue;
+        };
+        let actual = computed.entry(zone.name()).or_insert_with(|| {
+            transitions(|at| hub_js::zone::offset_millis(zone, at * 1000).unwrap() / 1000)
+        });
+        if actual != expected {
+            differing.push(name);
+        }
+    }
+    assert!(table["zones"].as_array().unwrap().len() >= 600);
+    let mut expected = [NEWER_TZDATA.as_slice(), &WITHOUT_RULES].concat();
+    expected.sort_unstable();
+    differing.sort_unstable();
+    assert_eq!(differing, expected);
 }

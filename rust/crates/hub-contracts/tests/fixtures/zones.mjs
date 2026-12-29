@@ -2,6 +2,7 @@ import process from "node:process"
 import { URL } from "node:url"
 import { readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { gzipSync } from "node:zlib"
 
 // Run with the Electron binary of the reference, passing the `tz` directory of the chrono-tz crate:
 // ELECTRON_RUN_AS_NODE=1 electron tests/fixtures/zones.mjs <cargo registry>/chrono-tz-<version>/tz
@@ -34,3 +35,40 @@ writeFileSync(new URL("zones.json", import.meta.url), JSON.stringify({ icu: proc
 const aliases = table.filter(([name, canonical]) => canonical !== null && canonical !== name && (names.has(name) || legacy.includes(name)))
 const known = legacy.filter(name => resolve(name) === name)
 writeFileSync(new URL("../../src/zone_aliases.tsv", import.meta.url), [...aliases, ...known.map(name => [name, name])].map(pair => pair.join("\t")).join("\n") + "\n")
+
+// Offset changes of every accepted name from 1970 to 2037, as [seconds since the epoch, offset in seconds].
+const FROM = 0
+const TO = Date.UTC(2038, 0, 1) / 1000
+const DAY = 86_400
+function transitions(name) {
+  const format = new Intl.DateTimeFormat("en-US", { timeZone: name, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" })
+  const offset = at => {
+    const part = {}
+    for (const { type, value } of format.formatToParts(at * 1000)) part[type] = Number(value)
+    return Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute, part.second) / 1000 - at
+  }
+  let previous = offset(FROM)
+  const found = [[FROM, previous]]
+  for (let day = FROM + DAY; day < TO; day += DAY) {
+    if (offset(day) === previous) continue
+    let low = day - DAY
+    let high = day
+    while (high - low > 1) {
+      const middle = Math.floor((low + high) / 2)
+      if (offset(middle) === previous) low = middle
+      else high = middle
+    }
+    previous = offset(day)
+    found.push([high, offset(high)])
+  }
+  return found
+}
+const lists = []
+const seen = new Map()
+const zones = [...all, ...legacy].filter(name => resolve(name) !== null).map(name => {
+  const list = transitions(name)
+  const key = JSON.stringify(list)
+  if (!seen.has(key)) seen.set(key, lists.push(list) - 1)
+  return [name, seen.get(key)]
+})
+writeFileSync(new URL("offsets.json.gz", import.meta.url), gzipSync(JSON.stringify({ zones, lists }), { level: 9 }))

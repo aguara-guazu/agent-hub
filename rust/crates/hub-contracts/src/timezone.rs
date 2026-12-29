@@ -3,7 +3,7 @@
 //! `zone_aliases.tsv` holds every name ICU reports differently from the tz database, plus the
 //! legacy identifiers only ICU declares. `tests/fixtures/zones.mjs` regenerates it.
 
-use hub_js::zone::{system_zone, zone};
+use hub_js::zone::{Tz, system_zone};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -21,7 +21,7 @@ pub fn resolved_name(name: &str) -> Option<Cow<'static, str>> {
     if let Some(canonical) = ALIASES.get(&name.to_ascii_lowercase()) {
         return Some(Cow::Borrowed(canonical));
     }
-    if let Some(known) = zone(name) {
+    if let Some(known) = hub_js::zone::zone(name) {
         return Some(Cow::Borrowed(known.name()));
     }
     offset(name).map(Cow::Owned)
@@ -29,6 +29,42 @@ pub fn resolved_name(name: &str) -> Option<Cow<'static, str>> {
 
 pub fn is_valid(name: &str) -> bool {
     resolved_name(name).is_some()
+}
+
+/// ICU identifiers absent from the tz database whose rules equal those of a declared zone.
+/// The `SystemV` zones with daylight saving time have no such equivalent.
+const EQUIVALENT: [(&str, &str); 8] = [
+    ("Factory", "UTC"),
+    ("SystemV/AST4", "Etc/GMT+4"),
+    ("SystemV/CST6", "Etc/GMT+6"),
+    ("SystemV/EST5", "Etc/GMT+5"),
+    ("SystemV/HST10", "Etc/GMT+10"),
+    ("SystemV/MST7", "Etc/GMT+7"),
+    ("SystemV/PST8", "Etc/GMT+8"),
+    ("SystemV/YST9", "Etc/GMT+9"),
+];
+
+/// Rules to compute with for an accepted name, `None` for fixed offsets and names without rules.
+pub fn zone(name: &str) -> Option<Tz> {
+    hub_js::zone::zone(name)
+        .or_else(|| resolved_name(name).and_then(|canonical| hub_js::zone::zone(&canonical)))
+        .or_else(|| {
+            let (_, known) = EQUIVALENT
+                .iter()
+                .find(|(legacy, _)| legacy.eq_ignore_ascii_case(name))?;
+            hub_js::zone::zone(known)
+        })
+}
+
+/// Offset east of UTC in milliseconds that an accepted name has at an instant.
+pub fn offset_millis(name: &str, utc: i64) -> Option<i64> {
+    if let Some(known) = zone(name) {
+        return hub_js::zone::offset_millis(known, utc);
+    }
+    let fixed = offset(name)?;
+    let part = |at: std::ops::Range<usize>| fixed.get(at)?.parse::<i64>().ok();
+    let sign = if fixed.starts_with('-') { -1 } else { 1 };
+    Some(sign * (part(1..3)? * 60 + part(4..6)?) * 60_000)
 }
 
 /// The process zone, as `Intl.DateTimeFormat().resolvedOptions().timeZone` reports it.
