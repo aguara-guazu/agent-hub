@@ -1,4 +1,5 @@
 /* global Buffer */
+import { backupMask } from "../lib.mjs"
 import { from, NIL } from "../session.mjs"
 
 const DAY = "2026-03-02T15:00:00.000Z"
@@ -12,8 +13,8 @@ async function families(s, ctx) {
   await s.tool("cancel unknown job", "cancel_job", { id: NIL })
   await s.tool("processing status", "processing_status", {}, { error: false })
   const found = await s.tool("find a fragment", "search", { query: "synthetic schema", mode: "text", unassigned: false, limit: 5, offset: 0 }, { error: false })
-  const fragment = side => (found[side].items ?? found[side].results ?? found[side])[0]?.fragment_id ?? NIL
-  await s.tool("evidence", "get_evidence", side => ({ fragment_id: fragment(side) }))
+  const fragment = side => (found[side].items ?? found[side].results ?? found[side])[0]?.id ?? NIL
+  await s.tool("evidence", "get_evidence", side => ({ fragment_id: fragment(side) }), { error: false })
   await s.tool("assign fragment", "assign_fragment", side => ({ fragment_id: fragment(side), project_ids: [ctx.project(side)] }))
   await s.tool("unknown evidence", "get_evidence", { fragment_id: NIL }, { error: true })
   await s.tool("context", "context", {}, { asAgent: true })
@@ -22,7 +23,8 @@ async function families(s, ctx) {
   await s.tool("pending summary", "pending_summary", {})
   await s.tool("review queue", "review", { limit: 20, offset: 0 })
   await s.tool("suggest projects", "suggest_projects", side => ({ entity_id: ctx.source(side), query: "parity" }))
-  await s.tool("draft profile", "draft_profile", side => ({ project_id: ctx.project(side), kind: "company" }))
+  // Needs a model provider, which no loopback-only sandbox has.
+  await s.tool("draft profile", "draft_profile", side => ({ project_id: ctx.project(side), kind: "company" }), { error: true })
   await s.tool("save company of unknown project", "save_project_company", { project_id: NIL, expected_updated_at: "2026-01-01T00:00:00.000Z" }, { error: true })
   await s.tool("merge unknown projects", "merge_projects", { from_id: NIL, into_id: NIL, expected_from_updated_at: "2026-01-01T00:00:00.000Z", expected_into_updated_at: "2026-01-01T00:00:00.000Z" }, { error: true })
   const twin = await s.tool("create twin person", "create_entity", { kind: "person", allow_duplicate: true, title: "Parity Person", data: {}, project_ids: [] }, { error: false })
@@ -35,11 +37,12 @@ async function families(s, ctx) {
   await s.tool("merge people", "merge_people", side => ({ from_id: twin[side].id, into_id: ctx.person(side) }))
   await s.tool("read after merge", "list_entities", { kind: "person", limit: 20, offset: 0 }, { error: false })
   await s.tool("infer projects", "infer_projects", {})
-  await s.tool("review unknown suggestion", "review_project_suggestion", { id: NIL, decision: "rejected" })
+  await s.tool("review unknown suggestion", "review_project_suggestion", { id: NIL, decision: "none" }, { error: true })
   await s.tool("project suggestions", "list_project_suggestions", { state: "pending", limit: 20, offset: 0 })
   await s.tool("tidy memory", "tidy_memory", { force: false, reason: "parity" })
   await s.tool("reprocess", "reprocess", { force: false })
-  await s.tool("rebuild embeddings", "rebuild_embeddings", {})
+  // Needs the embedding model, which is a download.
+  await s.tool("rebuild embeddings", "rebuild_embeddings", {}, { error: true })
   await s.tool("diagnostic report", "diagnostic_report", { summary: "parity", observed: "synthetic", from: "2026-01-01T00:00:00.000Z", to: "2026-01-02T00:00:00.000Z" })
 }
 
@@ -80,16 +83,19 @@ export default {
     await s.tool("read after record", "list_records", side => ({ collection_id: collection[side].id, limit: 20, offset: 0 }))
     const extra = await s.tool("create disposable", "create_entity", { kind: "fact", allow_duplicate: false, title: "Disposable", data: {}, project_ids: [] }, { error: false })
     await s.tool("delete entity", "delete_entity", side => ({ id: extra[side].id }))
-    await s.tool("read after delete", "get_entity", side => ({ id: extra[side].id }))
+    await s.tool("read after delete", "get_entity", side => ({ id: extra[side].id }), { error: true })
     const second = await s.tool("create second project", "create_entity", { kind: "project", allow_duplicate: false, title: "Parity spare", data: {}, project_ids: [] }, { error: false })
     ctx.spare = from(second, data => data.id)
-    await s.http("archive project", "PUT", side => `/api/memory/projects/${ctx.spare(side)}/archive`, { body: { archived: true } })
+    await s.http("archive project", "PUT", side => `/api/memory/projects/${ctx.spare(side)}/archive`, { body: { state: "archived", version: 0 }, expect: 200 })
     await s.http("status", "GET", "/api/memory/status")
-    await s.http("search route", "POST", "/api/memory/search", { body: { query: "schema", mode: "text", unassigned: false, limit: 10, offset: 0 } })
-    const backup = await s.http("create backup", "POST", "/api/memory/backups", { body: {} })
-    await s.http("list backups", "GET", "/api/memory/backups")
-    if (backup.status < 300 && backup.left.id) await s.http("read backup", "GET", side => `/api/memory/backups/${backup[side].id}`)
-    await s.tool("export backup", "export_backup", {})
+    await s.http("search route", "POST", "/api/memory/search", { body: { query: "schema", limit: 10, offset: 0 }, expect: 200 })
+    const backup = await s.http("create backup", "POST", "/api/memory/backups", { body: {}, mask: backupMask })
+    await s.http("list backups", "GET", "/api/memory/backups", { mask: backupMask })
+    const stored = side => `/api/memory/backups/${backup[side].id}`
+    await s.http("download backup", "GET", side => `${stored(side)}/download`, { mask: backupMask, expect: 200 })
+    // This route serves only the `.json` exports of older versions; 1.0.1 answers 500 for a snapshot.
+    await s.http("read legacy export of a snapshot", "GET", stored, { expect: 500 })
+    await s.tool("export backup", "export_backup", {}, { mask: backupMask })
     await families(s, ctx)
     await s.tool("tool validation", "create_entity", { kind: "nothing" }, { error: true })
     await s.operation("route validation", "write_note", {}, { expect: [400, 422] })

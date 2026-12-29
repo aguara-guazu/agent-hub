@@ -18,7 +18,7 @@ export default {
     await s.http("oauth client", "POST", side => `/api/catalog/servers/${other[side].id}/oauth/client`, { body: { client_id: "parity-client" } })
     await s.http("oauth start unreachable", "POST", side => `/api/catalog/servers/${other[side].id}/oauth/start`, { body: {} })
     await s.http("oauth logout", "POST", side => `/api/catalog/servers/${other[side].id}/oauth/logout`, { body: {} })
-    await s.http("oauth callback without state", "GET", "/api/oauth/callback?state=unknown&code=unknown")
+    await s.http("oauth callback without state", "GET", "/api/oauth/callback?state=unknown&code=unknown", { expect: 400 })
     await s.http("delete server", "DELETE", side => `/api/catalog/servers/${other[side].id}`, { expect: 204 })
     await s.http("read after delete", "GET", "/api/catalog/servers", { expect: 200 })
     await s.http("restore server", "POST", side => `/api/catalog/servers/${other[side].id}/restore`, { body: {}, expect: 200 })
@@ -29,7 +29,7 @@ export default {
     await s.http("denied without token", "GET", "/api/catalog/servers", { auth: "none", expect: 401 })
     await s.rpc("initialize", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "parity", version: "1.0.0" } })
     await s.rpc("tool catalog", "tools/list", {})
-    await s.rpc("unknown method", "parity/unknown", {})
+    await s.rpc("unknown method", "parity/unknown", {}, { expect: 200 })
     await s.http("MCP event stream", "GET", "/api/memory/mcp", { auth: "mcp", headers: { accept: "text/event-stream" } })
   },
   async reads(s) {

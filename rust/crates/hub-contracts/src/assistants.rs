@@ -33,10 +33,10 @@ fn notion_host(host: &str) -> bool {
 pub fn notion_id(input: &str) -> Option<String> {
     let mut value = js::trim(input).to_owned();
     if value.contains("://") {
-        let url = url::Url::parse(&value).ok()?;
+        let js::JsUrl { url, host } = js::url(&value)?;
         value = match url.scheme() {
-            "collection" => url.host_str().unwrap_or_default().to_owned(),
-            "https" if url.host_str().is_some_and(notion_host) => url
+            "collection" => host.unwrap_or_default(),
+            "https" if host.as_deref().is_some_and(notion_host) => url
                 .path_segments()
                 .and_then(|segments| segments.rev().find(|part| !part.is_empty()))
                 .unwrap_or_default()

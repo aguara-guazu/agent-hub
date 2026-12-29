@@ -13,6 +13,65 @@ pub(crate) fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
+/// Stands for `xn--` while the `url` crate, which validates Punycode, parses the address.
+const PUNYCODE_MARK: &str = "xnzzq";
+
+/// What `new URL` answers. `host` keeps the labels as written; `url` may hold the mark instead.
+pub(crate) struct JsUrl {
+    pub(crate) url: url::Url,
+    pub(crate) host: Option<String>,
+}
+
+/// `new URL(text)`: V8 keeps an `xn--` label of an ASCII host even when it is not valid Punycode.
+pub(crate) fn url(text: &str) -> Option<JsUrl> {
+    if let Ok(url) = url::Url::parse(text) {
+        let host = url.host_str().map(str::to_owned);
+        return Some(JsUrl { url, host });
+    }
+    let url = url::Url::parse(&mark_punycode(text)?).ok()?;
+    let marked = url.host_str()?;
+    // A label converted from Unicode means the host was not ASCII, and then V8 validates every label.
+    if marked.contains("xn--") {
+        return None;
+    }
+    let host = marked.replace(PUNYCODE_MARK, "xn--");
+    let written = text
+        .to_ascii_lowercase()
+        .replace(['\t', '\n', '\r'], "")
+        .replace("%2d", "-")
+        .replace("%2e", ".");
+    written.contains(&host).then_some(JsUrl {
+        url,
+        host: Some(host),
+    })
+}
+
+/// `text` with every `xn--`, hyphens possibly percent encoded, replaced by the mark; `None` without one.
+fn mark_punycode(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let hyphen = |at: usize| {
+        let rest = lower.get(at..)?;
+        ["-", "%2d"]
+            .into_iter()
+            .find(|form| rest.starts_with(form))
+            .map(str::len)
+    };
+    let mut marked = String::new();
+    let mut copied = 0;
+    for (at, _) in lower.match_indices("xn") {
+        let Some(first) = hyphen(at + 2) else {
+            continue;
+        };
+        let Some(second) = hyphen(at + 2 + first) else {
+            continue;
+        };
+        marked.push_str(text.get(copied..at)?);
+        marked.push_str(PUNYCODE_MARK);
+        copied = at + 2 + first + second;
+    }
+    (copied > 0).then(|| marked + text.get(copied..).unwrap_or_default())
+}
+
 /// The double `JSON.parse` would hold; out-of-range literals are infinite.
 pub(crate) fn number_value(number: &Number) -> f64 {
     number.to_string().parse().unwrap_or(f64::NAN)

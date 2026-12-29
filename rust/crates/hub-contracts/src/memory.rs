@@ -185,8 +185,8 @@ pub static PARTICIPANT_INPUT: LazyLock<Schema> = LazyLock::new(participant);
 pub static FRAGMENT_INPUT: LazyLock<Schema> = LazyLock::new(fragment);
 
 fn http_url(value: &Value) -> Result<bool, &'static str> {
-    let url = url::Url::parse(value.as_str().unwrap_or_default()).map_err(|_| "Invalid URL")?;
-    Ok(matches!(url.scheme(), "http" | "https"))
+    let parsed = js::url(value.as_str().unwrap_or_default()).ok_or("Invalid URL")?;
+    Ok(matches!(parsed.url.scheme(), "http" | "https"))
 }
 
 pub static IMPORT_INPUT: LazyLock<Schema> = LazyLock::new(|| {

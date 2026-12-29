@@ -4,10 +4,10 @@ export default {
   id: "core",
   async flows(s, ctx) {
     await s.http("health", "GET", "/health", { auth: "none", expect: 200 })
-    await s.http("unknown route", "GET", "/api/parity-unknown")
+    await s.http("unknown route", "GET", "/api/parity-unknown", { expect: 404 })
     await s.http("providers", "GET", "/api/auth/providers", { auth: "none" })
     await s.http("current user", "GET", "/api/auth/me", { expect: 200 })
-    await s.http("password login without password", "POST", "/api/auth/login", { auth: "none", body: { email: "nobody@example.invalid", password: "synthetic" } })
+    await s.http("password login without password", "POST", "/api/auth/login", { auth: "none", body: { email: "nobody@example.invalid", password: "synthetic" }, expect: 401 })
     await s.http("desktop session with wrong secret", "POST", "/api/auth/desktop-session", { auth: "wrong", expect: 401 })
     await s.http("modules", "GET", "/api/modules", { expect: 200 })
     await s.http("unknown module", "PUT", "/api/modules/nothing", { body: { enabled: true }, expect: 404 })
@@ -41,10 +41,10 @@ export default {
     await s.http("audit tool calls", "GET", "/api/audit/tool-calls")
     await s.http("audit verify", "GET", "/api/audit/verify")
     await s.http("revision", "GET", "/api/memory/revision?since=0")
-    await s.http("update drain status", "GET", "/api/internal/update-drain/status", { auth: "drain" })
+    await s.http("update drain status", "GET", "/api/internal/update-drain/status", { auth: "drain", expect: 200 })
     await s.http("update drain denied", "POST", "/api/internal/update-drain", { auth: "none", body: {}, expect: [401, 403] })
-    await s.http("hub stop status", "GET", "/api/internal/hub-stop/status", { auth: "drain" })
-    await s.http("missing record", "PATCH", `/api/identity/users/${NIL}`, { body: {} })
+    await s.http("hub stop status", "GET", "/api/internal/hub-stop/status", { auth: "drain", expect: 200 })
+    await s.http("missing record", "PATCH", `/api/identity/users/${NIL}`, { body: {}, expect: 404 })
   },
   async reads(s) {
     await s.http("modules", "GET", "/api/modules", { expect: 200 })
