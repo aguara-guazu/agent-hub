@@ -1,0 +1,123 @@
+/* global Buffer */
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+const KEY_ID = /^[0-9a-f]{64}$/
+const INSTANT = /\d{4}-\d{2}-\d{2}(?:T| )\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/g
+const TOKENS = [["jwt", /eyJ[\w-]+\.[\w-]+\.[\w-]+/g], ["daemon-token", /ahd_[\w-]{16,}/g], ["printed-hash", /(?<=hash:\s+)(?:[0-9a-f]{64}|[0-9a-f]{16})\b/g], ["oauth-nonce", /(?<=[?&](?:code_challenge|state)=)[\w.~-]+/g]]
+const VOLATILE_HEADERS = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"])
+
+/** Values that vary by nature, keyed by field name. `kind` keeps equality across responses of one hub. */
+export const FIELD_RULES = [
+  { field: /^(pid)$/, kind: "pid", why: "process identifiers" },
+  { field: /^(session_key)$/, kind: "session-key", why: "random per-session secret" },
+  { field: /^(encryption|signing|publicKey|public_key)$/, kind: "public-key", why: "key pairs generated on first use" },
+  { field: /./, match: /^[0-9a-f]{64}$/, when: /(^id$|_id$|identity|received_from|^owner$|^author$)/, kind: "key-id", why: "identifiers derived from those keys" },
+  { field: /^(recovery_phrase|invitation)$/, kind: "secret", why: "random secrets generated per project" },
+  { field: /./, match: /^[A-Za-z0-9+/_-]{16,}={0,2}$/, when: /^(ciphertext|nonce|iv|salt|tag|signature|wrapped_key|ephemeral|enc)$/, kind: "ciphertext", why: "output of randomized encryption and signing" },
+  { field: /^original_path$/, kind: "content-file", why: "file named after the hash of content that contains generated identifiers" },
+  { field: /^(duration_ms|elapsed_ms)$/, kind: "duration", mask: true, why: "measured time" },
+  { field: /^scope_key$/, kind: "scope-key", why: "channel scope hashed from generated identifiers" },
+  { field: /^guidance_version$/, kind: "guidance-version", why: "hashed together with generated leader identifiers" },
+  { field: /./, match: /^[\w-]{43}$/, when: /^code$/, kind: "join-code", why: "random inter-hub join code; error codes are shorter words and stay literal" },
+  { field: /./, match: /^1[6-9]\d{11}$/, when: /(At|_at|_ms)$/, kind: "epoch-ms", mask: true, why: "wall-clock instants in milliseconds" },
+  { field: /^(snapshot_hash|listed_hash|synced_hash|known_hash|last_snapshot_hash|last_listed_hash|expected_hash|applied_hash|memory_payload_hash|content_hash|request_hash)$/, kind: "snapshot-hash", why: "hash over content that contains generated identifiers" },
+]
+
+export const RULES = [
+  "The sandbox root of each hub becomes <sandbox>; its HTTP port becomes <port>.",
+  "The OAuth `state` and `code_challenge` query parameters become an alias: they are random per authorization.",
+  "Snapshot hashes printed by the CLI after `hash:` become an alias.",
+  "UUIDs, JWTs and daemon tokens become an alias numbered by order of first appearance, per hub and for the whole run.",
+  "Date-times keep their shape with every digit replaced by d, so a format change is still a difference.",
+  `Headers ignored: ${[...VOLATILE_HEADERS].join(", ")}. Every other header is compared.`,
+  "Object key order is not compared; array order is.",
+  "A base64url string that decodes to a path inside the sandbox is compared decoded.",
+  "In the assistant steps only, `last_scan`, `last_error` and the `model` summary (`gap`, `projects`) are masked: a 45 s wall-clock timer writes them.",
+  "In the final sweep only, the `cursor` of the scheduler feed is masked: it counts events whose number depends on timer ticks during the module cycles.",
+  ...FIELD_RULES.map(rule => `Field ${(rule.when ?? rule.field).source}${rule.match ? ` holding ${rule.match.source}` : ""} becomes ${rule.mask ? "a mask" : "an alias"} (${rule.why}).`),
+]
+
+export class Normalizer {
+  constructor({ root = "", port = 0 } = {}) {
+    Object.assign(this, { root, port })
+    this.aliases = new Map()
+  }
+
+  alias(kind, value) {
+    if (!this.aliases.has(kind)) this.aliases.set(kind, new Map())
+    const known = this.aliases.get(kind)
+    if (!known.has(value)) known.set(value, `<${kind}-${known.size + 1}>`)
+    return known.get(value)
+  }
+
+  text(value) {
+    let result = value
+    if (this.root) result = result.replaceAll(this.root, "<sandbox>")
+    if (this.port) result = result.replace(new RegExp(`(127\\.0\\.0\\.1|localhost)(:|%3A)${this.port}(?!\\d)`, "g"), "$1$2<port>")
+    for (const [kind, pattern] of TOKENS) result = result.replace(pattern, match => this.alias(kind, match))
+    result = result.replace(UUID, match => this.alias("uuid", match.toLowerCase()))
+    return result.replace(INSTANT, match => `<${match.replace(/\d/g, "d")}>`)
+  }
+
+  value(value, field = "") {
+    const rule = FIELD_RULES.find(candidate => candidate.field.test(field) && (!candidate.match || (candidate.when.test(field) && candidate.match.test(String(value)))))
+    if (rule && value !== null && value !== "" && typeof value !== "object" && typeof value !== "boolean") return rule.mask ? `<${rule.kind}>` : this.alias(rule.kind, String(value))
+    if (typeof value === "number" && value === this.port) return "<port>"
+    if (typeof value === "string") {
+      // Workspace identifiers are the base64url form of a path.
+      const workspace = this.root && value.match(/^([a-z-]+:)?([\w-]{24,})$/)
+      if (workspace) {
+        const decoded = Buffer.from(workspace[2], "base64url").toString("utf8")
+        if (decoded.includes(this.root)) return { "<base64url>": `${workspace[1] ?? ""}${this.text(decoded)}` }
+      }
+      // JSON carried inside a string (MCP tool results) is compared field by field.
+      if (/^\s*[[{]/.test(value)) {
+        try { return { "<json>": this.value(JSON.parse(value), field) } } catch { /* plain text */ }
+      }
+      return this.text(value)
+    }
+    if (Array.isArray(value)) return value.map(item => this.value(item, field))
+    if (!value || typeof value !== "object") return value
+    const keys = Object.keys(value)
+    // Keys that are identifiers cannot be ordered by their random value.
+    const generated = name => KEY_ID.test(name) || name.match(UUID) !== null
+    // Known identifiers order by alias; new ones by the fixed part of their value, ties keeping the order received.
+    const stable = key => {
+      if (!keys.some(generated)) return key
+      return this.aliases.get("key-id")?.get(key) ?? JSON.stringify(value[key]).replace(/[\w+/-]{16,}={0,2}/g, "") + key.replace(UUID, "")
+    }
+    return Object.fromEntries(keys.sort((a, b) => stable(a).localeCompare(stable(b))).map(key => [KEY_ID.test(key) ? this.alias("key-id", key) : this.text(key), this.value(value[key], key)]))
+  }
+
+  response({ status, headers = {}, body }) {
+    const kept = Object.entries(headers)
+      .filter(([name]) => !VOLATILE_HEADERS.has(name.toLowerCase()))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, header]) => [name.toLowerCase(), this.text(String(header))])
+    return { status, headers: Object.fromEntries(kept), body: this.value(body) }
+  }
+}
+
+export function difference(left, right, path = "response") {
+  if (Object.is(left, right)) return null
+  if (Array.isArray(left) && Array.isArray(right)) {
+    for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+      const found = difference(left[index], right[index], `${path}[${index}]`)
+      if (found) return found
+    }
+    return left.length === right.length ? null : `${path}.length: ${left.length} !== ${right.length}`
+  }
+  if (left && right && typeof left === "object" && typeof right === "object") {
+    for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+      if (!(key in left)) return `${path}.${key}: only on the right`
+      if (!(key in right)) return `${path}.${key}: only on the left`
+      const found = difference(left[key], right[key], `${path}.${key}`)
+      if (found) return found
+    }
+    return null
+  }
+  // Long texts are shown around their first differing character.
+  let start = 0
+  if (typeof left === "string" && typeof right === "string") while (left[start] === right[start]) start += 1
+  const show = item => String(JSON.stringify(typeof item === "string" ? item.slice(Math.max(0, start - 60)) : item)).slice(0, 160)
+  return `${path}: ${show(left)} !== ${show(right)}`
+}

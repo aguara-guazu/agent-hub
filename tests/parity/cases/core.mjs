@@ -1,0 +1,52 @@
+import { from, NIL } from "../session.mjs"
+
+export default {
+  id: "core",
+  async flows(s, ctx) {
+    await s.http("health", "GET", "/health", { auth: "none", expect: 200 })
+    await s.http("unknown route", "GET", "/api/parity-unknown")
+    await s.http("providers", "GET", "/api/auth/providers", { auth: "none" })
+    await s.http("current user", "GET", "/api/auth/me", { expect: 200 })
+    await s.http("password login without password", "POST", "/api/auth/login", { auth: "none", body: { email: "nobody@example.invalid", password: "synthetic" } })
+    await s.http("desktop session with wrong secret", "POST", "/api/auth/desktop-session", { auth: "wrong", expect: 401 })
+    await s.http("modules", "GET", "/api/modules", { expect: 200 })
+    await s.http("unknown module", "PUT", "/api/modules/nothing", { body: { enabled: true }, expect: 404 })
+    await s.http("module validation", "PUT", "/api/modules/memory", { body: { enabled: "yes" }, expect: 422 })
+    const account = await s.http("create client account", "POST", "/api/identity/client-accounts", { body: { slug: "parity-account", name: "Parity account" } })
+    const squad = await s.http("create squad", "POST", "/api/identity/squads", { body: side => ({ slug: "parity-squad", name: "Parity squad", ...(account[side].id ? { client_account_id: account[side].id } : {}) }) })
+    const user = await s.http("create user", "POST", "/api/identity/users", { body: { email: "parity@example.invalid", full_name: "Parity User", password: "synthetic-password-0" } })
+    await s.http("add member", "POST", side => `/api/identity/squads/${squad[side].id}/members`, { body: side => ({ user_id: user[side].id }) })
+    await s.http("update user", "PATCH", side => `/api/identity/users/${user[side].id}`, { body: { full_name: "Parity User Renamed" } })
+    await s.http("users", "GET", "/api/identity/users")
+    await s.http("squads", "GET", "/api/identity/squads")
+    await s.http("client accounts", "GET", "/api/identity/client-accounts")
+    await s.http("remove member", "DELETE", side => `/api/identity/squads/${squad[side].id}/members/${user[side].id}`)
+    await s.http("overview", "GET", "/api/local/overview")
+    await s.http("pending restarts", "GET", "/api/local/pending-restarts")
+    await s.http("matrix", "GET", "/api/policy/matrix")
+    await s.http("explain", "GET", side => `/api/policy/explain?agent_id=${ctx.agent(side)}&resource_type=mcp_server&resource_id=${ctx.server(side)}`)
+    await s.http("set rule", "PUT", "/api/policy/rules", { body: side => ({ scope: "user", resource_type: "mcp_server", resource_id: ctx.server(side), state: "on", reason: "parity" }), expect: [200, 201, 204] })
+    await s.http("enable for agent", "PUT", "/api/policy/rules", { body: side => ({ scope: "client", scope_id: ctx.agent(side), resource_type: "mcp_server", resource_id: ctx.server(side), state: "on", reason: "parity" }), expect: [200, 201, 204] })
+    await s.http("bootstrap", "GET", "/api/sync/bootstrap", { auth: "daemon", expect: 200 })
+    const snapshot = await s.http("snapshot", "GET", side => `/api/sync/snapshot/${ctx.agent(side)}`, { auth: "daemon", expect: 200 })
+    ctx.snapshot = from(snapshot, data => data)
+    await s.http("snapshot long poll", "GET", side => `/api/sync/snapshot/${ctx.agent(side)}?wait=1&known_hash=${snapshot[side].snapshot_hash}`, { auth: "daemon" })
+    await s.http("policy snapshot", "GET", side => `/api/policy/snapshot/${ctx.agent(side)}`, { auth: "daemon" })
+    await s.http("sync report", "POST", "/api/sync/report", { auth: "daemon", body: side => ({ agent_id: ctx.agent(side), connected: true, synced_hash: snapshot[side].snapshot_hash }) })
+    await s.http("tool call report", "POST", "/api/sync/tool-call", { auth: "daemon", body: side => ({ agent_id: ctx.agent(side), server_slug: "parity-fixture", tool_name: "echo", exposed_name: "parity-fixture_echo", decision: "allow", duration_ms: 3 }) })
+    await s.http("external skills", "PUT", "/api/sync/external-skills", { auth: "daemon", body: { skills: [{ slug: "parity-external", display_name: "External", description: "from disk", body: "x", tree_hash: "0".repeat(64), source_path: "/parity/skills/external" }] } })
+    await s.http("daemon token on console route", "GET", "/api/machines", { auth: "daemon", expect: 401 })
+    await s.http("session token on daemon route", "GET", "/api/sync/bootstrap", { expect: 401 })
+    await s.http("audit events", "GET", "/api/audit/events")
+    await s.http("audit tool calls", "GET", "/api/audit/tool-calls")
+    await s.http("audit verify", "GET", "/api/audit/verify")
+    await s.http("revision", "GET", "/api/memory/revision?since=0")
+    await s.http("update drain status", "GET", "/api/internal/update-drain/status", { auth: "drain" })
+    await s.http("update drain denied", "POST", "/api/internal/update-drain", { auth: "none", body: {}, expect: [401, 403] })
+    await s.http("hub stop status", "GET", "/api/internal/hub-stop/status", { auth: "drain" })
+    await s.http("missing record", "PATCH", `/api/identity/users/${NIL}`, { body: {} })
+  },
+  async reads(s) {
+    await s.http("modules", "GET", "/api/modules", { expect: 200 })
+  },
+}

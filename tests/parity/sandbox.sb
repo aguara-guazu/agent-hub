@@ -1,0 +1,27 @@
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+; Only the hub's own port. A deny after a wildcard allow has no effect on port filters, so nothing else is listed:
+; this also keeps out listeners of the person's machine, such as the installed app.
+(allow network-outbound
+  (remote ip (string-append "localhost:" (param "HUB_PORT")))
+  (remote ip "localhost:1"))
+; The hub looks for agent CLIs in fixed directories, not only in PATH.
+(deny process-exec* (subpath "/opt/homebrew") (subpath "/usr/local") (subpath "/Applications"))
+(allow process-exec* (literal (param "NODE")))
+(deny mach-lookup
+  (global-name "com.apple.securityd")
+  (global-name "com.apple.securityd.xpc")
+  (global-name "com.apple.SecurityServer"))
+(deny file-read* file-write*
+  (subpath (param "REAL_APP_STATE"))
+  (subpath (param "REAL_DOT_STATE"))
+  (subpath (param "REAL_KEYCHAINS"))
+  (subpath (param "REAL_CLAUDE"))
+  (subpath (param "REAL_CODEX"))
+  (subpath (param "REAL_KIRO")))
+; The repository may live under the application data directory.
+(allow file-read-metadata (subpath (param "REAL_APP_STATE")))
+(allow file-read* (subpath (param "REPO")))
