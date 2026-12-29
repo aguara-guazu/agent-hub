@@ -560,11 +560,14 @@ async fn a_killed_writer_leaves_a_whole_file_and_no_lock() {
         .save_client_credentials("server-1", &url, "first", None)
         .await
         .unwrap();
-    let mut changed = 0;
     for round in 0..80_u64 {
         let before = world.text();
         let mut writer = helper(&world, "write");
-        tokio::time::sleep(std::time::Duration::from_millis(30 + (round * 7) % 60)).await;
+        // Killed only once it is writing, at a varying point of its loop.
+        while world.text() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis((round * 7) % 40)).await;
         writer.kill().unwrap();
         writer.wait().unwrap();
         let information = world.file()["client_information"].clone();
@@ -576,9 +579,7 @@ async fn a_killed_writer_leaves_a_whole_file_and_no_lock() {
                 "{round}"
             );
         }
-        changed += usize::from(world.text() != before);
     }
-    assert!(changed > 20, "the writer was rarely reached: {changed}");
     let started = std::time::Instant::now();
     store
         .save_client_credentials("server-1", &url, "after", None)
