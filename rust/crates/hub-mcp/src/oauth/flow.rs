@@ -4,6 +4,7 @@
 //! and keeps a newer refresh token when the old one is refused.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -21,6 +22,8 @@ use crate::network::{self, FetchError, Follow, Outbound};
 use crate::protocol::LATEST_PROTOCOL_VERSION;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Whole exchange of one request, redirects and body included.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const VERIFIER_CHARACTERS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
 const VERIFIER_LENGTH: usize = 43;
@@ -57,6 +60,13 @@ pub struct Provider {
     authorization_url: Mutex<Option<Url>>,
     /// The access token of the latest request, to tell a stale refusal from a current one.
     handed: Mutex<Option<String>>,
+}
+
+/// The saved credentials a request was made with.
+#[derive(Default, PartialEq)]
+struct Used {
+    client: Option<(String, Option<String>)>,
+    refresh_token: Option<String>,
 }
 
 struct Answer {
@@ -286,36 +296,64 @@ impl Provider {
         scope: Option<&str>,
     ) -> Result<Outcome, OAuthError> {
         let rejected = lock(&self.handed).clone();
-        let attempt = || {
-            self.attempt(
+        let mut used = Used::default();
+        let error = match self
+            .attempt(
                 authorization_code,
                 resource_metadata_url,
                 scope,
                 rejected.as_deref(),
+                &mut used,
             )
-        };
-        let error = match attempt().await {
+            .await
+        {
             Ok(outcome) => return Ok(outcome),
             Err(error) => error,
         };
         let OAuthError::Refused { code, .. } = &error else {
             return Err(error);
         };
-        match code.as_str() {
-            "invalid_client" | "unauthorized_client" => {
-                let _lock = self.store.lock(&self.server_id).await?;
-                self.store.delete(&self.server_id)?;
-            }
-            "invalid_grant" => {
-                self.locked_update(|record| {
-                    remove(record, "tokens");
-                    remove(record, "tokens_saved_at");
-                })
-                .await?;
-            }
+        let everything = match code.as_str() {
+            "invalid_client" | "unauthorized_client" => true,
+            "invalid_grant" => false,
             _ => return Err(error),
+        };
+        {
+            let _lock = self.store.lock(&self.server_id).await?;
+            // A refusal of credentials that another process has replaced says nothing about the
+            // saved ones.
+            if self.saved_credentials()? == used {
+                if everything {
+                    self.store.remove(&self.server_id)?;
+                } else {
+                    self.update(|record| {
+                        remove(record, "tokens");
+                        remove(record, "tokens_saved_at");
+                    })?;
+                }
+            }
         }
-        attempt().await
+        self.attempt(
+            authorization_code,
+            resource_metadata_url,
+            scope,
+            rejected.as_deref(),
+            &mut used,
+        )
+        .await
+    }
+
+    fn saved_credentials(&self) -> Result<Used, OAuthError> {
+        let client = self.field("client_information")?.map(|information| {
+            (
+                string(&information, "client_id").unwrap_or_default(),
+                string(&information, "client_secret"),
+            )
+        });
+        Ok(Used {
+            client,
+            refresh_token: self.token("refresh_token")?,
+        })
     }
 
     fn record(&self) -> Result<JsValue, OAuthError> {
@@ -356,6 +394,22 @@ impl Provider {
 
     /// One request. Protocol headers replace configured ones of the same name.
     async fn request(
+        &self,
+        method: Method,
+        url: Url,
+        own: HeaderMap,
+        body: Option<String>,
+        follow: Follow,
+    ) -> Result<Answer, Unanswered> {
+        tokio::time::timeout(
+            REQUEST_DEADLINE,
+            self.exchange(method, url, own, body, follow),
+        )
+        .await
+        .unwrap_or(Err(Unanswered::Unreachable))
+    }
+
+    async fn exchange(
         &self,
         method: Method,
         url: Url,
@@ -650,8 +704,10 @@ impl Provider {
         information: &JsValue,
         resource: Option<&Url>,
         rejected: Option<&str>,
+        sent: &mut Used,
     ) -> Result<(), OAuthError> {
         let _lock = self.store.lock(&self.server_id).await?;
+        *sent = self.saved_credentials()?;
         let current = self.token("access_token")?;
         if rejected.is_some() && current.is_some() && current.as_deref() != rejected {
             return Ok(());
@@ -689,7 +745,9 @@ impl Provider {
         resource_metadata_url: Option<&str>,
         scope: Option<&str>,
         rejected: Option<&str>,
+        used: &mut Used,
     ) -> Result<Outcome, OAuthError> {
+        *used = self.saved_credentials()?;
         let server = self.discover(resource_metadata_url).await?;
         let resource = self.resource(server.resource_metadata.as_ref())?;
         let scope = scope
@@ -723,6 +781,7 @@ impl Provider {
 
         if let Some(code) = authorization_code {
             let _lock = self.store.lock(&self.server_id).await?;
+            *used = self.saved_credentials()?;
             let verifier = self
                 .field("code_verifier")?
                 .and_then(|x| x.as_str_units().map(hub_js::JsString::to_string_lossy))
@@ -746,7 +805,7 @@ impl Provider {
         let mut note = None;
         if self.token("refresh_token")?.is_some() {
             match self
-                .refresh(&server, &information, resource.as_ref(), rejected)
+                .refresh(&server, &information, resource.as_ref(), rejected, used)
                 .await
             {
                 Ok(()) => return Ok(Outcome::Authorized),

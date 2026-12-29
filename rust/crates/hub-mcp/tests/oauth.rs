@@ -510,7 +510,12 @@ async fn helper_process() {
     let server_url = job["serverUrl"].as_str().unwrap().to_owned();
     let store = OAuthStore::new(&dir);
     if job["work"] == "write" {
+        // Bounded so that a failed parent never leaves it running.
+        let started = std::time::Instant::now();
         for turn in 0..=i32::MAX {
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                return;
+            }
             let name = if turn % 2 == 0 { "even" } else { "odd" };
             let secret = name.repeat(200_000);
             store
@@ -531,7 +536,9 @@ async fn helper_process() {
     .unwrap();
     provider.access_token().await.unwrap();
     std::fs::write(dir.join(format!("ready-{}", std::process::id())), "").unwrap();
+    let started = std::time::Instant::now();
     while !dir.join("go").exists() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert_eq!(
@@ -680,4 +687,90 @@ async fn only_old_temporary_files_of_the_server_are_removed() {
     assert!(dir.join("server-1.json.6.deadbeef.tmp").is_dir());
     assert!(link.symlink_metadata().unwrap().is_symlink());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What another writer leaves while the refused request is still travelling.
+async fn replaced_during(world: &World, code: Option<&str>, change: impl FnOnce(&mut Value)) {
+    let provider = world.provider(code.is_some());
+    let file = world.dir.join("server-1.json");
+    let writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let mut record = world.file();
+        change(&mut record);
+        // As 1.0.1 does: no lock.
+        std::fs::write(&file, record.to_string()).unwrap();
+    };
+    let _ = tokio::join!(provider.authorize(code, None, None), writer);
+}
+
+#[tokio::test]
+async fn a_refusal_never_deletes_credentials_another_process_saved() {
+    let world = world("replaced").await;
+    for error in ["invalid_client", "unauthorized_client", "invalid_grant"] {
+        let _ = std::fs::remove_dir_all(&world.dir);
+        world
+            .configure(json!({ "tokenError": null, "delayMs": 0 }))
+            .await;
+        authorized(&world).await;
+        world
+            .configure(json!({ "tokenError": error, "delayMs": 400 }))
+            .await;
+        replaced_during(&world, None, |record| {
+            if error == "invalid_grant" {
+                record["tokens"]["refresh_token"] = "of-another".into();
+            } else {
+                record["client_information"]["client_id"] = "NEW".into();
+            }
+        })
+        .await;
+        let record = world.file();
+        assert!(record.get("tokens").is_some(), "{error}: {record}");
+        assert!(record.get("client_information").is_some(), "{error}");
+
+        // The exchange of a code, refused while another process saved tokens.
+        world
+            .configure(json!({ "tokenError": null, "delayMs": 0 }))
+            .await;
+        let interactive = world.provider(true);
+        std::fs::remove_file(world.dir.join("server-1.json")).unwrap();
+        interactive.authorize(None, None, None).await.unwrap();
+        let code = world.code(&interactive.authorization_url().unwrap()).await;
+        world
+            .configure(json!({ "tokenError": "invalid_grant", "delayMs": 400 }))
+            .await;
+        replaced_during(&world, Some(&code), |record| {
+            record["tokens"] =
+                json!({ "access_token": "a", "token_type": "Bearer", "refresh_token": "r" });
+        })
+        .await;
+        assert_eq!(world.file()["tokens"]["refresh_token"], "r");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_written_without_the_lock() {
+    let world = world("busy").await;
+    authorized(&world).await;
+    let saved = world.text();
+    let held = std::fs::File::create(world.dir.join("server-1.lock")).unwrap();
+    held.lock().unwrap();
+    let mut options = world.options(false);
+    options.store =
+        OAuthStore::new(&world.dir).with_lock_wait(std::time::Duration::from_millis(100));
+    let refused = Provider::new(options)
+        .unwrap()
+        .authorize(None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("ocupado"), "{refused}");
+    let store = OAuthStore::new(&world.dir).with_lock_wait(std::time::Duration::from_millis(100));
+    assert!(store.delete("server-1").await.is_err());
+    assert!(
+        store
+            .save_client_credentials("server-1", &world.server_url(), "x", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(world.text(), saved);
 }

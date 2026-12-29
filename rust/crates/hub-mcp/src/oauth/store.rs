@@ -10,8 +10,8 @@ use hub_js::JsValue;
 
 use super::json::{pretty, remove, set, string, text};
 
-/// How long a writer waits for another process before going on without the lock.
-const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// How long a writer waits for the lock. It outlasts the longest request made while holding it.
+const LOCK_WAIT: Duration = Duration::from_secs(90);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 /// Age from which a temporary file has no writer left, 1.0.1 included.
 #[cfg(unix)]
@@ -20,6 +20,8 @@ const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug)]
 pub enum StoreError {
     InvalidId(String),
+    /// Another process kept the lock for the whole wait; nothing was written.
+    Busy,
     Io(io::Error),
 }
 
@@ -31,6 +33,7 @@ impl std::fmt::Display for StoreError {
                 "id de server inválido para el almacén OAuth: {}",
                 hub_js::stringify(&text(id))
             ),
+            Self::Busy => formatter.write_str("almacén OAuth ocupado por otro proceso"),
             Self::Io(error) => write!(formatter, "almacén OAuth: {error}"),
         }
     }
@@ -46,17 +49,26 @@ impl From<io::Error> for StoreError {
 
 /// Advisory lock of one server among processes of this version, released on drop.
 pub(super) struct Lock {
-    _held: Option<File>,
+    _held: File,
 }
 
 #[derive(Clone, Debug)]
 pub struct OAuthStore {
     dir: PathBuf,
+    lock_wait: Duration,
 }
 
 impl OAuthStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            lock_wait: LOCK_WAIT,
+        }
+    }
+
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -85,8 +97,8 @@ impl OAuthStore {
             .filter(|record| record.get("version") == Some(&JsValue::Number(1.0))))
     }
 
-    /// Replaces the file atomically and stamps `updated_at`.
-    pub fn write(&self, server_id: &str, mut record: JsValue) -> Result<(), StoreError> {
+    /// Replaces the file atomically and stamps `updated_at`. The caller holds the lock.
+    pub(super) fn write(&self, server_id: &str, mut record: JsValue) -> Result<(), StoreError> {
         let path = self.path_for(server_id)?;
         self.create_dir()?;
         set(&mut record, "updated_at", text(&now()));
@@ -109,7 +121,13 @@ impl OAuthStore {
         Ok(written?)
     }
 
-    pub fn delete(&self, server_id: &str) -> Result<(), StoreError> {
+    pub async fn delete(&self, server_id: &str) -> Result<(), StoreError> {
+        let _lock = self.lock(server_id).await?;
+        self.remove(server_id)
+    }
+
+    /// The caller holds the lock.
+    pub(super) fn remove(&self, server_id: &str) -> Result<(), StoreError> {
         match fs::remove_file(self.path_for(server_id)?) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -188,20 +206,19 @@ impl OAuthStore {
     pub(super) async fn lock(&self, server_id: &str) -> Result<Lock, StoreError> {
         let path = self.path_for(server_id)?.with_extension("lock");
         self.create_dir()?;
-        let Ok(file) = private_file(&path, false) else {
-            return Ok(Lock { _held: None });
-        };
+        let file = private_file(&path, false)?;
         let started = Instant::now();
         loop {
             match file.try_lock() {
                 Ok(()) => {
                     self.remove_abandoned(server_id);
-                    return Ok(Lock { _held: Some(file) });
+                    return Ok(Lock { _held: file });
                 }
-                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                Err(TryLockError::WouldBlock) if started.elapsed() < self.lock_wait => {
                     tokio::time::sleep(LOCK_POLL).await;
                 }
-                Err(_) => return Ok(Lock { _held: None }),
+                Err(TryLockError::WouldBlock) => return Err(StoreError::Busy),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
             }
         }
     }
