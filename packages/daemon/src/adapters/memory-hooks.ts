@@ -119,11 +119,6 @@ export function planMemoryHooks(snapshot: Snapshot, endpoint: GatewayEndpoint, h
       const hook = (name: string, trigger: string) => ({ name, trigger, action: { type: 'command', command } })
       const content = JSON.stringify({ version: 'v1', hooks: [
         hook('agenthub-memory-session-start', 'SessionStart'),
-        hook('agenthub-memory-prompt-submit', 'UserPromptSubmit'),
-        hook('agenthub-memory-stop', 'Stop'),
-        hook('agenthub-memory-pre-tool', 'PreToolUse'),
-        hook('agenthub-memory-pre-compact', 'PreCompact'),
-        hook('agenthub-memory-post-compact', 'PostCompact'),
       ] }, null, 2) + '\n'
       const [change, drift] = planFileWrite({ home, path, content, manifest, cliKind: kind, mode: 0o600, summary: 'Hooks de conversación de Agent Hub para Kiro' })
       return withLauncher(change ? [change] : [], drift)
