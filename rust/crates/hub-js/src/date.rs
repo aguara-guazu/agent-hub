@@ -1,5 +1,5 @@
 use crate::{Error, JsValue};
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Days, Local, Offset, TimeZone};
 
 const MS_PER_DAY: i64 = 86_400_000;
 /// Largest magnitude of a time value (`TimeClip`).
@@ -79,12 +79,28 @@ pub fn parse_date(text: &str) -> Option<i64> {
         // A date-time without zone is local time.
         None => {
             let naive = DateTime::from_timestamp_millis(wall)?.naive_utc();
-            return clip(
-                Local
-                    .from_local_datetime(&naive)
-                    .earliest()?
-                    .timestamp_millis(),
-            );
+            // In a skipped hour the offset in force before the transition applies.
+            // The order of the two candidates of a repeated hour is not relied upon.
+            let found = Local.from_local_datetime(&naive);
+            let candidates = [found.earliest(), found.latest()];
+            let utc = match candidates
+                .iter()
+                .flatten()
+                .map(DateTime::timestamp_millis)
+                .min()
+            {
+                Some(utc) => utc,
+                None => {
+                    let before = naive.checked_sub_days(Days::new(1))?;
+                    let offset = Local
+                        .from_local_datetime(&before)
+                        .earliest()?
+                        .offset()
+                        .fix();
+                    wall - i64::from(offset.local_minus_utc()) * 1000
+                }
+            };
+            return clip(utc);
         }
         Some(b'Z' | b'z') if at + 1 == b.len() => 0,
         Some(sign @ (b'+' | b'-')) => {
