@@ -24,11 +24,9 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
-/// `fs.realpathSync`: follows links component by component and keeps the given letter case.
-///
-/// `fs::canonicalize` returns the case stored on disk and, on Windows, a verbatim prefix; both
-/// would change the paths that are recorded or hashed.
-pub fn realpath(path: &Path) -> io::Result<PathBuf> {
+/// `fs.realpathSync` and the callback `fs.realpath` of `node:fs`: follows links component by
+/// component and keeps the given letter case.
+pub fn realpath_sync(path: &Path) -> io::Result<PathBuf> {
     let mut pending = resolve(path)?;
     let mut links = 0;
     'restart: loop {
@@ -59,4 +57,33 @@ pub fn realpath(path: &Path) -> io::Result<PathBuf> {
         }
         return Ok(current);
     }
+}
+
+/// `realpath` of `node:fs/promises`, which asks the system: the answer carries the letter case
+/// stored on disk. Windows verbatim prefixes are removed as libuv 1.52.1 does
+/// (`src/win/fs.c`, `fs__realpath_handle`).
+pub fn realpath_promises(path: &Path) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let real = plain(&real);
+    Ok(real)
+}
+
+#[cfg(windows)]
+fn plain(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let starts = |prefix: &str| {
+        units.len() >= prefix.len() && prefix.encode_utf16().zip(&units).all(|(a, b)| a == *b)
+    };
+    let rest = |from: usize| units.get(from..).unwrap_or_default();
+    let units = if starts(r"\\?\UNC\") {
+        [u16::from(b'\\')].iter().chain(rest(7)).copied().collect()
+    } else if starts(r"\\?\") {
+        rest(4).to_vec()
+    } else {
+        units
+    };
+    PathBuf::from(OsString::from_wide(&units))
 }
