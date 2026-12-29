@@ -1,6 +1,7 @@
 //! Validation with the observable behaviour of zod 4.1.5: issue order, paths, messages, defaults, output key order
 //! and which checks run after a failure. Absent input (`undefined`) is `None`.
 
+use hub_js::utf16_len;
 use serde_json::{Map, Value};
 
 use crate::js;
@@ -23,12 +24,20 @@ pub enum Unknown {
 #[derive(Clone)]
 enum Kind {
     String,
-    Number { coerce: bool },
+    Number {
+        coerce: bool,
+    },
     Boolean,
     Enum(&'static [&'static str]),
     Array(Box<Schema>),
-    Object { fields: Vec<(&'static str, Schema)>, unknown: Unknown },
-    Record { keys: Option<&'static [&'static str]>, values: Box<Schema> },
+    Object {
+        fields: Vec<(&'static str, Schema)>,
+        unknown: Unknown,
+    },
+    Record {
+        keys: Option<&'static [&'static str]>,
+        values: Box<Schema>,
+    },
     Json,
     Any,
     Optional(Box<Schema>),
@@ -53,7 +62,11 @@ enum Check {
     Min(f64),
     Max(f64),
     Int,
-    Pattern { regex: Option<regress::Regex>, source: &'static str, format: Format },
+    Pattern {
+        regex: Option<regress::Regex>,
+        source: &'static str,
+        format: Format,
+    },
     Url,
     Refine(Test, Option<&'static str>),
 }
@@ -71,7 +84,10 @@ const EMAIL: &str = r"^(?!\.)(?!.*\.\.)([A-Za-z0-9_'+\-\.]*)[A-Za-z0-9_+-]@([A-Z
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 fn schema(kind: Kind) -> Schema {
-    Schema { kind, checks: Vec::new() }
+    Schema {
+        kind,
+        checks: Vec::new(),
+    }
 }
 
 pub fn string() -> Schema {
@@ -99,17 +115,26 @@ pub fn array(item: Schema) -> Schema {
 }
 
 pub fn object(fields: Vec<(&'static str, Schema)>) -> Schema {
-    schema(Kind::Object { fields, unknown: Unknown::Strip })
+    schema(Kind::Object {
+        fields,
+        unknown: Unknown::Strip,
+    })
 }
 
 /// `z.record(z.string(), values)`.
 pub fn record(values: Schema) -> Schema {
-    schema(Kind::Record { keys: None, values: Box::new(values) })
+    schema(Kind::Record {
+        keys: None,
+        values: Box::new(values),
+    })
 }
 
 /// `z.partialRecord(z.enum(keys), values)`.
 pub fn partial_record(keys: &'static [&'static str], values: Schema) -> Schema {
-    schema(Kind::Record { keys: Some(keys), values: Box::new(values) })
+    schema(Kind::Record {
+        keys: Some(keys),
+        values: Box::new(values),
+    })
 }
 
 /// `z.json()`.
@@ -133,7 +158,11 @@ impl Schema {
     }
 
     fn pattern(self, source: &'static str, expression: &str, format: Format) -> Self {
-        self.with(Check::Pattern { regex: regress::Regex::new(expression).ok(), source, format })
+        self.with(Check::Pattern {
+            regex: regress::Regex::new(expression).ok(),
+            source,
+            format,
+        })
     }
 
     pub fn trim(self) -> Self {
@@ -163,7 +192,11 @@ impl Schema {
 
     /// `z.iso.datetime()`; `offset` admits `±hh:mm` besides `Z`.
     pub fn datetime(self, offset: bool) -> Self {
-        let zone = if offset { r"(?:Z|([+-](?:[01]\d|2[0-3]):[0-5]\d))" } else { "(?:Z)" };
+        let zone = if offset {
+            r"(?:Z|([+-](?:[01]\d|2[0-3]):[0-5]\d))"
+        } else {
+            "(?:Z)"
+        };
         self.pattern("", &format!("^{DATE}T(?:{TIME}{zone})$"), Format::Datetime)
     }
 
@@ -207,8 +240,14 @@ impl Schema {
     pub fn pick(&self, keys: &[&str]) -> Self {
         match &self.kind {
             Kind::Object { fields, unknown } => {
-                let picked = keys.iter().filter_map(|key| fields.iter().find(|(name, _)| name == key).cloned()).collect();
-                schema(Kind::Object { fields: picked, unknown: *unknown })
+                let picked = keys
+                    .iter()
+                    .filter_map(|key| fields.iter().find(|(name, _)| name == key).cloned())
+                    .collect();
+                schema(Kind::Object {
+                    fields: picked,
+                    unknown: *unknown,
+                })
             }
             _ => self.clone(),
         }
@@ -268,12 +307,23 @@ impl Schema {
                 other => Outcome::wrong_type("string", other),
             },
             Kind::Number { coerce } => {
-                let received = if *coerce { js::coerce_number(input.as_ref()) } else { match &input { Some(Value::Number(n)) => js::number_value(n), _ => f64::NAN } };
+                let received = if *coerce {
+                    js::coerce_number(input.as_ref())
+                } else {
+                    match &input {
+                        Some(Value::Number(n)) => js::number_value(n),
+                        _ => f64::NAN,
+                    }
+                };
                 if received.is_finite() {
                     Outcome::ok(js::number(received))
                 } else {
                     // Coercion replaces the value, so the issue names what coercion produced.
-                    let name = if *coerce || matches!(input, Some(Value::Number(_))) { if received.is_nan() { "NaN" } else { "number" } } else { issue::type_name(input.as_ref()) };
+                    let name = if *coerce || matches!(input, Some(Value::Number(_))) {
+                        if received.is_nan() { "NaN" } else { "number" }
+                    } else {
+                        issue::type_name(input.as_ref())
+                    };
                     Outcome::failed(input, Issue::invalid_type("number", name))
                 }
             }
@@ -282,7 +332,9 @@ impl Schema {
                 other => Outcome::wrong_type("boolean", other),
             },
             Kind::Enum(values) => match input {
-                Some(Value::String(text)) if values.contains(&text.as_str()) => Outcome::ok(Value::String(text)),
+                Some(Value::String(text)) if values.contains(&text.as_str()) => {
+                    Outcome::ok(Value::String(text))
+                }
                 other => Outcome::failed(other, Issue::invalid_value(values)),
             },
             Kind::Array(item) => match input {
@@ -291,10 +343,18 @@ impl Schema {
                     let mut output = Vec::with_capacity(items.len());
                     for (index, element) in items.into_iter().enumerate() {
                         let outcome = item.run(Some(element))?;
-                        issues.extend(outcome.issues.into_iter().map(|issue| issue.under(Segment::Index(index))));
+                        issues.extend(
+                            outcome
+                                .issues
+                                .into_iter()
+                                .map(|issue| issue.under(Segment::Index(index))),
+                        );
                         output.push(outcome.value.unwrap_or(Value::Null));
                     }
-                    Outcome { value: Some(Value::Array(output)), issues }
+                    Outcome {
+                        value: Some(Value::Array(output)),
+                        issues,
+                    }
                 }
                 other => Outcome::wrong_type("array", other),
             },
@@ -315,12 +375,20 @@ impl Schema {
                             continue;
                         }
                         let outcome = values.run(Some(value.clone()))?;
-                        issues.extend(outcome.issues.into_iter().map(|issue| issue.under(Segment::Key(key.clone()))));
+                        issues.extend(
+                            outcome
+                                .issues
+                                .into_iter()
+                                .map(|issue| issue.under(Segment::Key(key.clone()))),
+                        );
                         if let Some(parsed) = outcome.value {
                             output.insert(key.clone(), parsed);
                         }
                     }
-                    Outcome { value: Some(Value::Object(output)), issues }
+                    Outcome {
+                        value: Some(Value::Object(output)),
+                        issues,
+                    }
                 }
                 other => Outcome::wrong_type("record", other),
             },
@@ -328,14 +396,27 @@ impl Schema {
                 Some(value) => Outcome::ok(value),
                 None => Outcome::failed(input, Issue::invalid_union()),
             },
-            Kind::Any => Outcome { value: input.map(|value| canonical(&value).unwrap_or(value)), issues: Vec::new() },
+            Kind::Any => Outcome {
+                value: input.map(|value| canonical(&value).unwrap_or(value)),
+                issues: Vec::new(),
+            },
             Kind::Optional(inner) => {
                 if inner.accepts_absent() {
                     let absent = input.is_none();
                     let outcome = inner.run(input)?;
-                    if absent && !outcome.issues.is_empty() { Outcome { value: None, issues: Vec::new() } } else { outcome }
+                    if absent && !outcome.issues.is_empty() {
+                        Outcome {
+                            value: None,
+                            issues: Vec::new(),
+                        }
+                    } else {
+                        outcome
+                    }
                 } else if input.is_none() {
-                    Outcome { value: None, issues: Vec::new() }
+                    Outcome {
+                        value: None,
+                        issues: Vec::new(),
+                    }
                 } else {
                     inner.run(input)?
                 }
@@ -352,7 +433,9 @@ impl Schema {
                     outcome
                 }
             },
-            Kind::Prefault(inner, fallback) => inner.run(input.or_else(|| Some(fallback.clone())))?,
+            Kind::Prefault(inner, fallback) => {
+                inner.run(input.or_else(|| Some(fallback.clone())))?
+            }
             Kind::Preprocess(transform, inner) => inner.run(transform(input))?,
         })
     }
@@ -365,17 +448,17 @@ impl Schema {
             match check {
                 // Length checks run even after a failure, on whatever has a length.
                 Check::Min(bound) if !numeric => {
-                    if let Some((length, origin)) = outcome.value.as_ref().and_then(measure) {
-                        if length < *bound {
-                            outcome.issues.push(Issue::too_small(origin, *bound));
-                        }
+                    if let Some((length, origin)) = outcome.value.as_ref().and_then(measure)
+                        && length < *bound
+                    {
+                        outcome.issues.push(Issue::too_small(origin, *bound));
                     }
                 }
                 Check::Max(bound) if !numeric => {
-                    if let Some((length, origin)) = outcome.value.as_ref().and_then(measure) {
-                        if length > *bound {
-                            outcome.issues.push(Issue::too_big(origin, *bound));
-                        }
+                    if let Some((length, origin)) = outcome.value.as_ref().and_then(measure)
+                        && length > *bound
+                    {
+                        outcome.issues.push(Issue::too_big(origin, *bound));
                     }
                 }
                 _ if aborted => continue,
@@ -390,24 +473,31 @@ impl Schema {
                     }
                 }
                 Check::Int => {
-                    if let Some(value) = outcome.number() {
+                    let issue = outcome.number().and_then(|value| {
                         if value.fract() != 0.0 {
-                            outcome.issues.push(Issue::invalid_type("int", "number"));
-                        } else if value.abs() > MAX_SAFE_INTEGER {
-                            outcome.issues.push(Issue::unsafe_integer(value));
+                            Some(Issue::invalid_type("int", "number"))
+                        } else {
+                            (value.abs() > MAX_SAFE_INTEGER).then(|| Issue::unsafe_integer(value))
                         }
-                    }
+                    });
+                    outcome.issues.extend(issue);
                 }
                 Check::Trim => {
                     if let Some(Value::String(text)) = &mut outcome.value {
                         *text = js::trim(text).to_owned();
                     }
                 }
-                Check::Pattern { regex, source, format } => {
-                    if let Some(Value::String(text)) = &outcome.value {
-                        if !regex.as_ref().is_some_and(|expression| expression.find(text).is_some()) {
-                            outcome.issues.push(Issue::invalid_format(*format, source));
-                        }
+                Check::Pattern {
+                    regex,
+                    source,
+                    format,
+                } => {
+                    if let Some(Value::String(text)) = &outcome.value
+                        && !regex
+                            .as_ref()
+                            .is_some_and(|expression| expression.find(text).is_some())
+                    {
+                        outcome.issues.push(Issue::invalid_format(*format, source));
                     }
                 }
                 Check::Url => {
@@ -422,7 +512,9 @@ impl Schema {
                 }
                 Check::Refine(test, message) => {
                     if !test(outcome.value.as_ref().unwrap_or(&Value::Null))? {
-                        outcome.issues.push(Issue::custom(message.unwrap_or("Invalid input")));
+                        outcome
+                            .issues
+                            .push(Issue::custom(message.unwrap_or("Invalid input")));
                     }
                 }
             }
@@ -439,11 +531,17 @@ struct Outcome {
 
 impl Outcome {
     fn ok(value: Value) -> Self {
-        Self { value: Some(value), issues: Vec::new() }
+        Self {
+            value: Some(value),
+            issues: Vec::new(),
+        }
     }
 
     fn failed(value: Option<Value>, issue: Issue) -> Self {
-        Self { value, issues: vec![issue] }
+        Self {
+            value,
+            issues: vec![issue],
+        }
     }
 
     fn wrong_type(expected: &str, value: Option<Value>) -> Self {
@@ -461,7 +559,7 @@ impl Outcome {
 
 fn measure(value: &Value) -> Option<(f64, &'static str)> {
     match value {
-        Value::String(text) => Some((js::length(text) as f64, "string")),
+        Value::String(text) => Some((utf16_len(text) as f64, "string")),
         Value::Array(items) => Some((items.len() as f64, "array")),
         Value::Object(map) => match map.get("length") {
             Some(Value::Number(n)) => Some((js::number_value(n), "unknown")),
@@ -471,17 +569,28 @@ fn measure(value: &Value) -> Option<(f64, &'static str)> {
     }
 }
 
-fn parse_object(fields: &[(&'static str, Schema)], unknown: Unknown, map: &Map<String, Value>) -> Result<Outcome, &'static str> {
+fn parse_object(
+    fields: &[(&'static str, Schema)],
+    unknown: Unknown,
+    map: &Map<String, Value>,
+) -> Result<Outcome, &'static str> {
     let mut issues = Vec::new();
     let mut output = Map::new();
     for (name, field) in fields {
         let outcome = field.run(map.get(*name).cloned())?;
-        issues.extend(outcome.issues.into_iter().map(|issue| issue.under(Segment::Key((*name).to_owned()))));
+        issues.extend(
+            outcome
+                .issues
+                .into_iter()
+                .map(|issue| issue.under(Segment::Key((*name).to_owned()))),
+        );
         if let Some(value) = outcome.value {
             output.insert((*name).to_owned(), value);
         }
     }
-    let extra = js::entries(map).into_iter().filter(|(key, _)| !fields.iter().any(|(name, _)| name == key));
+    let extra = js::entries(map)
+        .into_iter()
+        .filter(|(key, _)| !fields.iter().any(|(name, _)| name == key));
     match unknown {
         Unknown::Strip => {}
         Unknown::Strict => {
@@ -492,11 +601,17 @@ fn parse_object(fields: &[(&'static str, Schema)], unknown: Unknown, map: &Map<S
         }
         Unknown::Loose => {
             for (key, value) in extra {
-                output.insert(key.clone(), canonical(value).unwrap_or_else(|| value.clone()));
+                output.insert(
+                    key.clone(),
+                    canonical(value).unwrap_or_else(|| value.clone()),
+                );
             }
         }
     }
-    Ok(Outcome { value: Some(Value::Object(output)), issues })
+    Ok(Outcome {
+        value: Some(Value::Object(output)),
+        issues,
+    })
 }
 
 /// The value `JSON.parse` would have produced; `None` when it holds a non-finite number.
@@ -510,7 +625,13 @@ fn canonical(value: &Value) -> Option<Value> {
             js::number(number)
         }
         Value::Array(items) => Value::Array(items.iter().map(canonical).collect::<Option<_>>()?),
-        Value::Object(map) => Value::Object(js::entries(map).into_iter().filter(|(key, _)| *key != "__proto__").map(|(key, item)| Some((key.clone(), canonical(item)?))).collect::<Option<_>>()?),
+        Value::Object(map) => Value::Object(
+            js::entries(map)
+                .into_iter()
+                .filter(|(key, _)| *key != "__proto__")
+                .map(|(key, item)| Some((key.clone(), canonical(item)?)))
+                .collect::<Option<_>>()?,
+        ),
         other => other.clone(),
     })
 }

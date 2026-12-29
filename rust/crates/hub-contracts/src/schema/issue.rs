@@ -1,9 +1,9 @@
 //! Issues and their English messages, as produced by zod's `en` locale.
 
+use hub_js::format_number;
 use serde_json::Value;
 
 use super::Format;
-use crate::js;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
@@ -58,7 +58,12 @@ pub enum Failure {
 
 impl Issue {
     fn new(code: Code, message: String, continues: bool) -> Self {
-        Self { code, path: Vec::new(), message, continues }
+        Self {
+            code,
+            path: Vec::new(),
+            message,
+            continues,
+        }
     }
 
     pub(super) fn aborts(&self) -> bool {
@@ -72,14 +77,22 @@ impl Issue {
 
     /// `path.join('.')`.
     pub fn dotted_path(&self) -> String {
-        self.path.iter().map(|segment| match segment {
-            Segment::Key(key) => key.clone(),
-            Segment::Index(index) => index.to_string(),
-        }).collect::<Vec<_>>().join(".")
+        self.path
+            .iter()
+            .map(|segment| match segment {
+                Segment::Key(key) => key.clone(),
+                Segment::Index(index) => index.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(".")
     }
 
     pub(super) fn invalid_type(expected: &str, received: &str) -> Self {
-        Self::new(Code::InvalidType, format!("Invalid input: expected {expected}, received {received}"), false)
+        Self::new(
+            Code::InvalidType,
+            format!("Invalid input: expected {expected}, received {received}"),
+            false,
+        )
     }
 
     pub(super) fn invalid_value(values: &[&str]) -> Self {
@@ -92,32 +105,67 @@ impl Issue {
     }
 
     pub(super) fn too_small(origin: &str, bound: f64) -> Self {
-        let unit = if origin == "string" { "characters" } else { "items" };
-        let bound = js::number_text(bound);
-        let message = if origin == "unknown" { format!("Too small: expected unknown to be >={bound}") } else { format!("Too small: expected {origin} to have >={bound} {unit}") };
+        let unit = if origin == "string" {
+            "characters"
+        } else {
+            "items"
+        };
+        let bound = format_number(bound);
+        let message = if origin == "unknown" {
+            format!("Too small: expected unknown to be >={bound}")
+        } else {
+            format!("Too small: expected {origin} to have >={bound} {unit}")
+        };
         Self::new(Code::TooSmall, message, true)
     }
 
     pub(super) fn too_big(origin: &str, bound: f64) -> Self {
-        let unit = if origin == "string" { "characters" } else { "items" };
-        let bound = js::number_text(bound);
-        let message = if origin == "unknown" { format!("Too big: expected unknown to be <={bound}") } else { format!("Too big: expected {origin} to have <={bound} {unit}") };
+        let unit = if origin == "string" {
+            "characters"
+        } else {
+            "items"
+        };
+        let bound = format_number(bound);
+        let message = if origin == "unknown" {
+            format!("Too big: expected unknown to be <={bound}")
+        } else {
+            format!("Too big: expected {origin} to have <={bound} {unit}")
+        };
         Self::new(Code::TooBig, message, true)
     }
 
     pub(super) fn number_too_small(bound: f64) -> Self {
-        Self::new(Code::TooSmall, format!("Too small: expected number to be >={}", js::number_text(bound)), true)
+        Self::new(
+            Code::TooSmall,
+            format!(
+                "Too small: expected number to be >={}",
+                format_number(bound)
+            ),
+            true,
+        )
     }
 
     pub(super) fn number_too_big(bound: f64) -> Self {
-        Self::new(Code::TooBig, format!("Too big: expected number to be <={}", js::number_text(bound)), true)
+        Self::new(
+            Code::TooBig,
+            format!("Too big: expected number to be <={}", format_number(bound)),
+            true,
+        )
     }
 
     pub(super) fn unsafe_integer(value: f64) -> Self {
         if value > 0.0 {
-            Self::new(Code::TooBig, "Too big: expected int to be <9007199254740991".to_owned(), true)
+            Self::new(
+                Code::TooBig,
+                "Too big: expected int to be <9007199254740991".to_owned(),
+                true,
+            )
         } else {
-            Self::new(Code::TooSmall, "Too small: expected int to be >-9007199254740991".to_owned(), true)
+            Self::new(
+                Code::TooSmall,
+                "Too small: expected int to be >-9007199254740991".to_owned(),
+                true,
+            )
         }
     }
 
@@ -139,7 +187,11 @@ impl Issue {
     pub(super) fn unrecognized_keys(keys: &[&str]) -> Self {
         let plural = if keys.len() > 1 { "s" } else { "" };
         let quoted: Vec<String> = keys.iter().map(|key| format!("\"{key}\"")).collect();
-        Self::new(Code::UnrecognizedKeys, format!("Unrecognized key{plural}: {}", quoted.join(", ")), false)
+        Self::new(
+            Code::UnrecognizedKeys,
+            format!("Unrecognized key{plural}: {}", quoted.join(", ")),
+            false,
+        )
     }
 
     pub(super) fn invalid_key() -> Self {

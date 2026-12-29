@@ -7,13 +7,30 @@ use serde_json::{Map, Value, json};
 
 use crate::error::ContractError;
 use crate::js;
-use crate::schema::{Schema, array, boolean, coerced_number, json as any_json, number, object, one_of, record, string};
+use crate::schema::{
+    Schema, array, boolean, coerced_number, json as any_json, number, object, one_of, record,
+    string,
+};
 
-pub const KINDS: [&str; 11] = ["company", "project", "person", "meeting", "event", "document", "message", "issue", "note", "collection", "fact"];
+pub const KINDS: [&str; 11] = [
+    "company",
+    "project",
+    "person",
+    "meeting",
+    "event",
+    "document",
+    "message",
+    "issue",
+    "note",
+    "collection",
+    "fact",
+];
 const PROVIDERS: [&str; 5] = ["manual", "google", "notion", "slack", "jira"];
 const CONNECTOR_PROVIDERS: [&str; 4] = ["google", "notion", "slack", "jira"];
 const SOURCE_KINDS: [&str; 6] = ["meeting", "event", "document", "message", "issue", "note"];
-const FIELD_TYPES: [&str; 7] = ["text", "number", "boolean", "date", "datetime", "entity", "json"];
+const FIELD_TYPES: [&str; 7] = [
+    "text", "number", "boolean", "date", "datetime", "entity", "json",
+];
 const KEY_PATTERN: &str = "^[a-z][a-z0-9_]{0,63}$";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,29 +79,43 @@ pub static INSTANT: LazyLock<Schema> = LazyLock::new(instant);
 pub static JSON_OBJECT: LazyLock<Schema> = LazyLock::new(json_object);
 
 fn distinct_keys(fields: &Value) -> Result<bool, &'static str> {
-    let Some(fields) = fields.as_array() else { return Ok(true) };
-    let keys: std::collections::HashSet<String> = fields.iter().map(|field| field.get("key").map_or_else(String::new, Value::to_string)).collect();
+    let Some(fields) = fields.as_array() else {
+        return Ok(true);
+    };
+    let keys: std::collections::HashSet<String> = fields
+        .iter()
+        .map(|field| field.get("key").map_or_else(String::new, Value::to_string))
+        .collect();
     Ok(keys.len() == fields.len())
 }
 
 pub static FIELDS: LazyLock<Schema> = LazyLock::new(|| {
-    array(object(vec![
-        ("key", string().regex(KEY_PATTERN)),
-        ("label", string().trim().min(1).max(100)),
-        ("type", one_of(&FIELD_TYPES)),
-        ("required", boolean().default(false)),
-    ]).strict()).max(64).refine_with(distinct_keys, "Campos repetidos")
+    array(
+        object(vec![
+            ("key", string().regex(KEY_PATTERN)),
+            ("label", string().trim().min(1).max(100)),
+            ("type", one_of(&FIELD_TYPES)),
+            ("required", boolean().default(false)),
+        ])
+        .strict(),
+    )
+    .max(64)
+    .refine_with(distinct_keys, "Campos repetidos")
 });
 
 pub static ENTITY_INPUT: LazyLock<Schema> = LazyLock::new(|| {
     object(vec![
         ("kind", one_of(&KINDS)),
         ("allow_duplicate", boolean().default(false)),
-        ("assigned_project_override", string().trim().min(10).max(500).optional()),
+        (
+            "assigned_project_override",
+            string().trim().min(10).max(500).optional(),
+        ),
         ("title", title()),
         ("data", json_object().default(json!({}))),
         ("project_ids", ids(100).default(json!([]))),
-    ]).strict()
+    ])
+    .strict()
 });
 
 pub static ENTITY_PATCH: LazyLock<Schema> = LazyLock::new(|| {
@@ -93,7 +124,8 @@ pub static ENTITY_PATCH: LazyLock<Schema> = LazyLock::new(|| {
         ("title", title().optional()),
         ("data", json_object().optional()),
         ("expected_updated_at", instant().optional()),
-    ]).strict()
+    ])
+    .strict()
 });
 
 fn distinct_ends(link: &Value) -> Result<bool, &'static str> {
@@ -107,7 +139,12 @@ pub static LINK_INPUT: LazyLock<Schema> = LazyLock::new(|| {
         ("type", string().regex(KEY_PATTERN)),
         ("data", json_object().default(json!({}))),
         ("evidence_ids", ids(100).default(json!([]))),
-    ]).strict().refine_with(distinct_ends, "Una relación requiere dos entidades distintas")
+    ])
+    .strict()
+    .refine_with(
+        distinct_ends,
+        "Una relación requiere dos entidades distintas",
+    )
 });
 
 fn participant() -> Schema {
@@ -117,10 +154,17 @@ fn participant() -> Schema {
         ("email", string().email().optional()),
         ("person_id", id().optional()),
         ("identity_verified", boolean().default(false)),
-        ("email_status", one_of(&["verified", "missing", "ambiguous", "permission_required"]).optional()),
+        (
+            "email_status",
+            one_of(&["verified", "missing", "ambiguous", "permission_required"]).optional(),
+        ),
         ("email_source", string().max(1000).optional()),
-        ("email_candidates", array(string().email()).max(30).optional()),
-    ]).strict()
+        (
+            "email_candidates",
+            array(string().email()).max(30).optional(),
+        ),
+    ])
+    .strict()
 }
 
 fn fragment() -> Schema {
@@ -133,7 +177,8 @@ fn fragment() -> Schema {
         ("offset_ms", number().int().min(0).optional()),
         ("project_ids", ids(100).optional()),
         ("metadata", json_object().default(json!({}))),
-    ]).strict()
+    ])
+    .strict()
 }
 
 pub static PARTICIPANT_INPUT: LazyLock<Schema> = LazyLock::new(participant);
@@ -151,17 +196,30 @@ pub static IMPORT_INPUT: LazyLock<Schema> = LazyLock::new(|| {
         ("external_id", string().min(1).max(1024)),
         ("kind", one_of(&SOURCE_KINDS)),
         ("title", title()),
-        ("url", string().url().refine_with(http_url, "URL HTTP requerida").optional()),
+        (
+            "url",
+            string()
+                .url()
+                .refine_with(http_url, "URL HTTP requerida")
+                .optional(),
+        ),
         ("occurred_at", instant().optional()),
         ("timezone", string().max(100).optional()),
         ("text", string().max(5_000_000).default("")),
-        ("participants", array(participant()).max(1000).default(json!([]))),
-        ("fragments", array(fragment()).max(20_000).default(json!([]))),
+        (
+            "participants",
+            array(participant()).max(1000).default(json!([])),
+        ),
+        (
+            "fragments",
+            array(fragment()).max(20_000).default(json!([])),
+        ),
         ("project_ids", ids(100).default(json!([]))),
         ("metadata", json_object().default(json!({}))),
         ("original", any_json().optional()),
         ("connector_id", id().optional()),
-    ]).strict()
+    ])
+    .strict()
 });
 
 pub static SEARCH_INPUT: LazyLock<Schema> = LazyLock::new(|| {
@@ -174,10 +232,17 @@ pub static SEARCH_INPUT: LazyLock<Schema> = LazyLock::new(|| {
         ("provider", string().max(30).optional()),
         ("from", instant().optional()),
         ("to", instant().optional()),
-        ("mode", one_of(&["hybrid", "text", "semantic"]).default("hybrid")),
+        (
+            "mode",
+            one_of(&["hybrid", "text", "semantic"]).default("hybrid"),
+        ),
         ("limit", coerced_number().int().min(1).max(100).default(30)),
-        ("offset", coerced_number().int().min(0).max(1_000_000).default(0)),
-    ]).strict()
+        (
+            "offset",
+            coerced_number().int().min(0).max(1_000_000).default(0),
+        ),
+    ])
+    .strict()
 });
 
 pub static RECORD_INPUT: LazyLock<Schema> = LazyLock::new(|| {
@@ -185,7 +250,8 @@ pub static RECORD_INPUT: LazyLock<Schema> = LazyLock::new(|| {
         ("values", json_object()),
         ("evidence_ids", ids(100).default(json!([]))),
         ("idempotency_key", string().min(1).max(512).optional()),
-    ]).strict()
+    ])
+    .strict()
 });
 
 pub static RULE_INPUT: LazyLock<Schema> = LazyLock::new(|| {
@@ -196,7 +262,8 @@ pub static RULE_INPUT: LazyLock<Schema> = LazyLock::new(|| {
         ("project_ids", ids(100).default(json!([]))),
         ("person_id", id().optional()),
         ("enabled", boolean().default(true)),
-    ]).strict()
+    ])
+    .strict()
 });
 
 pub static CONNECTOR_INPUT: LazyLock<Schema> = LazyLock::new(|| {
@@ -206,8 +273,12 @@ pub static CONNECTOR_INPUT: LazyLock<Schema> = LazyLock::new(|| {
         ("config", json_object().default(json!({}))),
         ("project_ids", ids(100).default(json!([]))),
         ("enabled", boolean().default(false)),
-        ("interval_minutes", number().int().min(5).max(1440).default(30)),
-    ]).strict()
+        (
+            "interval_minutes",
+            number().int().min(5).max(1440).default(30),
+        ),
+    ])
+    .strict()
 });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -306,14 +377,14 @@ pub struct ImportInput {
     pub project_ids: Vec<String>,
     pub metadata: Map<String, Value>,
     /// `Some(Value::Null)` is an explicit `null`, distinct from an absent field.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "js::present"
+    )]
     pub original: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector_id: Option<String>,
-}
-
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -394,20 +465,37 @@ pub struct Fragment {
 pub fn local_path(path: &str, message: &str, windows: bool) -> Result<String, ContractError> {
     let rejected = || ContractError::new(422, message);
     if !windows {
-        return if path.starts_with('/') { Ok(path.to_owned()) } else { Err(rejected()) };
+        return if path.starts_with('/') {
+            Ok(path.to_owned())
+        } else {
+            Err(rejected())
+        };
     }
     let native = drive_from_posix(path).unwrap_or_else(|| path.to_owned());
     let mut chars = native.chars();
     let drive = matches!((chars.next(), chars.next(), chars.next()), (Some(letter), Some(':'), Some('\\' | '/')) if letter.is_ascii_alphabetic());
     let separator = |c: char| c == '\\' || c == '/';
-    let unc = native.strip_prefix(separator).and_then(|rest| rest.strip_prefix(separator)).is_some_and(|rest| {
-        rest.split_once(separator).is_some_and(|(server, share)| !server.is_empty() && share.chars().next().is_some_and(|c| !separator(c)))
-    });
-    if drive || unc { Ok(native) } else { Err(rejected()) }
+    let unc = native
+        .strip_prefix(separator)
+        .and_then(|rest| rest.strip_prefix(separator))
+        .is_some_and(|rest| {
+            rest.split_once(separator).is_some_and(|(server, share)| {
+                !server.is_empty() && share.chars().next().is_some_and(|c| !separator(c))
+            })
+        });
+    if drive || unc {
+        Ok(native)
+    } else {
+        Err(rejected())
+    }
 }
 
 fn drive_from_posix(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/mnt").filter(|rest| rest.starts_with('/')).unwrap_or(path).strip_prefix('/')?;
+    let rest = path
+        .strip_prefix("/mnt")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(path)
+        .strip_prefix('/')?;
     let mut chars = rest.chars();
     let letter = chars.next().filter(char::is_ascii_alphabetic)?;
     let tail = match chars.next() {
@@ -415,7 +503,11 @@ fn drive_from_posix(path: &str) -> Option<String> {
         Some('/') => chars.as_str(),
         Some(_) => return None,
     };
-    Some(format!("{}:\\{}", letter.to_ascii_uppercase(), tail.replace('/', "\\")))
+    Some(format!(
+        "{}:\\{}",
+        letter.to_ascii_uppercase(),
+        tail.replace('/', "\\")
+    ))
 }
 
 /// Text input trimmed the way `String.prototype.trim` does.
