@@ -1,0 +1,15 @@
+[package]
+name = "hub-gateway"
+description = "MCP gateway: policy enforcement, upstream connections and local secrets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+hub-contracts.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
