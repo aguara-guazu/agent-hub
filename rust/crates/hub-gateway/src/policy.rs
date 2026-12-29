@@ -347,10 +347,26 @@ impl std::error::Error for ForeignSnapshot {}
 
 pub type PolicyListener = Box<dyn Fn(&SnapshotView) + Send + Sync>;
 
+type Stamp = (SystemTime, u64, u64);
+
+/// Identity of a file version. Without it every reload compares the content.
+#[cfg(unix)]
+fn stamp_of(info: &std::fs::Metadata) -> Option<Stamp> {
+    let file_id = std::os::unix::fs::MetadataExt::ino(info);
+    info.modified()
+        .ok()
+        .map(|modified| (modified, info.len(), file_id))
+}
+
+#[cfg(not(unix))]
+fn stamp_of(_info: &std::fs::Metadata) -> Option<Stamp> {
+    None
+}
+
 #[derive(Default)]
 struct DiskState {
     content: String,
-    stamp: Option<(SystemTime, u64, u64)>,
+    stamp: Option<Stamp>,
 }
 
 /// The current snapshot of one agent, replaceable at run time.
@@ -438,14 +454,7 @@ impl PolicyStore {
         let Ok(info) = std::fs::metadata(path) else {
             return false;
         };
-        #[cfg(unix)]
-        let file_id = std::os::unix::fs::MetadataExt::ino(&info);
-        #[cfg(not(unix))]
-        let file_id = 0;
-        let stamp = info
-            .modified()
-            .ok()
-            .map(|modified| (modified, info.len(), file_id));
+        let stamp = stamp_of(&info);
         if stamp.is_some() && stamp == disk.stamp {
             return false;
         }

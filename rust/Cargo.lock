@@ -326,6 +326,7 @@ dependencies = [
  "base64",
  "hub-contracts",
  "hub-js",
+ "libc",
  "serde_json",
  "url",
 ]

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use hub_contracts::Secret;
 
+use crate::platform::secret_file_path;
+
 pub const NO_SCHEME_REASON: &str = "la referencia no declara esquema. Se espera '<backend>://<ruta>', por ejemplo \
 keychain://agenthub/github-token, env://GITHUB_TOKEN o file:///ruta/absoluta/al/secreto. \
 Un valor literal se rechaza a proposito: el catalogo lleva el NOMBRE del secreto, nunca el secreto";
@@ -306,50 +308,6 @@ fn resolve_path(reference: &SecretRef) -> Result<PathBuf, SecretError> {
                 "se espera una ruta absoluta con la forma file:///ruta/al/secreto (tres barras: el host va vacio)",
             )
         })
-}
-
-/// `secretFilePath`: a local absolute path from the part after `file://`, percent-decoded once.
-/// Encoded separators, encoded NUL, malformed escapes and UNC forms are refused.
-pub fn secret_file_path(raw: &str, windows: bool) -> Option<String> {
-    let lowered = raw.to_ascii_lowercase();
-    if !raw.starts_with('/')
-        || raw.starts_with("//")
-        || raw.contains(['\\', '\0'])
-        || lowered.contains("%00")
-    {
-        return None;
-    }
-    let escaped = raw.replace('?', "%3F").replace('#', "%23");
-    let url = url::Url::parse(&format!("file://{escaped}")).ok()?;
-    let encoded = url.path();
-    let lowered = encoded.to_ascii_lowercase();
-    if lowered.contains("%2f") || (windows && lowered.contains("%5c")) {
-        return None;
-    }
-    let decoded = percent_decode(encoded)?;
-    if !windows {
-        return Some(decoded);
-    }
-    let native = decoded.replace('/', "\\");
-    let mut chars = native.chars().skip(1);
-    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':');
-    drive.then(|| native.chars().skip(1).collect())
-}
-
-/// `decodeURIComponent`: every `%` needs two hex digits and the result must be UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
-    let mut bytes = text.bytes();
-    let mut out = Vec::with_capacity(text.len());
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let high = char::from(bytes.next()?).to_digit(16)?;
-            let low = char::from(bytes.next()?).to_digit(16)?;
-            out.push(u8::try_from(high * 16 + low).ok()?);
-        } else {
-            out.push(byte);
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// Returns the stored value of `service`/`account`, `None` when there is no entry.

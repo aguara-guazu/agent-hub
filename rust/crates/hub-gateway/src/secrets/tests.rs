@@ -1,4 +1,4 @@
-//! Cases of `secrets.test.ts` and of the path cases in `platform.test.ts`.
+//! Cases of `secrets.test.ts`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,29 +67,6 @@ fn file_backend_requires_owner_only_permissions() {
     assert!(failure(FileSecretBackend.get(&of("open"))).contains("tiene permisos 0644"));
     assert!(failure(FileSecretBackend.get(&of("none"))).contains("no existe"));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn file_paths_are_decoded_once() {
-    assert_eq!(
-        secret_file_path("/C:/Users/Ana%20P%C3%A9rez/secret%2520%23.txt", true).as_deref(),
-        Some("C:\\Users\\Ana Pérez\\secret%20#.txt")
-    );
-    assert_eq!(
-        secret_file_path("/tmp/secret%2520%23.txt", false).as_deref(),
-        Some("/tmp/secret%20#.txt")
-    );
-    for raw in [
-        "server/share",
-        "//server/share",
-        "/\\server/share",
-        "/tmp/%00",
-        "/tmp/%2fsecret",
-        "/tmp/%zz",
-    ] {
-        assert_eq!(secret_file_path(raw, true), None, "{raw}");
-        assert_eq!(secret_file_path(raw, false), None, "{raw}");
-    }
 }
 
 #[test]
