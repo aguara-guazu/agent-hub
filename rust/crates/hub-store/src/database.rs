@@ -86,6 +86,7 @@ impl Lane {
         let ready = opened.clone();
         let thread = thread::Builder::new()
             .name(format!("hub-store-{role:?}").to_ascii_lowercase())
+            .stack_size(hub_js::JSON_THREAD_STACK)
             .spawn(move || {
                 OWNER.set(owner);
                 // Opened by the first job, so that a reader never precedes the writer.
