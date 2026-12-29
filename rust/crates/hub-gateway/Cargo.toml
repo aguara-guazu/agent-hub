@@ -8,8 +8,12 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+getrandom.workspace = true
 hub-contracts.workspace = true
 hub-js.workspace = true
+hub-mcp.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 serde_json.workspace = true
 url.workspace = true
 

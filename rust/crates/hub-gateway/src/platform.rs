@@ -113,10 +113,10 @@ pub fn codex_native_launch(
     if !windows || script.file_name()? != "codex.js" {
         return None;
     }
-    let package = std::fs::canonicalize(script.parent()?.parent()?).ok()?;
+    let package = hub_js::path::realpath_sync(script.parent()?.parent()?).ok()?;
     let manifest = std::fs::read(package.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
-    if manifest.get("name")?.as_str()? != "@openai/codex" {
+    let manifest = hub_js::parse(&String::from_utf8_lossy(&manifest)).ok()?;
+    if manifest.get("name")?.as_str_units()?.to_utf8()? != "@openai/codex" {
         return None;
     }
     // Current releases ship one optional package per platform; older ones bundle every target.
@@ -189,6 +189,29 @@ fn is_busy(error: &io::Error) -> bool {
 pub enum Signal {
     Terminate,
     Kill,
+}
+
+/// Whether a process of this machine exists. One that belongs to another user does.
+#[cfg(unix)]
+pub fn process_alive(pid: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|pid| {
+        !sys::kill(pid, 0).is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+    })
+}
+
+/// Whether a process of this machine exists. When it cannot be listed, it is taken as existing.
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+
+    let listing = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .output();
+    listing.map_or(true, |output| {
+        !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+    })
 }
 
 /// Ends a process the caller knows is still alive.

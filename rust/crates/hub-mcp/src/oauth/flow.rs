@@ -4,6 +4,7 @@
 //! and keeps a newer refresh token when the old one is refused.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -14,22 +15,41 @@ use reqwest::{Client, Method, Url};
 use sha2::{Digest, Sha256};
 
 use super::json::{remove, set, string, text};
-use super::store::{OAuthStore, now};
+use super::store::{LOCK_WAIT, Locked, OAuthStore, now};
 use super::{CLIENT_NAME, OAuthError, schema};
 use crate::http::{AuthProvider, BoxFuture, InvalidHeader};
 use crate::network::{self, FetchError, Follow, Outbound};
 use crate::protocol::LATEST_PROTOCOL_VERSION;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Whole exchange of one request, redirects and body included.
+/// Total time of one request. A section that holds the lock of a server makes at most one request,
+/// so this is also the bound of the section and it stays below what another process waits for it.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+const _: () = assert!(REQUEST_DEADLINE.as_secs() < LOCK_WAIT.as_secs());
 const VERIFIER_CHARACTERS: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
 const VERIFIER_LENGTH: usize = 43;
+/// Field of the saved tokens and of the saved client with the origin of the authorization server
+/// they belong to. 1.0.1 ignores it and drops it when it replaces them.
+const ISSUER_FIELD: &str = "issuer_origin";
+/// Origin of the server a pending authorization was started at, tied to its verifier: 1.0.1 starts
+/// another one without touching this field.
+const PENDING_FIELD: &str = "pending_issuer";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Authorized,
     /// The person has to open `Provider::authorization_url`.
     Redirect,
+}
+
+/// What the browser brings back.
+#[derive(Clone, Copy, Debug)]
+pub struct Callback<'a> {
+    pub code: &'a str,
+    /// Names the authorization the code belongs to.
+    pub state: &'a str,
 }
 
 pub struct ProviderOptions {
@@ -54,9 +74,92 @@ pub struct Provider {
     interactive: bool,
     client: Client,
     headers: HeaderMap,
+    deadline: Duration,
     authorization_url: Mutex<Option<Url>>,
     /// The access token of the latest request, to tell a stale refusal from a current one.
     handed: Mutex<Option<String>>,
+}
+
+/// The saved credentials a request is made with.
+#[derive(PartialEq)]
+struct Sent {
+    client: Option<(String, Option<String>)>,
+    refresh_token: Option<String>,
+}
+
+fn saved(record: &JsValue, key: &str, field: &str) -> Option<String> {
+    string(record.get(key)?, field).filter(|value| !value.is_empty())
+}
+
+fn sent_of(record: &JsValue) -> Sent {
+    Sent {
+        client: record.get("client_information").map(|information| {
+            (
+                string(information, "client_id").unwrap_or_default(),
+                string(information, "client_secret"),
+            )
+        }),
+        refresh_token: saved(record, "tokens", "refresh_token"),
+    }
+}
+
+fn elsewhere(what: &str, issuer: &str, announced: &Url) -> Option<String> {
+    let same = Url::parse(issuer).is_ok_and(|issuer| network::same_server(&issuer, announced));
+    (!same).then(|| {
+        format!(
+            "{what} {issuer} y el server ahora anuncia {}",
+            announced.origin().ascii_serialization()
+        )
+    })
+}
+
+/// Why the saved client or tokens must not travel to `announced`. Records of 1.0.1 do not say who
+/// issued them.
+fn moved(record: &JsValue, announced: &Url) -> Option<String> {
+    [
+        ("tokens", "los tokens guardados los emitió"),
+        ("client_information", "el cliente OAuth guardado es de"),
+    ]
+    .into_iter()
+    .find_map(|(key, what)| elsewhere(what, &saved(record, key, ISSUER_FIELD)?, announced))
+}
+
+/// Why the pending code and verifier must not travel to `announced`.
+fn pending_moved(record: &JsValue, verifier: &str, announced: &Url) -> Option<String> {
+    let started = (saved(record, PENDING_FIELD, "verifier_sha256")?
+        == URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
+    .then(|| saved(record, PENDING_FIELD, "origin"))
+    .flatten()
+    .and_then(|origin| elsewhere("la autorización pendiente empezó en", &origin, announced));
+    started.or_else(|| {
+        elsewhere(
+            "el cliente OAuth guardado es de",
+            &saved(record, "client_information", ISSUER_FIELD)?,
+            announced,
+        )
+    })
+}
+
+/// A client without a known server belongs to the first one it is used at.
+fn bind_client(record: &mut JsValue, issuer: &str) {
+    if let Some(mut information) = record.get("client_information").cloned()
+        && information.get(ISSUER_FIELD).is_none()
+    {
+        set(&mut information, ISSUER_FIELD, text(issuer));
+        set(record, "client_information", information);
+    }
+}
+
+/// The tokens of a successful request, with the client bound to the server that issued them.
+fn keep_tokens(record: &mut JsValue, tokens: JsValue) {
+    if let Some(issuer) = string(&tokens, ISSUER_FIELD) {
+        bind_client(record, &issuer);
+    }
+    set(record, "tokens", tokens);
+    set(record, "tokens_saved_at", text(&now()));
+    for key in ["code_verifier", "state", PENDING_FIELD] {
+        remove(record, key);
+    }
 }
 
 struct Answer {
@@ -100,6 +203,15 @@ struct Server {
     url: String,
     metadata: Option<JsValue>,
     resource_metadata: Option<JsValue>,
+}
+
+impl Server {
+    fn token_url(&self) -> Result<Url, OAuthError> {
+        match &self.metadata {
+            Some(metadata) => url_of(&string(metadata, "token_endpoint").unwrap_or_default()),
+            None => join(&url_of(&self.url)?, "/token"),
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -197,8 +309,68 @@ fn client_auth_method(information: &JsValue, supported: &[String]) -> &'static s
     }
 }
 
-/// An error response. Values that were sent are masked in case the server echoes them.
-fn refusal(answer: &Answer, sent: &[(String, String)]) -> OAuthError {
+/// Longest `error_description` shown.
+const MAX_DESCRIPTION: usize = 300;
+/// Shortest secret replaced in place; a shorter one would blot out ordinary text.
+const MIN_MASKED: usize = 8;
+
+/// Percent-decodes, leaving malformed escapes as they are.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether some form of a secret is in `text`: as is, percent or form encoded, or in base64.
+fn reveals(text: &str, secrets: &[String]) -> bool {
+    let decoded = percent_decoded(text);
+    let form = percent_decoded(&text.replace('+', " "));
+    secrets.iter().filter(|x| !x.is_empty()).any(|secret| {
+        [text, &decoded, &form]
+            .iter()
+            .any(|shown| shown.contains(secret.as_str()))
+            || [
+                STANDARD.encode(secret),
+                URL_SAFE_NO_PAD.encode(secret),
+                STANDARD.encode(secret).trim_end_matches('=').to_owned(),
+            ]
+            .iter()
+            .any(|encoded| encoded.len() >= MIN_MASKED && text.contains(encoded.as_str()))
+    })
+}
+
+/// The description with the secrets masked, or nothing when one could remain.
+fn shown_description(description: &str, secrets: &[String]) -> Option<String> {
+    let mut text = description.to_owned();
+    for secret in secrets.iter().filter(|x| x.len() >= MIN_MASKED) {
+        text = text.replace(secret.as_str(), "***");
+    }
+    if reveals(&text, secrets) {
+        return None;
+    }
+    Some(text.chars().take(MAX_DESCRIPTION).collect()).filter(|x: &String| !x.is_empty())
+}
+
+/// An error response. Of the body only `error` and a masked `error_description` are shown.
+fn refusal(answer: &Answer, secrets: &[String]) -> OAuthError {
     let body = String::from_utf8_lossy(&answer.body);
     let parsed = hub_js::parse(&body).ok().filter(|value| {
         value
@@ -208,31 +380,33 @@ fn refusal(answer: &Answer, sent: &[(String, String)]) -> OAuthError {
                 .iter()
                 .all(|key| value.get(key).is_none_or(|x| x.as_str_units().is_some()))
     });
-    let (code, mut message) = match parsed {
-        Some(value) => (
-            string(&value, "error").unwrap_or_default(),
-            string(&value, "error_description").unwrap_or_default(),
-        ),
-        None => (
-            "server_error".to_owned(),
-            format!(
-                "HTTP {}: Invalid OAuth error response. Raw body: {}",
-                answer.status,
-                body.chars().take(2000).collect::<String>()
-            ),
-        ),
-    };
-    for (name, value) in sent {
-        let public = matches!(
-            name.as_str(),
-            "grant_type" | "client_id" | "resource" | "redirect_uri"
-        );
-        if !public && !value.is_empty() {
-            message = message.replace(value.as_str(), "***");
+    let code = parsed
+        .as_ref()
+        .and_then(|value| string(value, "error"))
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                && !reveals(code, secrets)
+        });
+    let message = match &code {
+        Some(code) => {
+            let description = parsed
+                .as_ref()
+                .and_then(|value| string(value, "error_description"))
+                .and_then(|description| shown_description(&description, secrets));
+            match description {
+                Some(description) => {
+                    format!("el servidor de autorización respondió {code}: {description}")
+                }
+                None => format!("el servidor de autorización respondió {code}"),
+            }
         }
-    }
+        None => format!("HTTP {}: respuesta de error OAuth no válida", answer.status),
+    };
     OAuthError::Refused {
-        code,
+        code: code.unwrap_or_else(|| "server_error".to_owned()),
         message,
         note: withheld_note(answer),
     }
@@ -262,9 +436,17 @@ impl Provider {
             interactive: options.interactive,
             client: options.client,
             headers,
+            deadline: REQUEST_DEADLINE,
             authorization_url: Mutex::default(),
             handed: Mutex::default(),
         })
+    }
+
+    /// Shortens the total time of each request.
+    #[must_use]
+    pub fn with_request_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline.min(REQUEST_DEADLINE);
+        self
     }
 
     /// Only interactive flows that ended in `Outcome::Redirect` have one.
@@ -281,41 +463,64 @@ impl Provider {
     /// the client or of the grant drops the matching credentials and tries once more.
     pub async fn authorize(
         &self,
-        authorization_code: Option<&str>,
+        callback: Option<Callback<'_>>,
         resource_metadata_url: Option<&str>,
         scope: Option<&str>,
     ) -> Result<Outcome, OAuthError> {
         let rejected = lock(&self.handed).clone();
-        let attempt = || {
+        let attempt = |discard| {
             self.attempt(
-                authorization_code,
+                callback,
                 resource_metadata_url,
                 scope,
                 rejected.as_deref(),
+                discard,
             )
         };
-        let error = match attempt().await {
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => error,
-        };
-        let OAuthError::Refused { code, .. } = &error else {
-            return Err(error);
-        };
-        match code.as_str() {
-            "invalid_client" | "unauthorized_client" => {
-                let _lock = self.store.lock(&self.server_id).await?;
-                self.store.delete(&self.server_id)?;
+        match attempt(true).await {
+            // What was refused is already dropped; the second answer costs nothing.
+            Err(OAuthError::Refused { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "invalid_client" | "unauthorized_client" | "invalid_grant"
+                ) =>
+            {
+                attempt(false).await
             }
-            "invalid_grant" => {
-                self.locked_update(|record| {
-                    remove(record, "tokens");
-                    remove(record, "tokens_saved_at");
-                })
-                .await?;
-            }
-            _ => return Err(error),
+            outcome => outcome,
         }
-        attempt().await
+    }
+
+    async fn locked(&self) -> Result<Locked, OAuthError> {
+        Ok(self.store.lock(&self.server_id, &self.server_url).await?)
+    }
+
+    /// Drops what a refusal of the client or of the grant invalidates, unless a writer without the
+    /// lock replaced it since `sent` was read.
+    async fn discard_refused(
+        locked: &mut Locked,
+        sent: &Sent,
+        error: &OAuthError,
+    ) -> Result<(), OAuthError> {
+        let OAuthError::Refused { code, .. } = error else {
+            return Ok(());
+        };
+        if sent_of(&locked.read()?) != *sent {
+            return Ok(());
+        }
+        match code.as_str() {
+            "invalid_client" | "unauthorized_client" => locked.remove()?,
+            "invalid_grant" => {
+                locked
+                    .update(|record| {
+                        remove(record, "tokens");
+                        remove(record, "tokens_saved_at");
+                    })
+                    .await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn record(&self) -> Result<JsValue, OAuthError> {
@@ -333,29 +538,48 @@ impl Provider {
             .filter(|value| !value.is_empty()))
     }
 
-    fn update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
-        Ok(self
-            .store
-            .update(&self.server_id, &self.server_url, change)?)
-    }
-
-    async fn locked_update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
-        let _lock = self.store.lock(&self.server_id).await?;
-        self.update(change)
-    }
-
-    /// The caller holds the lock.
-    fn save_tokens(&self, tokens: JsValue) -> Result<(), OAuthError> {
-        self.update(|record| {
-            set(record, "tokens", tokens);
-            set(record, "tokens_saved_at", text(&now()));
-            remove(record, "code_verifier");
-            remove(record, "state");
-        })
+    /// What no error may repeat: the configured header values, the saved tokens and `sent`.
+    fn secrets(&self, sent: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut secrets: Vec<String> = sent.into_iter().collect();
+        for value in self.headers.values() {
+            if let Ok(value) = value.to_str() {
+                secrets.push(value.to_owned());
+            }
+        }
+        for key in ["access_token", "refresh_token", "id_token"] {
+            if let Ok(Some(token)) = self.token(key) {
+                secrets.push(token);
+            }
+        }
+        // The credential of an `Authorization` value on its own.
+        let credentials: Vec<String> = secrets
+            .iter()
+            .filter_map(|value| {
+                let (scheme, credential) = value.split_once(' ')?;
+                ["basic", "bearer"]
+                    .contains(&scheme.to_ascii_lowercase().as_str())
+                    .then(|| credential.to_owned())
+            })
+            .collect();
+        secrets.extend(credentials);
+        secrets
     }
 
     /// One request. Protocol headers replace configured ones of the same name.
     async fn request(
+        &self,
+        method: Method,
+        url: Url,
+        own: HeaderMap,
+        body: Option<String>,
+        follow: Follow,
+    ) -> Result<Answer, Unanswered> {
+        tokio::time::timeout(self.deadline, self.exchange(method, url, own, body, follow))
+            .await
+            .unwrap_or(Err(Unanswered::Unreachable))
+    }
+
+    async fn exchange(
         &self,
         method: Method,
         url: Url,
@@ -378,7 +602,13 @@ impl Provider {
         let reply = network::fetch(&self.client, outbound, follow)
             .await
             .map_err(|error| match error {
-                FetchError::LeftOrigin(target) => Unanswered::Redirected(target),
+                // Path and query come from the server and may repeat what was sent.
+                FetchError::LeftOrigin(target) => {
+                    Unanswered::Redirected(Url::parse(&target).map_or_else(
+                        |_| "otro origen".to_owned(),
+                        |url| url.origin().ascii_serialization(),
+                    ))
+                }
                 _ => Unanswered::Unreachable,
             })?;
         let withheld = reply.left_for.filter(|_| reply.withheld);
@@ -576,7 +806,7 @@ impl Provider {
             )
             .await?;
         if !answer.ok() {
-            return Err(refusal(&answer, &[]));
+            return Err(refusal(&answer, &self.secrets([])));
         }
         schema::registration(&answer.json()?)
     }
@@ -588,10 +818,8 @@ impl Provider {
         information: &JsValue,
         resource: Option<&Url>,
     ) -> Result<JsValue, OAuthError> {
-        let url = match &server.metadata {
-            Some(metadata) => url_of(&string(metadata, "token_endpoint").unwrap_or_default())?,
-            None => join(&url_of(&server.url)?, "/token")?,
-        };
+        let url = server.token_url()?;
+        let issuer = url.origin().ascii_serialization();
         let mut headers = HeaderMap::new();
         headers.insert(
             CONTENT_TYPE,
@@ -609,6 +837,7 @@ impl Provider {
         );
         let client_id = string(information, "client_id").unwrap_or_default();
         let client_secret = string(information, "client_secret").unwrap_or_default();
+        let mut authorization = None;
         match client_auth_method(information, &supported) {
             "client_secret_basic" => {
                 if client_secret.is_empty() {
@@ -616,10 +845,12 @@ impl Provider {
                         "client_secret_basic authentication requires a client_secret".into(),
                     ));
                 }
-                let mut value = HeaderValue::from_str(&basic(&client_id, &client_secret)?)
+                let header = basic(&client_id, &client_secret)?;
+                let mut value = HeaderValue::from_str(&header)
                     .map_err(|_| OAuthError::Failed("credenciales OAuth no válidas".into()))?;
                 value.set_sensitive(true);
                 headers.insert(AUTHORIZATION, value);
+                authorization = Some(header);
             }
             method => {
                 params.push(("client_id".into(), client_id));
@@ -636,29 +867,81 @@ impl Provider {
             .request(Method::POST, url, headers, Some(body), Follow::SameServer)
             .await?;
         if !answer.ok() {
-            let mut sent = params;
-            sent.push(("secret".into(), client_secret));
-            return Err(refusal(&answer, &sent));
+            let sent = params
+                .into_iter()
+                .filter(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "refresh_token" | "code" | "code_verifier" | "client_secret"
+                    )
+                })
+                .map(|(_, value)| value)
+                .chain([client_secret])
+                .chain(authorization);
+            return Err(refusal(&answer, &self.secrets(sent)));
         }
-        schema::tokens(&answer.json()?)
+        let mut tokens = schema::tokens(&answer.json()?)?;
+        set(&mut tokens, ISSUER_FIELD, text(&issuer));
+        Ok(tokens)
+    }
+
+    /// Before a new authorization at another server: what the previous one issued is dropped. A
+    /// client the person typed is theirs to replace.
+    async fn leave_issuer(&self, announced: &Url) -> Result<(), OAuthError> {
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        let Some(note) = moved(&record, announced) else {
+            return Ok(());
+        };
+        if record
+            .get("client_information")
+            .is_some_and(|information| information.get("redirect_uris").is_none())
+        {
+            return Err(OAuthError::Failed(format!(
+                "{note}. Volvé a cargar el cliente OAuth de ese servidor en Agent Hub."
+            )));
+        }
+        Ok(locked
+            .update(|record| {
+                for key in [
+                    "client_information",
+                    "tokens",
+                    "tokens_saved_at",
+                    "code_verifier",
+                    "state",
+                    PENDING_FIELD,
+                ] {
+                    remove(record, key);
+                }
+            })
+            .await?)
     }
 
     /// Refreshes under the lock. `rejected` is the access token the server refused.
     async fn refresh(
         &self,
         server: &Server,
-        information: &JsValue,
         resource: Option<&Url>,
         rejected: Option<&str>,
+        discard: bool,
     ) -> Result<(), OAuthError> {
-        let _lock = self.store.lock(&self.server_id).await?;
-        let current = self.token("access_token")?;
+        let announced = server.token_url()?;
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        let current = saved(&record, "tokens", "access_token");
         if rejected.is_some() && current.is_some() && current.as_deref() != rejected {
             return Ok(());
         }
-        let Some(used) = self.token("refresh_token")? else {
+        if let Some(note) = moved(&record, &announced) {
+            return Err(OAuthError::AuthorizationRequired { note: Some(note) });
+        }
+        let information = record
+            .get("client_information")
+            .ok_or_else(|| OAuthError::Failed("no hay un cliente OAuth".into()))?;
+        let Some(used) = saved(&record, "tokens", "refresh_token") else {
             return Err(OAuthError::Failed("no hay un token de refresco".into()));
         };
+        let sent = sent_of(&record);
         let params = vec![
             ("grant_type".into(), "refresh_token".into()),
             ("refresh_token".into(), used.clone()),
@@ -675,20 +958,147 @@ impl Provider {
                         set(&mut tokens, &key.to_string_lossy(), value);
                     }
                 }
-                self.save_tokens(tokens)
+                Ok(locked.update(|record| keep_tokens(record, tokens)).await?)
             }
             // A process without the lock, such as 1.0.1, rotated the token meanwhile.
-            Err(_) if self.token("refresh_token")?.is_some_and(|x| x != used) => Ok(()),
-            Err(error) => Err(error),
+            Err(_) if sent_of(&locked.read()?).refresh_token != sent.refresh_token => Ok(()),
+            Err(error) => {
+                if discard {
+                    Self::discard_refused(&mut locked, &sent, &error).await?;
+                }
+                Err(error)
+            }
         }
+    }
+
+    /// Exchanges the code of the browser under the lock.
+    async fn exchange_code(
+        &self,
+        server: &Server,
+        resource: Option<&Url>,
+        callback: Callback<'_>,
+        discard: bool,
+    ) -> Result<(), OAuthError> {
+        let announced = server.token_url()?;
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        let information = record.get("client_information").ok_or_else(|| {
+            OAuthError::Failed(
+                "Existing OAuth client information is required when exchanging an authorization code"
+                    .into(),
+            )
+        })?;
+        let verifier = string(&record, "code_verifier")
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| {
+                OAuthError::Failed("no hay una autorización pendiente para este server".into())
+            })?;
+        if string(&record, "state").as_deref() != Some(callback.state) {
+            return Err(OAuthError::Failed(
+                "el código es de otra autorización; volvé a conectar la cuenta".into(),
+            ));
+        }
+        if let Some(note) = pending_moved(&record, &verifier, &announced) {
+            return Err(OAuthError::AuthorizationRequired { note: Some(note) });
+        }
+        let sent = sent_of(&record);
+        let params = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), callback.code.to_owned()),
+            ("code_verifier".into(), verifier),
+            ("redirect_uri".into(), self.redirect_url.clone()),
+        ];
+        match self
+            .token_request(server, params, information, resource)
+            .await
+        {
+            Ok(tokens) => Ok(locked.update(|record| keep_tokens(record, tokens)).await?),
+            Err(error) => {
+                if discard {
+                    Self::discard_refused(&mut locked, &sent, &error).await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Registers outside the lock. A client another process saved meanwhile for the same server
+    /// stays.
+    async fn ensure_client(&self, server: &Server, scope: Option<&str>) -> Result<(), OAuthError> {
+        if self.field("client_information")?.is_some() {
+            return Ok(());
+        }
+        if !self.interactive {
+            return Err(OAuthError::Failed(
+                "OAuth client information must be saveable for dynamic registration".into(),
+            ));
+        }
+        let announced = server.token_url()?;
+        let mut information = self.register(server, scope).await?;
+        set(
+            &mut information,
+            ISSUER_FIELD,
+            text(&announced.origin().ascii_serialization()),
+        );
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        if record.get("client_information").is_none() || moved(&record, &announced).is_some() {
+            locked
+                .update(|record| set(record, "client_information", information))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Saves the state and the verifier of a new authorization and leaves its URL.
+    async fn start_authorization(
+        &self,
+        server: &Server,
+        resource: Option<&Url>,
+        scope: Option<&str>,
+    ) -> Result<(), OAuthError> {
+        let announced = server.token_url()?;
+        let state = URL_SAFE_NO_PAD.encode(random::<24>()?);
+        let code_verifier = verifier()?;
+        let mut locked = self.locked().await?;
+        let record = locked.read()?;
+        if let Some(note) = moved(&record, &announced) {
+            return Err(OAuthError::AuthorizationRequired { note: Some(note) });
+        }
+        let client_id = saved(&record, "client_information", "client_id").unwrap_or_default();
+        let url = authorization_url(
+            server,
+            &client_id,
+            &code_verifier,
+            &self.redirect_url,
+            &state,
+            scope,
+            resource,
+        )?;
+        let issuer = announced.origin().ascii_serialization();
+        let mut pending = JsValue::Object(Vec::new());
+        set(&mut pending, "origin", text(&issuer));
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+        set(&mut pending, "verifier_sha256", text(&digest));
+        locked
+            .update(|record| {
+                set(record, "state", text(&state));
+                set(record, "code_verifier", text(&code_verifier));
+                set(record, PENDING_FIELD, pending);
+                bind_client(record, &issuer);
+            })
+            .await?;
+        *lock(&self.authorization_url) = Some(url);
+        Ok(())
     }
 
     async fn attempt(
         &self,
-        authorization_code: Option<&str>,
+        callback: Option<Callback<'_>>,
         resource_metadata_url: Option<&str>,
         scope: Option<&str>,
         rejected: Option<&str>,
+        discard: bool,
     ) -> Result<Outcome, OAuthError> {
         let server = self.discover(resource_metadata_url).await?;
         let resource = self.resource(server.resource_metadata.as_ref())?;
@@ -699,57 +1109,24 @@ impl Provider {
                 let supported = server.resource_metadata.as_ref()?.get("scopes_supported");
                 Some(strings(supported).join(" ")).filter(|x| !x.is_empty())
             });
-        let information = match self.field("client_information")? {
-            Some(information) => information,
-            None => {
-                if authorization_code.is_some() {
-                    return Err(OAuthError::Failed(
-                        "Existing OAuth client information is required when exchanging an authorization code"
-                            .into(),
-                    ));
-                }
-                if !self.interactive {
-                    return Err(OAuthError::Failed(
-                        "OAuth client information must be saveable for dynamic registration".into(),
-                    ));
-                }
-                let information = self.register(&server, scope.as_deref()).await?;
-                let saved = information.clone();
-                self.locked_update(|record| set(record, "client_information", saved))
-                    .await?;
-                information
-            }
-        };
-
-        if let Some(code) = authorization_code {
-            let _lock = self.store.lock(&self.server_id).await?;
-            let verifier = self
-                .field("code_verifier")?
-                .and_then(|x| x.as_str_units().map(hub_js::JsString::to_string_lossy))
-                .filter(|x| !x.is_empty())
-                .ok_or_else(|| {
-                    OAuthError::Failed("no hay una autorización pendiente para este server".into())
-                })?;
-            let params = vec![
-                ("grant_type".into(), "authorization_code".into()),
-                ("code".into(), code.to_owned()),
-                ("code_verifier".into(), verifier),
-                ("redirect_uri".into(), self.redirect_url.clone()),
-            ];
-            let tokens = self
-                .token_request(&server, params, &information, resource.as_ref())
+        if let Some(callback) = callback {
+            self.exchange_code(&server, resource.as_ref(), callback, discard)
                 .await?;
-            self.save_tokens(tokens)?;
             return Ok(Outcome::Authorized);
         }
+        if self.interactive {
+            self.leave_issuer(&server.token_url()?).await?;
+        }
+        self.ensure_client(&server, scope.as_deref()).await?;
 
         let mut note = None;
         if self.token("refresh_token")?.is_some() {
             match self
-                .refresh(&server, &information, resource.as_ref(), rejected)
+                .refresh(&server, resource.as_ref(), rejected, discard)
                 .await
             {
                 Ok(()) => return Ok(Outcome::Authorized),
+                Err(OAuthError::AuthorizationRequired { note: moved }) => note = moved,
                 // Server errors and failures without an answer keep the credentials.
                 Err(error @ OAuthError::Refused { .. }) => match error {
                     OAuthError::Refused {
@@ -769,22 +1146,8 @@ impl Provider {
         if !self.interactive {
             return Err(OAuthError::AuthorizationRequired { note });
         }
-        let state = URL_SAFE_NO_PAD.encode(random::<24>()?);
-        self.locked_update(|record| set(record, "state", text(&state)))
+        self.start_authorization(&server, resource.as_ref(), scope.as_deref())
             .await?;
-        let code_verifier = verifier()?;
-        let url = authorization_url(
-            &server,
-            &string(&information, "client_id").unwrap_or_default(),
-            &code_verifier,
-            &self.redirect_url,
-            &state,
-            scope.as_deref(),
-            resource.as_ref(),
-        )?;
-        self.locked_update(|record| set(record, "code_verifier", text(&code_verifier)))
-            .await?;
-        *lock(&self.authorization_url) = Some(url);
         Ok(Outcome::Redirect)
     }
 }
@@ -920,3 +1283,6 @@ impl AuthProvider for Provider {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

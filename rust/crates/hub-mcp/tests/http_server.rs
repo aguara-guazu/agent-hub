@@ -71,7 +71,11 @@ fn cases() -> Vec<Value> {
         json!({ "method": "DELETE", "headers": {}, "body": null }),
         json!({ "method": "PUT", "headers": {}, "body": null }),
     ];
-    cases.shrink_to_fit();
+    for task in [json!({}), json!({ "ttl": 5 })] {
+        let params = json!({ "name": "echo", "task": task });
+        cases.push(post(request(json!(5), "tools/call", params)));
+    }
+    cases.push(post(request(json!(6), "tools/list", json!({ "task": {} }))));
     cases
 }
 

@@ -5,11 +5,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use hub_contracts::Secret;
 use hub_mcp::http::AuthProvider as _;
 use hub_mcp::network::remote_client;
-use hub_mcp::oauth::{OAuthStore, Outcome, Provider, ProviderOptions};
+use hub_mcp::oauth::{Callback, OAuthStore, Outcome, Provider, ProviderOptions};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -39,6 +40,12 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 async fn world(name: &str) -> World {
+    let built = repository().join("packages/gateway/dist/oauth.js");
+    assert!(
+        built.exists(),
+        "falta {}: corré `npm run build` en la raíz del repositorio antes de las pruebas",
+        built.display()
+    );
     let mut server = Command::new("node")
         .arg(fixture("oauth-server.mjs"))
         .stdin(Stdio::piped())
@@ -131,6 +138,25 @@ impl World {
         body["code"].as_str().unwrap().to_owned()
     }
 
+    /// The return of the browser for the authorization that is pending.
+    fn callback<'a>(&self, code: &'a str) -> Callback<'a> {
+        let state = self.file()["state"].as_str().unwrap_or_default().to_owned();
+        Callback {
+            code,
+            state: state.leak(),
+        }
+    }
+
+    async fn violations(&self) -> Vec<Value> {
+        let response = remote_client()
+            .unwrap()
+            .get(format!("{}/__violations", self.origin))
+            .send()
+            .await
+            .unwrap();
+        serde_json::from_str(&response.text().await.unwrap()).unwrap()
+    }
+
     fn file(&self) -> Value {
         serde_json::from_slice(&std::fs::read(self.dir.join("server-1.json")).unwrap()).unwrap()
     }
@@ -146,6 +172,15 @@ fn shape(mut record: Value) -> String {
         if let Some(value) = record.get_mut(key) {
             *value = "?".into();
         }
+    }
+    // Only Rust records who the credentials belong to.
+    for key in ["tokens", "client_information"] {
+        if let Some(Value::Object(entries)) = record.get_mut(key) {
+            entries.shift_remove("issuer_origin");
+        }
+    }
+    if let Value::Object(entries) = &mut record {
+        entries.shift_remove("pending_issuer");
     }
     record.to_string()
 }
@@ -220,7 +255,7 @@ async fn both_versions_authorize_alike_and_share_the_file() {
     let code = world.code(&interactive.authorization_url().unwrap()).await;
     assert_eq!(
         interactive
-            .authorize(Some(&code), None, None)
+            .authorize(Some(world.callback(&code)), None, None)
             .await
             .unwrap(),
         Outcome::Authorized
@@ -233,7 +268,10 @@ async fn authorized(world: &World) {
     let provider = world.provider(true);
     provider.authorize(None, None, None).await.unwrap();
     let code = world.code(&provider.authorization_url().unwrap()).await;
-    provider.authorize(Some(&code), None, None).await.unwrap();
+    provider
+        .authorize(Some(world.callback(&code)), None, None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -510,7 +548,12 @@ async fn helper_process() {
     let server_url = job["serverUrl"].as_str().unwrap().to_owned();
     let store = OAuthStore::new(&dir);
     if job["work"] == "write" {
+        // Bounded so that a failed parent never leaves it running.
+        let started = std::time::Instant::now();
         for turn in 0..=i32::MAX {
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                return;
+            }
             let name = if turn % 2 == 0 { "even" } else { "odd" };
             let secret = name.repeat(200_000);
             store
@@ -518,6 +561,24 @@ async fn helper_process() {
                 .await
                 .unwrap();
         }
+    }
+    if job["work"] == "chaos" {
+        chaos(&dir, &server_url, job["seed"].as_u64().unwrap()).await;
+        return;
+    }
+    if job["work"] == "exchange" || job["work"] == "connect" {
+        let provider = plain_provider(&dir, &server_url, true);
+        let callback = job["code"].as_str().map(|code| Callback {
+            code,
+            state: job["state"].as_str().unwrap(),
+        });
+        let outcome = provider.authorize(callback, None, None).await;
+        std::fs::write(
+            dir.join("outcome"),
+            outcome.map_or_else(|error| error.to_string(), |done| format!("{done:?}")),
+        )
+        .unwrap();
+        return;
     }
     let provider = Provider::new(ProviderOptions {
         store,
@@ -531,7 +592,9 @@ async fn helper_process() {
     .unwrap();
     provider.access_token().await.unwrap();
     std::fs::write(dir.join(format!("ready-{}", std::process::id())), "").unwrap();
+    let started = std::time::Instant::now();
     while !dir.join("go").exists() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert_eq!(
@@ -540,8 +603,63 @@ async fn helper_process() {
     );
 }
 
+fn plain_provider(dir: &Path, server_url: &str, interactive: bool) -> Provider {
+    Provider::new(ProviderOptions {
+        store: OAuthStore::new(dir),
+        server_id: "server-1".into(),
+        server_url: server_url.to_owned(),
+        redirect_url: REDIRECT.into(),
+        interactive,
+        client: remote_client().unwrap(),
+        headers: Vec::new(),
+    })
+    .unwrap()
+}
+
+/// Connects, exchanges and refreshes in an order given by `seed`. Failures are expected: another
+/// process moves the file and the server under it.
+async fn chaos(dir: &Path, server_url: &str, seed: u64) {
+    let mut random = seed;
+    let mut pick = move |count: u64| {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (random >> 33) % count
+    };
+    for _ in 0..25 {
+        match pick(3) {
+            0 => {
+                let provider = plain_provider(dir, server_url, true);
+                let _ = provider.authorize(None, None, None).await;
+                let Some(url) = provider.authorization_url() else {
+                    continue;
+                };
+                tokio::time::sleep(Duration::from_millis(pick(30))).await;
+                let Ok(response) = remote_client().unwrap().get(url).send().await else {
+                    continue;
+                };
+                let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+                let callback = Callback {
+                    code: body["code"].as_str().unwrap_or_default(),
+                    state: body["state"].as_str().unwrap_or_default(),
+                };
+                let _ = provider.authorize(Some(callback), None, None).await;
+            }
+            _ => {
+                let provider = plain_provider(dir, server_url, false);
+                let _ = provider.authorize(None, None, None).await;
+            }
+        }
+    }
+}
+
 fn helper(world: &World, work: &str) -> std::process::Child {
-    let job = json!({ "work": work, "dir": world.dir, "serverUrl": world.server_url() });
+    helper_with(world, json!({ "work": work }))
+}
+
+fn helper_with(world: &World, mut job: Value) -> std::process::Child {
+    job["dir"] = json!(world.dir);
+    job["serverUrl"] = json!(world.server_url());
     std::process::Command::new(std::env::current_exe().unwrap())
         .args(["helper_process", "--exact"])
         .env(HELPER, job.to_string())
@@ -680,4 +798,348 @@ async fn only_old_temporary_files_of_the_server_are_removed() {
     assert!(dir.join("server-1.json.6.deadbeef.tmp").is_dir());
     assert!(link.symlink_metadata().unwrap().is_symlink());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What another writer leaves while the refused request is still travelling.
+async fn replaced_during(world: &World, code: Option<&str>, change: impl FnOnce(&mut Value)) {
+    let provider = world.provider(code.is_some());
+    let file = world.dir.join("server-1.json");
+    let writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let mut record = world.file();
+        change(&mut record);
+        // As 1.0.1 does: no lock.
+        std::fs::write(&file, record.to_string()).unwrap();
+    };
+    let callback = code.map(|code| world.callback(code));
+    let _ = tokio::join!(provider.authorize(callback, None, None), writer);
+}
+
+#[tokio::test]
+async fn a_refusal_never_deletes_credentials_another_process_saved() {
+    let world = world("replaced").await;
+    for error in ["invalid_client", "unauthorized_client", "invalid_grant"] {
+        let _ = std::fs::remove_dir_all(&world.dir);
+        world
+            .configure(json!({ "tokenError": null, "delayMs": 0 }))
+            .await;
+        authorized(&world).await;
+        world
+            .configure(json!({ "tokenError": error, "delayMs": 400 }))
+            .await;
+        replaced_during(&world, None, |record| {
+            if error == "invalid_grant" {
+                record["tokens"]["refresh_token"] = "of-another".into();
+            } else {
+                record["client_information"]["client_id"] = "NEW".into();
+            }
+        })
+        .await;
+        let record = world.file();
+        assert!(record.get("tokens").is_some(), "{error}: {record}");
+        assert!(record.get("client_information").is_some(), "{error}");
+
+        // The exchange of a code, refused while another process saved tokens.
+        world
+            .configure(json!({ "tokenError": null, "delayMs": 0 }))
+            .await;
+        let interactive = world.provider(true);
+        std::fs::remove_file(world.dir.join("server-1.json")).unwrap();
+        interactive.authorize(None, None, None).await.unwrap();
+        let code = world.code(&interactive.authorization_url().unwrap()).await;
+        world
+            .configure(json!({ "tokenError": "invalid_grant", "delayMs": 400 }))
+            .await;
+        replaced_during(&world, Some(&code), |record| {
+            record["tokens"] =
+                json!({ "access_token": "a", "token_type": "Bearer", "refresh_token": "r" });
+        })
+        .await;
+        assert_eq!(world.file()["tokens"]["refresh_token"], "r");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_written_without_the_lock() {
+    let world = world("busy").await;
+    authorized(&world).await;
+    let saved = world.text();
+    let held = std::fs::File::create(world.dir.join("server-1.lock")).unwrap();
+    held.lock().unwrap();
+    let mut options = world.options(false);
+    options.store =
+        OAuthStore::new(&world.dir).with_lock_wait(std::time::Duration::from_millis(100));
+    let refused = Provider::new(options)
+        .unwrap()
+        .authorize(None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("ocupado"), "{refused}");
+    let store = OAuthStore::new(&world.dir).with_lock_wait(std::time::Duration::from_millis(100));
+    assert!(store.delete("server-1").await.is_err());
+    assert!(
+        store
+            .save_client_credentials("server-1", &world.server_url(), "x", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(world.text(), saved);
+}
+
+#[tokio::test]
+async fn a_refresh_token_stays_with_the_server_that_issued_it() {
+    let world = world("issuer").await;
+    authorized(&world).await;
+    let issuer = world.origin.clone();
+    assert_eq!(world.file()["tokens"]["issuer_origin"], issuer.as_str());
+
+    // 1.0.1 reads the field, drops it on rewrite, and Rust takes it back on the next refresh.
+    assert_eq!(world.original(false, None).await["outcome"], "AUTHORIZED");
+    assert!(world.file()["tokens"].get("issuer_origin").is_none());
+    let outcome = world.provider(false).authorize(None, None, None).await;
+    assert_eq!(outcome.unwrap(), Outcome::Authorized);
+    assert_eq!(world.file()["tokens"]["issuer_origin"], issuer.as_str());
+
+    // The server now announces another authorization server.
+    let saved = world.text();
+    world.configure(json!({ "authServer": "host" })).await;
+    let refused = world
+        .provider(false)
+        .authorize(None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(&issuer), "{refused}");
+    assert!(refused.contains("http://localhost:"), "{refused}");
+    assert_eq!(world.text(), saved);
+    assert!(world.log().await.iter().all(|x| x["path"] != "/token"));
+
+    // Connecting the account again registers a new client there.
+    let interactive = world.provider(true);
+    assert_eq!(
+        interactive.authorize(None, None, None).await.unwrap(),
+        Outcome::Redirect
+    );
+    assert!(world.log().await.iter().any(|x| x["path"] == "/register"));
+    assert!(world.file().get("tokens").is_none());
+    let code = world.code(&interactive.authorization_url().unwrap()).await;
+    interactive
+        .authorize(Some(world.callback(&code)), None, None)
+        .await
+        .unwrap();
+    let moved = world.file()["tokens"]["issuer_origin"].clone();
+    assert!(moved.as_str().unwrap().starts_with("http://localhost:"));
+
+    // A client the person typed is not replaced nor sent to the new server.
+    world.configure(json!({ "authServer": "same" })).await;
+    let mut record = world.file();
+    record["client_information"] = json!({ "client_id": "typed", "client_secret": "typed-secret" });
+    std::fs::write(world.dir.join("server-1.json"), record.to_string()).unwrap();
+    let saved = world.text();
+    let refused = world
+        .provider(true)
+        .authorize(None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Volvé a cargar"), "{refused}");
+    assert_eq!(world.text(), saved);
+}
+
+#[tokio::test]
+async fn a_slow_server_never_holds_the_lock_past_the_deadline() {
+    let world = world("slow").await;
+    authorized(&world).await;
+    let deadline = Duration::from_millis(500);
+    let slow = |interactive: bool| {
+        let mut options = world.options(interactive);
+        options.store = OAuthStore::new(&world.dir).with_lock_wait(Duration::from_secs(3));
+        Provider::new(options)
+            .unwrap()
+            .with_request_deadline(deadline)
+    };
+    for step in [
+        "oauth-protected-resource",
+        "oauth-authorization-server",
+        "/register",
+        "/token",
+    ] {
+        if step == "/register" {
+            std::fs::remove_file(world.dir.join("server-1.json")).unwrap();
+        }
+        world.configure(json!({ "slow": step })).await;
+        let (first, second) = (slow(true), slow(true));
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            first.authorize(None, None, None),
+            second.authorize(None, None, None)
+        );
+        for outcome in [first, second] {
+            let text = outcome.map_or_else(|error| error.to_string(), |_| String::new());
+            assert!(!text.contains("ocupado"), "{step}: {text}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{step}");
+        let store = OAuthStore::new(&world.dir).with_lock_wait(Duration::from_millis(50));
+        store.delete("other-server").await.unwrap();
+        world.configure(json!({ "slow": null })).await;
+        if step == "/register" {
+            authorized(&world).await;
+        }
+    }
+}
+
+/// Runs `job` in another process while this one holds the lock, applies `change` once that process
+/// has discovered the server and waits, and returns what it answered.
+async fn while_waiting(world: &World, job: Value, change: impl FnOnce(&mut Value)) -> String {
+    let held = std::fs::File::create(world.dir.join("server-1.lock")).unwrap();
+    held.lock().unwrap();
+    world.configure(json!({})).await;
+    let _ = std::fs::remove_file(world.dir.join("outcome"));
+    let mut other = helper_with(world, job);
+    let started = Instant::now();
+    while !world
+        .log()
+        .await
+        .iter()
+        .any(|x| x["path"] == "/.well-known/oauth-authorization-server")
+    {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut record = world.file();
+    change(&mut record);
+    std::fs::write(world.dir.join("server-1.json"), record.to_string()).unwrap();
+    drop(held);
+    assert!(other.wait().unwrap().success());
+    std::fs::read_to_string(world.dir.join("outcome")).unwrap()
+}
+
+fn token_bodies(log: &[Value]) -> Vec<String> {
+    log.iter()
+        .filter(|x| x["path"] == "/token")
+        .map(|x| x["body"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_is_built_from_what_the_lock_holder_reads() {
+    let world = world("waiting").await;
+    authorized(&world).await;
+
+    // The client changes while the refresh waits: it travels with its own tokens.
+    while_waiting(&world, json!({ "work": "connect" }), |record| {
+        record["client_information"]["client_id"] = "NEW".into();
+    })
+    .await;
+    let bodies = token_bodies(&world.log().await);
+    assert!(
+        bodies.iter().all(|x| x.contains("client_id=NEW")),
+        "{bodies:?}"
+    );
+    assert_eq!(world.file()["client_information"]["client_id"], "NEW");
+
+    // Another process resolves a change of server while this one waits to do it.
+    world.configure(json!({ "authServer": "host" })).await;
+    while_waiting(&world, json!({ "work": "connect" }), |record| {
+        record["client_information"] = json!({ "client_id": "theirs", "redirect_uris": [] });
+        record.as_object_mut().unwrap().remove("tokens");
+    })
+    .await;
+    assert_eq!(world.file()["client_information"]["client_id"], "theirs");
+    assert!(world.log().await.iter().all(|x| x["path"] != "/register"));
+}
+
+#[tokio::test]
+async fn a_code_is_only_sent_where_its_authorization_started() {
+    let world = world("pending").await;
+    let interactive = world.provider(true);
+    interactive.authorize(None, None, None).await.unwrap();
+    let code = world.code(&interactive.authorization_url().unwrap()).await;
+    let state = world.file()["state"].clone();
+    world.configure(json!({ "authServer": "host" })).await;
+    let job = json!({ "work": "exchange", "code": code, "state": state });
+    let mut other = helper_with(&world, job);
+    assert!(other.wait().unwrap().success());
+    let outcome = std::fs::read_to_string(world.dir.join("outcome")).unwrap();
+    assert!(outcome.contains("empezó en"), "{outcome}");
+    assert!(token_bodies(&world.log().await).is_empty());
+
+    // Another authorization replaced the pending one: the old code stays here.
+    world.configure(json!({ "authServer": "same" })).await;
+    let stale = Callback {
+        code: &code,
+        state: "of-an-older-one",
+    };
+    assert!(
+        interactive
+            .authorize(Some(stale), None, None)
+            .await
+            .is_err()
+    );
+    assert!(token_bodies(&world.log().await).is_empty());
+}
+
+#[tokio::test]
+async fn an_authorization_started_by_1_0_1_can_be_finished() {
+    let world = world("legacy-pending").await;
+    let started = world.original(true, None).await;
+    let url = started["url"].as_str().unwrap();
+    let code = world.code(url).await;
+    let finished = world.provider(true);
+    let outcome = finished
+        .authorize(Some(world.callback(&code)), None, None)
+        .await;
+    assert_eq!(outcome.unwrap(), Outcome::Authorized);
+}
+
+#[tokio::test]
+async fn processes_moving_between_servers_never_cross_their_secrets() {
+    let world = world("chaos").await;
+    world
+        .configure(json!({ "tagged": true, "methods": ["client_secret_post"], "delayMs": 5 }))
+        .await;
+    for round in 0..3_u64 {
+        let workers: Vec<_> = (0..5)
+            .map(|worker| {
+                helper_with(
+                    &world,
+                    json!({ "work": "chaos", "seed": round * 5 + worker + 1 }),
+                )
+            })
+            .collect();
+        let flips = async {
+            for flip in 0..12 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let server = if flip % 2 == 0 { "host" } else { "same" };
+                world.configure(json!({ "authServer": server })).await;
+            }
+        };
+        flips.await;
+        for mut worker in workers {
+            assert!(worker.wait().unwrap().success());
+        }
+    }
+    let violations = world.violations().await;
+    assert!(violations.is_empty(), "{violations:?}");
+
+    // The last state is one that still works.
+    world.configure(json!({ "authServer": "same" })).await;
+    let connect = world.provider(true);
+    if connect.authorize(None, None, None).await.unwrap() == Outcome::Redirect {
+        let url = connect.authorization_url().unwrap();
+        let code = world.code(&url).await;
+        connect
+            .authorize(Some(world.callback(&code)), None, None)
+            .await
+            .unwrap();
+    }
+    let outcome = world.provider(false).authorize(None, None, None).await;
+    assert_eq!(outcome.unwrap(), Outcome::Authorized);
+    let record = world.file();
+    assert_eq!(
+        record["client_information"]["issuer_origin"],
+        record["tokens"]["issuer_origin"]
+    );
 }

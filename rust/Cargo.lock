@@ -872,10 +872,14 @@ name = "hub-gateway"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.3.4",
  "hub-contracts",
  "hub-js",
+ "hub-mcp",
  "libc",
+ "reqwest",
  "serde_json",
+ "tokio",
  "url",
 ]
 

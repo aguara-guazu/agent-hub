@@ -115,15 +115,34 @@ impl Dispatch {
     }
 }
 
+/// A well formed request to run as a task, which this server does not declare.
+fn asks_for_task(params: Option<&JsValue>) -> bool {
+    params
+        .and_then(|params| params.get("task"))
+        .is_some_and(|task| {
+            matches!(task, JsValue::Object(_))
+                && matches!(task.get("ttl"), None | Some(JsValue::Number(_)))
+        })
+}
+
 impl Handler for Dispatch {
     fn request(&self, method: &str, params: Option<JsValue>) -> Option<HandlerFuture> {
+        let handled = matches!(method, "initialize" | "tools/list" | "tools/call");
+        if handled && asks_for_task(params.as_ref()) {
+            return Some(ready(Err(RpcError::new(
+                error_code::INTERNAL_ERROR,
+                format!("Server does not support task creation (required for {method})"),
+            ))));
+        }
         match method {
             "initialize" => Some(self.initialize(params)),
             "tools/list" => Some(self.tools.list()),
             "tools/call" => {
                 let params = params.unwrap_or(JsValue::Null);
                 let arguments = params.get("arguments");
-                if !is_string(params.get("name")) || (arguments.is_some() && !is_object(arguments))
+                if !is_string(params.get("name"))
+                    || (arguments.is_some() && !is_object(arguments))
+                    || params.get("task").is_some()
                 {
                     return Some(invalid_request("tools/call"));
                 }
