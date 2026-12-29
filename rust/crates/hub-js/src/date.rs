@@ -7,7 +7,7 @@ const MAX_TIME: i64 = 8_640_000_000_000_000;
 
 /// Epoch milliseconds of the ECMAScript Date Time String Format, also with a space separator.
 ///
-/// The legacy forms V8 accepts beyond it are rejected; no caller of 1.0.1 produces them.
+/// Other legacy forms V8 accepts, such as RFC 2822 dates, are rejected.
 pub fn parse_date(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     let digits = |from: usize, len: usize| -> Option<i64> {
