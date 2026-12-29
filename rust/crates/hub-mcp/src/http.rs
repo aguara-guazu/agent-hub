@@ -277,6 +277,7 @@ impl Shared {
                 url: url.clone(),
                 own: headers.clone(),
                 configured: self.headers.clone(),
+                home: None,
                 body: content.clone(),
             };
             let outcome = network::fetch(&self.client, request, self.retry.is_none()).await;
@@ -364,7 +365,9 @@ impl Shared {
             if let Some(error) = refused_elsewhere(&reply) {
                 return Err(error);
             }
-            let Reply { response, left_for } = reply;
+            let Reply {
+                response, left_for, ..
+            } = reply;
             if let Some(session) =
                 header(&response, SESSION_HEADER).filter(|x| !x.is_empty() && left_for.is_none())
             {
@@ -468,26 +471,39 @@ impl Shared {
 
     /// `None` when the server offers no stream.
     async fn open_stream(&self, token: Option<&str>) -> Result<Option<Response>, TransportError> {
-        let mut headers = self.request_headers().await;
-        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        if let Some(token) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
-            headers.insert("last-event-id", token);
-        }
-        let reply = self.send(Method::GET, headers, None, false).await?;
-        if let Some(error) = refused_elsewhere(&reply) {
-            return Err(error);
-        }
-        let response = reply.response;
-        let status = response.status();
-        if status.is_success() {
-            Ok(Some(response))
-        } else if status == StatusCode::METHOD_NOT_ALLOWED {
-            Ok(None)
-        } else {
-            Err(TransportError::new(
+        let mut authorized = false;
+        loop {
+            let mut headers = self.request_headers().await;
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+            if let Some(token) = token.and_then(|token| HeaderValue::from_str(token).ok()) {
+                headers.insert("last-event-id", token);
+            }
+            let reply = self.send(Method::GET, headers, None, false).await?;
+            if let Some(error) = refused_elsewhere(&reply) {
+                return Err(error);
+            }
+            let response = reply.response;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(Some(response));
+            }
+            if status == StatusCode::METHOD_NOT_ALLOWED {
+                return Ok(None);
+            }
+            if status == StatusCode::UNAUTHORIZED
+                && !authorized
+                && let Some(auth) = &self.auth
+            {
+                authorized = true;
+                auth.authorize(header(&response, WWW_AUTHENTICATE.as_str()))
+                    .await
+                    .map_err(|reason| TransportError::new(Some(status.as_u16()), reason))?;
+                continue;
+            }
+            return Err(TransportError::new(
                 Some(status.as_u16()),
                 "Streamable HTTP error: Failed to open SSE stream",
-            ))
+            ));
         }
     }
 

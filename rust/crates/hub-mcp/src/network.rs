@@ -75,6 +75,8 @@ pub struct Outbound {
     pub own: HeaderMap,
     /// Headers the person configured. They replace those of `own`.
     pub configured: HeaderMap,
+    /// The configured server the `configured` headers belong to; `url` itself when absent.
+    pub home: Option<Url>,
     pub body: Option<String>,
 }
 
@@ -83,6 +85,8 @@ pub struct Reply {
     /// Where a redirect led that lost the configured headers and the session, without
     /// credentials, query or fragment.
     pub left_for: Option<String>,
+    /// Configured headers were not sent to where the reply came from.
+    pub withheld: bool,
 }
 
 #[derive(Debug)]
@@ -138,6 +142,7 @@ pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<
         mut url,
         mut own,
         mut configured,
+        home,
         mut body,
     } = outbound;
     if !accepted(&url) {
@@ -145,6 +150,13 @@ pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<
     }
     let mut unauthenticated = false;
     let mut foreign = false;
+    let mut withheld = false;
+    // The one rule of where configured headers may travel, for first requests and redirects.
+    if home.is_some_and(|home| hop(&home, &url) == Hop::Foreign) {
+        foreign = true;
+        withheld = !configured.is_empty();
+        configured.clear();
+    }
     let mut redirects = 0;
     loop {
         let mut headers = own.clone();
@@ -170,6 +182,7 @@ pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<
             return Ok(Reply {
                 response,
                 left_for: foreign.then(|| shown(&url)),
+                withheld,
             });
         };
         let next = std::str::from_utf8(target.as_bytes())
@@ -204,6 +217,7 @@ pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<
             Hop::Foreign => {
                 unauthenticated = true;
                 foreign = true;
+                withheld |= !configured.is_empty();
                 configured.clear();
                 own.remove(SESSION_HEADER);
             }
