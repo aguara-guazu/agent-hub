@@ -80,6 +80,16 @@ pub struct Outbound {
     pub body: Option<String>,
 }
 
+/// Which redirects a request takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follow {
+    /// As the local core expects: the redirect is the reply.
+    None,
+    Any,
+    /// Only within the origin or its default upgrade: the body carries secrets.
+    SameServer,
+}
+
 pub struct Reply {
     pub response: Response,
     /// Where a redirect led that lost the configured headers and the session, without
@@ -95,6 +105,8 @@ pub enum FetchError {
     TooManyRedirects,
     /// A URL that is not HTTP or carries credentials.
     InvalidUrl,
+    /// A redirect `Follow::SameServer` refused, with its target without query.
+    LeftOrigin(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,10 +145,14 @@ fn shown(url: &Url) -> String {
     url.to_string()
 }
 
-/// One exchange. With `follow`, redirects are taken as `fetch` does, except that a hop to another
+/// One exchange. Followed redirects are taken as `fetch` does, except that a hop to another
 /// host, port or to plain HTTP loses the configured headers, the credentials and the session for
 /// the rest of the chain.
-pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<Reply, FetchError> {
+pub async fn fetch(
+    client: &Client,
+    outbound: Outbound,
+    follow: Follow,
+) -> Result<Reply, FetchError> {
     let Outbound {
         mut method,
         mut url,
@@ -177,7 +193,7 @@ pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<
         let target = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
             .then(|| response.headers().get(LOCATION))
             .flatten()
-            .filter(|_| follow);
+            .filter(|_| follow != Follow::None);
         let Some(target) = target else {
             return Ok(Reply {
                 response,
@@ -211,7 +227,11 @@ pub async fn fetch(client: &Client, outbound: Outbound, follow: bool) -> Result<
                 configured.remove(&name);
             }
         }
-        match hop(&url, &next) {
+        let hop = hop(&url, &next);
+        if follow == Follow::SameServer && hop == Hop::Foreign {
+            return Err(FetchError::LeftOrigin(shown(&next)));
+        }
+        match hop {
             Hop::SameOrigin => {}
             Hop::Upgrade => unauthenticated = true,
             Hop::Foreign => {

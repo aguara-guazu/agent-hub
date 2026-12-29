@@ -83,7 +83,11 @@ impl World {
     }
 
     fn provider(&self, interactive: bool) -> Provider {
-        Provider::new(ProviderOptions {
+        Provider::new(self.options(interactive)).unwrap()
+    }
+
+    fn options(&self, interactive: bool) -> ProviderOptions {
+        ProviderOptions {
             store: OAuthStore::new(&self.dir),
             server_id: "server-1".into(),
             server_url: self.server_url(),
@@ -91,8 +95,7 @@ impl World {
             interactive,
             client: remote_client().unwrap(),
             headers: vec![("x-key".into(), Secret::new("synthetic-key"))],
-        })
-        .unwrap()
+        }
     }
 
     async fn original(&self, interactive: bool, code: Option<&str>) -> Value {
@@ -321,12 +324,7 @@ async fn refusals_drop_what_1_0_1_drops() {
 #[tokio::test]
 async fn configured_headers_stay_on_the_server_origin() {
     let world = world("headers").await;
-    for (mode, away) in [
-        ("same", false),
-        ("port", true),
-        ("host", true),
-        ("redirect", true),
-    ] {
+    for (mode, away) in [("same", false), ("port", true), ("host", true)] {
         let _ = std::fs::remove_dir_all(&world.dir);
         world
             .configure(json!({ "authServer": mode, "tokenError": null }))
@@ -360,4 +358,273 @@ async fn configured_headers_stay_on_the_server_origin() {
         assert_eq!(refused.contains("otro host"), away, "{mode}: {refused}");
         assert!(!refused.contains("synthetic-key"));
     }
+}
+
+#[tokio::test]
+async fn token_and_registration_never_follow_to_another_origin() {
+    let world = world("redirected").await;
+    for status in [301, 302, 303, 307, 308] {
+        let _ = std::fs::remove_dir_all(&world.dir);
+        world
+            .configure(json!({ "authServer": "redirect", "redirectStatus": status }))
+            .await;
+        let refused = world
+            .provider(true)
+            .authorize(None, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("http://localhost:"), "{refused}");
+        assert!(!refused.contains("hidden"), "{refused}");
+        assert!(world.log().await.iter().all(|x| x["host"] == "127.0.0.1"));
+
+        // With tokens already saved, the refresh token stays at the discovered server.
+        world.configure(json!({ "authServer": "same" })).await;
+        authorized(&world).await;
+        let saved = world.file()["tokens"].clone();
+        world.configure(json!({ "authServer": "redirect" })).await;
+        let refused = world
+            .provider(false)
+            .authorize(None, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("redirigió"), "{refused}");
+        assert_eq!(world.file()["tokens"], saved);
+        assert!(world.log().await.iter().all(|x| x["host"] == "127.0.0.1"));
+    }
+}
+
+#[tokio::test]
+async fn openid_discovery_and_client_secrets_match_the_sdk() {
+    let world = world("methods").await;
+    for (oidc, method) in [
+        (true, "none"),
+        (false, "client_secret_basic"),
+        (false, "client_secret_post"),
+        (true, "client_secret_basic"),
+    ] {
+        let mut runs = Vec::new();
+        for original in [true, false] {
+            let _ = std::fs::remove_dir_all(&world.dir);
+            world
+                .configure(json!({ "authServer": "same", "oidc": oidc, "methods": [method], "reset": true }))
+                .await;
+            if original {
+                let started = world.original(true, None).await;
+                let code = world.code(started["url"].as_str().unwrap()).await;
+                assert_eq!(
+                    world.original(true, Some(&code)).await["outcome"],
+                    "AUTHORIZED"
+                );
+                assert_eq!(world.original(false, None).await["outcome"], "AUTHORIZED");
+            } else {
+                authorized(&world).await;
+                let outcome = world.provider(false).authorize(None, None, None).await;
+                assert_eq!(outcome.unwrap(), Outcome::Authorized);
+            }
+            let requests: Vec<_> = world
+                .log()
+                .await
+                .iter()
+                .filter(|x| x["path"] != "/authorize")
+                .map(|x| {
+                    let body = x["body"].as_str().unwrap();
+                    let body = match body.split_once("&code_verifier=") {
+                        Some((head, tail)) => {
+                            let tail = tail.split_once('&').map_or("", |(_, rest)| rest);
+                            format!("{head}&code_verifier=?&{tail}")
+                        }
+                        None => body.to_owned(),
+                    };
+                    format!(
+                        "{} {} {} {body}",
+                        x["method"], x["path"], x["authorization"]
+                    )
+                })
+                .collect();
+            runs.push((requests, shape(world.file())));
+        }
+        assert_eq!(runs[0], runs[1], "oidc={oidc} {method}");
+    }
+}
+
+#[tokio::test]
+async fn a_failing_authorization_server_never_costs_the_credentials() {
+    let world = world("failing").await;
+    authorized(&world).await;
+    let saved = world.text();
+    let impatient = || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap()
+    };
+    for config in [
+        json!({ "tokenError": "html" }),
+        json!({ "tokenError": "html502" }),
+        json!({ "tokenError": null, "delayMs": 2000 }),
+    ] {
+        world.configure(config.clone()).await;
+        let mut provider = world.options(false);
+        provider.client = impatient();
+        let outcome = Provider::new(provider)
+            .unwrap()
+            .authorize(None, None, None)
+            .await;
+        assert!(outcome.is_err(), "{config}");
+        assert_eq!(world.text(), saved, "{config}");
+    }
+    let provider = world.options(false);
+    let World {
+        _server: server, ..
+    } = &world;
+    let pid = server.id().unwrap();
+    assert!(
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let outcome = Provider::new(provider)
+        .unwrap()
+        .authorize(None, None, None)
+        .await;
+    assert!(outcome.is_err(), "server down");
+    assert_eq!(world.text(), saved);
+}
+
+const HELPER: &str = "HUB_MCP_OAUTH_HELPER";
+
+/// The body of the processes the tests below start; nothing without the variable.
+#[tokio::test]
+async fn helper_process() {
+    let Ok(job) = std::env::var(HELPER) else {
+        return;
+    };
+    let job: Value = serde_json::from_str(&job).unwrap();
+    let dir = PathBuf::from(job["dir"].as_str().unwrap());
+    let server_url = job["serverUrl"].as_str().unwrap().to_owned();
+    let store = OAuthStore::new(&dir);
+    if job["work"] == "write" {
+        for turn in 0..=i32::MAX {
+            let name = if turn % 2 == 0 { "even" } else { "odd" };
+            let secret = name.repeat(200_000);
+            store
+                .save_client_credentials("server-1", &server_url, name, Some(&secret))
+                .await
+                .unwrap();
+        }
+    }
+    let provider = Provider::new(ProviderOptions {
+        store,
+        server_id: "server-1".into(),
+        server_url,
+        redirect_url: REDIRECT.into(),
+        interactive: false,
+        client: remote_client().unwrap(),
+        headers: Vec::new(),
+    })
+    .unwrap();
+    provider.access_token().await.unwrap();
+    std::fs::write(dir.join(format!("ready-{}", std::process::id())), "").unwrap();
+    while !dir.join("go").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        provider.authorize(None, None, None).await.unwrap(),
+        Outcome::Authorized
+    );
+}
+
+fn helper(world: &World, work: &str) -> std::process::Child {
+    let job = json!({ "work": work, "dir": world.dir, "serverUrl": world.server_url() });
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["helper_process", "--exact"])
+        .env(HELPER, job.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_killed_writer_leaves_a_whole_file_and_no_lock() {
+    let world = world("killed").await;
+    let store = OAuthStore::new(&world.dir);
+    let url = world.server_url();
+    store
+        .save_client_credentials("server-1", &url, "first", None)
+        .await
+        .unwrap();
+    let mut changed = 0;
+    for round in 0..80_u64 {
+        let before = world.text();
+        let mut writer = helper(&world, "write");
+        tokio::time::sleep(std::time::Duration::from_millis(30 + (round * 7) % 60)).await;
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        let information = world.file()["client_information"].clone();
+        let name = information["client_id"].as_str().unwrap();
+        if name != "first" {
+            assert_eq!(
+                information["client_secret"],
+                name.repeat(200_000),
+                "{round}"
+            );
+        }
+        changed += usize::from(world.text() != before);
+    }
+    assert!(changed > 20, "the writer was rarely reached: {changed}");
+    let started = std::time::Instant::now();
+    store
+        .save_client_credentials("server-1", &url, "after", None)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn two_processes_rotate_the_token_without_losing_it() {
+    let world = world("processes").await;
+    authorized(&world).await;
+    world.configure(json!({ "delayMs": 20 })).await;
+    let rounds = 40;
+    for round in 0..rounds {
+        let mut both = [helper(&world, "refresh"), helper(&world, "refresh")];
+        let ready = |world: &World| {
+            std::fs::read_dir(&world.dir)
+                .unwrap()
+                .filter(|x| {
+                    x.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("ready-")
+                })
+                .map(|x| x.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+        while ready(&world).len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        std::fs::write(world.dir.join("go"), "").unwrap();
+        for child in &mut both {
+            assert!(child.wait().unwrap().success(), "round {round}");
+        }
+        for path in ready(&world) {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_file(world.dir.join("go")).unwrap();
+    }
+    let log = world.log().await;
+    let refreshes = log.iter().filter(|x| x["path"] == "/token").count();
+    assert_eq!(refreshes, rounds);
+    assert_eq!(
+        world.file()["tokens"]["refresh_token"],
+        format!("refresh-{}", rounds + 1)
+    );
 }

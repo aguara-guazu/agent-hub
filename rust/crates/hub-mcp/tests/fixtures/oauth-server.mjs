@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto"
 import { createServer } from "node:http"
 
-let config = { authServer: "same", tokenError: null, delayMs: 0 }
+let config = { authServer: "same", tokenError: null, delayMs: 0, oidc: false, methods: ["none"], redirectStatus: 307 }
 let log = []
 let issued = 0
 let current = null
@@ -35,6 +35,10 @@ async function handle(request, response) {
   if (url.pathname === "/__config") {
     config = { ...config, ...JSON.parse(body) }
     log = []
+    if (JSON.parse(body).reset) {
+      issued = 0
+      codes.clear()
+    }
     return send(response, 200, {})
   }
   if (url.pathname === "/__log") return send(response, 200, log)
@@ -50,7 +54,8 @@ async function handle(request, response) {
   if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
     return send(response, 200, { resource: `${resource()}/mcp`, authorization_servers: [issuer()], scopes_supported: ["read"] })
   }
-  if (url.pathname === "/.well-known/oauth-authorization-server") {
+  const wellKnown = config.oidc ? "/.well-known/openid-configuration" : "/.well-known/oauth-authorization-server"
+  if (url.pathname === wellKnown) {
     const base = issuer()
     const at = config.authServer === "redirect" ? "/moved" : ""
     return send(response, 200, {
@@ -60,14 +65,16 @@ async function handle(request, response) {
       registration_endpoint: `${base}${at}/register`,
       response_types_supported: ["code"],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none"],
+      token_endpoint_auth_methods_supported: config.methods,
+      ...(config.oidc ? { jwks_uri: `${base}/jwks`, subject_types_supported: ["public"], id_token_signing_alg_values_supported: ["RS256"] } : {}),
     })
   }
   if (url.pathname.startsWith("/moved/")) {
-    return send(response, 307, undefined, { location: `http://localhost:${ports[1]}${url.pathname.slice(6)}` })
+    return send(response, config.redirectStatus, undefined, { location: `http://localhost:${ports[1]}${url.pathname.slice(6)}?leak=hidden` })
   }
   if (url.pathname === "/register") {
-    return send(response, 201, { unknown: 1, client_id_issued_at: 7, client_id: "client-1", ...JSON.parse(body) })
+    const secret = config.methods[0] === "none" ? {} : { client_secret: "synthetic secret+1" }
+    return send(response, 201, { unknown: 1, client_id_issued_at: 7, client_id: "client-1", ...secret, ...JSON.parse(body) })
   }
   if (url.pathname === "/authorize") {
     const code = `code-${codes.size + 1}`
@@ -77,6 +84,10 @@ async function handle(request, response) {
   if (url.pathname === "/token") {
     const form = new URLSearchParams(body)
     await new Promise((done) => setTimeout(done, config.delayMs))
+    if (config.tokenError === "html" || config.tokenError === "html502") {
+      response.writeHead(config.tokenError === "html" ? 200 : 502, { "content-type": "text/html" })
+      return response.end("<html>unavailable</html>")
+    }
     if (config.tokenError === 500) return send(response, 500, { error: "server_error" })
     if (config.tokenError) return send(response, 400, { error: config.tokenError, error_description: `refused ${form.get("refresh_token")}` })
     if (form.get("grant_type") === "authorization_code") {

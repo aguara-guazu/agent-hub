@@ -17,7 +17,7 @@ use super::json::{remove, set, string, text};
 use super::store::{OAuthStore, now};
 use super::{CLIENT_NAME, OAuthError, schema};
 use crate::http::{AuthProvider, BoxFuture, InvalidHeader};
-use crate::network::{self, Outbound};
+use crate::network::{self, FetchError, Follow, Outbound};
 use crate::protocol::LATEST_PROTOCOL_VERSION;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -81,8 +81,20 @@ impl Answer {
     }
 }
 
-/// The request never got an answer.
-struct Unreachable;
+/// The request got no usable answer.
+enum Unanswered {
+    Unreachable,
+    Redirected(String),
+}
+
+impl From<Unanswered> for OAuthError {
+    fn from(failure: Unanswered) -> Self {
+        match failure {
+            Unanswered::Unreachable => Self::Failed("fetch failed".into()),
+            Unanswered::Redirected(target) => Self::Redirected(target),
+        }
+    }
+}
 
 struct Server {
     url: String,
@@ -349,7 +361,8 @@ impl Provider {
         url: Url,
         own: HeaderMap,
         body: Option<String>,
-    ) -> Result<Answer, Unreachable> {
+        follow: Follow,
+    ) -> Result<Answer, Unanswered> {
         let mut configured = self.headers.clone();
         for name in own.keys() {
             configured.remove(name);
@@ -362,16 +375,23 @@ impl Provider {
             home: Url::parse(&self.server_url).ok(),
             body,
         };
-        let reply = network::fetch(&self.client, outbound, true)
+        let reply = network::fetch(&self.client, outbound, follow)
             .await
-            .map_err(|_| Unreachable)?;
+            .map_err(|error| match error {
+                FetchError::LeftOrigin(target) => Unanswered::Redirected(target),
+                _ => Unanswered::Unreachable,
+            })?;
         let withheld = reply.left_for.filter(|_| reply.withheld);
         let mut response = reply.response;
         let status = response.status().as_u16();
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Unreachable)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Unanswered::Unreachable)?
+        {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(Unreachable);
+                return Err(Unanswered::Unreachable);
             }
             body.extend_from_slice(&chunk);
         }
@@ -393,7 +413,10 @@ impl Provider {
             headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         }
         for headers in [headers, HeaderMap::new()] {
-            if let Ok(answer) = self.request(Method::GET, url.clone(), headers, None).await {
+            if let Ok(answer) = self
+                .request(Method::GET, url.clone(), headers, None, Follow::Any)
+                .await
+            {
                 return Some(answer);
             }
         }
@@ -544,9 +567,14 @@ impl Provider {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let answer = self
-            .request(Method::POST, url, headers, Some(hub_js::stringify(&body)))
-            .await
-            .map_err(|Unreachable| OAuthError::Failed("fetch failed".into()))?;
+            .request(
+                Method::POST,
+                url,
+                headers,
+                Some(hub_js::stringify(&body)),
+                Follow::SameServer,
+            )
+            .await?;
         if !answer.ok() {
             return Err(refusal(&answer, &[]));
         }
@@ -605,9 +633,8 @@ impl Provider {
             .and_then(|url| url.query().map(str::to_owned))
             .unwrap_or_default();
         let answer = self
-            .request(Method::POST, url, headers, Some(body))
-            .await
-            .map_err(|Unreachable| OAuthError::Failed("fetch failed".into()))?;
+            .request(Method::POST, url, headers, Some(body), Follow::SameServer)
+            .await?;
         if !answer.ok() {
             let mut sent = params;
             sent.push(("secret".into(), client_secret));
@@ -732,7 +759,9 @@ impl Provider {
                     } if is_server_error(code) => note.clone_from(refused),
                     error => return Err(error),
                 },
-                Err(OAuthError::Store(error)) => return Err(error.into()),
+                Err(error @ (OAuthError::Store(_) | OAuthError::Redirected(_))) => {
+                    return Err(error);
+                }
                 Err(_) => {}
             }
         }

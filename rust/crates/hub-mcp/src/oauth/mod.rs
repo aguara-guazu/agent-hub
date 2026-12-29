@@ -31,6 +31,8 @@ pub enum OAuthError {
         note: Option<String>,
     },
     Failed(String),
+    /// The token or registration endpoint redirected elsewhere; holds the target without query.
+    Redirected(String),
     Store(StoreError),
 }
 
@@ -49,6 +51,10 @@ impl std::fmt::Display for OAuthError {
                 ..
             } => formatter.write_str(format!("{message} ({note})").trim_start()),
             Self::Refused { message, .. } | Self::Failed(message) => formatter.write_str(message),
+            Self::Redirected(target) => write!(
+                formatter,
+                "el servidor de autorización redirigió a otra dirección, {target}, y no se envían credenciales ahí"
+            ),
             Self::Store(error) => error.fmt(formatter),
         }
     }

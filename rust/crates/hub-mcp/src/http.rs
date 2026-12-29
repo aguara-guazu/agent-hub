@@ -12,7 +12,7 @@ use reqwest::{Client, Method, Response, StatusCode, Url};
 use tokio::sync::mpsc;
 
 use crate::jsonrpc::{Message, RequestId};
-use crate::network::{self, FetchError, Outbound, Reply, SESSION_HEADER};
+use crate::network::{self, FetchError, Follow, Outbound, Reply, SESSION_HEADER};
 use crate::peer::CHANNEL_CAPACITY;
 use crate::sse::{Event, Parser};
 use crate::transport::{Channels, Incoming, TransportError};
@@ -204,6 +204,10 @@ fn failed(error: &FetchError) -> TransportError {
             TransportError::new(None, "fetch failed: demasiadas redirecciones")
         }
         FetchError::InvalidUrl => TransportError::new(None, "fetch failed: la URL no es válida"),
+        FetchError::LeftOrigin(target) => TransportError::new(
+            None,
+            format!("fetch failed: redirección a otro origen rechazada: {target}"),
+        ),
     }
 }
 
@@ -271,6 +275,11 @@ impl Shared {
         });
         let started = Instant::now();
         let mut backoff = Duration::from_millis(100);
+        let follow = if self.retry.is_none() {
+            Follow::Any
+        } else {
+            Follow::None
+        };
         loop {
             let request = Outbound {
                 method: method.clone(),
@@ -280,7 +289,7 @@ impl Shared {
                 home: None,
                 body: content.clone(),
             };
-            let outcome = network::fetch(&self.client, request, self.retry.is_none()).await;
+            let outcome = network::fetch(&self.client, request, follow).await;
             let Some(budget) = budget else {
                 return outcome.map_err(|error| failed(&error));
             };
