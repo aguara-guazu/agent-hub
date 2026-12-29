@@ -206,3 +206,103 @@ fn physical_paths_follow_links_and_keep_the_given_case() {
         assert_eq!(other.unwrap(), scratch.0.join("data/file.db"));
     }
 }
+
+/// An after-commit hook queues a read while another thread opens the first reader.
+#[test]
+fn a_commit_hook_can_queue_while_the_first_reader_opens() {
+    let scratch = Scratch::new();
+    drop(open(&scratch));
+    let database = open(&scratch);
+    let (sent, done) = channel();
+    let writing = database.clone();
+    let report = sent.clone();
+    std::thread::spawn(move || {
+        let hooked = writing.clone();
+        let written = writing
+            .write(move |tx| {
+                tx.after_commit(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(hooked.query("SELECT 2", vec![]));
+                });
+                Ok(())
+            })
+            .wait();
+        report.send(written.is_ok()).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    std::thread::spawn(move || {
+        sent.send(database.query("SELECT 1", vec![]).wait().is_ok())
+            .unwrap();
+    });
+    for _ in 0..2 {
+        assert!(done.recv_timeout(Duration::from_secs(8)).unwrap());
+    }
+}
+
+/// A second reader is wanted while a long write runs: as in 1.0.1, it does not wait for it.
+#[test]
+fn a_busy_reader_does_not_make_reads_wait_for_the_writer() {
+    let scratch = Scratch::new();
+    let database = open(&scratch);
+    database.query("SELECT 1", vec![]).wait().unwrap();
+    let write = database.write(|_| {
+        std::thread::sleep(Duration::from_secs(3));
+        Ok(())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let slow = database.query(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4000000) \
+         SELECT count(*) AS n FROM c",
+        vec![],
+    );
+    let started = std::time::Instant::now();
+    database.query("SELECT 1", vec![]).wait().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    slow.wait().unwrap();
+    write.wait().unwrap();
+}
+
+/// Suspending and resuming while other threads read, write and run hooks.
+#[test]
+fn suspensions_alongside_queries_never_hang() {
+    let scratch = Scratch::new();
+    let database = open(&scratch);
+    let files = vec![scratch.0.join("memory-v1.sqlite")];
+    let (sent, done) = channel();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for worker in 0..3 {
+        let (database, stop, sent) = (database.clone(), stop.clone(), sent.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if worker == 0 {
+                    let hooked = database.clone();
+                    let _ = database
+                        .write(move |tx| {
+                            tx.after_commit(move || drop(hooked.query("SELECT 2", vec![])));
+                            Ok(())
+                        })
+                        .wait();
+                } else {
+                    let _ = database.query("SELECT 1", vec![]).wait();
+                }
+            }
+            sent.send(()).unwrap();
+        });
+    }
+    let suspender = std::thread::spawn(move || {
+        for _ in 0..30 {
+            let held = acquire_file_locks(&files, LockOptions::default()).unwrap();
+            held.release().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    for _ in 0..3 {
+        done.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+    suspender.join().unwrap();
+    database.query("SELECT 1", vec![]).wait().unwrap();
+}

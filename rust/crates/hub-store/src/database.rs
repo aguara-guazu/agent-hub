@@ -25,7 +25,7 @@ use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -66,6 +66,8 @@ struct Lane {
     jobs: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
     waiting: Arc<AtomicUsize>,
+    /// Set once the connection is open.
+    opened: Arc<AtomicBool>,
 }
 
 impl Lane {
@@ -75,16 +77,23 @@ impl Lane {
         role: Role,
         busy_timeout: Duration,
         identity: Option<FileIdentity>,
+        after: Option<Pending<()>>,
     ) -> Result<Self> {
         let (jobs, inbox) = channel::<Job>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let count = waiting.clone();
+        let opened = Arc::new(AtomicBool::new(false));
+        let ready = opened.clone();
         let thread = thread::Builder::new()
             .name(format!("hub-store-{role:?}").to_ascii_lowercase())
             .spawn(move || {
                 OWNER.set(owner);
                 // Opened by the first job, so that a reader never precedes the writer.
                 let mut engine = None;
+                // A failure of the lane waited for surfaces when this one opens.
+                if let Some(after) = after {
+                    let _ = after.wait();
+                }
                 for job in inbox {
                     if engine.is_none() {
                         let opened = identity
@@ -92,7 +101,10 @@ impl Lane {
                             .map_or(Ok(()), verify_database_identity)
                             .and_then(|()| Engine::open(&file, role, busy_timeout));
                         match opened {
-                            Ok(opened) => engine = Some(opened),
+                            Ok(opened) => {
+                                engine = Some(opened);
+                                ready.store(true, Ordering::Release);
+                            }
                             Err(error) => {
                                 job(Err(error));
                                 count.fetch_sub(1, Ordering::AcqRel);
@@ -110,6 +122,7 @@ impl Lane {
             jobs: Some(jobs),
             thread: Some(thread),
             waiting,
+            opened,
         })
     }
 
@@ -291,10 +304,11 @@ impl Inner {
         self.file.parent().unwrap_or(Path::new("."))
     }
 
-    /// Takes the shared data lock and pins the identity of the file.
-    fn admit(&self, state: &mut State) -> Result<()> {
+    /// Takes the shared data lock and prepares the files. The state is not locked meanwhile:
+    /// the lock may wait for its holder.
+    fn lease(&self) -> Result<Option<SharedLock>> {
         let Some(lock_path) = &self.lock_path else {
-            return Ok(());
+            return Ok(None);
         };
         let lease = acquire_shared_lock(lock_path, LockOptions::default())?;
         if let Some(reason) = restore_state_block(&self.file)? {
@@ -304,6 +318,14 @@ impl Inner {
         for path in [self.file.clone(), self.directory().join("memory.lock")] {
             create_private(&path)?;
         }
+        Ok(Some(lease))
+    }
+
+    /// Pins or verifies the identity of the file and keeps the lease.
+    fn admit(&self, state: &mut State, lease: Option<SharedLock>) -> Result<()> {
+        let Some(lock_path) = &self.lock_path else {
+            return Ok(());
+        };
         match &state.identity {
             Some(identity) => verify_database_identity(identity)?,
             None => {
@@ -314,7 +336,7 @@ impl Inner {
                 state.identity = Some(identity);
             }
         }
-        state.lease = Some(lease);
+        state.lease = lease;
         state.suspended = false;
         Ok(())
     }
@@ -338,7 +360,7 @@ impl Inner {
         Ok(())
     }
 
-    fn start(&self, state: &State, role: Role) -> Result<Arc<Lane>> {
+    fn start(&self, state: &State, role: Role, after: Option<Pending<()>>) -> Result<Arc<Lane>> {
         let path = state
             .identity
             .as_ref()
@@ -349,6 +371,7 @@ impl Inner {
             role,
             self.options.busy_timeout,
             state.identity.clone(),
+            after,
         )?;
         Ok(Arc::new(lane))
     }
@@ -357,7 +380,7 @@ impl Inner {
         if let Some(writer) = &state.writer {
             return Ok(writer.clone());
         }
-        let writer = self.start(state, Role::Writer)?;
+        let writer = self.start(state, Role::Writer, None)?;
         state.writer = Some(writer.clone());
         Ok(writer)
     }
@@ -382,9 +405,11 @@ impl Inner {
                 Ok(lane)
             }
             _ => {
-                // The writer creates the WAL file and the schema before a reader opens.
-                writer.submit(|_| Ok(())).wait()?;
-                let lane = self.start(state, Role::Reader)?;
+                // The writer creates the WAL file and the schema before a reader opens. The
+                // reader's own thread waits for it: nothing waits while the state is locked.
+                let after =
+                    (!writer.opened.load(Ordering::Acquire)).then(|| writer.submit(|_| Ok(())));
+                let lane = self.start(state, Role::Reader, after)?;
                 state.readers.push(lane.clone());
                 Ok(lane)
             }
@@ -436,14 +461,23 @@ impl DataHandleProvider for Provider {
         let Some(inner) = self.0.upgrade() else {
             return Ok(());
         };
-        let mut state = locked(&inner.state);
-        if state.closed || state.restart_required || (!state.suspended && state.lease.is_some()) {
+        let settled = |state: &State| {
+            state.closed || state.restart_required || (!state.suspended && state.lease.is_some())
+        };
+        if settled(&locked(&inner.state)) {
             return Ok(());
         }
-        inner.admit(&mut state).inspect_err(|_| {
-            state.restart_required = true;
-            state.suspended = true;
-        })
+        let lease = inner.lease();
+        let mut state = locked(&inner.state);
+        if settled(&state) {
+            return Ok(());
+        }
+        lease
+            .and_then(|lease| inner.admit(&mut state, lease))
+            .inspect_err(|_| {
+                state.restart_required = true;
+                state.suspended = true;
+            })
     }
 
     fn restart_required(&self) {
@@ -477,7 +511,8 @@ impl Database {
             originals: Mutex::default(),
         }));
         if let Some(lock_path) = lock_path {
-            database.0.admit(&mut locked(&database.0.state))?;
+            let lease = database.0.lease()?;
+            database.0.admit(&mut locked(&database.0.state), lease)?;
             let provider = Arc::new(Provider(Arc::downgrade(&database.0)));
             let registration = register_data_handle_provider(&lock_path, provider)?;
             locked(&database.0.state).registration = Some(registration);
