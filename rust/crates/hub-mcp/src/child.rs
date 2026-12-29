@@ -13,6 +13,7 @@ use crate::stdio::{Stdio, stdio};
 use crate::transport::Channels;
 
 /// Grace given to each step of the shutdown.
+#[cfg(not(windows))]
 const CLOSE_GRACE: Duration = Duration::from_millis(2000);
 /// Windows: how long the tree has to leave on its own, while its root still links the children.
 #[cfg(windows)]
