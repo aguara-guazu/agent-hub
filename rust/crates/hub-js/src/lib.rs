@@ -9,8 +9,9 @@ mod parse;
 mod stringify;
 mod text;
 mod value;
+pub mod zone;
 
-pub use date::{iso_string, normalize_timestamp, parse_date};
+pub use date::{iso_string, normalize_timestamp, parse_date, parse_date_in};
 pub use error::Error;
 pub use parse::{MAX_DEPTH, parse};
 pub use stringify::{KeyOrder, canonical, format_number, stringify};

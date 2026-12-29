@@ -16,10 +16,12 @@ hub-store = { path = "crates/hub-store" }
 
 base64 = "=0.22.1"
 chrono = "=0.4.42"
+chrono-tz = { version = "=0.10.4", features = ["case-insensitive"] }
 flate2 = "=1.1.5"
 half = "=2.7.1"
 hex = "=0.4.3"
 hmac = "=0.12.1"
+iana-time-zone = "=0.1.65"
 icu_casemap = "=2.1.1"
 icu_collator = "=2.1.1"
 icu_locale_core = "=2.1.1"
