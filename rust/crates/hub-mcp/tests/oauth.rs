@@ -629,3 +629,55 @@ async fn two_processes_rotate_the_token_without_losing_it() {
         format!("refresh-{}", rounds + 1)
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_old_temporary_files_of_the_server_are_removed() {
+    let dir = std::env::temp_dir().join(format!("hub-mcp-oauth-{}-tmp", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("server-1.json.6.deadbeef.tmp")).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let file = |name: &str, aged: bool| {
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        if aged {
+            file.set_modified(old).unwrap();
+        }
+    };
+    let gone = [
+        "server-1.json.123.0a1b2c3d.tmp",
+        "server-1.json.7.ffffffff.tmp",
+    ];
+    let kept = [
+        "server-1.json.123.0a1b2c3d.tmp.bak",
+        "server-1.json.124.0A1B2C3D.tmp",
+        "server-1.json.123.0a1b2c3.tmp",
+        "server-1.json.x.0a1b2c3d.tmp",
+        "server-1.json..0a1b2c3d.tmp",
+        "server-10.json.123.0a1b2c3d.tmp",
+        "server-2.json.123.0a1b2c3d.tmp",
+        "server-1.123.0a1b2c3d.tmp",
+        "target",
+    ];
+    for name in gone.iter().chain(&kept) {
+        file(name, true);
+    }
+    file("server-1.json.8.00000000.tmp", false);
+    let link = dir.join("server-1.json.9.abcdef01.tmp");
+    std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+
+    OAuthStore::new(&dir)
+        .save_client_credentials("server-1", "http://127.0.0.1/mcp", "client", None)
+        .await
+        .unwrap();
+
+    for name in gone {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
+    for name in kept {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    assert!(dir.join("server-1.json.8.00000000.tmp").exists());
+    assert!(dir.join("server-1.json.6.deadbeef.tmp").is_dir());
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

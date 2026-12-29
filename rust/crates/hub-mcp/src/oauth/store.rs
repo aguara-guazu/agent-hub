@@ -13,6 +13,9 @@ use super::json::{pretty, remove, set, string, text};
 /// How long a writer waits for another process before going on without the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 const LOCK_POLL: Duration = Duration::from_millis(50);
+/// Age from which a temporary file has no writer left, 1.0.1 included.
+#[cfg(unix)]
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -191,7 +194,10 @@ impl OAuthStore {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Lock { _held: Some(file) }),
+                Ok(()) => {
+                    self.remove_abandoned(server_id);
+                    return Ok(Lock { _held: Some(file) });
+                }
                 Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
                     tokio::time::sleep(LOCK_POLL).await;
                 }
@@ -200,6 +206,46 @@ impl OAuthStore {
         }
     }
 
+    /// Removes the temporary files an interrupted write of this server left, which hold its
+    /// credentials: regular files of this user, named as both versions name them, over an hour
+    /// old. The caller holds the lock. Best effort.
+    #[cfg(unix)]
+    fn remove_abandoned(&self, server_id: &str) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let prefix = format!("{server_id}.json.");
+        let user = effective_user();
+        for entry in entries.flatten() {
+            let named = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .is_some_and(temporary_suffix);
+            if !named {
+                continue;
+            }
+            // Does not follow links.
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let old = metadata
+                .modified()
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age > ABANDONED_AFTER);
+            if metadata.is_file() && metadata.uid() == user && old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Windows has no owner to compare here; the files stay.
+    #[cfg(not(unix))]
+    fn remove_abandoned(&self, _server_id: &str) {}
+
     fn create_dir(&self) -> io::Result<()> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -207,6 +253,30 @@ impl OAuthStore {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&self.dir)
     }
+}
+
+/// `<pid>.<8 hex digits>.tmp`.
+#[cfg(unix)]
+fn temporary_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('.');
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let hex = |text: &str| {
+        text.len() == 8
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    parts.next().is_some_and(digits)
+        && parts.next().is_some_and(hex)
+        && parts.next() == Some("tmp")
+        && parts.next().is_none()
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_user() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
 }
 
 /// Opens for writing a file only its owner can read. Windows keeps the ACL of the directory.
