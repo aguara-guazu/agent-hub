@@ -1,8 +1,8 @@
 //! Physical identity of database files, as `database-path.ts` resolves it.
 
+use crate::platform::{Stat, realpath, stat_path};
 use crate::{Error, Result};
 use std::ffi::OsString;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,6 +14,17 @@ pub struct FileIdentity {
     pub path: PathBuf,
     pub dev: u64,
     pub ino: u64,
+}
+
+impl FileIdentity {
+    /// Equality with a value read from disk, where the numbers were stored as JavaScript doubles.
+    pub(crate) fn matches_recorded(&self, recorded: &FileIdentity) -> bool {
+        #[allow(clippy::cast_precision_loss)]
+        let double = |value: u64| value as f64;
+        self.path == recorded.path
+            && double(self.dev) == double(recorded.dev)
+            && double(self.ino) == double(recorded.ino)
+    }
 }
 
 /// `path.resolve`: absolute and lexically normalized, without following links.
@@ -31,20 +42,6 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// `(device, inode, link count)`; zero identity where the platform does not expose it.
-pub(crate) fn numbers(info: &fs::Metadata) -> (u64, u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (info.dev(), info.ino(), info.nlink())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = info;
-        (0, 0, 1)
-    }
-}
-
 /// `realpath` of the longest existing prefix, so that a lock and a new file agree under symlinks.
 fn resolve_new(absolute: &Path) -> Result<PathBuf> {
     let mut parent = absolute.parent().unwrap_or(absolute).to_path_buf();
@@ -54,7 +51,7 @@ fn resolve_new(absolute: &Path) -> Result<PathBuf> {
         .into_iter()
         .collect();
     loop {
-        match fs::canonicalize(&parent) {
+        match realpath(&parent) {
             Ok(mut real) => {
                 real.extend(suffix.iter().rev());
                 return Ok(real);
@@ -74,9 +71,9 @@ fn resolve_new(absolute: &Path) -> Result<PathBuf> {
 /// Resolved path of a database; a file with several links is refused.
 pub fn physical_database_path(file: &Path) -> Result<PathBuf> {
     let absolute = resolve(file)?;
-    match fs::metadata(&absolute) {
-        Ok(info) if numbers(&info).2 > 1 => Err(Error::rejected("database_hardlink_unsupported")),
-        Ok(_) => Ok(fs::canonicalize(&absolute)?),
+    match stat_path(&absolute) {
+        Ok(info) if info.links > 1 => Err(Error::rejected("database_hardlink_unsupported")),
+        Ok(_) => Ok(realpath(&absolute)?),
         Err(error) if error.kind() == ErrorKind::NotFound => resolve_new(&absolute),
         Err(error) => Err(error.into()),
     }
@@ -85,7 +82,7 @@ pub fn physical_database_path(file: &Path) -> Result<PathBuf> {
 /// The lock lives beside the resolved database, where SQLite creates its WAL and SHM files.
 pub fn database_lock_path(file: &Path) -> Result<PathBuf> {
     let absolute = resolve(file)?;
-    let physical = match fs::canonicalize(&absolute) {
+    let physical = match realpath(&absolute) {
         Ok(real) => real,
         Err(error) if error.kind() == ErrorKind::NotFound => resolve_new(&absolute)?,
         Err(error) => return Err(error.into()),
@@ -96,38 +93,36 @@ pub fn database_lock_path(file: &Path) -> Result<PathBuf> {
         .join(".agenthub.lock"))
 }
 
-fn inspect(path: &Path) -> Result<(FileIdentity, u64)> {
-    let info = fs::metadata(path)?;
-    if !info.is_file() {
+fn inspect(path: &Path) -> Result<(FileIdentity, Stat)> {
+    let info = stat_path(path)?;
+    if !info.is_file {
         return Err(Error::rejected("database_identity_invalid"));
     }
-    let (dev, ino, links) = numbers(&info);
     let identity = FileIdentity {
         path: path.to_path_buf(),
-        dev,
-        ino,
+        dev: info.dev,
+        ino: info.ino,
     };
-    Ok((identity, links))
+    Ok((identity, info))
 }
 
 pub fn database_file_identity(file: &Path) -> Result<FileIdentity> {
-    let (identity, links) = inspect(&physical_database_path(file)?)?;
-    if links > 1 {
+    let (identity, info) = inspect(&physical_database_path(file)?)?;
+    if info.links > 1 {
         return Err(Error::rejected("database_hardlink_unsupported"));
     }
     Ok(identity)
 }
 
 pub fn verify_database_identity(identity: &FileIdentity) -> Result<()> {
-    let info = fs::metadata(&identity.path)?;
-    let (dev, ino, links) = numbers(&info);
-    if !info.is_file()
-        || (dev, ino) != (identity.dev, identity.ino)
-        || fs::canonicalize(&identity.path)? != identity.path
+    let info = stat_path(&identity.path)?;
+    if !info.is_file
+        || (info.dev, info.ino) != (identity.dev, identity.ino)
+        || realpath(&identity.path)? != identity.path
     {
         return Err(Error::rejected("database_identity_changed"));
     }
-    if links > 1 {
+    if info.links > 1 {
         return Err(Error::rejected("database_hardlink_unsupported"));
     }
     Ok(())
