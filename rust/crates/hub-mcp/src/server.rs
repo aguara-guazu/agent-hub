@@ -30,6 +30,8 @@ pub struct ServerInfo {
 struct Session {
     /// Capabilities the client declared in `initialize`.
     client_capabilities: Mutex<Option<JsValue>>,
+    /// `clientInfo.name` of `initialize`.
+    client_name: Mutex<Option<String>>,
 }
 
 pub(crate) struct Dispatch {
@@ -86,6 +88,14 @@ impl Dispatch {
         {
             return invalid_request("initialize");
         }
+        *self
+            .session
+            .client_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = client
+            .and_then(|client| client.get("name"))
+            .and_then(JsValue::as_str_units)
+            .map(hub_js::JsString::to_string_lossy);
         *self
             .session
             .client_capabilities
@@ -177,6 +187,15 @@ impl Server {
             peer: Peer::start(channels, Arc::new(dispatch)),
             session,
         }
+    }
+
+    /// The name the client declared in `initialize`.
+    pub fn client_name(&self) -> Option<String> {
+        self.session
+            .client_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn client_has_roots(&self) -> bool {
