@@ -31,7 +31,7 @@ pub enum OAuthError {
         note: Option<String>,
     },
     Failed(String),
-    /// The token or registration endpoint redirected elsewhere; holds the target without query.
+    /// The token or registration endpoint redirected elsewhere; holds the origin of the target.
     Redirected(String),
     Store(StoreError),
 }

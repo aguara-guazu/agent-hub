@@ -207,8 +207,68 @@ fn client_auth_method(information: &JsValue, supported: &[String]) -> &'static s
     }
 }
 
-/// An error response. Values that were sent are masked in case the server echoes them.
-fn refusal(answer: &Answer, sent: &[(String, String)]) -> OAuthError {
+/// Longest `error_description` shown.
+const MAX_DESCRIPTION: usize = 300;
+/// Shortest secret replaced in place; a shorter one would blot out ordinary text.
+const MIN_MASKED: usize = 8;
+
+/// Percent-decodes, leaving malformed escapes as they are.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether some form of a secret is in `text`: as is, percent or form encoded, or in base64.
+fn reveals(text: &str, secrets: &[String]) -> bool {
+    let decoded = percent_decoded(text);
+    let form = percent_decoded(&text.replace('+', " "));
+    secrets.iter().filter(|x| !x.is_empty()).any(|secret| {
+        [text, &decoded, &form]
+            .iter()
+            .any(|shown| shown.contains(secret.as_str()))
+            || [
+                STANDARD.encode(secret),
+                URL_SAFE_NO_PAD.encode(secret),
+                STANDARD.encode(secret).trim_end_matches('=').to_owned(),
+            ]
+            .iter()
+            .any(|encoded| encoded.len() >= MIN_MASKED && text.contains(encoded.as_str()))
+    })
+}
+
+/// The description with the secrets masked, or nothing when one could remain.
+fn shown_description(description: &str, secrets: &[String]) -> Option<String> {
+    let mut text = description.to_owned();
+    for secret in secrets.iter().filter(|x| x.len() >= MIN_MASKED) {
+        text = text.replace(secret.as_str(), "***");
+    }
+    if reveals(&text, secrets) {
+        return None;
+    }
+    Some(text.chars().take(MAX_DESCRIPTION).collect()).filter(|x: &String| !x.is_empty())
+}
+
+/// An error response. Of the body only `error` and a masked `error_description` are shown.
+fn refusal(answer: &Answer, secrets: &[String]) -> OAuthError {
     let body = String::from_utf8_lossy(&answer.body);
     let parsed = hub_js::parse(&body).ok().filter(|value| {
         value
@@ -218,31 +278,33 @@ fn refusal(answer: &Answer, sent: &[(String, String)]) -> OAuthError {
                 .iter()
                 .all(|key| value.get(key).is_none_or(|x| x.as_str_units().is_some()))
     });
-    let (code, mut message) = match parsed {
-        Some(value) => (
-            string(&value, "error").unwrap_or_default(),
-            string(&value, "error_description").unwrap_or_default(),
-        ),
-        None => (
-            "server_error".to_owned(),
-            format!(
-                "HTTP {}: Invalid OAuth error response. Raw body: {}",
-                answer.status,
-                body.chars().take(2000).collect::<String>()
-            ),
-        ),
-    };
-    for (name, value) in sent {
-        let public = matches!(
-            name.as_str(),
-            "grant_type" | "client_id" | "resource" | "redirect_uri"
-        );
-        if !public && !value.is_empty() {
-            message = message.replace(value.as_str(), "***");
+    let code = parsed
+        .as_ref()
+        .and_then(|value| string(value, "error"))
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                && !reveals(code, secrets)
+        });
+    let message = match &code {
+        Some(code) => {
+            let description = parsed
+                .as_ref()
+                .and_then(|value| string(value, "error_description"))
+                .and_then(|description| shown_description(&description, secrets));
+            match description {
+                Some(description) => {
+                    format!("el servidor de autorización respondió {code}: {description}")
+                }
+                None => format!("el servidor de autorización respondió {code}"),
+            }
         }
-    }
+        None => format!("HTTP {}: respuesta de error OAuth no válida", answer.status),
+    };
     OAuthError::Refused {
-        code,
+        code: code.unwrap_or_else(|| "server_error".to_owned()),
         message,
         note: withheld_note(answer),
     }
@@ -392,6 +454,33 @@ impl Provider {
         })
     }
 
+    /// What no error may repeat: the configured header values, the saved tokens and `sent`.
+    fn secrets(&self, sent: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut secrets: Vec<String> = sent.into_iter().collect();
+        for value in self.headers.values() {
+            if let Ok(value) = value.to_str() {
+                secrets.push(value.to_owned());
+            }
+        }
+        for key in ["access_token", "refresh_token", "id_token"] {
+            if let Ok(Some(token)) = self.token(key) {
+                secrets.push(token);
+            }
+        }
+        // The credential of an `Authorization` value on its own.
+        let credentials: Vec<String> = secrets
+            .iter()
+            .filter_map(|value| {
+                let (scheme, credential) = value.split_once(' ')?;
+                ["basic", "bearer"]
+                    .contains(&scheme.to_ascii_lowercase().as_str())
+                    .then(|| credential.to_owned())
+            })
+            .collect();
+        secrets.extend(credentials);
+        secrets
+    }
+
     /// One request. Protocol headers replace configured ones of the same name.
     async fn request(
         &self,
@@ -432,7 +521,13 @@ impl Provider {
         let reply = network::fetch(&self.client, outbound, follow)
             .await
             .map_err(|error| match error {
-                FetchError::LeftOrigin(target) => Unanswered::Redirected(target),
+                // Path and query come from the server and may repeat what was sent.
+                FetchError::LeftOrigin(target) => {
+                    Unanswered::Redirected(Url::parse(&target).map_or_else(
+                        |_| "otro origen".to_owned(),
+                        |url| url.origin().ascii_serialization(),
+                    ))
+                }
                 _ => Unanswered::Unreachable,
             })?;
         let withheld = reply.left_for.filter(|_| reply.withheld);
@@ -630,7 +725,7 @@ impl Provider {
             )
             .await?;
         if !answer.ok() {
-            return Err(refusal(&answer, &[]));
+            return Err(refusal(&answer, &self.secrets([])));
         }
         schema::registration(&answer.json()?)
     }
@@ -663,6 +758,7 @@ impl Provider {
         );
         let client_id = string(information, "client_id").unwrap_or_default();
         let client_secret = string(information, "client_secret").unwrap_or_default();
+        let mut authorization = None;
         match client_auth_method(information, &supported) {
             "client_secret_basic" => {
                 if client_secret.is_empty() {
@@ -670,10 +766,12 @@ impl Provider {
                         "client_secret_basic authentication requires a client_secret".into(),
                     ));
                 }
-                let mut value = HeaderValue::from_str(&basic(&client_id, &client_secret)?)
+                let header = basic(&client_id, &client_secret)?;
+                let mut value = HeaderValue::from_str(&header)
                     .map_err(|_| OAuthError::Failed("credenciales OAuth no válidas".into()))?;
                 value.set_sensitive(true);
                 headers.insert(AUTHORIZATION, value);
+                authorization = Some(header);
             }
             method => {
                 params.push(("client_id".into(), client_id));
@@ -690,9 +788,18 @@ impl Provider {
             .request(Method::POST, url, headers, Some(body), Follow::SameServer)
             .await?;
         if !answer.ok() {
-            let mut sent = params;
-            sent.push(("secret".into(), client_secret));
-            return Err(refusal(&answer, &sent));
+            let sent = params
+                .into_iter()
+                .filter(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "refresh_token" | "code" | "code_verifier" | "client_secret"
+                    )
+                })
+                .map(|(_, value)| value)
+                .chain([client_secret])
+                .chain(authorization);
+            return Err(refusal(&answer, &self.secrets(sent)));
         }
         schema::tokens(&answer.json()?)
     }
@@ -979,3 +1086,6 @@ impl AuthProvider for Provider {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
