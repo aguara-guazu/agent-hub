@@ -7,8 +7,8 @@
 use hub_store::gate::{GateOptions, GatedDatabase};
 use hub_store::locks::{
     Admission, DataHandleProvider, LockOptions, LockProbe, acquire_file_lock, acquire_file_locks,
-    acquire_shared_lock, admission_for_lock, lock_owner, lock_owner_alive, probe_lock_state,
-    register_data_handle_provider,
+    acquire_shared_lock, admission_for_lock, data_lock_paths, lock_owner, lock_owner_alive,
+    probe_lock_state, register_data_handle_provider,
 };
 use hub_store::paths::database_lock_path;
 use hub_store::restore::{clear_restore_markers, restore_state_block, write_restore_markers};
@@ -297,4 +297,31 @@ fn concurrent_probes_of_a_free_lock_answer_free() {
             });
         }
     });
+}
+
+/// Directory names whose text order differs from their component order, with a supplementary
+/// character and one of the private use area, which UTF-8 and UTF-16 order differently.
+#[test]
+fn several_locks_are_taken_in_the_order_of_the_reference() {
+    let scratch = Scratch::new();
+    let names = ["memory", "memory-2", "memory 2", "\u{e000}", "\u{1f600}"];
+    let files: Vec<PathBuf> = names
+        .iter()
+        .map(|name| {
+            std::fs::create_dir(scratch.0.join(name)).unwrap();
+            scratch.0.join(name).join("memory-v1.sqlite")
+        })
+        .collect();
+    let order: Vec<String> = data_lock_paths(&files)
+        .unwrap()
+        .iter()
+        .map(|lock| {
+            let directory = lock.parent().unwrap().file_name().unwrap();
+            directory.to_string_lossy().into_owned()
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["memory 2", "memory-2", "memory", "\u{1f600}", "\u{e000}"]
+    );
 }

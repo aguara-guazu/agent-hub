@@ -5,7 +5,7 @@
 //! the process dies. Every acquisition blocks the calling thread.
 
 use crate::durable;
-use crate::paths::{FileIdentity, database_lock_path, resolve};
+use crate::paths::{FileIdentity, database_lock_path, resolve, sort_as_text};
 use crate::platform::stat_path;
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
@@ -13,7 +13,7 @@ use hub_js::JsValue;
 use hub_js::path::realpath_sync;
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -385,20 +385,20 @@ pub fn acquire_file_lock(path: &Path, options: LockOptions) -> Result<ExclusiveL
     acquire_file_lock_reporting(path, options, &mut |_| {})
 }
 
-/// Data lock paths of several databases, unique and in acquisition order.
-pub fn data_lock_paths(files: &[PathBuf]) -> Result<BTreeMap<PathBuf, PathBuf>> {
-    let mut paths = BTreeMap::new();
-    for file in files {
-        paths
-            .entry(resolve(&database_lock_path(file)?)?)
-            .or_insert_with(|| file.clone());
-    }
+/// Data lock paths of several databases, unique and in the order every process takes them.
+pub fn data_lock_paths(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut paths = files
+        .iter()
+        .map(|file| resolve(&database_lock_path(file)?))
+        .collect::<Result<Vec<_>>>()?;
+    sort_as_text(&mut paths);
+    paths.dedup();
     Ok(paths)
 }
 
 pub fn acquire_shared_locks(files: &[PathBuf], options: LockOptions) -> Result<Vec<SharedLock>> {
     data_lock_paths(files)?
-        .keys()
+        .iter()
         .map(|path| acquire_shared_lock(path, options))
         .collect()
 }
@@ -530,7 +530,7 @@ impl Drop for Suspension {
 
 /// Suspends every local handle of these databases without taking their exclusive locks.
 pub fn suspend_data_handles(files: &[PathBuf]) -> Result<Suspension> {
-    let lock_paths: Vec<PathBuf> = data_lock_paths(files)?.into_keys().collect();
+    let lock_paths: Vec<PathBuf> = data_lock_paths(files)?;
     let affected: Vec<Arc<dyn DataHandleProvider>> = {
         let providers = crate::functions::locked(&PROVIDERS);
         lock_paths
@@ -577,7 +577,7 @@ impl FileLocks {
 pub fn acquire_file_locks(files: &[PathBuf], options: LockOptions) -> Result<FileLocks> {
     let suspension = suspend_data_handles(files)?;
     let mut locks = Vec::new();
-    for path in data_lock_paths(files)?.keys() {
+    for path in &data_lock_paths(files)? {
         locks.push(acquire_file_lock(path, options)?);
     }
     Ok(FileLocks { locks, suspension })
