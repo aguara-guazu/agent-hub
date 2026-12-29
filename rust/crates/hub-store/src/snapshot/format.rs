@@ -124,7 +124,7 @@ fn truthy(value: &JsValue) -> bool {
     }
 }
 
-fn is_snapshot_id(text: &str) -> bool {
+pub(crate) fn is_snapshot_id(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(at, byte)| match at {
             8 | 13 | 18 | 23 => byte == b'-',
