@@ -7,6 +7,7 @@ mod functions;
 pub mod gate;
 mod like;
 pub mod locks;
+pub mod migrations;
 pub mod paths;
 mod process;
 pub mod restore;

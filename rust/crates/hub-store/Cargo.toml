@@ -9,13 +9,13 @@ publish.workspace = true
 [dependencies]
 hub-js.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 half.workspace = true
 hex.workspace = true
 md-5.workspace = true
 regress.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
-serde_json.workspace = true
 uuid.workspace = true
 
 [lints]
@@ -25,6 +25,8 @@ workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
+sha2.workspace = true
 hex.workspace = true
 uuid.workspace = true
 serde_json.workspace = true
