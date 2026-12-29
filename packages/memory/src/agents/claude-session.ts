@@ -19,6 +19,8 @@ export interface ClaudeSessionView {
   agents: StoppedAgent[]
   /** Memory extraction uses the same login and stopped on it. */
   processing?: boolean
+  /** A resident assistant turn stopped on it; turns are never relaunched. */
+  assistant?: boolean
 }
 
 export interface ClaudeSessionNotice {
@@ -44,6 +46,7 @@ interface Episode {
   state: Exclude<ClaudeSessionState, "ok">
   agents: Map<string, StoppedAgent>
   processing: boolean
+  assistant: boolean
   /** False when `auth status` still reported a session at expiry time: a passive check cannot close the episode. */
   statusTrusted: Promise<boolean>
 }
@@ -72,7 +75,7 @@ export class ClaudeSession {
   view(): ClaudeSessionView {
     const episode = this.episode
     if (!episode) return { state: "ok", agents: [] }
-    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()], processing: episode.processing }
+    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()], processing: episode.processing, assistant: episode.assistant }
   }
 
   /** Opens the episode or adds the agent to the open one. */
@@ -91,7 +94,13 @@ export class ClaudeSession {
     this.onChange()
   }
 
-  /** Protocol evidence of a working session: a Claude Code turn or extraction ended successfully. */
+  requireAssistant(): void {
+    if (!this.enabled()) return
+    this.open().assistant = true
+    this.onChange()
+  }
+
+  /** Protocol evidence of a working session: a Claude Code turn, extraction or assistant ended successfully. */
   async confirm(): Promise<void> {
     if (this.episode && !this.login) await this.close(this.episode)
   }
@@ -159,7 +168,7 @@ export class ClaudeSession {
 
   private open(): Episode {
     return this.episode ??= {
-      id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(), processing: false,
+      id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(), processing: false, assistant: false,
       statusTrusted: this.loggedIn().then(value => value === false),
     }
   }

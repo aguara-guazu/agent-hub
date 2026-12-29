@@ -63,7 +63,7 @@ export function registerAssistants(
         let jiraIdentity: { until: number; value: string | null } | undefined
         const r = new Resident(
           db,
-          projectModel(db, ai, available, { openTeams, readTools, kiroKey: () => service.vault.read<{ api_key: string }>('kiro')?.api_key }),
+          projectModel(db, ai, available, { openTeams, readTools, claudeSession: state => service.claudeLogin(state, 'assistant'), kiroKey: () => service.vault.read<{ api_key: string }>('kiro')?.api_key }),
           (p, t, x) => retrieve(db, ai, p, t, x),
           (p, w, s) => channelAccess(db, service.vault, p, w, () => available() && enabled('connections'), s),
           (module) => !closed && enabled(module),
