@@ -18,6 +18,9 @@ use crate::spec::{UpstreamSpec, text_or};
 pub const DECISION_ALLOW: &str = "allow";
 pub const DECISION_DENY: &str = "deny";
 
+/// Cadence of `reload` while idle. A gateway runs per open client, so wakeups are kept rare.
+pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Digest of the arguments of a call, reported in their place.
 pub fn args_digest(arguments: Option<&Value>) -> String {
     match arguments {
@@ -372,8 +375,8 @@ struct DiskState {
 /// The current snapshot of one agent, replaceable at run time.
 ///
 /// With a path, `reload` reads the file the daemon writes for this agent. A missing, unreadable or
-/// foreign file keeps the last valid view. Callers reload before every list and call, and poll
-/// `reload` to notice panel changes while idle.
+/// foreign file keeps the last valid view. Callers reload before every list and call, and every
+/// `POLL_INTERVAL` to notice panel changes while idle.
 pub struct PolicyStore {
     agent_instance_id: String,
     view: Mutex<Arc<SnapshotView>>,
