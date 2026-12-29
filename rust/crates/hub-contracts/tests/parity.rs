@@ -86,8 +86,22 @@ fn text(value: &Value) -> String {
     stringify(&JsValue::from(value))
 }
 
+/// Fixture text with its repetitions written out; any other text is returned untouched.
+fn written(text_form: &str) -> String {
+    if text_form.contains("\"$repeat\"") || text_form.contains("\"$fill\"") {
+        text(&expand(serde_json::from_str(text_form).unwrap()))
+    } else {
+        text_form.to_owned()
+    }
+}
+
+/// The path a received document takes: text, `hub_js::parse`, conversion, schema.
+fn received(text_form: &str) -> Value {
+    hub_js::parse(&written(text_form)).unwrap().to_serde()
+}
+
 fn expanded(text_form: &str) -> String {
-    text(&expand(serde_json::from_str(text_form).unwrap()))
+    stringify(&hub_js::parse(&written(text_form)).unwrap())
 }
 
 fn normalize(output: &str) -> String {
@@ -140,15 +154,23 @@ impl Report {
 }
 
 #[test]
-fn schemas_match_zod() {
+fn schemas_match_zod_from_text() {
+    // The deepest document needs the stack every thread that handles received JSON has.
+    std::thread::Builder::new()
+        .stack_size(hub_js::JSON_THREAD_STACK)
+        .spawn(schema_tables)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn schema_tables() {
     let tables: Map<String, Value> = serde_json::from_str(&unpack(SCHEMAS)).unwrap();
     let mut report = Report::default();
     for (name, cases) in &tables {
         let schema = schema(name);
         for case in cases.as_array().unwrap() {
-            let input = case
-                .get("input")
-                .map(|raw| expand(serde_json::from_str(raw.as_str().unwrap()).unwrap()));
+            let input = case.get("input").map(|raw| received(raw.as_str().unwrap()));
             let mut expected = case.clone();
             expected.as_object_mut().unwrap().remove("input");
             if let Some(value) = expected.get("value") {

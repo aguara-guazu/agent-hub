@@ -53,8 +53,16 @@ const POOL = [
   fill(UUID, 100), fill(UUID, 101), fill("a", 3), fill("a", 7), fill("a", 8), fill("a", 13), fill("a", 25), fill("a", 31), fill(1, 8),
 ]
 
+/** Hosts with `xn--` labels that are not valid Punycode, alone and mixed with Unicode, and their neighbours. */
+const URLS = [
+  "http://xn--a.com", "https://xn--a.com/path?q=1", "HTTP://XN--A.COM", "http://xn--a", "http://a.xn--zzzzzzz.b", "http://xn--.com", "http://user:pw@xn--a.com:8080/x#f",
+  "http://xn--a.com:99999", "http://xn--a .com", "http://xn--a%2Ecom", "http://xn%2D%2Da.com", "ftp://xn--a.com", "xn--a.com", "http://xn--a.1", "http://1.2.3.4.xn--a",
+  "http://é.xn--a.com", "http://xn--a.é.com", "http://%C3%A9.xn--a.com", "http://ａ.xn--a.com", "http://xn--a。com", "http://xn--ls8h.com", "http://xn--a-ecp.ru", "http://xn--0.com",
+  "http://é.com", "http://xn--a@é.com", "http://é.com/xn--a", "http://xn--a.com/é", "http://ex\u00adample.com", "http://xn--nxasmq6b.com", "http://[::1]/",
+]
+
 const EXTRA = {
-  importInput: [{ original: null }, { original: 0 }, { url: "abc" }, { url: "http://" }, { url: "  https://a.b  " }, { text: repeat("a", 100001) }],
+  importInput: [{ original: null }, { original: 0 }, { url: "abc" }, { url: "http://" }, { url: "  https://a.b  " }, { text: repeat("a", 100001) }, ...URLS.map(url => ({ url }))],
   searchInput: [{ limit: "101" }, { limit: [] }, { limit: ["5"] }, { limit: null }, { limit: true }, { limit: {} }, { offset: "-1" }, { offset: "1000001" }, { limit: "1.5" }],
   fields: [[{ key: "a", label: "A", type: "text" }, { key: "a", label: "B", type: "number" }], [{ key: "A", label: "A", type: "text" }, { key: "A", label: "B", type: "text" }], fill({ key: "a", label: "A", type: "text" }, 65)],
   linkInput: [{ to_id: UUID }, { to_id: UUID, type: "Bad Type" }],
@@ -155,8 +163,9 @@ for (const [name, schema] of Object.entries(schemas)) {
     if ("value" in result) result.value = JSON.stringify(compact(result.value))
     seen.set(text, { ...(text === undefined ? {} : { input: text }), ...result })
   }
-  // Out-of-range literals only survive as raw text.
-  for (const text of ["{\"values\":{\"a\":1e400}}", "{\"limit\":1e400}", "{\"external_id\":\"1\",\"kind\":\"note\",\"title\":\"t\",\"original\":1e400}", "1e400", "{\"a\":1.0,\"b\":1e3,\"c\":-0}"]) {
+  // Out-of-range literals and deep nesting only survive as raw text.
+  const deep = `{"a":${"[".repeat(998)}${"]".repeat(998)}}`
+  for (const text of [deep, "{\"a\":1e400}", "{\"a\":-1e400}", "{\"a\":[{\"b\":-1e400}]}", "{\"values\":{\"a\":1e400}}", "{\"limit\":1e400}", "{\"external_id\":\"1\",\"kind\":\"note\",\"title\":\"t\",\"original\":1e400}", "1e400", "{\"a\":1.0,\"b\":1e3,\"c\":-0}"]) {
     const result = answer(schema, text)
     if ("value" in result) result.value = JSON.stringify(compact(result.value))
     seen.set(text, { input: text, ...result })
@@ -172,6 +181,7 @@ const record = (inputs, call) => inputs.map(input => [input, call(input)])
 const functions = {}
 
 functions.notionId = record([
+  "https://xn--a.notion.so/0123456789abcdef0123456789abcdef", "https://é.xn--a.notion.so/0123456789abcdef0123456789abcdef", "collection://xn--a",
   "", "x", "0123456789abcdef0123456789abcdef", "0123456789ABCDEF0123456789ABCDEF", "01234567-89ab-cdef-0123-456789abcdef", "  Title-0123456789abcdef0123456789abcdef  ",
   "https://www.notion.so/ws/Title-0123456789abcdef0123456789abcdef?v=2", "https://notion.so/0123456789abcdef0123456789abcdef/", "https://a.b.notion.site/0123456789abcdef0123456789abcdef",
   "https://x.notion.com/T-0123456789abcdef0123456789abcdef", "http://notion.so/0123456789abcdef0123456789abcdef", "https://evil.com/0123456789abcdef0123456789abcdef", "https://NOTION.SO/0123456789abcdef0123456789abcdef",
@@ -223,7 +233,7 @@ functions.kiro = record([
 ], update => shared.parseKiroSessionInfo(update, { hub_session_id: "h", native_session_id: "n", seq: 4, at: "2026-12-29T10:00:00.000Z", lastContextPct: 9 }))
 
 const TOOLS = ["context", "run_report", "schedule_create", "getJiraIssue", "JIRA_ADD_COMMENT", "slack_send_message", "auth_test", "delete"]
-const ENDPOINTS = [null, ["http", "https://mcp.atlassian.com/v1"], ["http", "https://x.ATLASSIAN.net/"], ["http", "http://mcp.atlassian.com/"], ["stdio", "https://mcp.atlassian.com/"], ["http", "https://slack.com/x"], ["http", "https://evilslack.com/"], ["http", "https://slack.com.evil.io/"], ["http", "not a url"]]
+const ENDPOINTS = [null, ["http", "https://mcp.atlassian.com/v1"], ["http", "https://x.ATLASSIAN.net/"], ["http", "http://mcp.atlassian.com/"], ["stdio", "https://mcp.atlassian.com/"], ["http", "https://slack.com/x"], ["http", "https://evilslack.com/"], ["http", "https://slack.com.evil.io/"], ["http", "not a url"], ["http", "https://xn--a.atlassian.com/"], ["http", "https://é.xn--a.atlassian.com/"]]
 functions.profiles = ["hub_run_action", "hub_effects"].flatMap(kind => [true, false].flatMap(isMemory => TOOLS.flatMap(tool => ENDPOINTS.map(endpoint => [
   [kind, isMemory, tool, endpoint], shared.profileAllowsTool(kind, { memory: isMemory, tool, ...(endpoint ? { endpoint: { transport: endpoint[0], url: endpoint[1] } } : {}) }),
 ]))))
