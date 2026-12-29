@@ -140,26 +140,50 @@ async function paired(label, left, right, path, method, body) {
   return leftResponse
 }
 
+const DOMAIN_CASES = {
+  connections: { read: ["/api/memory/jira-settings"], write: ["/api/memory/jira-settings", "PUT", { default_site_url: "" }], invalid: ["/api/memory/jira-settings", "PUT", { default_site_url: 7 }] },
+  assistants: { read: ["/api/assistants/settings"], write: ["/api/assistants/chat", "POST", { text: "parity synthetic assistant request" }], invalid: ["/api/assistants/chat", "POST", {}] },
+  agents: { read: ["/api/machines"], write: ["/api/machines/enroll", "POST", { hostname: "parity-agent", os: "test", daemon_version: "1.0.1" }], invalid: ["/api/machines/enroll", "POST", { hostname: 1 }] },
+  memory: { read: ["/api/memory/call", "POST", { operation: "list_notes", input: {} }], write: ["/api/memory/call", "POST", { operation: "write_note", input: { text: "parity synthetic note" } }], invalid: ["/api/memory/call", "POST", { operation: "write_note", input: {} }] },
+  mcp: { read: ["/api/catalog/servers"], write: ["/api/catalog/servers", "POST", { slug: "parity-server", display_name: "Parity server", transport: "stdio", command: process.execPath }], invalid: ["/api/catalog/servers", "POST", { slug: "bad", transport: "stdio" }] },
+  skills: { read: ["/api/catalog/skills"], write: ["/api/catalog/skills", "POST", { slug: "parity-skill", display_name: "Parity skill", description: "Synthetic parity fixture", body: "Read synthetic parity fixture." }], invalid: ["/api/catalog/skills", "POST", { slug: "bad" }] },
+  transcriptions: { read: ["/api/memory/media"], write: ["/api/memory/media", "PUT", { enabled: false }], invalid: ["/api/memory/media", "PUT", {}] },
+  schedules: { read: ["/api/memory/schedules"], write: ["/api/automations", "PUT", { notify_delivery: false, workday_hours: 6.5 }], invalid: ["/api/automations", "PUT", { workday_hours: 30 }] },
+  sharing: { read: ["/api/memory/sharing/call", "POST", { operation: "status" }], write: ["/api/memory/sharing/call", "POST", { operation: "rename", name: "Parity Hub" }], invalid: ["/api/memory/sharing/call", "POST", { operation: "rename", name: "" }] },
+}
+
+async function domainCase(id, left, right) {
+  const test = DOMAIN_CASES[id]
+  const execute = async (label, item) => paired(`${id} ${label}`, left, right, item[0], item[1] ?? "GET", item[2])
+  const read = await execute("domain read", test.read)
+  const write = await execute("domain write", test.write)
+  const after = await execute("domain read after write", test.read)
+  const invalid = await execute("domain validation", test.invalid)
+  if (invalid.status < 400 || invalid.status >= 500) throw new Error(`${id} invalid fixture expected a client error, received HTTP ${invalid.status}`)
+  const denied = await fetch(`${left.hub.base}${test.read[0]}`, { method: test.read[1] ?? "GET" })
+  if (denied.status !== 401) throw new Error(`${id} domain permission fixture expected HTTP 401, received ${denied.status}`)
+  return { read: read.status, write: write.status, read_after_write: after.status, validation: invalid.status, denied: denied.status, disabled_probe: test.read }
+}
+
 async function verifyModule(id, left, right) {
   const summary = { id, read: "not covered", write: "not covered", validation: "not covered", denied: "not covered", transitions: [] }
-  await paired(`${id} module read`, left, right, "/api/modules")
-  summary.read = "GET /api/modules"
+  const domain = await domainCase(id, left, right)
+  summary.read = `domain ${DOMAIN_CASES[id].read[0]}`
+  summary.write = `domain ${DOMAIN_CASES[id].write[0]}`
+  summary.validation = `domain ${DOMAIN_CASES[id].invalid[0]}`
+  summary.denied = `domain ${DOMAIN_CASES[id].read[0]} without bearer -> ${domain.denied}`
   for (const transition of moduleTransitions(id)) {
     const result = await paired(`${id} enabled=${transition.enabled}`, left, right, `/api/modules/${id}`, "PUT", { enabled: transition.enabled })
     if (result.status !== 200) throw new Error(`${id} toggle returned HTTP ${result.status}`)
+    if (!transition.enabled) {
+      const disabled = await paired(`${id} domain disabled`, left, right, domain.disabled_probe[0], domain.disabled_probe[1] ?? "GET", domain.disabled_probe[2])
+      if (disabled.status !== 409) throw new Error(`${id} disabled domain operation expected HTTP 409, received ${disabled.status}`)
+      const otherId = MODULES.find(candidate => candidate !== id) ?? id
+      await paired(`${id} cross-module domain availability`, left, right, DOMAIN_CASES[otherId].read[0], DOMAIN_CASES[otherId].read[1] ?? "GET", DOMAIN_CASES[otherId].read[2])
+    }
     await paired(`${id} cross-module availability`, left, right, "/api/modules")
     summary.transitions.push(transition.enabled ? "on" : "off")
   }
-  const validation = await paired(`${id} validation`, left, right, `/api/modules/${id}`, "PUT", { enabled: "invalid" })
-  if (validation.status !== 422) throw new Error(`${id} invalid toggle expected HTTP 422, received ${validation.status}`)
-  summary.validation = "PUT /api/modules/:id with enabled:string -> 422"
-  const deniedLeft = await fetch(`${left.hub.base}/api/modules`)
-  const deniedRight = await fetch(`${right.hub.base}/api/modules`)
-  const deniedPair = { status: deniedLeft.status, headers: Object.fromEntries(deniedLeft.headers), body: await deniedLeft.text() }
-  compareResponses(deniedPair, { status: deniedRight.status, headers: Object.fromEntries(deniedRight.headers), body: await deniedRight.text() })
-  if (deniedLeft.status !== 401) throw new Error(`${id} unauthenticated module read expected HTTP 401, received ${deniedLeft.status}`)
-  summary.denied = "GET /api/modules without bearer -> 401"
-  summary.write = "PUT /api/modules/:id"
   return summary
 }
 
