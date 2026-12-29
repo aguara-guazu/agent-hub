@@ -5,7 +5,8 @@
 //! the process dies. Every acquisition blocks the calling thread.
 
 use crate::durable;
-use crate::paths::{FileIdentity, database_lock_path, numbers, resolve};
+use crate::paths::{FileIdentity, database_lock_path, resolve};
+use crate::platform::{realpath, stat_file, stat_path};
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
 use hub_js::JsValue;
@@ -74,7 +75,7 @@ fn states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, State>> {
 fn lock_database_path(path: &Path) -> Result<PathBuf> {
     let absolute = resolve(path)?;
     let parent = absolute.parent().unwrap_or(&absolute);
-    let directory = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let directory = realpath(parent).unwrap_or_else(|_| parent.to_path_buf());
     let mut name = absolute.file_name().unwrap_or_default().to_owned();
     name.push(".sqlite");
     Ok(directory.join(name))
@@ -577,11 +578,11 @@ pub enum LockProbe {
 fn probe_existing(path: &Path) -> LockProbe {
     let attempt = || -> Result<LockProbe> {
         let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let before = numbers(&file.metadata()?);
+        let before = stat_file(&file)?;
         let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         database.busy_timeout(Duration::ZERO)?;
-        let after = numbers(&fs::metadata(path)?);
-        if (before.0, before.1) != (after.0, after.1)
+        let after = stat_path(path)?;
+        if (before.dev, before.ino) != (after.dev, after.ino)
             || text_pragma(&database, "PRAGMA journal_mode")? != "delete"
             || sibling(path, "-wal").exists()
         {
@@ -616,13 +617,13 @@ pub fn probe_lock_state(path: &Path, read_owner: bool) -> Result<LockProbe> {
 }
 
 pub fn lock_file_identity(path: &Path) -> Result<Option<FileIdentity>> {
-    match fs::canonicalize(path) {
+    match realpath(path) {
         Ok(real) => {
-            let (dev, ino, _) = numbers(&fs::metadata(&real)?);
+            let info = stat_path(&real)?;
             Ok(Some(FileIdentity {
                 path: real,
-                dev,
-                ino,
+                dev: info.dev,
+                ino: info.ino,
             }))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -666,7 +667,7 @@ pub fn inspect_pause_lock(
     let Some(current) = lock_file_identity(expected)? else {
         return Ok(Err("lock_file_missing"));
     };
-    if recorded != current {
+    if !current.matches_recorded(&recorded) {
         return Ok(Err("lock_identity_changed"));
     }
     let Some(stated) = lock_file_identity(Path::new(&stated_path))? else {
@@ -705,15 +706,22 @@ pub fn is_reserved_recordings_lock_name(name: &str) -> bool {
 /// paths that reach the same directory.
 pub fn recordings_lock_path(directory: &Path, memory_directory: Option<&Path>) -> Result<PathBuf> {
     let absolute = resolve(directory)?;
-    let (physical, dev, ino) = match fs::canonicalize(&absolute) {
+    let (physical, dev, ino) = match realpath(&absolute) {
         Ok(real) => {
-            let (dev, ino, _) = numbers(&fs::metadata(&real)?);
-            (real, dev, ino)
+            let info = stat_path(&real)?;
+            (real, info.dev, info.ino)
         }
         Err(error) if error.kind() == ErrorKind::NotFound => (absolute, 0, 0),
         Err(error) => return Err(error.into()),
     };
-    let key = format!("{}\0{dev}\0{ino}", physical.to_string_lossy());
+    #[allow(clippy::cast_precision_loss)]
+    let number = |value: u64| hub_js::format_number(value as f64);
+    let key = format!(
+        "{}\0{}\0{}",
+        physical.to_string_lossy(),
+        number(dev),
+        number(ino)
+    );
     let identity = hex::encode(Sha256::digest(key.as_bytes()));
     let memory = match memory_directory {
         Some(directory) => directory.to_path_buf(),

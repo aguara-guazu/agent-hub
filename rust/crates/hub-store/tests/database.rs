@@ -153,3 +153,56 @@ fn private_memory_database() {
     database.query(INSERT, vec!["k1".into()]).wait().unwrap();
     assert_eq!(count(&database), 1.0);
 }
+
+#[test]
+fn a_cell_nested_too_deeply_fails_alone_and_travels_as_text() {
+    let scratch = Scratch::new();
+    let database = open(&scratch);
+    let deep = format!(
+        "{}{}",
+        "[".repeat(hub_js::MAX_DEPTH + 1),
+        "]".repeat(hub_js::MAX_DEPTH + 1)
+    );
+    let text = deep.clone();
+    database
+        .write(move |tx| {
+            for (key, value) in [("k1", "{}"), ("k2", text.as_str()), ("k3", "[1]")] {
+                tx.query(
+                    "INSERT INTO settings(key,value) VALUES($1,$2)",
+                    &[key.into(), Param::Text(value.to_owned())],
+                )?;
+            }
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let rows = database
+        .query(
+            "SELECT key, value AS \"value:json\", CAST(value AS TEXT) AS raw FROM settings \
+             WHERE key LIKE 'k%' ORDER BY key",
+            vec![],
+        )
+        .wait()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].json("value").is_ok());
+    assert!(rows[1].json("value").is_err());
+    assert_eq!(rows[1].text("raw"), Some(deep.as_str()));
+    assert!(rows[2].json("value").is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn physical_paths_follow_links_and_keep_the_given_case() {
+    let scratch = Scratch::new();
+    std::fs::create_dir(scratch.0.join("Data")).unwrap();
+    std::os::unix::fs::symlink("Data", scratch.0.join("Link")).unwrap();
+    std::fs::write(scratch.0.join("Data/File.db"), b"").unwrap();
+    let through_link = hub_store::paths::physical_database_path(&scratch.0.join("Link/File.db"));
+    assert_eq!(through_link.unwrap(), scratch.0.join("Data/File.db"));
+    // The other spelling only resolves on a volume that ignores case.
+    if scratch.0.join("data/file.db").exists() {
+        let other = hub_store::paths::physical_database_path(&scratch.0.join("data/file.db"));
+        assert_eq!(other.unwrap(), scratch.0.join("data/file.db"));
+    }
+}

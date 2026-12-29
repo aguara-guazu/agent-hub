@@ -35,6 +35,7 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["preserve_order", "arbitrary_precision", "unbounded_depth"] }
 sha2 = "=0.10.9"
 uuid = { version = "=1.18.1", features = ["v4"] }
+windows-sys = "=0.61.2"
 zstd = "=0.13.3"
 
 [workspace.lints.rust]

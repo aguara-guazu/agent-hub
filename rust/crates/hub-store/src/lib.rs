@@ -12,6 +12,7 @@ pub mod locks;
 pub mod migrations;
 pub mod paths;
 mod pending;
+mod platform;
 mod process;
 pub mod restore;
 mod secret;
