@@ -4,10 +4,17 @@ import { NIL } from "../session.mjs"
 /** A 45 s wall-clock timer scans project profiles and writes these fields. */
 export const BACKGROUND_FIELDS = ["last_scan", "last_error"]
 
+/** Only the types the timer writes are masked; any other stays literal and differs from the other side. */
+const written = value => value === null || typeof value === "string" ? "<background>" : value
+
 function background(body) {
   if (Array.isArray(body)) return body.map(background)
   if (!body || typeof body !== "object") return body
-  return Object.fromEntries(Object.entries(body).map(([key, value]) => [key, BACKGROUND_FIELDS.includes(key) || (key === "model" && value && "gap" in value) ? "<background>" : background(value)]))
+  return Object.fromEntries(Object.entries(body).map(([key, value]) => {
+    if (BACKGROUND_FIELDS.includes(key)) return [key, written(value)]
+    if (key === "model" && value && "gap" in value) return [key, { ...background(value), gap: "<background>", projects: "<background>" }]
+    return [key, background(value)]
+  }))
 }
 
 export default {

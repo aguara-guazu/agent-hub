@@ -7,6 +7,7 @@ import { userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
+import { digest, firstEvent, zipEntries } from "./payload.mjs"
 
 export const HERE = dirname(fileURLToPath(import.meta.url))
 export const ROOT = resolve(HERE, "../..")
@@ -194,15 +195,13 @@ export class Hub {
     }).catch(error => { throw new Error(`${this.label} hub: ${method} ${path} ${String(body?.params?.name ?? "")} did not answer (${error.cause?.code ?? error.name})`) })
     const received = Object.fromEntries(response.headers)
     const type = received["content-type"] ?? ""
-    if (type.startsWith("text/event-stream")) {
-      await response.body.cancel()
-      return { status: response.status, headers: received, body: "<event-stream>" }
-    }
+    if (type.startsWith("text/event-stream")) return { status: response.status, headers: received, body: { "<event-stream>": await firstEvent(response.body) } }
     const bytes = Buffer.from(await response.arrayBuffer())
     let parsed = bytes.toString("utf8")
     if (type.includes("json") && parsed) {
       try { parsed = JSON.parse(parsed) } catch { /* compared as text */ }
-    } else if (/zip|octet-stream|audio|image|pdf/.test(type)) parsed = { binary_bytes: bytes.length }
+    } else if (/zip/.test(type)) parsed = { zip: zipEntries(bytes) }
+    else if (/octet-stream|audio|image|pdf/.test(type)) parsed = { sha256: digest(bytes), binary_bytes: bytes.length }
     const raw = /zip/.test(type) ? bytes : undefined
     return { status: response.status, headers: received, body: parsed, raw }
   }

@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { ANY } from "../session.mjs"
+import { homeFiles } from "../state.mjs"
 
 const exposed = (snapshot, name) => snapshot.servers.flatMap(server => server.tools).find(tool => tool.name === name)?.exposed_name ?? name
 
@@ -16,6 +17,12 @@ async function command(s, name, label, args, options = {}) {
   } else if (options.expect !== ANY && raw.left.exit !== options.expect) throw new Error(failure)
   s.same(label, raw)
   return raw
+}
+
+/** Compares what the CLI commands left under HOME, contents and modes included. */
+async function files(s, label) {
+  await s.tamper?.(s.hubs.right.root, label)
+  s.same(label, await s.both(hub => homeFiles(hub.root)))
 }
 
 export default {
@@ -34,6 +41,7 @@ export default {
     const issued = await s.http("token for the CLI machine", "POST", "/api/machines/enroll", { body: { hostname: "parity-cli" }, expect: 200 })
     for (const side of SIDES) s.hubs[side].daemonToken = issued[side].token
     await command(s, "agenthub enroll", "enroll", side => ["enroll", ...at(side), "--token", issued[side].token, "--hostname", "parity-cli"], { expect: 0 })
+    await files(s, "files after enroll")
     const machines = await s.both(hub => hub.request("GET", "/api/machines"))
     const agent = side => {
       const list = machines[side].body.machines ?? machines[side].body
@@ -42,6 +50,7 @@ export default {
     await s.http("assign fixture to CLI agent", "PUT", "/api/policy/rules", { body: side => ({ scope: "client", scope_id: agent(side), resource_type: "mcp_server", resource_id: ctx.server(side), state: "on", reason: "parity" }), expect: [200, 201, 204] })
     await command(s, "agenthub plan", "plan", side => ["plan", ...at(side)])
     await command(s, "agenthub sync", "sync once", side => ["sync", ...at(side), "--once"], { expect: 0 })
+    await files(s, "files after sync")
     await command(s, "agenthub status", "status after sync", side => ["status", ...place(side)], { expect: 0 })
     const policy = await s.both((hub, side) => hub.request("GET", `/api/sync/snapshot/${agent(side)}`, { auth: "daemon" }))
     const names = Object.fromEntries(SIDES.map(side => [side, Object.fromEntries(["echo", "fail"].map(name => [name, exposed(policy[side].body, name)]))]))
@@ -74,6 +83,7 @@ export default {
     }
     await s.http("deny fixture for CLI agent", "PUT", "/api/policy/rules", { body: side => ({ scope: "client", scope_id: agent(side), resource_type: "mcp_server", resource_id: ctx.server(side), state: "off", reason: "parity" }), expect: [200, 201, 204] })
     await command(s, "agenthub sync", "sync after deny", side => ["sync", ...at(side), "--once"], { expect: 0 })
+    await files(s, "files after sync with the server denied")
     await command(s, "agenthub why", "why denied tool", side => ["why", `mcp__hub__${names[side].echo}`, ...at(side)])
     const denied = await s.both(async (hub, side) => {
       const snapshot = join(hub.root, "home/cli-state/parity-snapshot.json")

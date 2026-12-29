@@ -18,6 +18,7 @@ import { DEFAULT_COMMANDS, freePort, Hub, prepareSandbox } from "./hub.mjs"
 import { buildInventory } from "./inventory.mjs"
 import { backupMask, difference, RULES, unorderedEvidence } from "./lib.mjs"
 import { MUTATIONS, startMutationProxy } from "./proxy.mjs"
+import { compareDatabases, homeFiles } from "./state.mjs"
 import { ANY, NIL, ParityError, Session } from "./session.mjs"
 
 // Order matters: later suites reuse identifiers created by earlier ones.
@@ -167,7 +168,7 @@ async function allDisabled(s, ctx) {
  * before it is back on, so after the module cycles the count depends on timing.
  */
 const MASKS = {
-  "GET /api/memory/schedules/feed": body => body?.cursor === undefined ? body : { ...body, cursor: "<events>" },
+  "GET /api/memory/schedules/feed": body => Number.isInteger(body?.cursor) && body.cursor >= 0 ? { ...body, cursor: "<events>" } : body,
   "GET /api/memory/backups": backupMask,
   "GET /api/memory/backups/:id": backupMask,
   "POST /api/memory/backups": backupMask,
@@ -212,6 +213,11 @@ async function parityRun(workspace, seed, inventory, coverage, run) {
     }
     await timed("all modules off", () => allDisabled(s, ctx))
     await timed("sweep", () => sweep(s, inventory))
+    await timed("state on disk", async () => {
+      s.same("files under HOME at the end", await s.both(hub => homeFiles(hub.root)))
+      await Promise.all(Object.values(s.hubs).map(hub => hub.stop()))
+      await compareDatabases(s)
+    })
     if (s.unexpected.length) throw new ParityError(`${s.unexpected.length} steps failed on the reference without declaring it:\n${s.unexpected.join("\n")}`)
     return { run, steps: s.steps, modules }
   })

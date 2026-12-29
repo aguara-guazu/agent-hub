@@ -23,6 +23,7 @@ export default {
     const joined = await s.tool("join chat", "chat_join", side => ({ path: `${s.hubs[side].root}/home` }), agent)
     if (!joined.failed) {
       const key = side => joined[side].session_key
+      ctx.session = key
       await s.tool("set nickname", "chat_set_nick", side => ({ session_key: key(side), nickname: "parity-bot" }), agent)
       const channel = await s.tool("create channel", "chat_create_channel", side => ({ session_key: key(side), name: "parity", description: "synthetic" }), agent)
       await s.tool("read after create", "chat_channels", { limit: 20, offset: 0 }, agent)

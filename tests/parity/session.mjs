@@ -1,5 +1,5 @@
 /* global setTimeout, structuredClone */
-import { difference, Normalizer } from "./lib.mjs"
+import { difference, jsonFormat, Normalizer, runWindow } from "./lib.mjs"
 
 const SIDES = ["left", "right"]
 export const NIL = "00000000-0000-4000-8000-000000000000"
@@ -15,6 +15,7 @@ export class Session {
   constructor({ left, right, coverage }) {
     this.hubs = { left, right }
     this.coverage = coverage
+    this.window = runWindow()
     this.normalizers = Object.fromEntries(SIDES.map(side => [side, new Normalizer(this.hubs[side])]))
     this.steps = 0
     this.rpcId = 0
@@ -24,8 +25,8 @@ export class Session {
   }
 
   /** Identity the gateway attaches to memory calls; tools restricted to agents require it. */
-  agentMeta(side, conversation = 1) {
-    return { "agenthub/agent": { agent_id: this.agentId?.(side) ?? "parity-agent", cli_kind: "claude_code", client: "parity", session_id: `parity-session-000${conversation}`, cwd: `${this.hubs[side].root}/home` } }
+  agentMeta(side, conversation = 1, folder = "home") {
+    return { "agenthub/agent": { agent_id: this.agentId?.(side) ?? "parity-agent", cli_kind: "claude_code", client: "parity", session_id: `parity-session-000${conversation}`, cwd: `${this.hubs[side].root}/${folder}` } }
   }
 
   resolve(value, side) {
@@ -34,7 +35,7 @@ export class Session {
 
   check(label, results) {
     this.captured?.push({ label, ...results })
-    const found = difference(results.left, results.right)
+    const found = difference(results.left, results.right, this.window)
     this.steps += 1
     if (found) throw new ParityError(`${this.scope} / ${label}: ${found}`)
   }
@@ -81,11 +82,11 @@ export class Session {
   }
 
   /** `tools/call` over MCP. `error` states what the reference must answer; omitted, the call has to succeed. */
-  async tool(label, name, args = {}, { error, asAgent, mask, conversation } = {}) {
+  async tool(label, name, args = {}, { error, asAgent, mask, conversation, folder } = {}) {
     const id = ++this.rpcId
     const raw = await this.both((hub, side) => hub.request("POST", "/api/memory/mcp", {
       auth: "mcp", headers: MCP_HEADERS,
-      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: this.resolve(args, side), ...(asAgent ? { _meta: this.agentMeta(side, conversation) } : {}) } },
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: this.resolve(args, side), ...(asAgent ? { _meta: this.agentMeta(side, conversation, folder) } : {}) } },
     }))
     const failed = Boolean(raw.left.body?.error || raw.left.body?.result?.isError)
     const text = raw.left.body?.result?.content?.[0]?.text ?? JSON.stringify(raw.left.body)
@@ -97,7 +98,9 @@ export class Session {
       if (!mask || response.body?.result?.isError !== false && response.body?.result?.isError !== undefined) return response
       const copy = structuredClone(response)
       const content = copy.body.result.content[0]
-      content.text = JSON.stringify(mask(JSON.parse(content.text)))
+      const parsed = JSON.parse(content.text)
+      content.format = jsonFormat(content.text, parsed)
+      content.text = JSON.stringify(mask(parsed))
       return copy
     }
     const normalized = {}
