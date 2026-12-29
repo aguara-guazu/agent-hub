@@ -3,7 +3,7 @@
 //! `zone_aliases.tsv` holds every name ICU reports differently from the tz database, plus the
 //! legacy identifiers only ICU declares. `tests/fixtures/zones.mjs` regenerates it.
 
-use chrono_tz::Tz;
+use hub_js::zone::{system_zone, zone};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -21,8 +21,8 @@ pub fn resolved_name(name: &str) -> Option<Cow<'static, str>> {
     if let Some(canonical) = ALIASES.get(&name.to_ascii_lowercase()) {
         return Some(Cow::Borrowed(canonical));
     }
-    if let Ok(zone) = Tz::from_str_insensitive(name) {
-        return Some(Cow::Borrowed(zone.name()));
+    if let Some(known) = zone(name) {
+        return Some(Cow::Borrowed(known.name()));
     }
     offset(name).map(Cow::Owned)
 }
@@ -31,18 +31,10 @@ pub fn is_valid(name: &str) -> bool {
     resolved_name(name).is_some()
 }
 
-/// The process zone, as `Intl.DateTimeFormat().resolvedOptions().timeZone` reports it: the `TZ`
-/// variable when it names a zone, otherwise the zone of the system, otherwise `UTC`.
+/// The process zone, as `Intl.DateTimeFormat().resolvedOptions().timeZone` reports it.
 pub fn system() -> String {
-    std::env::var("TZ")
-        .ok()
-        .and_then(|name| resolved_name(name.trim_start_matches(':')))
-        .or_else(|| {
-            iana_time_zone::get_timezone()
-                .ok()
-                .and_then(|name| resolved_name(&name))
-        })
-        .map_or_else(|| "UTC".to_owned(), Cow::into_owned)
+    let name = system_zone().name();
+    resolved_name(name).map_or_else(|| name.to_owned(), Cow::into_owned)
 }
 
 /// `±hh`, `±hhmm` and `±hh:mm`, with either minus sign, normalized to `±hh:mm`.

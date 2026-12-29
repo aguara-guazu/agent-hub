@@ -1,7 +1,7 @@
+use crate::zone::{Tz, local_to_utc, system_zone};
 use crate::{Error, JsValue};
-use chrono::{DateTime, Days, Local, Offset, TimeZone};
 
-const MS_PER_DAY: i64 = 86_400_000;
+pub(crate) const MS_PER_DAY: i64 = 86_400_000;
 /// Largest magnitude of a time value (`TimeClip`).
 const MAX_TIME: i64 = 8_640_000_000_000_000;
 
@@ -9,6 +9,15 @@ const MAX_TIME: i64 = 8_640_000_000_000_000;
 ///
 /// Other legacy forms V8 accepts, such as RFC 2822 dates, are rejected.
 pub fn parse_date(text: &str) -> Option<i64> {
+    parse_with(text, system_zone)
+}
+
+/// [`parse_date`] with an explicit zone for date-times that carry none.
+pub fn parse_date_in(text: &str, zone: Tz) -> Option<i64> {
+    parse_with(text, || zone)
+}
+
+fn parse_with(text: &str, zone: impl FnOnce() -> Tz) -> Option<i64> {
     let b = text.as_bytes();
     let digits = |from: usize, len: usize| -> Option<i64> {
         let part = b.get(from..from + len)?;
@@ -77,31 +86,7 @@ pub fn parse_date(text: &str) -> Option<i64> {
     let wall = midnight + ((hour * 60 + minute) * 60 + second) * 1000 + milli;
     let offset = match b.get(at) {
         // A date-time without zone is local time.
-        None => {
-            let naive = DateTime::from_timestamp_millis(wall)?.naive_utc();
-            // In a skipped hour the offset in force before the transition applies.
-            // The order of the two candidates of a repeated hour is not relied upon.
-            let found = Local.from_local_datetime(&naive);
-            let candidates = [found.earliest(), found.latest()];
-            let utc = match candidates
-                .iter()
-                .flatten()
-                .map(DateTime::timestamp_millis)
-                .min()
-            {
-                Some(utc) => utc,
-                None => {
-                    let before = naive.checked_sub_days(Days::new(1))?;
-                    let offset = Local
-                        .from_local_datetime(&before)
-                        .earliest()?
-                        .offset()
-                        .fix();
-                    wall - i64::from(offset.local_minus_utc()) * 1000
-                }
-            };
-            return clip(utc);
-        }
+        None => return local_to_utc(zone(), wall),
         Some(b'Z' | b'z') if at + 1 == b.len() => 0,
         Some(sign @ (b'+' | b'-')) => {
             let colon = usize::from(b.get(at + 3) == Some(&b':'));
@@ -116,7 +101,7 @@ pub fn parse_date(text: &str) -> Option<i64> {
     clip(wall - offset)
 }
 
-fn clip(millis: i64) -> Option<i64> {
+pub(crate) fn clip(millis: i64) -> Option<i64> {
     (-MAX_TIME..=MAX_TIME).contains(&millis).then_some(millis)
 }
 
@@ -131,7 +116,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// Inverse of [`days_from_civil`].
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

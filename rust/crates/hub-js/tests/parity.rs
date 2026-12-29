@@ -2,7 +2,7 @@
 
 use hub_js::{
     Error, JsString, JsValue, KeyOrder, MAX_DEPTH, canonical, iso_string, locale_compare, lower,
-    normalize_timestamp, parse, parse_date, stringify, upper, utf16_len,
+    normalize_timestamp, parse, parse_date, parse_date_in, stringify, upper, utf16_len, zone,
 };
 use serde_json::Value;
 
@@ -125,4 +125,41 @@ fn iso_round_trip_over_the_time_value_range() {
         assert_eq!(parse_date(&text), Some(millis), "{text}");
     }
     assert_eq!(iso_string(8_640_000_000_000_001), None);
+}
+
+/// Skipped and repeated hours as `new Date` of Node resolves them.
+#[test]
+fn local_times_around_transitions() {
+    let cases = [
+        (
+            "America/New_York",
+            "2026-03-08T02:30:00",
+            "2026-03-08T07:30:00.000Z",
+        ),
+        (
+            "America/New_York",
+            "2026-11-01T01:30:00",
+            "2026-11-01T05:30:00.000Z",
+        ),
+        (
+            "Europe/Madrid",
+            "2026-03-29 02:30:00",
+            "2026-03-29T01:30:00.000Z",
+        ),
+        (
+            "America/Argentina/Buenos_Aires",
+            "2026-12-29T12:00:00",
+            "2026-12-29T15:00:00.000Z",
+        ),
+    ];
+    for (name, local, utc) in cases {
+        let tz = zone::zone(name).unwrap();
+        let millis = parse_date_in(local, tz).unwrap();
+        assert_eq!(iso_string(millis).as_deref(), Some(utc), "{name} {local}");
+    }
+    let tz = zone::zone("europe/madrid").unwrap();
+    let noon = parse_date_in("2026-07-01T10:00:00Z", tz).unwrap();
+    let civil = zone::civil(tz, noon).unwrap();
+    assert_eq!((civil.hour, civil.day, civil.weekday), (12, 1, 3));
+    assert_eq!(zone::zone("Mars/Base"), None);
 }

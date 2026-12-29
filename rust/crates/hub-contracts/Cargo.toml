@@ -7,14 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-chrono.workspace = true
-chrono-tz.workspace = true
 hex.workspace = true
 hub-js.workspace = true
-iana-time-zone.workspace = true
 icu_normalizer.workspace = true
 regress.workspace = true
-ryu-js.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,4 +21,5 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+chrono-tz.workspace = true
 flate2.workspace = true
