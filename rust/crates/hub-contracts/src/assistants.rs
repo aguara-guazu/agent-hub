@@ -273,6 +273,7 @@ pub static PORTFOLIO_POLICY: LazyLock<Schema> = LazyLock::new(|| {
 
 pub static TEXT_INPUT: LazyLock<Schema> = LazyLock::new(|| string().trim().min(1).max(4000));
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -281,6 +282,7 @@ pub enum Role {
     Developer,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotionContractSettings {
     pub database: String,
@@ -307,6 +309,7 @@ pub struct ProjectContracts {
     pub status: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Watch {
     pub connector_id: String,
@@ -316,6 +319,7 @@ pub struct Watch {
     pub colleagues: Vec<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JiraAssigneeScope {
@@ -323,6 +327,7 @@ pub enum JiraAssigneeScope {
     Project,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub active: bool,
@@ -345,6 +350,7 @@ pub struct Profile {
     pub verify: Vec<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NoticeSettings {
     pub pause_in_meetings: bool,
@@ -355,6 +361,7 @@ pub struct NoticeSettings {
     pub daily_limit: u8,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PortfolioPolicy {
     pub delay_minutes: u32,
@@ -371,6 +378,7 @@ pub struct PortfolioPolicy {
     pub notion_contracts: NotionContractSettings,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub id: String,
@@ -381,6 +389,7 @@ pub struct Evidence {
     pub remote: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SignalKind {
@@ -408,6 +417,7 @@ pub struct Signal {
     pub evidence: Option<Vec<Evidence>>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaseState {
@@ -419,6 +429,7 @@ pub enum CaseState {
     Closed,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaseRow {
     pub id: String,
@@ -430,6 +441,7 @@ pub struct CaseRow {
     pub score: f64,
     pub reason: String,
     pub state: CaseState,
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
     pub source: Map<String, Value>,
     pub evidence: Vec<Evidence>,
     pub fingerprint: String,
@@ -440,6 +452,7 @@ pub struct CaseRow {
     pub updated_at: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NoticeKind {
@@ -451,6 +464,7 @@ pub enum NoticeKind {
     Work,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NoticeEntry {
     pub id: String,

@@ -37,6 +37,7 @@ text_enum!(InterhubMessageKind { Proposal = "proposal", Objection = "objection",
 text_enum!(InterhubMembershipAction { Joined = "joined", Removed = "removed" });
 text_enum!(InterhubCodeAction { Revoked = "revoked", Regenerated = "regenerated" });
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterhubRosterAgent {
     pub id: String,
@@ -46,6 +47,7 @@ pub struct InterhubRosterAgent {
     pub state: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterhubRosterHub {
     pub id: String,
@@ -57,6 +59,7 @@ pub struct InterhubRosterHub {
     pub agents: Vec<InterhubRosterAgent>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterhubRoster {
     pub hub_count: u32,
@@ -65,6 +68,7 @@ pub struct InterhubRoster {
 }
 
 /// Derived from the verified peer identity, never from the message.
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterhubMessageOrigin {
     pub id: String,
@@ -72,6 +76,7 @@ pub struct InterhubMessageOrigin {
     pub is_local: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterhubOrphanHub {
     pub id: String,
@@ -79,6 +84,7 @@ pub struct InterhubOrphanHub {
     pub is_local: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterhubOrphanChannel {
     pub channel_id: String,
@@ -90,6 +96,7 @@ pub struct InterhubOrphanChannel {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::js::present"
     )]
+    #[cfg_attr(feature = "ts", ts(optional))]
     pub project_unlink_reason: Option<Option<InterhubProjectUnlinkReason>>,
 }
 

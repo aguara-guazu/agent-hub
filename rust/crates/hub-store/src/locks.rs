@@ -6,10 +6,11 @@
 
 use crate::durable;
 use crate::paths::{FileIdentity, database_lock_path, resolve};
-use crate::platform::{realpath, stat_file, stat_path};
+use crate::platform::{stat_file, stat_path};
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
 use hub_js::JsValue;
+use hub_js::path::realpath_sync;
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -75,7 +76,7 @@ fn states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, State>> {
 fn lock_database_path(path: &Path) -> Result<PathBuf> {
     let absolute = resolve(path)?;
     let parent = absolute.parent().unwrap_or(&absolute);
-    let directory = realpath(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let directory = realpath_sync(parent).unwrap_or_else(|_| parent.to_path_buf());
     let mut name = absolute.file_name().unwrap_or_default().to_owned();
     name.push(".sqlite");
     Ok(directory.join(name))
@@ -617,7 +618,7 @@ pub fn probe_lock_state(path: &Path, read_owner: bool) -> Result<LockProbe> {
 }
 
 pub fn lock_file_identity(path: &Path) -> Result<Option<FileIdentity>> {
-    match realpath(path) {
+    match realpath_sync(path) {
         Ok(real) => {
             let info = stat_path(&real)?;
             Ok(Some(FileIdentity {
@@ -706,7 +707,7 @@ pub fn is_reserved_recordings_lock_name(name: &str) -> bool {
 /// paths that reach the same directory.
 pub fn recordings_lock_path(directory: &Path, memory_directory: Option<&Path>) -> Result<PathBuf> {
     let absolute = resolve(directory)?;
-    let (physical, dev, ino) = match realpath(&absolute) {
+    let (physical, dev, ino) = match realpath_sync(&absolute) {
         Ok(real) => {
             let info = stat_path(&real)?;
             (real, info.dev, info.ino)

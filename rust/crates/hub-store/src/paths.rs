@@ -1,10 +1,11 @@
 //! Physical identity of database files, as `database-path.ts` resolves it.
 
-use crate::platform::{Stat, realpath, stat_path};
+use crate::platform::{Stat, stat_path};
 use crate::{Error, Result};
+use hub_js::path::realpath_sync;
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub const MEMORY_FILE: &str = "memory-v1.sqlite";
 pub const PREVIOUS_MEMORY_FILE: &str = "memory.sqlite";
@@ -27,19 +28,8 @@ impl FileIdentity {
     }
 }
 
-/// `path.resolve`: absolute and lexically normalized, without following links.
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
-    let mut out = PathBuf::new();
-    for part in std::path::absolute(path)?.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    Ok(out)
+    Ok(hub_js::path::resolve(path)?)
 }
 
 /// `realpath` of the longest existing prefix, so that a lock and a new file agree under symlinks.
@@ -51,7 +41,7 @@ fn resolve_new(absolute: &Path) -> Result<PathBuf> {
         .into_iter()
         .collect();
     loop {
-        match realpath(&parent) {
+        match realpath_sync(&parent) {
             Ok(mut real) => {
                 real.extend(suffix.iter().rev());
                 return Ok(real);
@@ -73,7 +63,7 @@ pub fn physical_database_path(file: &Path) -> Result<PathBuf> {
     let absolute = resolve(file)?;
     match stat_path(&absolute) {
         Ok(info) if info.links > 1 => Err(Error::rejected("database_hardlink_unsupported")),
-        Ok(_) => Ok(realpath(&absolute)?),
+        Ok(_) => Ok(realpath_sync(&absolute)?),
         Err(error) if error.kind() == ErrorKind::NotFound => resolve_new(&absolute),
         Err(error) => Err(error.into()),
     }
@@ -82,7 +72,7 @@ pub fn physical_database_path(file: &Path) -> Result<PathBuf> {
 /// The lock lives beside the resolved database, where SQLite creates its WAL and SHM files.
 pub fn database_lock_path(file: &Path) -> Result<PathBuf> {
     let absolute = resolve(file)?;
-    let physical = match realpath(&absolute) {
+    let physical = match realpath_sync(&absolute) {
         Ok(real) => real,
         Err(error) if error.kind() == ErrorKind::NotFound => resolve_new(&absolute)?,
         Err(error) => return Err(error.into()),
@@ -118,7 +108,7 @@ pub fn verify_database_identity(identity: &FileIdentity) -> Result<()> {
     let info = stat_path(&identity.path)?;
     if !info.is_file
         || (info.dev, info.ino) != (identity.dev, identity.ino)
-        || realpath(&identity.path)? != identity.path
+        || realpath_sync(&identity.path)? != identity.path
     {
         return Err(Error::rejected("database_identity_changed"));
     }

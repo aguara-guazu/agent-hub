@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::schema::{Failure, Schema};
+use crate::schema::{Failure, Issue, Schema};
 
 /// Counterpart of `MemoryError`: `message` is sent as `detail`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -59,6 +59,16 @@ impl fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
+/// `issueField`: dotted path of the first issue below `prefix`, `None` for a root failure without one.
+pub fn issue_field(issues: &[Issue], prefix: Option<&str>) -> Option<String> {
+    let path = issues.first().filter(|issue| !issue.path.is_empty());
+    match (prefix, path.map(Issue::dotted_path)) {
+        (Some(prefix), Some(path)) => Some(format!("{prefix}.{path}")),
+        (Some(prefix), None) => Some(prefix.to_owned()),
+        (None, path) => path,
+    }
+}
+
 impl From<Failure> for ContractError {
     /// 422 with every issue as `path: message`; `field` names the first one that is not at the root.
     fn from(failure: Failure) -> Self {
@@ -69,10 +79,7 @@ impl From<Failure> for ContractError {
                     .map(|issue| format!("{}: {}", issue.dotted_path(), issue.message))
                     .collect::<Vec<_>>()
                     .join("; ");
-                let field = issues
-                    .first()
-                    .filter(|issue| !issue.path.is_empty())
-                    .map(|issue| issue.dotted_path());
+                let field = issue_field(&issues, None);
                 Self {
                     field,
                     ..Self::new(422, message)
