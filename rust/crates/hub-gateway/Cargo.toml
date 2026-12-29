@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 hub-contracts.workspace = true
+hub-js.workspace = true
+serde_json.workspace = true
 url.workspace = true
 
 [lints]
