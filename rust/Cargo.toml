@@ -19,6 +19,7 @@ base64 = "=0.22.1"
 chrono = "=0.4.42"
 chrono-tz = { version = "=0.10.4", features = ["case-insensitive"] }
 flate2 = "=1.1.5"
+getrandom = "=0.3.4"
 half = "=2.7.1"
 hex = "=0.4.3"
 hmac = "=0.12.1"
@@ -38,6 +39,7 @@ sha2 = "=0.10.9"
 tokio = { version = "=1.55.1", default-features = false }
 url = "=2.5.9"
 uuid = { version = "=1.18.1", features = ["v4"] }
+windows-sys = "=0.61.2"
 zstd = "=0.13.3"
 
 [workspace.lints.rust]
