@@ -4,7 +4,7 @@ use crate::durable;
 use crate::paths::{database_lock_path, resolve};
 use crate::{Error, Result};
 use hub_js::JsValue;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ const TERMINAL: [&str; 4] = ["restore_complete", "closed", "rolled_back", "faile
 enum Marker {
     Absent,
     Invalid,
-    Generation(String),
+    Pending,
 }
 
 pub fn restore_marker_path(file: &Path) -> Result<PathBuf> {
@@ -48,7 +48,7 @@ fn read_marker(path: &Path) -> Marker {
             if string(&value, "journal").is_some()
                 && matches!(value.get("targets"), Some(JsValue::Array(_))) =>
         {
-            string(&value, "generation").map_or(Marker::Invalid, Marker::Generation)
+            string(&value, "generation").map_or(Marker::Invalid, |_| Marker::Pending)
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Marker::Absent,
         _ => Marker::Invalid,
@@ -61,7 +61,7 @@ fn parent(path: &Path) -> &Path {
 
 pub fn remove_restore_marker(file: &Path) -> Result<bool> {
     let marker = restore_marker_path(file)?;
-    if !matches!(read_marker(&marker), Marker::Generation(_)) {
+    if !matches!(read_marker(&marker), Marker::Pending) {
         return Ok(false);
     }
     fs::remove_file(&marker)?;
@@ -71,12 +71,15 @@ pub fn remove_restore_marker(file: &Path) -> Result<bool> {
 
 /// Writes one marker per physical lock; the caller holds every affected exclusive lock.
 pub fn write_restore_markers(files: &[PathBuf], journal: &str, generation: &str) -> Result<()> {
-    let mut groups: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    // In the order of first appearance, as the `Map` of 1.0.1.
+    let mut groups: Vec<(PathBuf, Vec<String>)> = Vec::new();
     for file in files {
-        groups
-            .entry(restore_marker_path(file)?)
-            .or_default()
-            .insert(file.to_string_lossy().into_owned());
+        let marker = restore_marker_path(file)?;
+        let target = file.to_string_lossy().into_owned();
+        match groups.iter_mut().find(|(found, _)| *found == marker) {
+            Some((_, targets)) => targets.push(target),
+            None => groups.push((marker, vec![target])),
+        }
     }
     let updated = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -85,7 +88,9 @@ pub fn write_restore_markers(files: &[PathBuf], journal: &str, generation: &str)
         .and_then(hub_js::iso_string)
         .ok_or_else(|| Error::rejected("Invalid time value"))?;
     let text = |value: &str| JsValue::String(value.into());
-    for (marker, targets) in groups {
+    for (marker, mut targets) in groups {
+        targets.sort_by(|a, b| hub_js::sort_compare(a, b));
+        targets.dedup();
         let targets = targets.iter().map(|target| text(target)).collect();
         let value = JsValue::Object(vec![
             ("generation".into(), text(generation)),
@@ -100,14 +105,23 @@ pub fn write_restore_markers(files: &[PathBuf], journal: &str, generation: &str)
 
 /// Clears the markers of one generation; absent or damaged ones stay blocking.
 pub fn clear_restore_markers(files: &[PathBuf], generation: &str) -> Result<()> {
-    let mut directories = BTreeSet::new();
+    let mut directories = Vec::new();
     for file in files {
         let marker = restore_marker_path(file)?;
-        if !matches!(read_marker(&marker), Marker::Generation(found) if found == generation) {
+        // Only the generation decides, whatever else the marker holds.
+        let current = read_json(&marker).ok().flatten();
+        if current
+            .and_then(|value| string(&value, "generation"))
+            .as_deref()
+            != Some(generation)
+        {
             continue;
         }
         fs::remove_file(&marker)?;
-        directories.insert(parent(&marker).to_path_buf());
+        let directory = parent(&marker).to_path_buf();
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
     }
     for directory in directories {
         durable::sync_directory(&directory)?;
@@ -226,7 +240,7 @@ pub fn restore_published_pending_reason(directory: &Path) -> Result<Option<Strin
 fn blocked(file: &Path, pending: fn(&Path) -> Result<Option<String>>) -> Result<Option<String>> {
     match read_marker(&restore_marker_path(file)?) {
         Marker::Invalid => return Ok(Some("journal_invalid".into())),
-        Marker::Generation(_) => return Ok(Some("restore_pending".into())),
+        Marker::Pending => return Ok(Some("restore_pending".into())),
         Marker::Absent => {}
     }
     let absolute = resolve(file)?;

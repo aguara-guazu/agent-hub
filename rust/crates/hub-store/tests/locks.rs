@@ -4,19 +4,21 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
+use hub_store::database_files;
 use hub_store::gate::{GateOptions, GatedDatabase};
 use hub_store::locks::{
     Admission, DataHandleProvider, LockOptions, LockProbe, acquire_file_lock, acquire_file_locks,
-    acquire_shared_lock, admission_for_lock, lock_owner, lock_owner_alive, probe_lock_state,
-    register_data_handle_provider,
+    acquire_shared_lock, admission_for_lock, data_lock_paths, lock_owner, lock_owner_alive,
+    probe_lock_state, register_data_handle_provider,
 };
 use hub_store::paths::database_lock_path;
 use hub_store::restore::{clear_restore_markers, restore_state_block, write_restore_markers};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 struct Scratch(PathBuf);
@@ -52,6 +54,11 @@ fn lock_child() {
         return;
     };
     let (mode, path) = request.split_once(':').unwrap();
+    if mode == "try" {
+        let free = acquire_file_lock(Path::new(path), LockOptions::with_timeout(Duration::ZERO));
+        println!("\n{}", if free.is_ok() { "FREE" } else { "TAKEN" });
+        return;
+    }
     let held: Box<dyn std::any::Any> = match mode {
         "shared" => Box::new(acquire_shared_lock(Path::new(path), short()).unwrap()),
         _ => Box::new(acquire_file_lock(Path::new(path), short()).unwrap()),
@@ -188,6 +195,11 @@ fn providers_and_restore_markers() {
     assert!(restore_state_block(&file).unwrap().is_some());
     clear_restore_markers(&files, "g1").unwrap();
     assert_eq!(restore_state_block(&file).unwrap(), None);
+    // A marker holding only its generation is cleared too.
+    let marker = hub_store::restore::restore_marker_path(&file).unwrap();
+    std::fs::write(&marker, r#"{"generation":"g3"}"#).unwrap();
+    clear_restore_markers(&files, "g3").unwrap();
+    assert!(!marker.exists());
     drop(registration);
 }
 
@@ -239,4 +251,132 @@ fn journal_states_block_the_gate() {
     gated.release().unwrap();
     assert_eq!(code(acquire_file_lock(&lock, short())), "acquired");
     gated.reopen().unwrap();
+}
+
+fn free_for_another_process(path: &Path) -> bool {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["lock_child", "--exact", "--nocapture"])
+        .env("HUB_LOCK_CHILD", format!("try:{}", path.display()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("FREE") || text.contains("TAKEN"), "{text}");
+    text.contains("FREE")
+}
+
+#[test]
+fn probing_never_drops_a_lock_of_another_thread() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(".agenthub.lock");
+    drop(acquire_file_lock(&path, short()).unwrap());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    probe_lock_state(&path, false).unwrap();
+                }
+            });
+        }
+        let mut lost = 0;
+        for _ in 0..80 {
+            let held = acquire_shared_lock(&path, LockOptions::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            lost += usize::from(free_for_another_process(&path));
+            drop(held);
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(lost, 0);
+    });
+}
+
+#[test]
+fn concurrent_probes_of_a_free_lock_answer_free() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(".agenthub.lock");
+    drop(acquire_file_lock(&path, short()).unwrap());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    assert_eq!(probe_lock_state(&path, false).unwrap(), LockProbe::Free);
+                }
+            });
+        }
+    });
+}
+
+/// Directory names whose text order differs from their component order, with a supplementary
+/// character and one of the private use area, which UTF-8 and UTF-16 order differently.
+#[test]
+fn several_locks_are_taken_in_the_order_of_the_reference() {
+    let scratch = Scratch::new();
+    let names = ["memory", "memory-2", "memory 2", "\u{e000}", "\u{1f600}"];
+    let files: Vec<PathBuf> = names
+        .iter()
+        .map(|name| {
+            std::fs::create_dir(scratch.0.join(name)).unwrap();
+            scratch.0.join(name).join("memory-v1.sqlite")
+        })
+        .collect();
+    let order: Vec<String> = data_lock_paths(&files)
+        .unwrap()
+        .iter()
+        .map(|lock| {
+            let directory = lock.parent().unwrap().file_name().unwrap();
+            directory.to_string_lossy().into_owned()
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["memory 2", "memory-2", "memory", "\u{1f600}", "\u{e000}"]
+    );
+}
+
+/// Size, copy and hash of a database while this process holds its data lock.
+#[test]
+fn file_operations_keep_the_lock_of_this_process() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("memory-v1.sqlite");
+    let live = rusqlite::Connection::open(&file).unwrap();
+    live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1);")
+        .unwrap();
+    let lock = database_lock_path(&file).unwrap();
+    let held = acquire_shared_lock(&lock, short()).unwrap();
+    assert!(database_files::exists(&file).unwrap());
+    assert!(database_files::size(&file).unwrap() > 0);
+    let target = scratch.0.join("copy.sqlite");
+    database_files::copy(&file, &target).unwrap();
+    let copied: i64 = rusqlite::Connection::open(&target)
+        .unwrap()
+        .query_row("SELECT x FROM t", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(copied, 1);
+    assert_eq!(database_files::sha256(&file, &scratch.0).unwrap().len(), 64);
+    // A copy taken while another thread writes finishes and is whole.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (stop, file) = (stop.clone(), file.clone());
+        thread::spawn(move || {
+            let other = rusqlite::Connection::open(file).unwrap();
+            other.busy_timeout(Duration::from_secs(5)).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                other
+                    .execute("INSERT INTO t VALUES(zeroblob(4096))", [])
+                    .unwrap();
+            }
+        })
+    };
+    thread::sleep(Duration::from_millis(200));
+    let busy = scratch.0.join("busy.sqlite");
+    database_files::copy(&file, &busy).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    let check: String = rusqlite::Connection::open(&busy)
+        .unwrap()
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    assert!(!free_for_another_process(&lock));
+    drop(held);
 }
