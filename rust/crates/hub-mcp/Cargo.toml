@@ -1,0 +1,13 @@
+[package]
+name = "hub-mcp"
+description = "Model Context Protocol and MCP OAuth, limited to what the Hub uses."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hub-js.workspace = true
+
+[lints]
+workspace = true

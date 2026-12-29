@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 hub-contracts = { path = "crates/hub-contracts" }
 hub-js = { path = "crates/hub-js" }
+hub-mcp = { path = "crates/hub-mcp" }
 hub-store = { path = "crates/hub-store" }
 
 base64 = "=0.22.1"

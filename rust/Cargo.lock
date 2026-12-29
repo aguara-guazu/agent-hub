@@ -346,6 +346,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-mcp"
+version = "0.0.0"
+dependencies = [
+ "hub-js",
+]
+
+[[package]]
 name = "hub-store"
 version = "0.0.0"
 dependencies = [
