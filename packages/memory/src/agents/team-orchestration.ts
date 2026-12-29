@@ -127,7 +127,7 @@ export class TeamOrchestration {
   private recovery?:Promise<void>
   private readonly memberOperations=new Map<string,Promise<unknown>>()
   constructor(readonly chat:LocalChat, private readonly catalog:TeamCatalog, private readonly orca:TeamOrca,
-    private readonly usage?:Pick<UsageQuotas,'forCli'>, private readonly collaborationEnabled:()=>boolean=()=>true, private readonly checkResident?: CheckResidentProject) {
+    private readonly usage?:Pick<UsageQuotas,'forCli'>, private readonly collaborationEnabled:()=>boolean=()=>true, private readonly checkResident?: CheckResidentProject, private readonly agentHubPriorityEnabled:()=>boolean=()=>false) {
     if(orca.provider==='hub') {
       orca.onUnjoinedIdle=(memberId,generation)=>this.retryOnboarding(memberId,generation)
       orca.requireResidentProject=projectId=>this.requireResidentProject(projectId,this.db,true)
@@ -370,6 +370,7 @@ export class TeamOrchestration {
     return {uncertain_members:uncertain}
   }
   async preference():Promise<'hub'|'native'> {
+    if (this.agentHubPriorityEnabled()) return 'hub'
     const row=(await this.db.query("SELECT value FROM settings WHERE key='team_backend'"))[0]
     return row?.value==='native'?'native':'hub'
   }

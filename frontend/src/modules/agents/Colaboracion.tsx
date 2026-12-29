@@ -19,12 +19,17 @@ export default function Colaboracion() {
   const toast = useToast()
   const detail = useErrorDetail()
   const cache = useQueryClient()
-  const collaboration = useQuery({ queryKey: ["collaboration"], queryFn: () => api.get<{ enabled: boolean }>("/collaboration") })
+  const collaboration = useQuery({ queryKey: ["collaboration"], queryFn: () => api.get<{ enabled: boolean; priority_enabled: boolean }>("/collaboration") })
   const saveCollaboration = useMutation({
-    mutationFn: (enabled: boolean) => api.put<{ enabled: boolean }>("/collaboration", { enabled }),
+    mutationFn: (enabled: boolean) => api.put<{ enabled: boolean; priority_enabled: boolean }>("/collaboration", { enabled }),
     // El interruptor cambia qué herramientas y vistas de colaboración responden: se refresca todo.
     onSuccess: async () => { await cache.invalidateQueries() },
     onError: error => toast.error(t("collaboration.agents.saveFailed"), detail(error)),
+  })
+  const savePriority = useMutation({
+    mutationFn: (priority_enabled: boolean) => api.put<{ enabled: boolean; priority_enabled: boolean }>("/collaboration", { priority_enabled }),
+    onSuccess: async () => { await cache.invalidateQueries() },
+    onError: error => toast.error(t("collaboration.priority.saveFailed"), detail(error)),
   })
   const team = useQuery({ queryKey: TEAM_KEY, queryFn: () => api.get<{ preferred_backend: Backend }>("/memory/teams/preferences") })
   const saveTeam = useMutation({
@@ -34,7 +39,8 @@ export default function Colaboracion() {
   })
   const banner = useMemoryBanner()
   const enabled = saveCollaboration.isPending ? Boolean(saveCollaboration.variables) : collaboration.data?.enabled ?? true
-  const backend = saveTeam.isPending ? saveTeam.variables! : team.data?.preferred_backend ?? "hub"
+  const priorityEnabled = savePriority.isPending ? Boolean(savePriority.variables) : collaboration.data?.priority_enabled ?? true
+  const backend = priorityEnabled ? "hub" : saveTeam.isPending ? saveTeam.variables! : team.data?.preferred_backend ?? "hub"
   return <>
     <SettingsSection title={t("collaboration.agents.label")}>
       {banner}
@@ -45,12 +51,15 @@ export default function Colaboracion() {
           <SettingRow label={t("collaboration.agents.label")} hint={t("collaboration.agents.hint")}>
             <Switch label={t("collaboration.agents.label")} checked={enabled} disabled={saveCollaboration.isPending} onChange={value => saveCollaboration.mutate(value)} />
           </SettingRow>
-          <SettingRow label={t("collaboration.teams.label")} hint={team.error ? t("collaboration.teams.unavailable") : t("collaboration.teams.hint")}>
+          <SettingRow label={t("collaboration.priority.label")} hint={t("collaboration.priority.hint")}>
+            <Switch label={t("collaboration.priority.label")} checked={priorityEnabled} disabled={!enabled || savePriority.isPending} onChange={value => savePriority.mutate(value)} />
+          </SettingRow>
+          <SettingRow label={t("collaboration.teams.label")} hint={team.error ? t("collaboration.teams.unavailable") : priorityEnabled ? t("collaboration.teams.forcedHub") : t("collaboration.teams.hint")}>
             <Select
               bare
               label={t("collaboration.teams.label")}
               value={backend}
-              disabled={!team.data || saveTeam.isPending || !enabled}
+              disabled={!team.data || saveTeam.isPending || !enabled || priorityEnabled}
               onChange={value => saveTeam.mutate(value)}
               options={BACKENDS.map(value => ({ value, label: t(`collaboration.teams.options.${value}`) }))}
             />

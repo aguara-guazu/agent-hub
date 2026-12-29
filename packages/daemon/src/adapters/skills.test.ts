@@ -23,6 +23,7 @@ function snap(skills: SnapshotSkill[]): PolicySnapshot {
     user_id: 'u',
     user_email: 'e',
     machine_id: 'm',
+    agent_hub_priority: true,
     servers: [],
     skills,
     denied: [],

@@ -137,7 +137,7 @@ export class MemoryService {
   constructor(readonly directory: string, redirectUrl: string, private fetcher: typeof fetch = fetch,
     readonly jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private orchestrationOwner = false, private collaborationEnabled: () => boolean = () => true,
     private automation: ScheduleAutomation = { enabled: () => true }, private startupTransaction?: string,
-    private legacyGateways?: () => Promise<import("./update-drain.js").LegacyGatewayScan>) {
+    private legacyGateways?: () => Promise<import("./update-drain.js").LegacyGatewayScan>, private agentHubPriorityEnabled: () => boolean = () => true) {
     this.nativeEmbeddings = new NativeEmbeddingPool(directory)
     this.media = new MediaRuntime(directory)
     this.openCode = new OpenCodeRuntime(directory)
@@ -320,7 +320,7 @@ export class MemoryService {
     })
     const ai = new MemoryAI(() => this.aiSettings(), this.vault, this.fetcher, this.openCode, undefined, undefined, undefined, this.cliExtraction, this.nativeEmbeddings)
     const operations = new MemoryOperations(store, ai, this.google, this.vault, this.fetcher, this.jiraMcp, this.media,
-      { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled)
+      { catalog: new TeamCatalog(this.cliExtraction), orca: chat => new HubTeamRuntime(chat,this.directory,this.collaborationEnabled,{ admission: this.admission }) }, this.collaborationEnabled, this.agentHubPriorityEnabled)
     this.sharingChanged = () => operations.sharing.markDirty()
     operations.jobsChanged = () => this.jobs?.kick()
     operations.onChanged = () => this.noteRevision()

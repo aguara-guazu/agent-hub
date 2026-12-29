@@ -101,7 +101,7 @@ export class MemoryOperations {
   get sharing() { return this.sharedPublications }
   constructor(readonly store: MemoryStore, ai: MemoryAI, google?: GoogleAuth, private vault?: Vault, fetcher: typeof fetch = fetch,
     jiraMcp?: import('./projects/tasks.js').JiraTaskReader, private media?: import('./transcriptions/media-runtime.js').MediaRuntime,
-    teamRuntime?: { catalog: TeamCatalog; orca: TeamOrca | ((chat:LocalChat)=>TeamOrca) }, readonly collaborationEnabled: () => boolean = () => true) {
+    teamRuntime?: { catalog: TeamCatalog; orca: TeamOrca | ((chat:LocalChat)=>TeamOrca) }, readonly collaborationEnabled: () => boolean = () => true, readonly agentHubPriorityEnabled: () => boolean = () => true) {
     this.sharedPublications = new SharedPublications(store)
     this.connections = new ConnectionOperations(store, google, vault)
     this.projects = {
@@ -132,7 +132,7 @@ export class MemoryOperations {
       check(operationModules("resident_team").every(this.moduleEnabled) && this.collaborationEnabled(),
         "Los equipos del asistente están pausados.", 409)
       await requireResidentProject(sql, projectId, delegate)
-    }) : undefined
+    }, this.agentHubPriorityEnabled) : undefined
     this.projectAutomation = new ProjectAutomationService({ db: store.db, chat: this.chat, teams: () => this.teams, schedules: () => this.schedules })
   }
   /** The service supplies the barrier-aware snapshot creator. */

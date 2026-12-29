@@ -582,7 +582,13 @@ const settings = {
       saveFailed: "No se guardó la colaboración entre agentes",
       loadFailed: "No se pudo consultar la colaboración entre agentes",
     },
+    priority: {
+      label: "Priorizar Agent Hub",
+      hint: "Ordena coordinar equipos por Agent Hub desde la próxima sesión",
+      saveFailed: "No se guardó la prioridad de Agent Hub",
+    },
     teams: {
+      forcedHub: "Agent Hub es obligatorio mientras la prioridad esté activada",
       label: "Formar equipos con",
       hint: "Qué usan los agentes cuando arman un equipo para una tarea",
       unavailable: "Los equipos no están disponibles: revisá que la memoria esté funcionando",

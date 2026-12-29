@@ -8,7 +8,7 @@ import { registerSkillsRoutes } from './modules/skills/routes.js'
 import { moduleStates, type ModuleEnabled } from '@agenthub/shared/modules'
 import { registerModuleSettings, installModuleGuards } from './modules/routes.js'
 import { moduleEnabled } from './modules/settings.js'
-import { collaborationEnabled, COLLABORATION_ENABLED_SETTING } from './collaboration.js'
+import { agentHubPriorityEnabled, collaborationEnabled, AGENT_HUB_PRIORITY_SETTING, COLLABORATION_ENABLED_SETTING } from './collaboration.js'
 import { automationsEnabled, readAutomationSettings, saveAutomationSettings } from './automations.js'
 /**
  * Aplicación Fastify del control plane local. Espeja la superficie HTTP de
@@ -382,6 +382,7 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     const memory = registerMemory(fastify, { directory: memoryDirectory, baseUrl,
       moduleEnabled: enabled,
       collaborationEnabled: () => enabled('agents') && collaborationEnabled(store),
+      agentHubPriorityEnabled: () => agentHubPriorityEnabled(store),
       automationsEnabled: () => automationsEnabled(store),
       scheduleEffects,
       jiraMcp: createJiraTaskReader(store, owner.id, jiraPool, oauthStore),
@@ -427,19 +428,23 @@ export function buildApp(options: BuildAppOptions = {}): CoreApp {
     fastify.get('/api/collaboration', async request => {
       const user = await currentUser(request)
       if (user.id !== owner.id) throw new HttpError(403, 'La configuración pertenece al dueño local del hub')
-      return { enabled: collaborationEnabled(store) }
+      return { enabled: collaborationEnabled(store), priority_enabled: agentHubPriorityEnabled(store) }
     })
     fastify.put('/api/collaboration', async request => {
       const user = await currentUser(request)
       if (user.id !== owner.id) throw new HttpError(403, 'La configuración pertenece al dueño local del hub')
-      const input = request.body as { enabled?: unknown } | null
-      if (!input || typeof input.enabled !== 'boolean' || Object.keys(input).some(key => key !== 'enabled'))
-        throw new HttpError(422, 'Se requiere enabled booleano')
-      store.setSetting(COLLABORATION_ENABLED_SETTING, input.enabled ? '1' : '0')
+      const input = request.body as { enabled?: unknown; priority_enabled?: unknown } | null
+      if (!input || Object.keys(input).some(key => key !== 'enabled' && key !== 'priority_enabled')
+        || (!('enabled' in input) && !('priority_enabled' in input))
+        || ('enabled' in input && typeof input.enabled !== 'boolean')
+        || ('priority_enabled' in input && typeof input.priority_enabled !== 'boolean'))
+        throw new HttpError(422, 'Se requiere enabled o priority_enabled booleano')
+      if ('enabled' in input) store.setSetting(COLLABORATION_ENABLED_SETTING, input.enabled ? '1' : '0')
+      if ('priority_enabled' in input) store.setSetting(AGENT_HUB_PRIORITY_SETTING, input.priority_enabled ? '1' : '0')
       snapshotCache.clear()
       publishPolicyChange(bus, store, 'user', owner.id)
-      if (!input.enabled) await memory.service.suspendFleet().finally(() => publishPolicyChange(bus, store, "user", owner.id))
-      return { enabled: collaborationEnabled(store) }
+      if (input.enabled === false) await memory.service.suspendFleet().finally(() => publishPolicyChange(bus, store, "user", owner.id))
+      return { enabled: collaborationEnabled(store), priority_enabled: agentHubPriorityEnabled(store) }
     })
     fastify.get('/api/automations', async request => {
       const user = await currentUser(request)

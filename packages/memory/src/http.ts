@@ -16,6 +16,7 @@ export interface MemoryRouteOptions {
   residentReadTools?: import('./assistants/sessions.js').AssistantTerminalPorts['readTools']
   notionRead?: import('./assistants/notion-reader.js').NotionRead
   collaborationEnabled?(): boolean
+  agentHubPriorityEnabled?(): boolean
   chatAgentEnabled?(agentId: string): boolean
   usageAgentEnabled?(agentId: string): boolean
   authorizeUsageAgent?(request: FastifyRequest, agentId: string): Promise<{ cli_kind: string }>

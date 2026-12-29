@@ -28,6 +28,7 @@ function emptySnapshot(overrides: Partial<PolicySnapshot> = {}): PolicySnapshot 
     user_id: 'u1',
     user_email: 'u@x',
     machine_id: 'm1',
+    agent_hub_priority: true,
     servers: [],
     skills: [],
     denied: [],

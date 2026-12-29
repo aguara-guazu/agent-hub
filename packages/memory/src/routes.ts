@@ -31,7 +31,7 @@ const VERSION = String((createRequire(import.meta.url)('../package.json') as { v
 export function registerMemory(app: FastifyInstance, options: MemoryRouteOptions) {
   const enabled: ModuleEnabled = options.moduleEnabled ?? (() => true)
   const service = new MemoryService(options.directory, `${options.baseUrl}/api/memory/google/callback`, fetch, options.jiraMcp, true, options.collaborationEnabled,
-    { moduleEnabled: enabled, enabled: options.automationsEnabled ?? (() => true), ...(options.scheduleEffects ? { effects: options.scheduleEffects } : {}) }, options.updateTransaction, options.legacyGateways)
+    { moduleEnabled: enabled, enabled: options.automationsEnabled ?? (() => true), ...(options.scheduleEffects ? { effects: options.scheduleEffects } : {}) }, options.updateTransaction, options.legacyGateways, options.agentHubPriorityEnabled)
   service.moduleEnabled = enabled
   const collaborationEnabled = options.collaborationEnabled ?? (() => true)
   const requireCollaboration = () => check(collaborationEnabled(), 'La colaboración está desactivada en Ajustes', 403)

@@ -137,6 +137,7 @@ export interface PolicySnapshot {
   user_id: string
   user_email: string
   machine_id: string
+  agent_hub_priority: boolean
   servers: SnapshotServer[]
   skills: SnapshotSkill[]
   denied: SnapshotDenied[]

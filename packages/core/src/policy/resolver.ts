@@ -1,7 +1,7 @@
 import { appModules, moduleDefinition, operationModules, type ModuleId } from '@agenthub/shared/modules'
 import { moduleEnabled } from '../modules/settings.js'
 import { isCollaborationTool, isCollaborationSkill } from '@agenthub/memory'
-import { collaborationEnabled } from '../collaboration.js'
+import { agentHubPriorityEnabled, collaborationEnabled } from '../collaboration.js'
 /**
  * Motor de resolución de exposición y snapshots.
  *
@@ -288,6 +288,7 @@ export function computeSnapshot(
     user_id: context.user.id,
     user_email: context.user.email,
     machine_id: context.machine.id,
+    agent_hub_priority: agentHubPriorityEnabled(store),
     servers,
     skills,
     denied,

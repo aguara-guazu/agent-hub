@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { driftItem, Manifest, planFileWrite, planJsonHooks, planJsonValue, type DriftItem, type FileChange } from './atomic.js'
+import { driftItem, Manifest, planDelete, planFileWrite, planJsonHooks, planJsonValue, type DriftItem, type FileChange } from './atomic.js'
 import type { GatewayEndpoint, Snapshot } from './base.js'
 import { OpenCodeAdapter } from './opencode.js'
 import { openCodeMemoryPlugin } from './opencode-chat.js'
@@ -107,6 +107,27 @@ export function planMemoryHooks(snapshot: Snapshot, endpoint: GatewayEndpoint, h
         summary: 'Eventos de conversación de Antigravity para la memoria' })
       return withLauncher(change ? [change] : [], drift)
     } catch (error) { return withLauncher([], [driftItem(path, 'agenthub-memory', (error as Error).message)]) }
+  }
+  if (kind === 'kiro') {
+    const path = join(home, '.kiro', 'hooks', 'agenthub-memory.json')
+    if (!chat) {
+      const [change, drift] = planDelete({ home, path, manifest, cliKind: kind, summary: 'Hooks de conversación de Agent Hub para Kiro' })
+      return withLauncher(change ? [change] : [], drift)
+    }
+    try {
+      const command = hookCommand(endpoint.command, args, false)
+      const hook = (name: string, trigger: string) => ({ name, trigger, action: { type: 'command', command } })
+      const content = JSON.stringify({ version: 'v1', hooks: [
+        hook('agenthub-memory-session-start', 'SessionStart'),
+        hook('agenthub-memory-prompt-submit', 'UserPromptSubmit'),
+        hook('agenthub-memory-stop', 'Stop'),
+        hook('agenthub-memory-pre-tool', 'PreToolUse'),
+        hook('agenthub-memory-pre-compact', 'PreCompact'),
+        hook('agenthub-memory-post-compact', 'PostCompact'),
+      ] }, null, 2) + '\n'
+      const [change, drift] = planFileWrite({ home, path, content, manifest, cliKind: kind, mode: 0o600, summary: 'Hooks de conversación de Agent Hub para Kiro' })
+      return withLauncher(change ? [change] : [], drift)
+    } catch (error) { return withLauncher([], [driftItem(path, 'hooks', (error as Error).message)]) }
   }
   if (kind === 'opencode') {
     const content = openCodeMemoryPlugin(endpoint.command,args,enabled,chat)

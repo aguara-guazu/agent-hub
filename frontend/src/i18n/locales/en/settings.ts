@@ -584,7 +584,13 @@ const settings = {
       saveFailed: "Agent collaboration wasn't saved",
       loadFailed: "Couldn't load agent collaboration",
     },
+    priority: {
+      label: "Prioritize Agent Hub",
+      hint: "Requires Agent Hub for team coordination from the next session",
+      saveFailed: "Agent Hub priority wasn't saved",
+    },
     teams: {
+      forcedHub: "Agent Hub is required while prioritization is on",
       label: "Build teams with",
       hint: "What agents use when they put together a team for a task",
       unavailable: "Teams aren't available: check that memory is running",
