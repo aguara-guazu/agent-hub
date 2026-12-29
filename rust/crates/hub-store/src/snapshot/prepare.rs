@@ -14,6 +14,7 @@ use crate::locks::{
 use crate::platform::{available_space, stat_file, stat_path};
 use crate::restore::{restore_pending_reason, write_restore_markers};
 use crate::{Error, Result, durable};
+use hub_js::path::realpath_sync;
 use hub_js::{JsString, JsValue};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -128,6 +129,15 @@ pub(super) fn retire_reserved_locks(root: &Path) -> Result<()> {
         durable::sync_directory(&directory)?;
     }
     Ok(())
+}
+
+fn is_database_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        [".sqlite", ".db", ".lock", "-wal", "-shm", "-journal"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
 }
 
 fn file_sha256(file: &mut File) -> Result<String> {
@@ -263,6 +273,11 @@ impl SnapshotStore {
 
     fn stage_source(&self, snapshot: &Path) -> Result<Source> {
         let target = hub_js::path::resolve(snapshot)?;
+        // Never opened here: closing a descriptor of a database or lock this process holds
+        // would drop its locks. Links are followed before the name is judged.
+        if is_database_name(&realpath_sync(&target)?) {
+            return Err(rejected("snapshot_format_invalid"));
+        }
         let root = hub_js::path::resolve(&self.backups())?;
         if target.starts_with(&root) {
             return Ok(Source {

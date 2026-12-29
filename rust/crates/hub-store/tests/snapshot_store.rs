@@ -210,6 +210,13 @@ fn prepare_with_a_database_in_use(store: &SnapshotStore, root: &Path) {
             .count()
     };
     assert_eq!(copies(), 0);
+    let error = store
+        .prepare_restore(
+            &root.join("memory/memory-v1.sqlite"),
+            PrepareOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "snapshot_format_invalid");
 
     let prepared = expecting(&chosen.id).unwrap();
     reader.join().unwrap();
