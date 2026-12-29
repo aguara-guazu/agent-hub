@@ -113,10 +113,10 @@ pub fn codex_native_launch(
     if !windows || script.file_name()? != "codex.js" {
         return None;
     }
-    let package = std::fs::canonicalize(script.parent()?.parent()?).ok()?;
+    let package = hub_js::path::realpath_sync(script.parent()?.parent()?).ok()?;
     let manifest = std::fs::read(package.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
-    if manifest.get("name")?.as_str()? != "@openai/codex" {
+    let manifest = hub_js::parse(&String::from_utf8_lossy(&manifest)).ok()?;
+    if manifest.get("name")?.as_str_units()?.to_utf8()? != "@openai/codex" {
         return None;
     }
     // Current releases ship one optional package per platform; older ones bundle every target.
