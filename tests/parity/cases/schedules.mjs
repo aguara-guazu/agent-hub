@@ -38,9 +38,9 @@ export default {
         await s.http("run detail", "GET", path(""))
         await s.http("mark read", "PUT", path("/read"), { body: {} })
         await s.http("mark unread", "DELETE", path("/read"))
-        await s.http("run decision", "GET", path("/decision"))
+        await s.http("run decision", "GET", path("/decision"), { expect: 404 })
       }
-      await s.http("stale revision", "POST", route("/pause"), { body: { expected_revision: 999 } })
+      await s.http("stale revision", "POST", route("/pause"), { body: { expected_revision: 999 }, expect: 409 })
       const latest = await s.tool("read before cancel", "schedule_get", side => ({ schedule_id: ctx.schedule(side) }), { asAgent: true })
       const cancelled = await s.http("cancel", "POST", route("/cancel"), { body: side => ({ expected_revision: (latest[side].schedule ?? latest[side]).revision ?? delivered[side].revision }) })
       await s.http("restore", "POST", route("/restore"), { body: next(cancelled) })
@@ -66,11 +66,12 @@ export default {
     const agent = { asAgent: true }
     await s.tool("automation status", "project_automation_status", side => ({ project_id: ctx.project(side) }), agent)
     await s.tool("automation activation", "project_automation_activate", side => ({ project_id: ctx.project(side), enabled: false, human_instruction: "parity", expected_version: null, request_id: "parity-activation" }), agent)
-    await s.tool("push proposal", "push_propose", side => ({ project_id: ctx.project(side), repo_path: `${s.hubs[side].root}/home`, branch: "main", local_sha: "0".repeat(40), reason: "parity", request_id: "parity-push" }), agent)
+    // Without a current delegation the proposal is refused.
+    await s.tool("push proposal", "push_propose", side => ({ project_id: ctx.project(side), repo_path: `${s.hubs[side].root}/home`, branch: "main", local_sha: "0".repeat(40), reason: "parity", request_id: "parity-push" }), { ...agent, error: true })
     await s.http("project automation", "GET", side => `/api/memory/projects/${ctx.project(side)}/automation`)
     await s.tool("tool validation", "schedule_create", {}, { error: true, asAgent: true })
     await s.http("validation", "PUT", "/api/automations", { body: { workday_hours: 30 }, expect: [400, 422] })
-    await s.http("missing schedule", "POST", `/api/memory/schedules/${NIL}/pause`, { body: { expected_revision: 1 } })
+    await s.http("missing schedule", "POST", `/api/memory/schedules/${NIL}/pause`, { body: { expected_revision: 1 }, expect: 404 })
     await s.http("denied without token", "GET", "/api/memory/schedules", { auth: "none", expect: 401 })
   },
   async reads(s) {

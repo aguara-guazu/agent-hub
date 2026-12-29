@@ -16,9 +16,9 @@ import transcriptions from "./cases/transcriptions.mjs"
 import { Coverage } from "./coverage.mjs"
 import { DEFAULT_COMMANDS, freePort, Hub, prepareSandbox } from "./hub.mjs"
 import { buildInventory } from "./inventory.mjs"
-import { difference, RULES } from "./lib.mjs"
+import { backupMask, difference, RULES, unorderedEvidence } from "./lib.mjs"
 import { MUTATIONS, startMutationProxy } from "./proxy.mjs"
-import { NIL, ParityError, Session } from "./session.mjs"
+import { ANY, NIL, ParityError, Session } from "./session.mjs"
 
 // Order matters: later suites reuse identifiers created by earlier ones.
 const SUITES = [memory, mcp, agents, core, skills, connections, schedules, transcriptions, sharing, assistants, commands]
@@ -127,11 +127,11 @@ async function moduleCycle(s, suite, ctx, inventory) {
   let rejected = 0
   for (const route of owned) {
     const key = `${route.method} ${route.path}`
-    const response = await s.http(`off ${key}`, route.method, concrete(route.path), { body: route.method === "GET" ? undefined : {}, expect: STAYS_ON.has(key) ? undefined : [409, 401] })
+    const response = await s.http(`off ${key}`, route.method, concrete(route.path), { body: route.method === "GET" ? undefined : {}, expect: STAYS_ON.has(key) ? ANY : [409, 401] })
     if (response.status === 409) rejected += 1
   }
   if (id === "mcp") await s.rpc("off MCP endpoint", "tools/list", {}, { expect: 409 })
-  else await s.rpc("off tool catalog", "tools/list", {})
+  else await s.rpc("off tool catalog", "tools/list", {}, { expect: 200 })
   if (suite.tool) {
     const [name, args] = suite.tool
     if (id === "mcp") await s.rpc("off tool call", "tools/call", { name, arguments: args }, { expect: 409 })
@@ -166,7 +166,13 @@ async function allDisabled(s, ctx) {
  * The feed cursor counts scheduler events. Turning memory off logs `decisions.revoked` only if a tick runs
  * before it is back on, so after the module cycles the count depends on timing.
  */
-const MASKS = { "GET /api/memory/schedules/feed": body => body?.cursor === undefined ? body : { ...body, cursor: "<events>" } }
+const MASKS = {
+  "GET /api/memory/schedules/feed": body => body?.cursor === undefined ? body : { ...body, cursor: "<events>" },
+  "GET /api/memory/backups": backupMask,
+  "GET /api/memory/backups/:id": backupMask,
+  "POST /api/memory/backups": backupMask,
+  "GET /api/assistants/chat": unorderedEvidence,
+}
 
 /** Error contract of everything no flow reached: each route without and with credential, each tool without arguments. */
 async function sweep(s, inventory) {
@@ -176,11 +182,11 @@ async function sweep(s, inventory) {
     if (["TRACE", "QUERY"].includes(route.method)) continue
     const body = route.method === "GET" ? undefined : {}
     const mask = MASKS[key]
-    await s.http(`anonymous ${key}`, route.method, concrete(route.path), { body, auth: "none", mask })
+    await s.http(`anonymous ${key}`, route.method, concrete(route.path), { body, auth: "none", mask, expect: ANY })
     if (SWEEP_EXCLUDED[key]) continue
-    await s.http(`empty ${key}`, route.method, concrete(route.path), { body, mask })
+    await s.http(`empty ${key}`, route.method, concrete(route.path), { body, mask, expect: ANY })
   }
-  for (const tool of inventory.tools) if (!s.coverage.tools.has(tool.name)) await s.tool(`empty ${tool.name}`, tool.name, {})
+  for (const tool of inventory.tools) if (!s.coverage.tools.has(tool.name)) await s.tool(`empty ${tool.name}`, tool.name, {}, { error: ANY })
 }
 
 async function parityRun(workspace, seed, inventory, coverage, run) {
@@ -206,6 +212,7 @@ async function parityRun(workspace, seed, inventory, coverage, run) {
     }
     await timed("all modules off", () => allDisabled(s, ctx))
     await timed("sweep", () => sweep(s, inventory))
+    if (s.unexpected.length) throw new ParityError(`${s.unexpected.length} steps failed on the reference without declaring it:\n${s.unexpected.join("\n")}`)
     return { run, steps: s.steps, modules }
   })
 }

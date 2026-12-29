@@ -36,6 +36,27 @@ export const RULES = [
   ...FIELD_RULES.map(rule => `Field ${(rule.when ?? rule.field).source}${rule.match ? ` holding ${rule.match.source}` : ""} becomes ${rule.mask ? "a mask" : "an alias"} (${rule.why}).`),
 ]
 
+/**
+ * Sizes and digests of a backup depend on the random identifiers and keys it stores. A value of the wrong
+ * type or form is left as it is, so it still differs from the other side.
+ */
+export function backupMask(value, key = "") {
+  if (Array.isArray(value)) return value.map(item => backupMask(item))
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, backupMask(item, name)]))
+  if (/(^|_)bytes$/.test(key) && Number.isInteger(value) && value > 0) return "<size>"
+  if (/(sha256|hmac|mac)$/.test(key) && /^[0-9a-f]{64}$/.test(value)) return "<digest>"
+  return value
+}
+
+/** Search breaks ties by identifier, which is random per hub: the evidence of a reply has no stable order. */
+export function unorderedEvidence(body) {
+  if (Array.isArray(body)) return body.map(unorderedEvidence)
+  if (!body || typeof body !== "object") return body
+  return Object.fromEntries(Object.entries(body).map(([key, value]) => [key, key === "evidence" && Array.isArray(value)
+    ? [...value].sort((a, b) => `${a.title}\n${a.text}`.localeCompare(`${b.title}\n${b.text}`))
+    : unorderedEvidence(value)]))
+}
+
 export class Normalizer {
   constructor({ root = "", port = 0 } = {}) {
     Object.assign(this, { root, port })

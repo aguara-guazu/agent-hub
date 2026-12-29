@@ -14,6 +14,33 @@ export default {
     await call("read after share", { operation: "status" }, { expect: 200 })
     await call("recovery phrase", side => ({ operation: "recovery_phrase", project_id: ctx.project(side) }))
     await call("export", side => ({ operation: "export", project_id: ctx.project(side) }))
+    await s.http("orphan channels", "GET", "/api/memory/interhub/orphans")
+    const agent = { asAgent: true }
+    // Inter-hub channels need the project shared and active, so they run before it is paused.
+    const channel = await s.tool("inter-hub create channel", "chat_interhub_create", side => ({ name: "parity-channel", project_id: ctx.project(side) }), agent)
+    const id = side => channel[side]?.channel?.id ?? channel[side]?.channel_id ?? channel[side]?.id
+    await s.tool("inter-hub hubs", "chat_interhub_hubs", side => ({ channel_id: id(side) }), agent)
+    await s.tool("inter-hub code", "chat_interhub_code", side => ({ channel_id: id(side), action: "regenerate" }), agent)
+    await s.http("inter-hub roster", "GET", side => `/api/memory/interhub/channels/${id(side)}/roster?project_id=${ctx.project(side)}`, { expect: 200 })
+
+    // A second local session, outside any project folder, to be added as a member and to own an unassigned channel.
+    const helper = { ...agent, conversation: 4 }
+    const joined = await s.tool("join chat as helper", "chat_join", side => ({ path: `${s.hubs[side].root}/tmp` }), helper)
+    const own = side => ({ session_key: joined[side].session_key })
+    await s.tool("set nickname as helper", "chat_set_nick", side => ({ ...own(side), nickname: "parity-helper" }), helper)
+    const listed = await s.tool("agents with the helper", "chat_agents", { limit: 50, offset: 0 }, agent)
+    const helperId = side => (listed[side]?.items ?? listed[side]?.agents ?? []).find(item => [item.nickname, item.label].includes("parity-helper"))?.id ?? NIL
+    await s.tool("inter-hub add_local_agent", "chat_interhub_add_local_agent", side => ({ channel_id: id(side), session_id: helperId(side) }), agent)
+    await s.tool("inter-hub remove_local_agent", "chat_interhub_remove_local_agent", side => ({ channel_id: id(side), session_id: helperId(side) }), agent)
+
+    const question = await s.tool("question in the inter-hub channel", "chat_send", side => ({ channel_id: id(side), title: "Parity question", text: "synthetic question", kind: "question", mentions: [], request_id: "parity-question-1" }), agent)
+    // An escalation is accepted only after five minutes without an answer.
+    await s.tool("inter-hub escalate", "chat_interhub_escalate", side => ({ channel_id: id(side), thread_id: question[side]?.thread_id ?? NIL, question_message_id: question[side]?.id ?? NIL }), { ...agent, error: true })
+    await s.tool("inter-hub resolve_escalation", "chat_interhub_resolve_escalation", side => ({ channel_id: id(side), thread_id: question[side]?.thread_id ?? NIL, escalation_id: NIL }), { ...agent, error: true })
+
+    const loose = await s.tool("inter-hub channel without project", "chat_interhub_create", side => ({ ...own(side), name: "parity-loose" }), helper)
+    const looseId = side => loose[side]?.channel?.id ?? loose[side]?.channel_id ?? loose[side]?.id
+    await s.tool("inter-hub assign_project", "chat_interhub_assign_project", side => ({ ...own(side), channel_id: looseId(side), project_id: ctx.project(side) }), helper)
     await call("pause", side => ({ operation: "pause", project_id: ctx.project(side), paused: true }))
     await s.tool("shared status", "shared_status", side => ({ project_id: ctx.project(side) }))
     await s.tool("pause shared", "shared_pause", side => ({ project_id: ctx.project(side), paused: true }))
@@ -26,17 +53,6 @@ export default {
     await s.tool("shared version unknown", "shared_version", { project_id: NIL, event_id: NIL }, { error: true })
     await s.tool("ack unknown message", "ack_message", { project_id: NIL, message_id: NIL, state: "read" }, { error: true })
     await s.tool("resolve unknown conflict", "resolve_shared", { project_id: NIL, key: "none", event_id: NIL }, { error: true })
-    await s.http("orphan channels", "GET", "/api/memory/interhub/orphans")
-    const channel = await s.tool("inter-hub create channel", "chat_interhub_create", { name: "parity-channel" }, { asAgent: true })
-    if (!channel.failed) {
-      const id = side => channel[side].channel?.id ?? channel[side].channel_id ?? channel[side].id
-      await s.tool("inter-hub hubs", "chat_interhub_hubs", side => ({ channel_id: id(side) }), { asAgent: true })
-      await s.tool("inter-hub code", "chat_interhub_code", side => ({ channel_id: id(side), action: "regenerate" }), { asAgent: true })
-      for (const [name, extra] of [["chat_interhub_assign_project", side => ({ project_id: ctx.project(side) })], ["chat_interhub_add_local_agent", () => ({ session_id: "parity-unknown-session" })], ["chat_interhub_remove_local_agent", () => ({ session_id: "parity-unknown-session" })], ["chat_interhub_escalate", () => ({ thread_id: NIL, question_message_id: NIL })], ["chat_interhub_resolve_escalation", () => ({ thread_id: NIL, escalation_id: NIL })]]) {
-        await s.tool(name.replace("chat_interhub_", "inter-hub "), name, side => ({ channel_id: id(side), ...extra(side) }), { asAgent: true })
-      }
-      await s.http("inter-hub roster", "GET", side => `/api/memory/interhub/channels/${id(side)}/roster`)
-    }
     await s.tool("inter-hub join invalid code", "chat_interhub_join", { code: "invalid" }, { error: true, asAgent: true })
     await s.http("validation", "POST", "/api/memory/sharing/call", { body: { operation: "rename", name: "" }, expect: [400, 422] })
     await s.http("denied without token", "POST", "/api/memory/sharing/call", { auth: "none", body: { operation: "status" }, expect: 401 })

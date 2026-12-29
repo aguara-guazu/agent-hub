@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { ANY } from "../session.mjs"
 
 const exposed = (snapshot, name) => snapshot.servers.flatMap(server => server.tools).find(tool => tool.name === name)?.exposed_name ?? name
 
@@ -9,7 +10,10 @@ const HOOK_EVENT = JSON.stringify({ hook_event_name: "PreToolUse", session_id: "
 async function command(s, name, label, args, options = {}) {
   const raw = await s.both((hub, side) => hub.run(options.kind ?? "daemon", typeof args === "function" ? args(side) : args, options))
   s.coverage.command(name, raw.left.exit === 0, `${s.scope}: ${label}`)
-  if (options.expect !== undefined && raw.left.exit !== options.expect) throw new Error(`commands / ${label}: reference exit ${raw.left.exit}: ${raw.left.stderr.slice(-600)}`)
+  const failure = `commands / ${label}: reference exit ${raw.left.exit}: ${raw.left.stderr.slice(-300)}`
+  if (options.expect === undefined) {
+    if (raw.left.exit !== 0) s.unexpected.push(failure)
+  } else if (options.expect !== ANY && raw.left.exit !== options.expect) throw new Error(failure)
   s.same(label, raw)
   return raw
 }
@@ -79,7 +83,7 @@ export default {
     })
     if (denied.left[2].result?.isError !== true) throw new Error("commands / gateway: the reference served a tool that policy denies")
     s.same("gateway session with the server denied", denied)
-    await command(s, "agenthub-gateway", "gateway without agent", [], { kind: "gateway" })
+    await command(s, "agenthub-gateway", "gateway without agent", [], { kind: "gateway", expect: 1 })
   },
   async reads() {},
 }
