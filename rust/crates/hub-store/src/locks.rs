@@ -6,7 +6,7 @@
 
 use crate::durable;
 use crate::paths::{FileIdentity, database_lock_path, resolve};
-use crate::platform::{stat_file, stat_path};
+use crate::platform::stat_path;
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
 use hub_js::JsValue;
@@ -64,7 +64,12 @@ enum State {
     },
     /// Held or being acquired by one caller of this process.
     Exclusive,
+    /// Reserved while a probe holds a connection to the lock database.
+    Probing,
 }
+
+/// Wait between looks at a key that a probe has reserved.
+const PROBE_WAIT: Duration = Duration::from_millis(1);
 
 /// Lock state of this process, keyed by lock database path.
 static STATES: LazyLock<Mutex<HashMap<PathBuf, State>>> = LazyLock::new(Mutex::default);
@@ -179,6 +184,11 @@ pub fn acquire_shared_lock(path: &Path, options: LockOptions) -> Result<SharedLo
         {
             let mut states = states();
             match states.get_mut(&lock) {
+                Some(State::Probing) => {
+                    drop(states);
+                    thread::sleep(PROBE_WAIT);
+                    continue;
+                }
                 Some(State::Shared { holders, .. }) => {
                     *holders += 1;
                     return Ok(SharedLock { path: lock });
@@ -313,6 +323,11 @@ pub fn acquire_file_lock_reporting(
         {
             let mut states = states();
             match states.get(&lock) {
+                Some(State::Probing) => {
+                    drop(states);
+                    thread::sleep(PROBE_WAIT);
+                    continue;
+                }
                 Some(State::Exclusive) => {
                     return Err(Error::rejected("snapshot_lock_reentrant"));
                 }
@@ -578,8 +593,9 @@ pub enum LockProbe {
 /// Tries the exclusive lock of an existing lock database, without creating files.
 fn probe_existing(path: &Path) -> LockProbe {
     let attempt = || -> Result<LockProbe> {
-        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let before = stat_file(&file)?;
+        // No descriptor of its own: on POSIX, closing any descriptor of a file drops every
+        // lock the process holds on it.
+        let before = stat_path(path)?;
         let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         database.busy_timeout(Duration::ZERO)?;
         let after = stat_path(path)?;
@@ -604,10 +620,22 @@ fn probe_existing(path: &Path) -> LockProbe {
 /// With `read_owner`, a live owner file answers before the lock database is touched.
 pub fn probe_lock_state(path: &Path, read_owner: bool) -> Result<LockProbe> {
     let lock = lock_database_path(path)?;
-    if states().contains_key(&lock) {
-        return Ok(LockProbe::Held);
-    }
-    if read_owner && let Some(owner) = lock_owner(&resolve(path)?) {
+    let owner_path = resolve(path)?;
+    let _reservation = loop {
+        let mut states = states();
+        match states.get(&lock) {
+            Some(State::Probing) => {
+                drop(states);
+                thread::sleep(PROBE_WAIT);
+            }
+            Some(_) => return Ok(LockProbe::Held),
+            None => {
+                states.insert(lock.clone(), State::Probing);
+                break Reservation(&lock);
+            }
+        }
+    };
+    if read_owner && let Some(owner) = lock_owner(&owner_path) {
         match owner_alive(&owner) {
             Some(true) => return Ok(LockProbe::Held),
             None => return Ok(LockProbe::Unknown),
@@ -615,6 +643,14 @@ pub fn probe_lock_state(path: &Path, read_owner: bool) -> Result<LockProbe> {
         }
     }
     Ok(probe_existing(&lock))
+}
+
+struct Reservation<'a>(&'a Path);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        states().remove(self.0);
+    }
 }
 
 pub fn lock_file_identity(path: &Path) -> Result<Option<FileIdentity>> {

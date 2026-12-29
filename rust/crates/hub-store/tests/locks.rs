@@ -15,7 +15,7 @@ use hub_store::restore::{clear_restore_markers, restore_state_block, write_resto
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +52,11 @@ fn lock_child() {
         return;
     };
     let (mode, path) = request.split_once(':').unwrap();
+    if mode == "try" {
+        let free = acquire_file_lock(Path::new(path), LockOptions::with_timeout(Duration::ZERO));
+        println!("\n{}", if free.is_ok() { "FREE" } else { "TAKEN" });
+        return;
+    }
     let held: Box<dyn std::any::Any> = match mode {
         "shared" => Box::new(acquire_shared_lock(Path::new(path), short()).unwrap()),
         _ => Box::new(acquire_file_lock(Path::new(path), short()).unwrap()),
@@ -239,4 +244,57 @@ fn journal_states_block_the_gate() {
     gated.release().unwrap();
     assert_eq!(code(acquire_file_lock(&lock, short())), "acquired");
     gated.reopen().unwrap();
+}
+
+fn free_for_another_process(path: &Path) -> bool {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["lock_child", "--exact", "--nocapture"])
+        .env("HUB_LOCK_CHILD", format!("try:{}", path.display()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("FREE") || text.contains("TAKEN"), "{text}");
+    text.contains("FREE")
+}
+
+#[test]
+fn probing_never_drops_a_lock_of_another_thread() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(".agenthub.lock");
+    drop(acquire_file_lock(&path, short()).unwrap());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    probe_lock_state(&path, false).unwrap();
+                }
+            });
+        }
+        let mut lost = 0;
+        for _ in 0..80 {
+            let held = acquire_shared_lock(&path, LockOptions::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            lost += usize::from(free_for_another_process(&path));
+            drop(held);
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(lost, 0);
+    });
+}
+
+#[test]
+fn concurrent_probes_of_a_free_lock_answer_free() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(".agenthub.lock");
+    drop(acquire_file_lock(&path, short()).unwrap());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    assert_eq!(probe_lock_state(&path, false).unwrap(), LockProbe::Free);
+                }
+            });
+        }
+    });
 }
