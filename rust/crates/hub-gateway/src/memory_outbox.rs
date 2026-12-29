@@ -213,10 +213,7 @@ struct Lock(PathBuf);
 
 impl Lock {
     fn take(path: PathBuf) -> Option<Self> {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).ok()?;
+        crate::files::claim_private_dir(&path).ok()?;
         let lock = Self(path);
         write_private(
             &lock.0.join("pid"),
