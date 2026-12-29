@@ -226,7 +226,12 @@ pub struct UpgradeStatus {
 
 /// `canonicalJson`: keys in `localeCompare` order.
 pub fn canonical_json(value: &Value) -> String {
-    hub_js::canonical(&JsValue::from(value), KeyOrder::Locale)
+    canonical_js(&JsValue::from(value))
+}
+
+/// [`canonical_json`] over a JavaScript value, which also holds strings with unpaired surrogates.
+pub fn canonical_js(value: &JsValue) -> String {
+    hub_js::canonical(value, KeyOrder::Locale)
 }
 
 pub fn sha256(bytes: &[u8]) -> String {

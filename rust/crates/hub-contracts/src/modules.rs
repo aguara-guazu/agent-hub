@@ -19,6 +19,13 @@ pub enum ModuleId {
     Assistants,
 }
 
+fn by_prefix<S: serde::Serializer>(
+    entries: &&[(&str, &[ModuleId])],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(entries.iter().copied())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleDefinition {
@@ -28,7 +35,7 @@ pub struct ModuleDefinition {
     pub setting: &'static str,
     pub routes: &'static [&'static str],
     /// Extra module dependencies of a route prefix, when only that surface crosses modules.
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    #[serde(skip_serializing_if = "<[_]>::is_empty", serialize_with = "by_prefix")]
     pub route_requires: &'static [(&'static str, &'static [ModuleId])],
     pub destinations: &'static [&'static str],
     pub operations: &'static [&'static str],
