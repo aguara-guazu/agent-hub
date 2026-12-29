@@ -10,7 +10,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 
 function normalizeScalar(value, key) {
   if (typeof value === "string") {
-    if (IDENTIFIER_KEY.test(key) && (UUID.test(value) || value.length >= 16)) return "<identifier>"
+    if (UUID.test(value)) return "<identifier>"
+    if (IDENTIFIER_KEY.test(key) && value.length >= 16) return "<identifier>"
     if (DATE_KEY.test(key) && ISO_DATE.test(value)) return "<timestamp>"
     if (PORT_KEY.test(key) && /^\d+$/.test(value)) return "<port>"
     return value
