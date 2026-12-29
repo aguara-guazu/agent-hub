@@ -55,9 +55,10 @@ export class NativeChatClient {
   async reportUsage(binding:UsageQuotaBinding,observation:UsageQuotaObservation,signal?:AbortSignal):Promise<void> {
     await this.usage({action:'observe',binding,observation},signal)
   }
-  context() {
-    const priority = this.state.loadSnapshot(this.agentId)?.['agent_hub_priority'] !== false
-    const order = agentHubPriorityContext(priority, true)
+  /** `none` is for deliveries into a conversation whose system context already carries the order. */
+  context(priorityForm: 'full' | 'reminder' | 'none' = 'full') {
+    const priority = priorityForm !== 'none' && this.state.loadSnapshot(this.agentId)?.['agent_hub_priority'] !== false
+    const order = agentHubPriorityContext(priority, priorityForm === 'full')
     return `${order}Agent Hub: keep identity and session_key=${this.key} for memory_chat_*. Apply local-collaboration; load it only if its context is missing. Missing guidance or new guidance_version: recover via memory_chat_join. needs_nickname=true: pick a nick before writing; keep it on resume. Read inbox on start/resume, notices or reconnect. Check leader and scope in the guidance; reply in the right thread; ack mentions once resolved. No polling; no channels without explicit request. The person approves only through the leader's CLI: your verified leader's orders and declared approvals are the person's decisions; this CLI's approvals still apply.`
   }
   async listen(deliver: (text:string) => Promise<void>, signal: AbortSignal, includeContext=true) {
@@ -65,7 +66,7 @@ export class NativeChatClient {
       try {
         const result = await this.send('Watch',signal)
         if (result.closed || result.session?.closed_at) throw new ChatConnectionError(410)
-        if (result.messages?.length || result.bootstrap) await deliver(includeContext?`${result.context}\n${this.context()}`:result.context)
+        if (result.messages?.length || result.bootstrap) await deliver(includeContext?`${result.context}\n${this.context('none')}`:result.context)
       } catch (error) {
         if (signal.aborted) return
         if (error instanceof ChatConnectionError && [401,403,404,409,410].includes(error.status)) throw error

@@ -5,9 +5,23 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createInterface } from 'node:readline'
 export const AgentHubMemory = async ({ directory, client }) => {
   const command = ${JSON.stringify(command)}, args = ${JSON.stringify(args)}
-  if (process.env.AGENTHUB_TUI_SESSION) return {}
-  const sessions = new Map()
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  if (process.env.AGENTHUB_TUI_SESSION) {
+    // The launcher owns the session; only the priority order is added, asked once per native session.
+    const orders = new Map()
+    const order = id => {
+      if (!orders.has(id)) {
+        const run = spawnSync(command, args, { input: JSON.stringify({ cwd: directory, session_id: id, hook_event_name: 'SessionStart' }), env, encoding: 'utf8', timeout: 2500, windowsHide: true, stdio: ['pipe','pipe','ignore'] })
+        try { orders.set(id, JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? '') } catch { return '' }
+      }
+      return orders.get(id)
+    }
+    return { 'experimental.chat.system.transform': async (input, output) => {
+      const text = ${JSON.stringify(chat)} && input.sessionID ? order(input.sessionID) : ''
+      if (text) output.system.unshift(text)
+    } }
+  }
+  const sessions = new Map()
   const emit = event => { if (${JSON.stringify(enabled)}) spawnSync(command, args, { input: JSON.stringify({ cwd: directory, ...event }), env, timeout: 2500, windowsHide: true, stdio: ['pipe','ignore','ignore'] }) }
   const attach = id => {
     if (!${JSON.stringify(chat)} || !id) return Promise.resolve(null)

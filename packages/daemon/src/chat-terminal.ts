@@ -40,13 +40,16 @@ export function chatExecutable(command:string,searchPath:string,platform=process
 export class ConnectedChatSession {
   private tail:Promise<void>=Promise.resolve()
   private stopped=false
+  private primed=false
   constructor(readonly protocol:ChatProtocol,readonly broker:NativeChatClient) {}
   submit(text:string,automatic=false) {
     const task=this.tail.then(async()=>{
       if(this.stopped)throw new Error('La sesión está cerrada.')
       await this.broker.send(automatic?'HubPromptSubmit':'UserPromptSubmit')
       try {
-        const result=await this.protocol.prompt(`${this.broker.context()}\n\n${text}`)
+        const context=this.broker.context(this.primed?'reminder':'full')
+        this.primed=true
+        const result=await this.protocol.prompt(`${context}\n\n${text}`)
         await this.broker.send(result?.stopReason==='cancelled' || result?.stopReason==='refusal' ? 'Interrupt':'Stop')
       } catch(error) {
         await this.broker.send('StopFailure').catch(()=>{})
@@ -119,7 +122,7 @@ export async function runChatTerminal(stateDir:string,agentId:string,extra:strin
       const selected=/^[1-9]\d*$/.test(answer.trim())?options[Number(answer.trim())-1]:undefined
       if(!selected)return {outcome:{outcome:'cancelled'}}
       return {outcome:{outcome:'selected',optionId:selected.optionId}}
-    },{...process.env,PATH:executablePath,...(executable.prefix.length?{ELECTRON_RUN_AS_NODE:'1'}:{})})
+    },{...process.env,PATH:executablePath,AGENTHUB_CHAT_SESSION:'1',...(executable.prefix.length?{ELECTRON_RUN_AS_NODE:'1'}:{})})
     void protocol.closed.then(exit)
     // Mismo origen que los configs de los CLIs: con el runtime versionado, el gateway no depende del bundle que se reemplaza al actualizar.
     const gateway=daemonCommand()

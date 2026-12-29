@@ -563,10 +563,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       const event = JSON.parse(raw || '{}') as Record<string, unknown>
       const observedAt=new Date().toISOString()
       if (snapshot['cli_kind'] === 'antigravity') event['hook_event_name'] = args.hookEvent
-      await recordLifecycle(integrationDirectory(args.stateDir, args.agent), args.agent, String(snapshot['cli_kind'] ?? ''), event)
+      // Kiro's hook only delivers context: it records no lifecycle and writes nothing when there is none.
+      if (snapshot['cli_kind'] !== 'kiro') await recordLifecycle(integrationDirectory(args.stateDir, args.agent), args.agent, String(snapshot['cli_kind'] ?? ''), event)
       const chat = await localChatHook(state,args.agent,String(snapshot['cli_kind'] ?? ''),event,args.hookEvent,observedAt)
       if (chat.error) warn(chat.error)
       if (chat.code) return chat.code
+      if (snapshot['cli_kind'] === 'kiro') { if (chat.text) say(chat.text); return EXIT_OK }
       if (chat.output) { say(JSON.stringify(chat.output)); return EXIT_OK }
       // "allow" delegates to the client's normal approval policy; never auto-approve a tool.
       say(snapshot['cli_kind'] === 'antigravity' && ['PreToolUse','Stop'].includes(args.hookEvent ?? '')

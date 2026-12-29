@@ -27,10 +27,39 @@ export async function cliProcess(kind: string): Promise<{ process_id: number; pr
   } finally { clearTimeout(timer) }
 }
 
-export async function localChatHook(state: DaemonState, agentId: string, kind: string, raw: Record<string, any>, override?: string, observedAt=new Date().toISOString()): Promise<{ output?: Record<string, unknown>; error?: string; code?: number }> {
+/**
+ * Context of a session that must not register: the priority order alone, plain text for Kiro.
+ * `Probe` returns no context when the Hub is down or collaboration is off.
+ */
+async function priorityOnly(state: DaemonState, agentId: string, kind: string, raw: Record<string, any>, override?: string): Promise<{ output?: Record<string, unknown>; text?: string }> {
+  const credentials = state.loadCredentials(), snapshot = state.loadSnapshot(agentId)
+  const servers = snapshot?.['servers'] as { tools?: { name:string }[] }[] | undefined
+  if (!credentials || snapshot?.['agent_hub_priority'] === false || !servers?.some(s=>s.tools?.some(t=>t.name==='chat_join'))) return {}
+  const originalEvent = override ?? raw.hook_event_name
+  const event = originalEvent==='PreInvocation' ? 'BeforeAgent' : originalEvent
+  if (kind!=='kiro' && !(kind==='antigravity' ? ['BeforeAgent'] : ['SessionStart','UserPromptSubmit','BeforeAgent','PreCompact','PostCompact']).includes(event)) return {}
+  const url = new URL(credentials.controlPlaneUrl)
+  if (!['127.0.0.1','localhost','[::1]'].includes(url.hostname)) return {}
+  url.pathname = '/api/memory/chat/native'; url.search=''; url.hash=''
+  const nativeId = String(raw.session_id ?? raw.sessionID ?? raw.conversationId ?? 'priority-probe')
+  try {
+    const response = await fetch(url,{ method:'POST', headers:{ Authorization:`Bearer ${credentials.token}`, 'Content-Type':'application/json' },
+      body:JSON.stringify({ agent_id:agentId, native_id:nativeId, cwd:String(raw.cwd ?? raw.workspacePaths?.[0] ?? process.cwd()), at:new Date().toISOString(), event:'Probe',
+        session_key:createHmac('sha256',credentials.token).update(JSON.stringify([agentId,nativeId])).digest('hex') }), signal:AbortSignal.timeout(1800) })
+    if (!response.ok) return {}
+  } catch { return {} }
+  const context = agentHubPriorityContext(true, kind==='kiro' || kind==='antigravity' || event==='SessionStart' || event==='PostCompact').trim()
+  if (kind==='kiro') return { text:context }
+  if (kind==='antigravity') return { output:{ injectSteps:[{ ephemeralMessage:context }] } }
+  return { output:{ hookSpecificOutput:{ hookEventName:event, additionalContext:context } } }
+}
+
+export async function localChatHook(state: DaemonState, agentId: string, kind: string, raw: Record<string, any>, override?: string, observedAt=new Date().toISOString()): Promise<{ output?: Record<string, unknown>; text?: string; error?: string; code?: number }> {
   // Residents coordinate through their project-scoped team. The interactive onboarding and idle watcher belong to a person's terminal.
   if (process.env.AGENTHUB_RESIDENT_TURN === '1') return {}
-  if(process.env.AGENTHUB_TUI_SESSION && process.env.AGENTHUB_TUI_AGENT===agentId)return {}
+  // The launcher owns the identity of its terminal and Kiro's hook runs outside any registration: neither registers here.
+  if(process.env.AGENTHUB_TUI_SESSION && process.env.AGENTHUB_TUI_AGENT===agentId) return priorityOnly(state,agentId,kind,raw,override)
+  if(kind==='kiro') return process.env.AGENTHUB_CHAT_SESSION || process.env.AGENTHUB_FLEET_SESSION ? {} : priorityOnly(state,agentId,kind,raw,override)
   const credentials = state.loadCredentials(), snapshot = state.loadSnapshot(agentId)
   if (!credentials || !snapshot) return {}
   const servers = snapshot['servers'] as { tools?: { name:string }[] }[] | undefined
@@ -90,7 +119,7 @@ export async function localChatHook(state: DaemonState, agentId: string, kind: s
     const result = await send(event)
     if (result.session?.needs_nickname) {
       if (!['SessionStart','UserPromptSubmit','BeforeAgent'].includes(event)) return {}
-      const context = `${event==='SessionStart' ? priorityPrefix : priorityReminder}Agent Hub: ${collaborationChoice} If collaboration is authorized, register a nickname via memory_chat_set_nick with session_key=${sessionKey}.`
+      const context = `${event==='SessionStart' || kind==='antigravity' ? priorityPrefix : priorityReminder}Agent Hub: ${collaborationChoice} If collaboration is authorized, register a nickname via memory_chat_set_nick with session_key=${sessionKey}.`
       if(kind==='antigravity')return originalEvent==='PreInvocation' ? {output:{injectSteps:[{ephemeralMessage:context}]}} : {}
       return {output:{hookSpecificOutput:{hookEventName:event,additionalContext:context}}}
     }
@@ -107,9 +136,10 @@ export async function localChatHook(state: DaemonState, agentId: string, kind: s
       const context = priorityReminder.trim()
       return {output:{hookSpecificOutput:{hookEventName:event,additionalContext:context}}}
     }
-    if (['SessionStart','UserPromptSubmit','BeforeAgent','PostCompact'].includes(event)) {
+    if (['SessionStart','UserPromptSubmit','BeforeAgent'].includes(event) || (priorityEnabled && event==='PostCompact')) {
       const waiting=result.channel.kind==='virtual' && !result.channel.activated_at
-      const prefix = event==='SessionStart' || event==='PostCompact' ? priorityPrefix : priorityReminder
+      // Antigravity injects ephemeral messages, which do not persist between invocations.
+      const prefix = event==='SessionStart' || event==='PostCompact' || kind==='antigravity' ? priorityPrefix : priorityReminder
       const context = waiting
         ? `${prefix}Agent Hub · local connection at ${result.channel.path}, no active channel. Identity: ${result.session.label} (${result.session.id}); session_key=${sessionKey}. ${collaborationChoice} After channel approval, call memory_chat_create_channel(task_key, name). Read skill local-collaboration. The Hub listens in background at no turn cost; no polling.`
         : `${prefix}Agent Hub · local collaboration. ${result.team?.guidance ? '' : `${collaborationChoice} `}Identity: ${result.session.label} (${result.session.id}); channel ${result.channel.id} (${result.channel.path}); session_key=${sessionKey} for all memory_chat_* tools. Follow skill local-collaboration (or memory_skill_reference, section: local-collaboration). ${result.session.needs_nickname ? 'Set a nick via memory_chat_set_nick before writing.' : 'Keep your identity on resume.'} Once collaboration is chosen, read memory_chat_inbox on start/resume, notices or reconnect (next_turn transport: next turn). Handle messages within authorized scope. Scope: ${result.team?.scope ?? 'channel'}; channel leader: ${result.team?.leader_id ?? 'none'}; guidance version: ${result.team?.guidance_version ?? 'unknown'}. ${result.team?.linked_team ? `Linked team coordinator: ${result.team.linked_team.master_leader_id}.` : ''} ${result.team?.guidance ?? 'Lost context or changed guidance: recover it with memory_chat_join.'} The Hub listens in background: no polling or listener subagents. ${result.pending.length ? `${result.pending.length} unread mentions: read them first.` : ''}`

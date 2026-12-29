@@ -92,7 +92,12 @@ it('transmite la identidad del espacio en hooks de clientes compatibles',async()
   for(const kind of ['claude_code','codex_cli','gemini_cli','kiro','antigravity']) {
     await localChatHook(state,'agent',kind,{session_id:'session',cwd:'/same',hook_event_name:'Heartbeat'})
   }
-  for(const [,options] of vi.mocked(fetch).mock.calls) expect(JSON.parse(options!.body as string)).toMatchObject({orca_workspace_id:id,cwd:'/same'})
+  const sent=vi.mocked(fetch).mock.calls.map(([,options])=>JSON.parse(options!.body as string))
+  // El hook directo de Kiro no registra sesión: consulta disponibilidad sin identidad de espacio.
+  expect(sent.filter(body=>body.event==='Probe')).toEqual([expect.not.objectContaining({orca_workspace_id:expect.anything()})])
+  const registering=sent.filter(body=>body.event!=='Probe')
+  expect(registering).toHaveLength(4)
+  for(const body of registering) expect(body).toMatchObject({orca_workspace_id:id,cwd:'/same'})
 })
 
 it('mantiene la identidad y el coordinador con guía compacta recuperable entre turnos',async()=>{

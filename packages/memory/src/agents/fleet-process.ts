@@ -687,6 +687,7 @@ export class FleetProcessManager {
       : ['app-server', '--listen', 'stdio://']
     const env = { ...(input.env ?? process.env) }
     for (const key of Object.keys(env)) if (/^(AGENTHUB_|ORCA_|ELECTRON_RUN_AS_NODE$|CLAUDECODE$|CLAUDE_CODE_ENTRYPOINT$|CODEX_THREAD_ID$)/i.test(key)) delete env[key]
+    if (input.cli === 'kiro') env.AGENTHUB_FLEET_SESSION = '1'
     if (input.isolate_connectors && input.cli === 'claude_code') env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
     const launcher = this.options.launcher ?? launchFleet
     const command = input.cli === "claude_code" ? "claude" : input.cli === "kiro" ? "kiro-cli" : "codex"
