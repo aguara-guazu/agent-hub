@@ -20,6 +20,10 @@ pub(crate) fn restore_temp_nonce() -> String {
     nonce
 }
 
+pub(crate) fn is_current_restore_temp_nonce(nonce: &str) -> bool {
+    crate::functions::locked(&RESTORE_NONCES).contains(nonce)
+}
+
 pub(crate) fn create_new(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
