@@ -77,6 +77,7 @@ pub(crate) async fn run_discovery(
     key_pair: KeyPair,
     relay_addresses: Vec<Ipv4Peer>,
     event_tx: mpsc::UnboundedSender<DiscoveryEvent>,
+    mut refresh_rx: mpsc::UnboundedReceiver<()>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     // Failed refreshes in a row. Node refreshes again only after the full
@@ -92,20 +93,23 @@ pub(crate) async fn run_discovery(
         let empty_before = matches!(dht.table_size().await, Ok(0));
         // A leave cancels the refresh in progress too, so that it makes no
         // announce after the topic is left.
-        let problems = tokio::select! {
+        let (problems, empty_lookup) = tokio::select! {
             biased;
             _ = &mut cancel_rx => break,
-            problems = do_refresh(&config, &dht, &key_pair, &relay_addresses, &event_tx) => problems,
+            result = do_refresh(&config, &dht, &key_pair, &relay_addresses, &event_tx) => result,
         };
 
         let (delay, table_empty) = if problems.is_empty() {
             if failures > 0 {
                 tracing::info!(failures, "discovery refresh succeeded after failing");
             }
-            // A refresh that started with no DHT node known worked: the DHT
-            // has only just become reachable, as after failures.
-            if config.is_client && (failures > 0 || empty_before) {
+            // An empty lookup may have raced a peer's first announcement.
+            // Keep looking promptly until one appears; then stop the recovery
+            // schedule and return to the normal refresh interval.
+            if config.is_client && (failures > 0 || empty_before || empty_lookup) {
                 recovery_lookups = RECOVERY_LOOKUPS.len();
+            } else if config.is_client {
+                recovery_lookups = 0;
             }
             failures = 0;
             if recovery_lookups > 0 {
@@ -142,6 +146,7 @@ pub(crate) async fn run_discovery(
         tokio::select! {
             biased;
             _ = &mut cancel_rx => break,
+            _ = refresh_rx.recv() => {}
             _ = wait_before_refresh(&dht, delay, table_empty) => {}
         }
     }
@@ -185,8 +190,9 @@ async fn do_refresh(
     key_pair: &KeyPair,
     relay_addresses: &[Ipv4Peer],
     event_tx: &mpsc::UnboundedSender<DiscoveryEvent>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut problems = Vec::new();
+    let mut empty_lookup = false;
 
     if config.is_server {
         // Run topic-announce and self-announce on hash(pk) in parallel.
@@ -257,6 +263,7 @@ async fn do_refresh(
                 problems.push("lookup reached no DHT node".to_string());
             }
             Ok(lookup) => {
+                empty_lookup = lookup.results.iter().all(|result| result.peers.is_empty());
                 for result in lookup.results {
                     tracing::debug!(
                         from = %format!("{}:{}", result.from.host, result.from.port),
@@ -298,5 +305,5 @@ async fn do_refresh(
         join: config.join,
     });
 
-    problems
+    (problems, empty_lookup)
 }

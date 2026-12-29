@@ -119,6 +119,16 @@ impl PeerInfo {
         }
     }
 
+    /// A closed connection is dialled again while the peer is explicitly
+    /// joined or still belongs to a joined topic.
+    pub(crate) fn reconnect_after_close(&self) -> bool {
+        (self.explicit || !self.topics.is_empty())
+            && !self.banned
+            && !self.queued
+            && !self.connecting
+            && !self.waiting
+    }
+
     /// Returns `true` if this peer is eligible for garbage collection.
     pub fn should_gc(&self) -> bool {
         if self.banned || self.queued || self.explicit || self.waiting {
@@ -190,6 +200,22 @@ mod tests {
         let mut info = PeerInfo::new([0u8; 32], vec![]);
         info.attempts = 10;
         assert_eq!(info.get_priority(), Priority::VeryLow);
+    }
+
+    #[test]
+    fn reconnect_after_close_keeps_topic_and_explicit_peers() {
+        let mut topic = PeerInfo::new([1u8; 32], vec![]);
+        topic.topics.push([2u8; 32]);
+        assert!(topic.reconnect_after_close());
+
+        let mut explicit = PeerInfo::new([3u8; 32], vec![]);
+        explicit.explicit = true;
+        assert!(explicit.reconnect_after_close());
+
+        let unused = PeerInfo::new([4u8; 32], vec![]);
+        assert!(!unused.reconnect_after_close());
+        topic.banned = true;
+        assert!(!topic.reconnect_after_close());
     }
 
     #[test]
