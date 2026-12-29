@@ -447,9 +447,6 @@ pub(crate) struct StreamInner {
     last_received_at: Instant,
     /// Optional bound for an idle peer that stops sending heartbeats.
     idle_timeout: Option<Duration>,
-    /// Bytes accepted from and delivered to the stream owner.
-    raw_bytes_read: u64,
-    raw_bytes_written: u64,
     /// When the retransmission timer fires.
     rto_deadline: Option<Instant>,
     /// When the tail loss probe is due.
@@ -589,8 +586,6 @@ impl StreamInner {
             tlp_wanted: false,
             last_received_at: epoch,
             idle_timeout: None,
-            raw_bytes_read: 0,
-            raw_bytes_written: 0,
             rto_deadline: None,
             tlp_deadline: None,
             rack_reo_deadline: None,
@@ -1084,18 +1079,6 @@ impl StreamInner {
     pub(crate) fn set_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.idle_timeout = timeout;
         self.notify_processor();
-    }
-
-    pub(crate) fn record_read(&mut self, bytes: usize) {
-        self.raw_bytes_read = self.raw_bytes_read.saturating_add(bytes as u64);
-    }
-
-    pub(crate) fn record_write(&mut self, bytes: usize) {
-        self.raw_bytes_written = self.raw_bytes_written.saturating_add(bytes as u64);
-    }
-
-    pub(crate) fn transferred_both_ways(&self) -> bool {
-        self.raw_bytes_read > 0 && self.raw_bytes_written > 0
     }
 
     // ── Flow control ─────────────────────────────────────────────────────────
@@ -3227,13 +3210,6 @@ impl UdxStreamHandle {
         }
     }
 
-    /// Whether the stream owner has both read and written bytes.
-    pub fn transferred_both_ways(&self) -> bool {
-        self.inner
-            .upgrade()
-            .is_some_and(|inner| inner.lock().unwrap_or_else(|e| e.into_inner()).transferred_both_ways())
-    }
-
     /// Whether the stream is over: destroyed by either end, given up on, or
     /// let go of by its owner and done delivering what it was given.
     pub fn is_closed(&self) -> bool {
@@ -4359,16 +4335,6 @@ mod engine_tests {
         assert_eq!(inner.next_deadline(), Some(received + timeout));
         assert!(!inner.on_timers(received + timeout - Duration::from_millis(1)));
         assert!(inner.on_timers(received + timeout));
-    }
-
-    #[test]
-    fn transferred_both_ways_requires_read_and_write_bytes() {
-        let mut inner = connected();
-        assert!(!inner.transferred_both_ways());
-        inner.record_read(1);
-        assert!(!inner.transferred_both_ways());
-        inner.record_write(1);
-        assert!(inner.transferred_both_ways());
     }
 
     /// The bytes the reader has been handed so far, and whether it has been

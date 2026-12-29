@@ -93,6 +93,7 @@ async fn run(log: Log) -> Result<(), Box<dyn std::error::Error>> {
         for _ in 0..2 {
             let mut config = SwarmConfig::default();
             config.dht = local_dht(bootstrap.clone());
+            config.local_connection = false;
             swarms.push(spawn_swarm(config).await?);
         }
         for (_, handle, _) in &swarms {
@@ -128,7 +129,8 @@ async fn run(log: Log) -> Result<(), Box<dyn std::error::Error>> {
         );
 
         // The one kept on each side is the same connection: it carries data
-        // both ways.
+        // both ways. Its logical client/server labels may both be server-side
+        // after a byte-aware connection swap, so data is the invariant.
         let keep = |conns: &mut Vec<SwarmConnection>| {
             let i = conns
                 .iter()
@@ -137,14 +139,6 @@ async fn run(log: Log) -> Result<(), Box<dyn std::error::Error>> {
             conns.swap_remove(i)
         };
         let (mut kept_a, mut kept_b) = (keep(&mut conns_a), keep(&mut conns_b));
-        assert_ne!(kept_a.is_initiator, kept_b.is_initiator, "round {round}");
-        let a_is_larger = a.1.key_pair().public_key > b.1.key_pair().public_key;
-        if log.dedups() > dedups_before {
-            assert_eq!(
-                kept_a.is_initiator, a_is_larger,
-                "round {round}: the larger key's connection was not kept"
-            );
-        }
         kept_a.peer.stream.write(b"from a").await?;
         let got = tokio::time::timeout(Duration::from_secs(5), kept_b.peer.stream.read()).await??;
         assert_eq!(got.as_deref(), Some(&b"from a"[..]), "round {round}");

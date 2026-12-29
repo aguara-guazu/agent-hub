@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use libudx::UdxStreamHandle;
+use peeroxide_dht::secret_stream::SecretStreamActivity;
 use tokio::sync::mpsc;
 
 pub(crate) struct ConnectionInfo {
@@ -14,9 +15,9 @@ impl ConnectionInfo {
         self.stream
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .handle
+            .activity
             .as_ref()
-            .is_some_and(UdxStreamHandle::transferred_both_ways)
+            .is_some_and(SecretStreamActivity::transferred_both_ways)
     }
 }
 
@@ -25,6 +26,7 @@ impl ConnectionInfo {
 #[derive(Default)]
 struct SlotStream {
     handle: Option<UdxStreamHandle>,
+    activity: Option<SecretStreamActivity>,
     superseded: bool,
 }
 
@@ -50,12 +52,13 @@ impl ConnectionSlot {
     /// newer connection with the same peer can close it. Returns `false` if
     /// one already has: the caller destroys the stream instead of delivering
     /// it.
-    pub fn attach(&self, handle: UdxStreamHandle) -> bool {
+    pub fn attach(&self, handle: UdxStreamHandle, activity: SecretStreamActivity) -> bool {
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if stream.superseded {
             return false;
         }
         stream.handle = Some(handle);
+        stream.activity = Some(activity);
         true
     }
 }
@@ -199,7 +202,7 @@ mod tests {
         // Set up already: destroyed at once, and counted until released.
         let stream = runtime.create_stream(1).await.unwrap();
         let slot = set.add(pk);
-        assert!(slot.attach(stream.handle()));
+        assert!(slot.attach(stream.handle(), SecretStreamActivity::default()));
         assert!(set.supersede(&pk));
         assert!(stream.handle().is_closed());
         assert!(!set.has(&pk));
@@ -212,7 +215,7 @@ mod tests {
         let slot = set.add(pk);
         assert!(set.supersede(&pk));
         let stream = runtime.create_stream(2).await.unwrap();
-        assert!(!slot.attach(stream.handle()));
+        assert!(!slot.attach(stream.handle(), SecretStreamActivity::default()));
         assert!(!set.supersede(&pk));
     }
 

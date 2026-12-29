@@ -18,6 +18,8 @@
 //! ```
 
 use std::sync::LazyLock;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use blake2::Blake2bMac;
 use blake2::digest::consts::U32;
@@ -121,6 +123,28 @@ pub enum SecretStreamError {
 
 // ── SecretStream ─────────────────────────────────────────────────────────────
 
+/// Plaintext application-byte activity shared with a connection slot.
+#[derive(Clone, Default)]
+pub struct SecretStreamActivity {
+    read: Arc<AtomicU64>,
+    written: Arc<AtomicU64>,
+}
+
+impl SecretStreamActivity {
+    /// Whether non-empty plaintext has been read and written.
+    pub fn transferred_both_ways(&self) -> bool {
+        self.read.load(Ordering::Relaxed) > 0 && self.written.load(Ordering::Relaxed) > 0
+    }
+
+    fn read(&self, bytes: usize) {
+        self.read.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn written(&self, bytes: usize) {
+        self.written.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
 /// An encrypted bidirectional stream.
 ///
 /// Wraps any `AsyncRead + AsyncWrite` transport with a Noise XX handshake
@@ -132,6 +156,7 @@ pub struct SecretStream<T> {
     remote_public_key: [u8; 32],
     handshake_hash: [u8; 64],
     is_initiator: bool,
+    activity: SecretStreamActivity,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
@@ -235,6 +260,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             remote_public_key: hr.remote_public_key,
             handshake_hash: hr.handshake_hash,
             is_initiator,
+            activity: SecretStreamActivity::default(),
         })
     }
 
@@ -290,6 +316,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             remote_public_key,
             handshake_hash,
             is_initiator,
+            activity: SecretStreamActivity::default(),
         })
     }
 
@@ -298,7 +325,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         let encrypted = self.encrypt.next(data);
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
-        write_frame(&mut self.raw, &encrypted).await
+        write_frame(&mut self.raw, &encrypted).await?;
+        if !data.is_empty() {
+            self.activity.written(data.len());
+        }
+        Ok(())
     }
 
     /// Gracefully close the write half, sending a FIN to the remote peer.
@@ -332,6 +363,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
                 continue;
             }
 
+            self.activity.read(plaintext.len());
             return Ok(Some(plaintext));
         }
     }
@@ -349,6 +381,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
     /// Whether this side initiated the connection.
     pub fn is_initiator(&self) -> bool {
         self.is_initiator
+    }
+
+    /// Shared plaintext-byte counters used by Hyperswarm duplicate handling.
+    pub fn activity(&self) -> SecretStreamActivity {
+        self.activity.clone()
     }
 
     /// The underlying transport: where to reach what it offers besides
@@ -378,14 +415,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         SecretStreamWriteHalf<WriteHalf<T>>,
     ) {
         let (read_raw, write_raw) = tokio::io::split(self.raw);
+        let read_activity = self.activity.clone();
+        let write_activity = self.activity;
         (
             SecretStreamReadHalf {
                 raw: read_raw,
                 decrypt: self.decrypt,
+                activity: read_activity,
             },
             SecretStreamWriteHalf {
                 raw: write_raw,
                 encrypt: self.encrypt,
+                activity: write_activity,
             },
         )
     }
@@ -400,6 +441,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
 pub struct SecretStreamReadHalf<R> {
     raw: R,
     decrypt: secretstream::Pull,
+    activity: SecretStreamActivity,
 }
 
 impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
@@ -429,6 +471,7 @@ impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
                 continue;
             }
 
+            self.activity.read(plaintext.len());
             return Ok(Some(plaintext));
         }
     }
@@ -442,6 +485,7 @@ impl<R: AsyncRead + Unpin + Send> SecretStreamReadHalf<R> {
 pub struct SecretStreamWriteHalf<W> {
     raw: W,
     encrypt: secretstream::Push,
+    activity: SecretStreamActivity,
 }
 
 impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
@@ -452,7 +496,11 @@ impl<W: AsyncWrite + Unpin + Send> SecretStreamWriteHalf<W> {
         let encrypted = self.encrypt.next(data);
         // encrypted = [enc_tag(1)][ciphertext][mac(16)] = data.len() + ABYTES bytes
         debug_assert_eq!(encrypted.len(), data.len() + ABYTES);
-        write_frame(&mut self.raw, &encrypted).await
+        write_frame(&mut self.raw, &encrypted).await?;
+        if !data.is_empty() {
+            self.activity.written(data.len());
+        }
+        Ok(())
     }
 
     /// Gracefully close the write half, sending a FIN to the remote peer.

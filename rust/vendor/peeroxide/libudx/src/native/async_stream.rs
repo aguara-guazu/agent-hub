@@ -136,11 +136,9 @@ impl AsyncRead for UdxAsyncStream {
         }
         let outcome = self.reader.lock().poll_read(cx, buf);
         match outcome {
-            Poll::Ready(ReadOutcome::Read(bytes)) => {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.record_read(bytes);
+            Poll::Ready(ReadOutcome::Read(_)) => {
                 if self.reader.limited() {
-                    inner.reader_took();
+                    self.inner.lock().unwrap_or_else(|e| e.into_inner()).reader_took();
                 }
                 Poll::Ready(Ok(()))
             }
@@ -170,10 +168,7 @@ impl AsyncWrite for UdxAsyncStream {
     ) -> Poll<io::Result<usize>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.write_some(buf, cx.waker()) {
-            Ok(Some(len)) => {
-                inner.record_write(len);
-                Poll::Ready(Ok(len))
-            }
+            Ok(Some(len)) => Poll::Ready(Ok(len)),
             Ok(None) => Poll::Pending,
             Err(error) => Poll::Ready(Err(into_io(error))),
         }

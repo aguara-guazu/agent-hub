@@ -403,8 +403,9 @@ impl SwarmConnection {
         peer.stream
             .get_ref()
             .set_idle_timeout(Some(CONNECTION_IDLE_TIMEOUT));
+        let activity = peer.stream.activity();
         let stream = peer.stream.get_ref().handle();
-        if !slot.attach(stream.clone()) {
+        if !slot.attach(stream.clone(), activity) {
             stream.destroy();
             return None;
         }
@@ -809,6 +810,7 @@ struct InFlightHolepunch {
     /// Kept verbatim from the original handshake; consumed by `SecretStream::from_session`
     /// when the punch lands.
     noise_result: NoiseWrapResult,
+    reserved_slot: Option<ConnectionSlot>,
     /// Highest round number we have accepted so far. Used purely to detect
     /// reordered PEER_HOLEPUNCH duplicates; replies always echo
     /// `remote_hp.round` to stay in lockstep with the client loop.
@@ -837,6 +839,7 @@ struct ConnectAttemptResult {
     public_key: [u8; 32],
     is_initiator: bool,
     outgoing_attempt: bool,
+    reserved_slot: Option<ConnectionSlot>,
     result: Result<(PeerConnection, UdxRuntime), SwarmError>,
 }
 
@@ -1507,6 +1510,7 @@ impl SwarmActor {
                             public_key: pk,
                             is_initiator: true,
                             outgoing_attempt: true,
+                            reserved_slot: None,
                             result: Ok((conn, conn_runtime)),
                         });
                     }
@@ -1521,6 +1525,7 @@ impl SwarmActor {
                             public_key: pk,
                             is_initiator: true,
                             outgoing_attempt: true,
+                            reserved_slot: None,
                             result: Err(SwarmError::Dht(e)),
                         });
                     }
@@ -1543,6 +1548,7 @@ impl SwarmActor {
 
         let is_initiator = result.is_initiator;
         let outgoing_attempt = result.outgoing_attempt;
+        let reserved_slot = result.reserved_slot;
         match result.result {
             Ok((conn, runtime)) => {
                 let pk = result.public_key;
@@ -1550,30 +1556,41 @@ impl SwarmActor {
                 // Dedup: the connection opened by the larger key is kept, on
                 // both sides. The other is destroyed, as Node's hyperswarm
                 // destroys a duplicate, so that its remote lets go of it too.
-                if let Some(existing) = self.connections.get(&pk) {
-                    if keep_existing_connection(
-                        existing.transferred_both_ways(),
-                        is_initiator,
-                        &self.key_pair.public_key,
-                        &pk,
-                    ) {
-                        tracing::debug!(pk = %short_hex(&pk), "dedup: keeping existing");
-                        conn.stream.get_ref().handle().destroy();
-                        self.attempt_connections(connect_result_tx);
-                        return;
+                let slot = if let Some(slot) = reserved_slot {
+                    slot
+                } else {
+                    if let Some(existing) = self.connections.get(&pk) {
+                        let transferred = existing.transferred_both_ways();
+                        let keep = keep_existing_connection(
+                            transferred,
+                            is_initiator,
+                            &self.key_pair.public_key,
+                            &pk,
+                        );
+                        tracing::debug!(
+                            transferred,
+                            new_is_initiator = is_initiator,
+                            keep,
+                            "dedup: evaluated replacement"
+                        );
+                        if keep {
+                            tracing::debug!(pk = %short_hex(&pk), "dedup: keeping existing");
+                            conn.stream.get_ref().handle().destroy();
+                            self.attempt_connections(connect_result_tx);
+                            return;
+                        }
+                        tracing::debug!(pk = %short_hex(&pk), "dedup: replacing existing");
+                        self.connections.supersede(&pk);
                     }
-                    tracing::debug!(pk = %short_hex(&pk), "dedup: replacing existing");
-                    self.connections.supersede(&pk);
-                }
 
-                // The dial took its slot when it started. A connection it
-                // replaced counts until it is released, so the swarm may hold
-                // one more for a moment.
-                debug_assert!(
-                    self.has_room_for(&pk) || self.connections.superseded() > 0,
-                    "a dial completed past max_peers"
-                );
-                let slot = self.connections.add(pk);
+                    // A connection it replaced counts until it is released,
+                    // so the swarm may hold one more for a moment.
+                    debug_assert!(
+                        self.has_room_for(&pk) || self.connections.superseded() > 0,
+                        "a connection completed past max_peers"
+                    );
+                    self.connections.add(pk)
+                };
 
                 let topics = if let Some(info) = self.peers.get_mut(&pk) {
                     info.connected();
@@ -1770,18 +1787,18 @@ impl SwarmActor {
 
         // Decide how this handshake will connect (see `select_server_path`).
         let firewall_state = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
-        let mut local_addresses = Holepuncher::local_addresses(self.local_port);
-        let bound_host = if let Ok(Some(socket)) = self.dht.server_socket().await {
-            socket.local_addr().await.ok().map(|address| {
-                let local = Ipv4Peer {
-                    host: address.ip().to_string(),
-                    port: self.local_port,
-                };
-                local_addresses.push(local.clone());
-                local.host
-            })
+        let bound_address = if let Ok(Some(socket)) = self.dht.server_socket().await {
+            socket.local_addr().await.ok()
         } else {
             None
+        };
+        let bound_host = bound_address.map(|address| address.ip().to_string());
+        let local_addresses = match bound_address {
+            Some(address) if !address.ip().is_unspecified() => vec![Ipv4Peer {
+                host: address.ip().to_string(),
+                port: self.local_port,
+            }],
+            _ => Holepuncher::local_addresses(self.local_port),
         };
         let same_public_host = self.config.local_connection
             && (self
@@ -1922,8 +1939,12 @@ impl SwarmActor {
         // A duplicate is allowed to finish setup beside the existing
         // connection. The actor applies Hyperswarm's byte-aware swap rule
         // only once the new encrypted stream is established.
+        let existing_connection = self.connections.has(&remote_pk);
+        let expects_outgoing_tie = !existing_connection
+            && self.topics.values().any(|topic| topic.is_client)
+            && self.key_pair.public_key > remote_pk;
         let eligible = can_setup
-            && (self.connections.has(&remote_pk) || self.has_room_for(&remote_pk));
+            && (existing_connection || self.has_room_for(&remote_pk));
         let holepunch_setup = match holepunch_setup {
             Some(setup) if !eligible => {
                 tracing::debug!(pk = %short_hex(&remote_pk), "server: rejecting handshake, releasing staged holepunch");
@@ -1931,6 +1952,11 @@ impl SwarmActor {
                 None
             }
             setup => setup,
+        };
+        let reserved_slot = if eligible && !self.connections.has(&remote_pk) {
+            Some(self.connections.add(remote_pk))
+        } else {
+            None
         };
         if eligible {
             self.handshake_replies.insert(&msg.noise, noise_reply.clone());
@@ -1940,13 +1966,38 @@ impl SwarmActor {
             peer_address.clone(),
             noise_reply,
         ));
+        if expects_outgoing_tie && eligible {
+            let topics = self
+                .topics
+                .iter()
+                .filter_map(|(topic, state)| state.is_client.then_some(*topic))
+                .collect::<Vec<_>>();
+            let info = self
+                .peers
+                .entry(remote_pk)
+                .or_insert_with(|| PeerInfo::new(remote_pk, Vec::new()));
+            for topic in topics {
+                if !info.topics.contains(&topic) {
+                    info.topics.push(topic);
+                }
+            }
+            if !info.queued && !info.connecting && !info.banned && !info.is_waiting() {
+                info.queued = true;
+                info.priority = info.get_priority();
+                self.queue.push(remote_pk);
+                self.attempt_connections(connect_result_tx);
+            }
+        }
+        if !eligible {
+            return;
+        }
 
         // If we staged a passive holepunch above, hand ownership of the
         // staged state into the actor's `connects` map and return. Slot
         // accounting (self.connections.add) is deferred until the firewall
         // hook fires — see `PassiveHolepunchEvent::Punched` handling.
         if let Some(setup) = holepunch_setup {
-            self.commit_passive_holepunch(setup, remote_pk, nw_result);
+            self.commit_passive_holepunch(setup, remote_pk, nw_result, reserved_slot);
             return;
         }
 
@@ -1991,6 +2042,7 @@ impl SwarmActor {
                     public_key: remote_pk,
                     is_initiator: false,
                     outgoing_attempt: false,
+                    reserved_slot,
                     result,
                 });
             });
@@ -2019,6 +2071,7 @@ impl SwarmActor {
                     public_key: remote_pk,
                     is_initiator: false,
                     outgoing_attempt: false,
+                    reserved_slot,
                     result,
                 });
             });
@@ -2151,6 +2204,7 @@ impl SwarmActor {
         setup: HolepunchSetup,
         remote_pk: [u8; 32],
         noise_result: NoiseWrapResult,
+        reserved_slot: Option<ConnectionSlot>,
     ) {
         if let Some(old_id) = self.pending_handshakes.insert(remote_pk, setup.id) {
             if let Some(old_entry) = self.connects.remove(&old_id) {
@@ -2184,6 +2238,7 @@ impl SwarmActor {
                 udx_stream: setup.udx_stream,
                 udx_socket: setup.udx_socket,
                 noise_result,
+                reserved_slot,
                 round: 0,
                 abort_task: Some(setup.abort_task),
                 local_punch_addrs,
@@ -2347,6 +2402,7 @@ impl SwarmActor {
                 let runtime = UdxRuntime::shared(self.runtime_handle.clone());
                 let result_tx = connect_result_tx.clone();
                 let remote_pk = entry.remote_pk;
+                let reserved_slot = entry.reserved_slot.take();
 
                 tokio::spawn(async move {
                     let async_stream = entry.udx_stream.into_async_stream();
@@ -2372,6 +2428,7 @@ impl SwarmActor {
                         public_key: remote_pk,
                         is_initiator: false,
                         outgoing_attempt: false,
+                        reserved_slot,
                         result,
                     });
                 });
