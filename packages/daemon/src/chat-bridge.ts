@@ -133,7 +133,11 @@ export async function runChatBridge(stateDir:string,agentId:string) {
       } else if(LIFECYCLE.includes(input.event)) {
         await deliver(client,input.event)
       }
-    }).catch(()=>{output({error:"No se pudo registrar o actualizar la sesión de colaboración."});stop()})
+    }).catch(error=>{
+      const order=client && error instanceof ChatConnectionError && error.status===409 && error.code!=="module_disabled" ? client.priorityOrder() : ""
+      if(order)output({context:order})
+      output({error:"No se pudo registrar o actualizar la sesión de colaboración."});stop()
+    })
   })
   try {
     await new Promise<void>(resolve=>{controller.signal.addEventListener("abort",()=>resolve(),{once:true});if(controller.signal.aborted)resolve()})

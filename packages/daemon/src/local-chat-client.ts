@@ -33,9 +33,14 @@ export class NativeChatClient {
       body:JSON.stringify({agent_id:this.agentId,native_id:this.nativeId,cwd:this.cwd,orca_workspace_id:orcaWorkspaceId(),session_key:this.key,
         event,at:new Date().toISOString(),transport:this.transport,watch_started:this.started,...this.processInfo}),
       signal:signal ? AbortSignal.any([signal,timeout]) : timeout})
-    if (!response.ok) throw new ChatConnectionError(response.status)
+    if (!response.ok) {
+      const rejected = await Promise.resolve().then(()=>response.json()).catch(()=>undefined) as { code?: unknown } | undefined
+      throw new ChatConnectionError(response.status, rejected?.code)
+    }
     return response.json()
   }
+  /** Order alone, for a session whose registration the Hub rejected. */
+  priorityOrder() { return agentHubPriorityContext(this.state.loadSnapshot(this.agentId)?.['agent_hub_priority'] !== false, true).trim() }
   usageEnabled():boolean {
     const servers=this.state.loadSnapshot(this.agentId)?.['servers'] as {tools?:{name:string}[]}[] | undefined
     return !!servers?.some(server=>server.tools?.some(tool=>tool.name==='usage_status'))
@@ -81,5 +86,5 @@ export class NativeChatClient {
   }
 }
 export class ChatConnectionError extends Error {
-  constructor(readonly status:number) { super(status===409 ? 'La ubicación de colaboración no está disponible o el canal fue cerrado o eliminado.' : `El Hub rechazó la conexión de colaboración (${status}).`) }
+  constructor(readonly status:number, readonly code?:unknown) { super(status===409 ? 'La ubicación de colaboración no está disponible o el canal fue cerrado o eliminado.' : `El Hub rechazó la conexión de colaboración (${status}).`) }
 }

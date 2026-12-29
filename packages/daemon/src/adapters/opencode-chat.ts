@@ -9,12 +9,16 @@ export const AgentHubMemory = async ({ directory, client }) => {
   if (process.env.AGENTHUB_TUI_SESSION) {
     // The launcher owns the session; only the priority order is added, asked once per native session.
     const orders = new Map()
+    // An empty answer may be the Hub being unreachable: it is asked again after a pause instead of kept.
     const order = id => {
-      if (!orders.has(id)) {
+      const cached = orders.get(id)
+      if (!cached || (!cached.text && Date.now() - cached.at > 30000)) {
         const run = spawnSync(command, args, { input: JSON.stringify({ cwd: directory, session_id: id, hook_event_name: 'SessionStart' }), env, encoding: 'utf8', timeout: 2500, windowsHide: true, stdio: ['pipe','pipe','ignore'] })
-        try { orders.set(id, JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? '') } catch { return '' }
+        let text = ''
+        try { text = JSON.parse(run.stdout).hookSpecificOutput?.additionalContext ?? '' } catch { /* No answer within the budget. */ }
+        orders.set(id, { text, at: Date.now() })
       }
-      return orders.get(id)
+      return orders.get(id).text
     }
     return { 'experimental.chat.system.transform': async (input, output) => {
       const text = ${JSON.stringify(chat)} && input.sessionID ? order(input.sessionID) : ''
