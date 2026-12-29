@@ -403,7 +403,8 @@ impl Provider {
                     self.update(|record| {
                         remove(record, "tokens");
                         remove(record, "tokens_saved_at");
-                    })?;
+                    })
+                    .await?;
                 }
             }
         }
@@ -445,25 +446,27 @@ impl Provider {
             .filter(|value| !value.is_empty()))
     }
 
-    fn update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
+    async fn update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
         Ok(self
             .store
-            .update(&self.server_id, &self.server_url, change)?)
+            .update(&self.server_id, &self.server_url, change)
+            .await?)
     }
 
     async fn locked_update(&self, change: impl FnOnce(&mut JsValue)) -> Result<(), OAuthError> {
         let _lock = self.store.lock(&self.server_id).await?;
-        self.update(change)
+        self.update(change).await
     }
 
     /// The caller holds the lock.
-    fn save_tokens(&self, tokens: JsValue) -> Result<(), OAuthError> {
+    async fn save_tokens(&self, tokens: JsValue) -> Result<(), OAuthError> {
         self.update(|record| {
             set(record, "tokens", tokens);
             set(record, "tokens_saved_at", text(&now()));
             remove(record, "code_verifier");
             remove(record, "state");
         })
+        .await
     }
 
     /// What no error may repeat: the configured header values, the saved tokens and `sent`.
@@ -851,6 +854,7 @@ impl Provider {
                 remove(record, key);
             }
         })
+        .await
     }
 
     /// Refreshes under the lock. `rejected` is the access token the server refused.
@@ -890,7 +894,7 @@ impl Provider {
                         set(&mut tokens, &key.to_string_lossy(), value);
                     }
                 }
-                self.save_tokens(tokens)
+                self.save_tokens(tokens).await
             }
             // A process without the lock, such as 1.0.1, rotated the token meanwhile.
             Err(_) if self.token("refresh_token")?.is_some_and(|x| x != used) => Ok(()),
@@ -963,7 +967,7 @@ impl Provider {
             let tokens = self
                 .token_request(&server, params, &information, resource.as_ref())
                 .await?;
-            self.save_tokens(tokens)?;
+            self.save_tokens(tokens).await?;
             return Ok(Outcome::Authorized);
         }
 

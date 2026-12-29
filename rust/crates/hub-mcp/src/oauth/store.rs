@@ -98,7 +98,11 @@ impl OAuthStore {
     }
 
     /// Replaces the file atomically and stamps `updated_at`. The caller holds the lock.
-    pub(super) fn write(&self, server_id: &str, mut record: JsValue) -> Result<(), StoreError> {
+    pub(super) async fn write(
+        &self,
+        server_id: &str,
+        mut record: JsValue,
+    ) -> Result<(), StoreError> {
         let path = self.path_for(server_id)?;
         self.create_dir()?;
         set(&mut record, "updated_at", text(&now()));
@@ -108,12 +112,14 @@ impl OAuthStore {
         let mut temporary = path.clone().into_os_string();
         temporary.push(format!(".{}.{suffix}.tmp", std::process::id()));
         let temporary = PathBuf::from(temporary);
-        let written = private_file(&temporary, true)
-            .and_then(|mut file| {
-                file.write_all(pretty(&record).as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| rename(&temporary, &path));
+        let filled = private_file(&temporary, true).and_then(|mut file| {
+            file.write_all(pretty(&record).as_bytes())?;
+            file.sync_all()
+        });
+        let written = match filled {
+            Ok(()) => rename(&temporary, &path).await,
+            Err(error) => Err(error),
+        };
         if written.is_err() {
             // The write error is the one to report.
             let _ = fs::remove_file(&temporary);
@@ -177,6 +183,7 @@ impl OAuthStore {
                 remove(record, key);
             }
         })
+        .await
     }
 
     /// The saved record or a new one.
@@ -191,7 +198,7 @@ impl OAuthStore {
     }
 
     /// Read, change and write. The caller holds the lock.
-    pub(super) fn update(
+    pub(super) async fn update(
         &self,
         server_id: &str,
         server_url: &str,
@@ -200,7 +207,7 @@ impl OAuthStore {
         let mut record = self.record(server_id, server_url)?;
         set(&mut record, "server_url", text(server_url));
         change(&mut record);
-        self.write(server_id, record)
+        self.write(server_id, record).await
     }
 
     pub(super) async fn lock(&self, server_id: &str) -> Result<Lock, StoreError> {
@@ -314,13 +321,13 @@ fn private_file(path: &Path, new: bool) -> io::Result<File> {
 }
 
 /// Retries the sharing violations Windows reports while another process reads the target.
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
+async fn rename(from: &Path, to: &Path) -> io::Result<()> {
     let mut delays = [20, 40, 80, 160, 320, 640, 1000, 1000].into_iter();
     loop {
         match fs::rename(from, to) {
             Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied => {
                 match delays.next() {
-                    Some(delay) => std::thread::sleep(Duration::from_millis(delay)),
+                    Some(delay) => tokio::time::sleep(Duration::from_millis(delay)).await,
                     None => return Err(error),
                 }
             }
