@@ -1,0 +1,242 @@
+//! Lock protocol and restore gate over synthetic directories.
+//!
+//! The `lock_child` test is the other process: it only acts when `HUB_LOCK_CHILD` is set.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
+
+use hub_store::gate::{GateOptions, GatedDatabase};
+use hub_store::locks::{
+    Admission, DataHandleProvider, LockOptions, LockProbe, acquire_file_lock, acquire_file_locks,
+    acquire_shared_lock, admission_for_lock, lock_owner, lock_owner_alive, probe_lock_state,
+    register_data_handle_provider,
+};
+use hub_store::paths::database_lock_path;
+use hub_store::restore::{clear_restore_markers, restore_state_block, write_restore_markers};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("hub-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(std::fs::canonicalize(path).unwrap())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn short() -> LockOptions {
+    LockOptions::with_timeout(Duration::from_millis(150))
+}
+
+fn code<T>(result: hub_store::Result<T>) -> String {
+    match result {
+        Ok(_) => "acquired".into(),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn lock_child() {
+    let Ok(request) = std::env::var("HUB_LOCK_CHILD") else {
+        return;
+    };
+    let (mode, path) = request.split_once(':').unwrap();
+    let held: Box<dyn std::any::Any> = match mode {
+        "shared" => Box::new(acquire_shared_lock(Path::new(path), short()).unwrap()),
+        _ => Box::new(acquire_file_lock(Path::new(path), short()).unwrap()),
+    };
+    println!("\nACQUIRED");
+    let mut rest = String::new();
+    std::io::stdin().read_to_string(&mut rest).unwrap();
+    drop(held);
+}
+
+fn child(mode: &str, path: &Path) -> Child {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["lock_child", "--exact", "--nocapture"])
+        .env("HUB_LOCK_CHILD", format!("{mode}:{}", path.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(lines.map_while(Result::ok).any(|line| line == "ACQUIRED"));
+    child
+}
+
+#[test]
+fn holders_of_one_process() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(".agenthub.lock");
+    let first = acquire_shared_lock(&path, short()).unwrap();
+    let second = acquire_shared_lock(&path, short()).unwrap();
+    assert_eq!(
+        code(acquire_file_lock(&path, short())),
+        "snapshot_lock_timeout"
+    );
+    drop(first);
+    assert_eq!(probe_lock_state(&path, true).unwrap(), LockProbe::Held);
+    drop(second);
+    assert_eq!(probe_lock_state(&path, true).unwrap(), LockProbe::Free);
+
+    let exclusive = acquire_file_lock(&path, short()).unwrap();
+    assert_eq!(lock_owner(&path).unwrap().pid, std::process::id());
+    assert_eq!(lock_owner_alive(&path), Some(true));
+    assert_eq!(
+        code(acquire_file_lock(&path, short())),
+        "snapshot_lock_reentrant"
+    );
+    assert_eq!(
+        code(acquire_shared_lock(&path, short())),
+        "snapshot_lock_timeout"
+    );
+    drop(exclusive);
+    assert!(!path.exists());
+    assert_eq!(code(acquire_shared_lock(&path, short())), "acquired");
+}
+
+#[test]
+fn holders_of_another_process() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join(".agenthub.lock");
+    for (held, shared, exclusive) in [
+        ("shared", "acquired", "snapshot_lock_timeout"),
+        (
+            "exclusive",
+            "snapshot_lock_timeout",
+            "snapshot_lock_timeout",
+        ),
+    ] {
+        let mut other = child(held, &path);
+        assert_eq!(code(acquire_shared_lock(&path, short())), shared, "{held}");
+        assert_eq!(code(acquire_file_lock(&path, short())), exclusive, "{held}");
+        assert_eq!(probe_lock_state(&path, false).unwrap(), LockProbe::Held);
+        // Killed without releasing: the system frees the file lock.
+        other.kill().unwrap();
+        other.wait().unwrap();
+        if held == "exclusive" {
+            assert_eq!(lock_owner_alive(&path), Some(false));
+        }
+        assert_eq!(
+            code(acquire_file_lock(&path, short())),
+            "acquired",
+            "{held}"
+        );
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<&'static str>>, AtomicUsize);
+
+impl DataHandleProvider for Recorder {
+    fn suspend(&self) -> hub_store::Result<bool> {
+        self.0.lock().unwrap().push("suspend");
+        Ok(true)
+    }
+    fn resume(&self) -> hub_store::Result<()> {
+        self.0.lock().unwrap().push("resume");
+        Ok(())
+    }
+    fn restart_required(&self) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn providers_and_restore_markers() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("memory-v1.sqlite");
+    let lock = database_lock_path(&file).unwrap();
+    let provider = Arc::new(Recorder::default());
+    let registration = register_data_handle_provider(&lock, provider.clone()).unwrap();
+
+    let held = acquire_file_locks(std::slice::from_ref(&file), short()).unwrap();
+    assert_eq!(admission_for_lock(&lock).unwrap(), Admission::Closing);
+    assert_eq!(
+        code(acquire_shared_lock(&lock, short())),
+        "database_admission_closed"
+    );
+    held.release().unwrap();
+    assert_eq!(admission_for_lock(&lock).unwrap(), Admission::Open);
+    assert_eq!(*provider.0.lock().unwrap(), ["suspend", "resume"]);
+
+    let held = acquire_file_locks(std::slice::from_ref(&file), short()).unwrap();
+    let files = [file.clone()];
+    write_restore_markers(&files, "journal.json", "g1").unwrap();
+    held.release().unwrap();
+    assert_eq!(provider.1.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        code(acquire_shared_lock(&lock, short())),
+        "restart_required"
+    );
+    assert_eq!(
+        restore_state_block(&file).unwrap().as_deref(),
+        Some("restore_pending")
+    );
+    clear_restore_markers(&files, "g2").unwrap();
+    assert!(restore_state_block(&file).unwrap().is_some());
+    clear_restore_markers(&files, "g1").unwrap();
+    assert_eq!(restore_state_block(&file).unwrap(), None);
+    drop(registration);
+}
+
+#[test]
+fn journal_states_block_the_gate() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join("memory-v1.sqlite");
+    let backups = scratch.0.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let journal = backups.join("journal.json");
+    for (content, reason) in [
+        (
+            r#"{"state":"restoring","generation":"a"}"#,
+            Some("restoring"),
+        ),
+        (r#"{"state":"restore_complete","generation":"a"}"#, None),
+        (
+            r#"{"state":"staging","restore_intents":[]}"#,
+            Some("intent_pending"),
+        ),
+        (r#"{"generation":"a"}"#, Some("journal_invalid")),
+        ("{", Some("journal_invalid")),
+    ] {
+        std::fs::write(&journal, content).unwrap();
+        assert_eq!(
+            restore_state_block(&file).unwrap().as_deref(),
+            reason,
+            "{content}"
+        );
+    }
+    std::fs::remove_file(&journal).unwrap();
+    for (name, reason) in [
+        (".rollback-a", "restore_orphan_rollback"),
+        (".restore-a", "restore_orphan_staging"),
+        (".final-a", "restore_final_pending"),
+    ] {
+        std::fs::create_dir(backups.join(name)).unwrap();
+        assert_eq!(restore_state_block(&file).unwrap().as_deref(), Some(reason));
+        let error = GatedDatabase::open(&file, GateOptions::default()).unwrap_err();
+        assert_eq!(error.to_string(), format!("restore_open_blocked:{reason}"));
+        std::fs::remove_dir(backups.join(name)).unwrap();
+    }
+    let mut gated = GatedDatabase::open(&file, GateOptions::default()).unwrap();
+    let lock = database_lock_path(&file).unwrap();
+    assert_eq!(
+        code(acquire_file_lock(&lock, short())),
+        "snapshot_lock_timeout"
+    );
+    gated.release().unwrap();
+    assert_eq!(code(acquire_file_lock(&lock, short())), "acquired");
+    gated.reopen().unwrap();
+}
