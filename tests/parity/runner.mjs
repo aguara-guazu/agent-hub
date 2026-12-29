@@ -56,6 +56,7 @@ const { values: options } = parseArgs({ options: {
   "output-dir": { type: "string", default: join(tmpdir(), "agenthub-parity-results") },
   runs: { type: "string", default: "3" },
   "skip-mutations": { type: "boolean", default: false },
+  "skip-right-inventory": { type: "boolean", default: false },
 } })
 
 const commandsFor = side => ({ hub: options[`${side}-command`], daemon: options[`${side}-daemon`], gateway: options[`${side}-gateway`] })
@@ -232,8 +233,13 @@ async function main() {
   const output = resolve(options["output-dir"])
   await mkdir(output, { recursive: true })
   try {
-    const inventory = await buildInventory(workspace)
+    const right = options["skip-right-inventory"] ? null : commandsFor("right")
+    const inventory = await buildInventory(workspace, { left: commandsFor("left"), right })
     await writeFile(join(output, "inventory.json"), `${JSON.stringify({ ...inventory, normalization_rules: RULES }, null, 2)}\n`)
+    const differences = inventory.route_differences
+    if (differences && (differences.only_left.length || differences.only_right.length)) {
+      throw new ParityError(`routes only on the left hub: [${differences.only_left.join(", ")}]; only on the right hub: [${differences.only_right.join(", ")}]`)
+    }
     const seed = await createSeed(workspace)
     let coverage
     const runs = []
@@ -249,7 +255,7 @@ async function main() {
     const matrix = coverage.matrix(exclusion)
     await writeFile(join(output, "coverage.json"), `${JSON.stringify(matrix, null, 2)}\n`)
     const missed = mutations.filter(item => !item.detected)
-    const summary = { status: missed.length ? "fail" : "pass", seconds: Math.round((Date.now() - started) / 1000), runs, mutations, totals: matrix.totals }
+    const summary = { status: missed.length ? "fail" : "pass", right_routes_compared: Boolean(differences), seconds: Math.round((Date.now() - started) / 1000), runs, mutations, totals: matrix.totals }
     await writeFile(join(output, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`)
     console.table(runs[0].modules)
     console.table(matrix.totals)

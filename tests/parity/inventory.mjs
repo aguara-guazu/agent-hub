@@ -61,23 +61,43 @@ async function sourceRoutes(root) {
   return found
 }
 
-/** Routes come from the running reference (so generated registrations are included) and are cross-checked against the source. */
-async function registeredRoutes(workspace) {
-  const root = await prepareSandbox(join(workspace, "inventory"))
+/**
+ * Routes a hub registers, one "METHOD /path" line each in $PARITY_ROUTE_LOG. A Node hub gets them from the
+ * preload; any other implementation has to write the file itself when the variable is set.
+ */
+async function registeredRoutes(workspace, label, hubCommands) {
+  const root = await prepareSandbox(join(workspace, `inventory-${label}`))
   const log = join(root, "routes.log")
   const hub = new Hub({
-    label: "inventory", root, port: await freePort(), commands: DEFAULT_COMMANDS,
+    label: `inventory ${label}`, root, port: await freePort(), commands: hubCommands,
     env: { NODE_OPTIONS: `--import=${pathToFileURL(join(HERE, "route-hook.mjs")).href}`, PARITY_ROUTE_LOG: log },
   })
   try {
     await hub.start()
     const tools = await hub.request("POST", "/api/memory/mcp", { auth: "mcp", headers: { accept: "application/json, text/event-stream" }, body: { jsonrpc: "2.0", id: 1, method: "tools/list" } })
-    const lines = (await readFile(log, "utf8")).trim().split("\n")
-    return { lines: [...new Set(lines)], tools: tools.body.result.tools }
+    const written = await readFile(log, "utf8").catch(() => { throw new Error(`the ${label} hub wrote no route log (PARITY_ROUTE_LOG)`) })
+    return { lines: [...new Set(written.trim().split("\n"))], tools: tools.body.result.tools }
   } finally {
     await hub.stop()
     await rm(root, { recursive: true, force: true })
   }
+}
+
+/** Methods no client sends, plus the ones routers add by themselves. */
+const UNCOMPARED = ["HEAD", "OPTIONS", "TRACE", "QUERY"]
+
+/** Parameter names and syntax (`:id`, `{id}`, `{*rest}`) differ between routers. */
+const shape = line => {
+  const [method, path] = line.split(" ")
+  return `${method} ${path.replace(/\{\*[^}]*\}/g, "*").replace(/:[A-Za-z_]\w*|\{[^}]*\}/g, ":_")}`
+}
+
+export function routeDifferences(left, right) {
+  const only = (these, those) => {
+    const known = new Set(those.map(shape))
+    return these.filter(line => !UNCOMPARED.includes(line.split(" ")[0]) && !known.has(shape(line))).sort()
+  }
+  return { only_left: only(left, right), only_right: only(right, left) }
 }
 
 async function commands(root) {
@@ -95,8 +115,12 @@ async function commands(root) {
   ]
 }
 
-export async function buildInventory(workspace) {
-  const [modules, source, live, declared] = await Promise.all([declaredModules(), sourceRoutes(ROOT), registeredRoutes(workspace), commands(ROOT)])
+/** `left` is the reference the inventory describes; `right`, when given, must register the same routes. */
+export async function buildInventory(workspace, { left = DEFAULT_COMMANDS, right = null } = {}) {
+  const [modules, source, live, other, declared] = await Promise.all([
+    declaredModules(), sourceRoutes(ROOT), registeredRoutes(workspace, "left", left),
+    right ? registeredRoutes(workspace, "right", right) : null, commands(ROOT),
+  ])
   const routes = live.lines
     .map(line => { const [method, path] = line.split(" "); return { method, path } })
     .filter(route => !["HEAD", "OPTIONS"].includes(route.method))
@@ -110,5 +134,6 @@ export async function buildInventory(workspace) {
     source_routes_not_registered: [...source].filter(key => !key.startsWith("ALL ") && !registered.has(key)).sort(),
     tools: live.tools.map(tool => ({ name: tool.name, modules: operationModules(modules, tool.name), input_schema: tool.inputSchema })),
     commands: declared,
+    route_differences: other ? routeDifferences(live.lines, other.lines) : null,
   }
 }
