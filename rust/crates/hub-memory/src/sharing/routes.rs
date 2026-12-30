@@ -231,6 +231,7 @@ async fn call(store: &Store, services: &Services, request: Request) -> Result<Js
         "network" => network.configure(Some(&raw("settings"))).await,
         "create" => {
             let result = in_transaction(store, move |book| book.create(&project)).await?;
+            network.memberships_changed().await;
             network.tick().await;
             Ok(result)
         }
@@ -238,6 +239,7 @@ async fn call(store: &Store, services: &Services, request: Request) -> Result<Js
             let folder = optional(&input, "folder");
             let phrase = optional(&input, "phrase");
             let result = accept(store, raw("invitation"), folder, phrase, "user".into()).await?;
+            network.memberships_changed().await;
             network.tick().await;
             Ok(result)
         }
@@ -246,16 +248,21 @@ async fn call(store: &Store, services: &Services, request: Request) -> Result<Js
             let role = text(&input, "role");
             let invite = input["invite"] == json!(true);
             let revoke = input["revoke"] == json!(true);
-            in_transaction(store, move |book| {
+            let invitation = in_transaction(store, move |book| {
                 let packet = book.change_member(&project, &target, &role, invite, revoke)?;
                 let code = encode_invitation(&packet).map_err(projects::net)?;
                 Ok(value([("invitation", js(code.expose()))]))
             })
-            .await
+            .await?;
+            network.memberships_changed().await;
+            Ok(invitation)
         }
         "recover" => {
             let phrase = text(&input, "phrase");
-            in_transaction(store, move |book| book.recover(&project, &phrase)).await
+            let recovered =
+                in_transaction(store, move |book| book.recover(&project, &phrase)).await?;
+            network.memberships_changed().await;
+            Ok(recovered)
         }
         "recovery_phrase" => {
             in_transaction(store, move |book| book.recovery_phrase(&project)).await
@@ -280,6 +287,7 @@ async fn call(store: &Store, services: &Services, request: Request) -> Result<Js
                 .await?;
                 store.changed();
             }
+            network.memberships_changed().await;
             network.tick().await;
             Ok(result)
         }
