@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use url::form_urlencoded;
 
-use crate::connectors::http::{Bearer, Web};
+use crate::connectors::http::{Bearer, Web, WebBody, WebRequest};
 use crate::context::Clock;
 use crate::data::{Data, string, to_text, truthy};
 use crate::error::{Error, Result};
@@ -272,7 +272,18 @@ impl GoogleAuth {
         &self,
         fields: Vec<(&'static str, Secret<String>)>,
     ) -> Result<Secret<JsValue>> {
-        let answer = self.web.form(TOKEN, fields, PATIENCE).await;
+        let fields = fields
+            .iter()
+            .map(|(name, value)| (*name, value.expose().clone()))
+            .collect();
+        let request = WebRequest {
+            method: "POST",
+            url: TOKEN.to_owned(),
+            headers: Vec::new(),
+            body: Some(WebBody::Form(fields)),
+            timeout: PATIENCE,
+        };
+        let answer = self.web.send(request).await;
         let answer = answer.map_err(Error::from)?;
         let message =
             "Google no pudo autorizar o renovar la cuenta; revisá el cliente OAuth y reconectá";

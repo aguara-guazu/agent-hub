@@ -34,18 +34,25 @@ static CONSOLE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static SERVICE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9.-]{1,100}\.googleapis\.com$").ok());
 
+/// What a request sends, with its `Content-Type`.
+#[derive(Clone)]
+pub enum WebBody {
+    Json(JsValue),
+    /// `application/x-www-form-urlencoded`.
+    Form(Vec<(&'static str, String)>),
+}
+
 /// A request carries credentials: a redirection fails instead of taking them elsewhere.
 #[derive(Clone)]
 pub struct WebRequest {
     pub method: &'static str,
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
-    /// Sent as JSON, with its `Content-Type`.
-    pub body: Option<JsValue>,
+    pub body: Option<WebBody>,
     pub timeout: Duration,
 }
 
-/// The headers hold credentials.
+/// The headers and the body hold credentials.
 impl fmt::Debug for WebRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.method, self.url)
@@ -84,17 +91,6 @@ impl WebAnswer {
 pub trait Web: Send + Sync {
     /// Fails without an answer: no network, too long, a redirection.
     fn send(&self, request: WebRequest) -> Reply<'_, WebAnswer, JobFailure>;
-
-    /// `POST` of `application/x-www-form-urlencoded` fields, for the token endpoints of OAuth.
-    /// The fields hold credentials; a redirection fails, as in [`Web::send`].
-    fn form<'a>(
-        &'a self,
-        _url: &'a str,
-        _fields: Vec<(&'static str, Secret<String>)>,
-        _timeout: Duration,
-    ) -> Reply<'a, WebAnswer, JobFailure> {
-        Box::pin(async { Err(JobFailure::default()) })
-    }
 }
 
 /// A bearer that is renewed. It is asked for on every attempt, also after waiting for quota.
@@ -292,7 +288,7 @@ impl ProviderHttp {
                 method: if body.is_some() { "POST" } else { "GET" },
                 url: url.to_owned(),
                 headers,
-                body: body.cloned(),
+                body: body.cloned().map(WebBody::Json),
                 timeout: PATIENCE,
             };
             let answer = self.cancel.or(self.web.send(request)).await;

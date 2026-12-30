@@ -17,7 +17,9 @@ use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, stringify};
 use hub_memory::connectors::Connections;
 use hub_memory::connectors::google_auth::{GoogleAuth, GoogleBearer};
-use hub_memory::connectors::http::{Login, Pages, ProviderHttp, Web, WebAnswer, WebRequest};
+use hub_memory::connectors::http::{
+    Login, Pages, ProviderHttp, Web, WebAnswer, WebBody, WebRequest,
+};
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::{
@@ -112,29 +114,23 @@ impl Web for Outside {
             .headers
             .iter()
             .find(|(name, _)| *name == "Authorization");
+        let login = login.map(|(_, value)| value.clone());
+        let form = matches!(request.body, Some(WebBody::Form(_)));
+        let body = request.body.map(|body| match body {
+            WebBody::Json(body) => body.to_serde(),
+            WebBody::Form(fields) => json!(fields),
+        });
         let asked = json!({
             "method": request.method,
             "url": request.url,
-            "login": login.map(|(_, value)| value),
-            "body": request.body.as_ref().map(JsValue::to_serde),
+            "login": login,
+            "body": body,
         });
-        Box::pin(async { self.answer(asked) })
-    }
-
-    fn form<'a>(
-        &'a self,
-        url: &'a str,
-        fields: Vec<(&'static str, Secret<String>)>,
-        _: Duration,
-    ) -> Reply<'a, WebAnswer, JobFailure> {
-        let fields: Vec<Value> = fields
-            .iter()
-            .map(|(name, value)| json!([name, value.expose()]))
-            .collect();
-        let asked = json!({ "method": "POST", "url": url, "login": null, "body": fields });
-        Box::pin(async {
+        Box::pin(async move {
             // Long enough for concurrent renewals to overlap.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if form {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             self.answer(asked)
         })
     }
