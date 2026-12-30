@@ -27,9 +27,9 @@ use crate::decisions::exclusions::is_excluded_any;
 use crate::decisions::exclusions::{CONTROL_HEADER, referenced_message_ids};
 use crate::module::JobFailure;
 use crate::projects::files::{file_text, mime};
-use crate::projects::sources::FRAGMENT_UNITS;
+use crate::projects::sources::{self, FRAGMENT_UNITS};
 use crate::redact;
-use crate::sql::{jsons, write};
+use crate::sql::{jsons, write, write_blocking};
 use crate::transcriptions::transcript::split_text;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -183,25 +183,57 @@ struct Page {
     next: Option<String>,
 }
 
-/// Times a mail is taken up again before it is left as it is, so that one that always fails does
-/// not stop the mailbox for good.
+/// Times a mail is taken up again before it is left as it is, so that a stored one whose
+/// attachments or relations always fail does not stop the mailbox for good.
 const ATTEMPTS: u32 = 5;
 
+const STORED_MAIL: &str =
+    "SELECT entity_id FROM sources WHERE provider='google' AND account=$1 AND external_id=$2";
+
 impl Import<'_> {
-    /// The setting of a stored mail that still lacks its attachments or relations; its value is how
-    /// many times it was started.
+    /// The setting of a mail that still lacks attachments or relations: how many times it was
+    /// started and the steps already made, which resuming does not repeat.
     fn pending_key(&self, id: &str) -> String {
         format!("gmail_pending:{}:{id}", self.connector.id)
     }
 
-    async fn mark_pending(&self, id: &str) -> Result<(), Failed> {
+    /// `resumed` keeps the steps made before; a mail imported anew starts without any.
+    async fn mark_pending(&self, id: &str, resumed: bool) -> Result<(), Failed> {
         let key = self.pending_key(id);
         write(&self.store.context.db, move |sql| {
             sql.query(
-                "INSERT INTO settings(key,value) VALUES($1,'1') ON CONFLICT(key) DO UPDATE SET \
-                 value=CAST(settings.value AS INTEGER)+1",
-                &[key.into()],
+                "INSERT INTO settings(key,value) VALUES($1,'{\"tries\":1,\"done\":[]}') ON \
+                 CONFLICT(key) DO UPDATE SET value=json_set(settings.value,'$.tries',\
+                 json_extract(settings.value,'$.tries')+1,'$.done',json(CASE WHEN $2 THEN \
+                 json_extract(settings.value,'$.done') ELSE '[]' END))",
+                &[key.into(), Param::Number(f64::from(u8::from(resumed)))],
             )?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// The steps already made for a mail left halfway.
+    async fn steps(&self, id: &str) -> Result<HashSet<String>, Failed> {
+        let key = self.pending_key(id);
+        let query = "SELECT j.value AS step FROM settings s,json_each(s.value,'$.done') j WHERE \
+                     s.key=$1";
+        let rows = self
+            .store
+            .read(move |sql| jsons(&sql.query(query, &[key.into()])?))
+            .await?;
+        Ok(items(Some(&rows))
+            .iter()
+            .map(|row| shown(row.get("step")))
+            .collect())
+    }
+
+    async fn made(&self, id: &str, step: String) -> Result<(), Failed> {
+        let key = self.pending_key(id);
+        write(&self.store.context.db, move |sql| {
+            let query = "UPDATE settings SET value=json_insert(value,'$.done[#]',$2) WHERE key=$1";
+            sql.query(query, &[key.into(), step.into()])?;
             Ok(())
         })
         .await?;
@@ -218,11 +250,50 @@ impl Import<'_> {
         Ok(())
     }
 
+    /// The entity of a stored mail; `None` once the person removed it.
+    async fn stored(&self, id: &str) -> Result<Option<String>, Failed> {
+        let account = self.connector.id.clone();
+        let external = format!("gmail:{id}");
+        let entity = self.store.read(move |sql| {
+            let rows = sql.query(STORED_MAIL, &[account.into(), external.into()])?;
+            Ok(rows
+                .first()
+                .and_then(|row| row.text("entity_id"))
+                .map(str::to_owned))
+        });
+        Ok(entity.await?)
+    }
+
+    /// Keeps an attachment only while its mail is stored, both seen by the same transaction.
+    async fn keep_attachment(&self, input: Data, mail: &str) -> Result<Option<String>, Failed> {
+        let input = input.into_value().to_serde();
+        let account = self.connector.id.clone();
+        let external = format!("gmail:{mail}");
+        let kept = self.store.with_originals(move |store| {
+            let prepared = sources::prepare(Some(&input))?;
+            let directory = store.context.directory.clone();
+            let entity = write_blocking(&store.context.db, move |sql| {
+                let rows = sql.query(STORED_MAIL, &[account.into(), external.into()])?;
+                if rows.is_empty() {
+                    return Ok(None);
+                }
+                let actor = "connector:google";
+                let imported = sources::ingest(sql, &directory, &prepared, actor, false)?;
+                Ok(Some(imported.entity_id))
+            })?;
+            if entity.is_some() {
+                store.changed();
+            }
+            Ok(entity)
+        });
+        Ok(kept.await.map_err(JobFailure::from)?)
+    }
+
     /// Mails left halfway that are still to be finished.
     async fn pending(&self) -> Result<Vec<String>, Failed> {
         let prefix = self.pending_key("");
         let query = "SELECT substr(key,length($1)+1) AS id FROM settings WHERE instr(key,$1)=1 \
-                     AND CAST(value AS INTEGER)<$2 ORDER BY key";
+                     AND json_extract(value,'$.tries')<$2 ORDER BY key";
         let params = [prefix.into(), Param::Number(ATTEMPTS.into())];
         let rows = self
             .store
@@ -240,15 +311,7 @@ impl Import<'_> {
         let mut finished = 0;
         for id in self.pending().await? {
             self.run.check()?;
-            let account = self.connector.id.clone();
-            let external = format!("gmail:{id}");
-            let query = "SELECT id FROM sources WHERE provider='google' AND account=$1 AND \
-                         external_id=$2";
-            let stored = self
-                .store
-                .read(move |sql| jsons(&sql.query(query, &[account.into(), external.into()])?))
-                .await?;
-            if !items(Some(&stored)).is_empty() && self.import_message(&id, mailbox).await? {
+            if self.stored(&id).await?.is_some() && self.import_message(&id, mailbox, true).await? {
                 finished += 1;
             } else {
                 self.clear_pending(&id).await?;
@@ -471,8 +534,11 @@ impl Import<'_> {
             .iter()
             .map(|row| shown(row.get("external_id")))
             .collect();
+        let mut resumed = HashSet::new();
         for id in self.pending().await? {
-            known.remove(&format!("gmail:{id}"));
+            if known.remove(&format!("gmail:{id}")) {
+                resumed.insert(id);
+            }
         }
         let mut imported = 0;
         for id in ids {
@@ -482,7 +548,10 @@ impl Import<'_> {
                 continue;
             }
             let refs = vec![("message", id.clone())];
-            if !self.control(mailbox, refs).await? && self.import_message(id, mailbox).await? {
+            let resumed = resumed.contains(id);
+            if !self.control(mailbox, refs).await?
+                && self.import_message(id, mailbox, resumed).await?
+            {
                 imported += 1;
             } else {
                 self.clear_pending(id).await?;
@@ -508,7 +577,10 @@ impl Import<'_> {
 
     /// Whether the message was imported. It is classified by its headers, before any attachment
     /// is read or anything is kept.
-    async fn import_message(&self, id: &str, mailbox: &str) -> Result<bool, Failed> {
+    ///
+    /// A `resumed` mail is already stored: only the steps it lacks are made, and nothing once the
+    /// person removed it.
+    async fn import_message(&self, id: &str, mailbox: &str, resumed: bool) -> Result<bool, Failed> {
         let url = format!("{API}/messages/{}?format=full", encode_component(id));
         let message = match self.mail(&url).await {
             Ok(message) => message,
@@ -677,8 +749,16 @@ impl Import<'_> {
             ("attachments", attachments),
         ]);
         input.put("original".into(), original);
-        self.mark_pending(id).await?;
-        let (entity, _) = self.keep(input, false).await?;
+        self.mark_pending(id, resumed).await?;
+        let entity = match resumed {
+            true => self.stored(id).await?,
+            false => Some(self.keep(input, false).await?.0),
+        };
+        let Some(entity) = entity else {
+            self.clear_pending(id).await?;
+            return Ok(false);
+        };
+        let done = self.steps(id).await?;
 
         // Recipients do not speak in the message; their identities make them take part.
         let account = self.connector.id.clone();
@@ -690,17 +770,49 @@ impl Import<'_> {
             .read(move |sql| jsons(&sql.query(query, &[account.into(), wanted])?))
             .await?;
         for row in items(Some(&recipients)) {
-            self.relate(&entity, &shown(row.get("person_id")), "participant")
-                .await?;
+            let person = shown(row.get("person_id"));
+            let step = format!("participant:{person}");
+            if !done.contains(&step) {
+                self.relate(&entity, &person, "participant").await?;
+                self.made(id, step).await?;
+            }
         }
-        self.link_replies(&entity, message_id.as_deref(), in_reply_to.as_deref())
-            .await?;
-        for file in &mut files {
-            if let Some(data) = file.data.take() {
-                let stored = self
-                    .attachment(file, data, &subject, from.as_ref(), &occurred)
-                    .await?;
-                self.relate(&stored, &entity, "email_attachment").await?;
+        if !done.contains("replies") {
+            self.link_replies(&entity, message_id.as_deref(), in_reply_to.as_deref())
+                .await?;
+            self.made(id, "replies".to_owned()).await?;
+        }
+        for (index, file) in files.iter_mut().enumerate() {
+            let Some(data) = file.data.take() else {
+                continue;
+            };
+            let (imported, linked) = (format!("file:{index}:"), format!("linked:{index}"));
+            if done.contains(&linked) {
+                continue;
+            }
+            let before = done.iter().find_map(|step| step.strip_prefix(&imported));
+            let document = match before {
+                Some(document) => {
+                    let document = document.to_owned();
+                    let query = "SELECT 1 FROM entities WHERE id=$1";
+                    let kept = document.clone();
+                    let found = self
+                        .store
+                        .read(move |sql| Ok(!sql.query(query, &[kept.into()])?.is_empty()));
+                    found.await?.then_some(document)
+                }
+                None => {
+                    let source = (subject.as_str(), from.as_ref(), occurred.as_str());
+                    let document = self.attachment(id, file, data, source).await?;
+                    if let Some(document) = &document {
+                        self.made(id, format!("{imported}{document}")).await?;
+                    }
+                    document
+                }
+            };
+            if let Some(document) = document {
+                self.relate(&document, &entity, "email_attachment").await?;
+                self.made(id, linked).await?;
             }
         }
         self.clear_pending(id).await?;
@@ -915,12 +1027,11 @@ impl Import<'_> {
     /// Imports an attachment as a document and returns its entity.
     async fn attachment(
         &self,
+        mail: &str,
         file: &MailFile,
         mut content: Vec<u8>,
-        subject: &str,
-        from: Option<&Address>,
-        occurred: &str,
-    ) -> Result<String, Failed> {
+        (subject, from, occurred): (&str, Option<&Address>, &str),
+    ) -> Result<Option<String>, Failed> {
         let text = file.mime_type == "text/plain";
         let mut redacted = 0;
         if text {
@@ -987,7 +1098,6 @@ impl Import<'_> {
         original.assign(&attachment);
         original.set("data_base64", STANDARD.encode(&content));
         input.put("original".into(), original.into_value());
-        let (entity, _) = self.keep(input, false).await?;
-        Ok(entity)
+        self.keep_attachment(input, mail).await
     }
 }
