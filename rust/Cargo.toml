@@ -23,6 +23,7 @@ peeroxide = { path = "vendor/peeroxide/peeroxide" }
 peeroxide-dht = { path = "vendor/peeroxide/peeroxide-dht" }
 
 aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
+argon2 = "=0.5.3"
 base64 = "=0.22.1"
 bip39 = { version = "=2.2.0", features = ["zeroize"] }
 brotli = "=9.1.6"
@@ -77,3 +78,10 @@ print_stdout = "deny"
 [profile.release]
 debug = false
 strip = "symbols"
+
+# Slow on purpose: without optimization each password of a test takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
