@@ -65,6 +65,25 @@ fn require_join_topic(topics: &[[u8; 32]], rendezvous_topic: &[u8; 32]) -> Resul
     }
 }
 
+fn frame_type(value: &JsValue) -> Option<String> {
+    value
+        .get("type")
+        .and_then(JsValue::as_str_units)
+        .and_then(|text| text.to_utf8())
+}
+
+fn generic_send_allowed(value: &JsValue) -> Result<(), NetError> {
+    if frame_type(value).as_deref() == Some("ih_join") {
+        Err(NetError::new(
+            403,
+            "join_requires_topic",
+            "ih_join requiere el topic de descubrimiento autenticado",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub struct PeerSession {
     pub identity: InterhubPeerIdentity,
     pub projects: Vec<String>,
@@ -82,6 +101,11 @@ pub struct PeerSession {
 
 impl PeerSession {
     pub async fn send(&self, value: &JsValue) -> Result<(), NetError> {
+        generic_send_allowed(value)?;
+        self.send_unchecked(value).await
+    }
+
+    async fn send_unchecked(&self, value: &JsValue) -> Result<(), NetError> {
         let bytes = encode_frame(value)?;
         let (completed, result) = oneshot::channel();
         self.outbound
@@ -114,17 +138,14 @@ impl PeerSession {
         value: &JsValue,
     ) -> Result<(), NetError> {
         require_join_topic(&self.topics.snapshot(), rendezvous_topic)?;
-        let frame_type = value
-            .get("type")
-            .and_then(JsValue::as_str_units)
-            .and_then(|text| text.to_utf8());
+        let frame_type = frame_type(value);
         if frame_type.as_deref() != Some("ih_join") {
             return Err(NetError::invalid(
                 "join_frame_invalid",
                 "Se esperaba un pedido ih_join",
             ));
         }
-        self.send(value).await
+        self.send_unchecked(value).await
     }
 
     pub async fn next_frame(&mut self) -> Result<Option<ReceivedFrame>, NetError> {
@@ -314,6 +335,14 @@ pub async fn authenticate_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_send_rejects_join_frames() {
+        let join = JsValue::Object(vec![("type".into(), JsValue::String("ih_join".into()))]);
+        let have = JsValue::Object(vec![("type".into(), JsValue::String("ih_have".into()))]);
+        assert!(generic_send_allowed(&join).is_err());
+        assert!(generic_send_allowed(&have).is_ok());
+    }
 
     #[test]
     fn join_requires_the_exact_discovery_topic() {
