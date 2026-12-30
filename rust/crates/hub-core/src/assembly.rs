@@ -13,6 +13,7 @@ use hub_memory::agents::teams::Catalog;
 use hub_memory::agents::teams::service::{Fleet, Ground};
 use hub_memory::agents::usage::Usage;
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
+use hub_memory::assistants::teams::AssistantResidents;
 use hub_memory::connectors::Connections;
 use hub_memory::connectors::google_auth::GoogleAuth;
 use hub_memory::connectors::http::Web;
@@ -170,7 +171,9 @@ fn modules(
     let projects = Projects::new(
         store.clone(),
         Neighbors {
-            farewell: Arc::new(Others { channels }),
+            farewell: Arc::new(Others {
+                channels: channels.clone(),
+            }),
             infer: outside.infer.clone(),
             media: transcriptions.clone(),
             tracking: Arc::new(Absent),
@@ -190,8 +193,9 @@ fn modules(
         Arc::new(Connections::new(store.clone(), google, web.clone())),
         Arc::new(System::new(store.clone(), None)),
         sharing,
+        channels.clone(),
     ];
-    modules.extend(agents(chat, wiring, outside, book));
+    modules.extend(agents(chat, channels, wiring, outside, book));
     modules
 }
 
@@ -201,7 +205,13 @@ fn chat(store: &Store, book: &Book) -> Chat {
     Chat::new(store.clone(), Timing::default(), quotas)
 }
 
-fn agents(chat: Chat, wiring: &Wiring, outside: &Outside, book: Book) -> [Arc<dyn Module>; 3] {
+fn agents(
+    chat: Chat,
+    channels: Arc<Interhub>,
+    wiring: &Wiring,
+    outside: &Outside,
+    book: Book,
+) -> [Arc<dyn Module>; 3] {
     let (allowed, switches) = (book.clone(), book.store.clone());
     let fleet = Ground {
         launcher: outside.launcher.clone(),
@@ -210,14 +220,14 @@ fn agents(chat: Chat, wiring: &Wiring, outside: &Outside, book: Book) -> [Arc<dy
         programs: outside.programs.clone(),
         catalog: outside.catalog.clone(),
         priority: Arc::new(move || switches.on(PRIORITY)),
-        residents: None,
+        residents: Some(Arc::new(AssistantResidents)),
     };
     let fleet = Fleet::new(chat.clone(), wiring, fleet);
     let teams = fleet.teams();
     let reach = Reach {
         programs: outside.programs.clone(),
         workers: Some(teams.workers()),
-        neighbours: None,
+        neighbours: Some(channels),
         allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
     };
     let book = Arc::new(book);
