@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use rand::Rng;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use peeroxide_dht::crypto::hash;
 use peeroxide_dht::hyperdht::{HyperDhtHandle, KeyPair};
@@ -43,6 +44,10 @@ const RECOVERY_LOOKUPS: [Duration; 3] = [
     Duration::from_secs(45),
 ];
 
+/// How long an announce is withdrawn for, so that a swarm stops soon without a
+/// network: the nodes that keep it drop it by themselves later.
+const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub(crate) enum DiscoveryEvent {
     PeerFound {
         public_key: [u8; 32],
@@ -69,10 +74,22 @@ pub(crate) struct PeerDiscoveryConfig {
     pub join: u64,
     pub is_server: bool,
     pub is_client: bool,
+    /// The earlier join of the topic, which may still be withdrawing the
+    /// announce that this one makes again.
+    pub previous: Option<JoinHandle<()>>,
+}
+
+/// Take back the announce of `target`, so that nobody dials a key that no
+/// longer answers for it.
+pub(crate) async fn withdraw(dht: &HyperDhtHandle, target: [u8; 32], key_pair: &KeyPair) {
+    let withdrawn = dht.withdraw(target, key_pair);
+    if tokio::time::timeout(WITHDRAW_TIMEOUT, withdrawn).await.is_err() {
+        tracing::debug!("announce not withdrawn: no answer from the nodes that keep it");
+    }
 }
 
 pub(crate) async fn run_discovery(
-    config: PeerDiscoveryConfig,
+    mut config: PeerDiscoveryConfig,
     dht: HyperDhtHandle,
     key_pair: KeyPair,
     relay_addresses: Vec<Ipv4Peer>,
@@ -80,6 +97,10 @@ pub(crate) async fn run_discovery(
     mut refresh_rx: mpsc::UnboundedReceiver<()>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
+    if let Some(previous) = config.previous.take() {
+        let _ = previous.await;
+    }
+
     // Failed refreshes in a row. Node refreshes again only after the full
     // interval, or when the network comes back online; a refresh that failed
     // or reached no node is tried again here after a short wait instead, so
@@ -89,13 +110,14 @@ pub(crate) async fn run_discovery(
     // Recovery lookups left to make, see [`RECOVERY_LOOKUPS`].
     let mut recovery_lookups = 0;
 
-    loop {
+    // Ends when the topic is left, or without word when the swarm is dropped.
+    let left = loop {
         let empty_before = matches!(dht.table_size().await, Ok(0));
         // A leave cancels the refresh in progress too, so that it makes no
         // announce after the topic is left.
         let (problems, empty_lookup) = tokio::select! {
             biased;
-            _ = &mut cancel_rx => break,
+            left = &mut cancel_rx => break left.is_ok(),
             result = do_refresh(&config, &dht, &key_pair, &relay_addresses, &event_tx) => result,
         };
 
@@ -145,10 +167,14 @@ pub(crate) async fn run_discovery(
 
         tokio::select! {
             biased;
-            _ = &mut cancel_rx => break,
+            left = &mut cancel_rx => break left.is_ok(),
             _ = refresh_rx.recv() => {}
             _ = wait_before_refresh(&dht, delay, table_empty) => {}
         }
+    };
+
+    if left && config.is_server {
+        withdraw(&dht, config.topic, &key_pair).await;
     }
 }
 

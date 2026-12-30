@@ -31,7 +31,7 @@ use peeroxide_dht::socket_pool::SocketPool;
 
 use crate::connection_set::{ConnectionSet, ConnectionSlot, Released, SlotRelease};
 use crate::error::SwarmError;
-use crate::peer_discovery::{run_discovery, DiscoveryEvent, PeerDiscoveryConfig};
+use crate::peer_discovery::{run_discovery, withdraw, DiscoveryEvent, PeerDiscoveryConfig};
 use crate::peer_info::{PeerInfo, PeerTopics, Priority};
 use crate::server_setups::{Origin, ServerSetup, ServerSetups, Stage};
 
@@ -81,10 +81,10 @@ const SERVER_RELAY_SETUP_TIMEOUT: Duration = Duration::from_secs(50);
 const MAX_SERVER_SETUPS: usize = 4_096;
 
 /// How long a dial has, all of it, before it counts as failed and is tried
-/// again later. Each step of one has its own limit (a handshake 10 s, the
+/// again later. Each step of one has its own limit (a handshake 4 s, the
 /// holepunch 30 s, a relay 15 s from its connection to its pairing, the
 /// stream's setup 20 s), but a dial goes through as many candidates as it
-/// finds, one after another, so this is a policy rather than a bound on a
+/// finds, two at a time, so this is a policy rather than a bound on a
 /// dial that would succeed: it keeps a dial from holding one of the
 /// `max_parallel` dials, and a `max_peers` slot, for longer.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(90);
@@ -592,6 +592,9 @@ impl SwarmHandle {
     }
 
     /// Destroy the swarm, cancelling all discovery and closing connections.
+    ///
+    /// It returns once the swarm has withdrawn its announces and left the DHT,
+    /// as Node's `destroy`: a few seconds at most.
     pub async fn destroy(&self) -> Result<(), SwarmError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(SwarmCommand::Destroy { reply_tx }).await;
@@ -629,7 +632,6 @@ enum SwarmCommand {
     },
 }
 
-#[allow(dead_code)] // Fields read during leave/unannounce (future)
 struct TopicState {
     is_server: bool,
     is_client: bool,
@@ -638,6 +640,8 @@ struct TopicState {
     refreshed: bool,
     /// Tells this join of the topic from an earlier one.
     join: u64,
+    /// The discovery, which ends once it has withdrawn its announce.
+    task: JoinHandle<()>,
 }
 
 /// See [`SwarmActor::occupancy`].
@@ -671,6 +675,8 @@ struct SwarmActor {
     local_port: u16,
 
     topics: HashMap<[u8; 32], TopicState>,
+    /// The discoveries of the topics left, which are withdrawing their announce.
+    leaving: HashMap<[u8; 32], JoinHandle<()>>,
     discovery_event_tx: mpsc::UnboundedSender<DiscoveryEvent>,
 
     peers: HashMap<[u8; 32], PeerInfo>,
@@ -684,6 +690,7 @@ struct SwarmActor {
 
     active_connects: usize,
     flush_waiters: Vec<oneshot::Sender<Result<(), SwarmError>>>,
+    destroy_waiter: Option<oneshot::Sender<Result<(), SwarmError>>>,
 
     // Passive-holepunch state. When the server is firewalled, each accepted
     // handshake stages an InFlightHolepunch entry instead of immediately
@@ -943,6 +950,7 @@ pub async fn spawn(
         runtime_handle: runtime.handle(),
         local_port: primary_socket_port,
         topics: HashMap::new(),
+        leaving: HashMap::new(),
         discovery_event_tx,
         peers: HashMap::new(),
         connections: ConnectionSet::new(slot_release_tx),
@@ -955,6 +963,7 @@ pub async fn spawn(
         }),
         active_connects: 0,
         flush_waiters: Vec::new(),
+        destroy_waiter: None,
         connects: HashMap::new(),
         pending_handshakes: HashMap::new(),
         server_setups: ServerSetups::new(MAX_SERVER_SETUPS),
@@ -1048,19 +1057,33 @@ impl SwarmActor {
             }
         }
 
+        let mut withdrawing: Vec<JoinHandle<()>> = self.leaving.drain().map(|(_, task)| task).collect();
         for (_, state) in self.topics.drain() {
             if let Some(cancel) = state.cancel_tx {
                 let _ = cancel.send(());
             }
+            withdrawing.push(state.task);
         }
 
+        let target = hash(&self.key_pair.public_key);
         if self.server_registered {
-            let target = hash(&self.key_pair.public_key);
             self.dht.unregister_server(&target);
             self.server_registered = false;
         }
 
+        // As Node's `destroy`, which waits for its discoveries and its server
+        // to unannounce. The key of this swarm dies with it: whoever found it
+        // later would dial it in vain, and keep a dial from a live peer.
+        tokio::join!(withdraw(&self.dht, target, &self.key_pair), async {
+            for task in withdrawing {
+                let _ = task.await;
+            }
+        });
+
         let _ = self.dht.destroy().await;
+        if let Some(waiter) = self.destroy_waiter.take() {
+            let _ = waiter.send(Ok(()));
+        }
     }
 
     /// Returns `true` when the actor should shut down.
@@ -1109,7 +1132,7 @@ impl SwarmActor {
                     self.dht.unregister_server(&target);
                     self.server_registered = false;
                 }
-                let _ = reply_tx.send(Ok(()));
+                self.destroy_waiter = Some(reply_tx);
                 true
             }
         }
@@ -1136,12 +1159,13 @@ impl SwarmActor {
             .as_ref()
             .map_or_else(Vec::new, |a| vec![a.clone()]);
 
-        tokio::spawn(run_discovery(
+        let task = tokio::spawn(run_discovery(
             PeerDiscoveryConfig {
                 topic,
                 join,
                 is_server: server,
                 is_client: client,
+                previous: self.leaving.remove(&topic),
             },
             self.dht.clone(),
             self.key_pair.clone(),
@@ -1160,6 +1184,7 @@ impl SwarmActor {
                 refresh_tx,
                 refreshed: false,
                 join,
+                task,
             },
         );
         Ok(())
@@ -1170,6 +1195,8 @@ impl SwarmActor {
             if let Some(cancel) = state.cancel_tx {
                 let _ = cancel.send(());
             }
+            self.leaving.retain(|_, task| !task.is_finished());
+            self.leaving.insert(topic, state.task);
             for peer in self.peers.values_mut() {
                 peer.remove_topic(&topic);
             }

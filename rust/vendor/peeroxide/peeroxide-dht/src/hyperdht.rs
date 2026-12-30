@@ -1,5 +1,6 @@
 #![deny(clippy::all)]
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,7 +10,8 @@ use ed25519_dalek::SigningKey;
 use rand::random;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 use libudx::{UdxAsyncStream, UdxRuntime, UdxSocket};
 
@@ -37,8 +39,10 @@ use crate::persistent::{
 };
 use crate::protomux::Mux;
 use crate::query::QueryReply;
-use crate::router::{ForwardEntry, HandshakeAction, HolepunchAction, Router};
-use crate::rpc::{DhtConfig, DhtError, DhtHandle, UserQueryParams, UserRequestParams};
+use crate::router::{ForwardEntry, HandshakeAction, HandshakeResult, HolepunchAction, Router};
+use crate::rpc::{
+    DhtConfig, DhtError, DhtHandle, ResponseData, UserQueryParams, UserRequestParams,
+};
 use crate::secret_stream::{SecretStream, SecretStreamError};
 use crate::secure_payload::SecurePayload;
 use crate::socket_pool::SocketPool;
@@ -61,6 +65,14 @@ const PASSIVE_PUNCHER_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// How long a connection through a relay has from the start of its
 /// connection to the relay to the relay's pairing, as Node's `relayTimeout`.
 const RELAY_PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a node keeps a record that is not announced again, as Node's
+/// `maxAge`.
+const RECORD_AGE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// How many relays a handshake goes through at once, as Node's `Semaphore(2)`
+/// in `findAndConnect`.
+const PARALLEL_HANDSHAKES: usize = 2;
 
 /// How long the relay's given addresses are tried alone, before the relay is
 /// also dialled by its key, the two racing for the rest of
@@ -491,6 +503,43 @@ impl fmt::Debug for PeerConnection {
     }
 }
 
+/// The nodes asked to keep a record, and when, by its target and its key.
+type Announced = HashMap<([u8; 32], [u8; 32]), Vec<(Ipv4Peer, Instant)>>;
+
+/// The value of an ANNOUNCE or an UNANNOUNCE for the node that gave `token`.
+fn signed_record(
+    target: &[u8; 32],
+    token: &[u8; 32],
+    node_id: &NodeId,
+    relay_addresses: Vec<Ipv4Peer>,
+    key_pair: &KeyPair,
+    namespace: &[u8; 32],
+) -> Result<Vec<u8>, HyperDhtError> {
+    let peer = HyperPeer {
+        public_key: key_pair.public_key,
+        relay_addresses,
+    };
+    let encoded = encode_hyper_peer_to_bytes(&peer)?;
+    let signable = ann_signable(target, token, node_id, &encoded, &[], namespace);
+    let record = AnnounceMessage {
+        peer: Some(peer),
+        refresh: None,
+        signature: Some(sign_detached(&signable, &key_pair.secret_key)),
+        bump: 0,
+    };
+    Ok(encode_announce_to_bytes(&record)?)
+}
+
+/// A peer's answer to a handshake.
+struct Answered {
+    /// The relay that brought it.
+    relay: Ipv4Peer,
+    handshake: HandshakeResult,
+    payload: NoisePayload,
+    noise: NoiseWrapResult,
+    local_stream_id: u32,
+}
+
 /// Configuration used by the server-side handshake and holepunch handler.
 #[non_exhaustive]
 pub struct ServerConfig {
@@ -766,6 +815,7 @@ pub struct HyperDhtHandle {
     server_tx: mpsc::UnboundedSender<ServerEvent>,
     admin_tx: mpsc::UnboundedSender<AdminRequest>,
     current_relays: Arc<Mutex<Vec<RelayInfo>>>,
+    announced: Arc<Mutex<Announced>>,
 }
 
 impl HyperDhtHandle {
@@ -851,85 +901,69 @@ impl HyperDhtHandle {
             })
             .await?;
 
-        let mut closest_nodes = Vec::new();
-        let mut acknowledged = 0;
-        let mut accepted_relays: Vec<RelayInfo> = Vec::new();
+        let closest_nodes: Vec<Ipv4Peer> = replies.iter().map(|r| r.from.clone()).collect();
+        self.remember_announce(target, key_pair, &closest_nodes);
 
-        for reply in &replies {
-            closest_nodes.push(reply.from.clone());
+        // Stored record uses caller-provided relays verbatim, matching
+        // Node `_requestAnnounce`: `ann.peer.relayAddresses = relayAddresses || []`.
+        // Closest-ack accumulation lives only in handle-state
+        // (`current_relay_addresses` below) for *subsequent* announces
+        // to consume — it is NEVER written into a stored peer record.
+        // Do not "fix" this by re-adding per-record accumulation; the
+        // TOPIC-close nodes don't hold FE for `hash(pk)`, so advertising
+        // them as PEER_HANDSHAKE relays yields "empty reply".
+        let record_relays: Vec<Ipv4Peer> = relay_addresses.iter().take(3).cloned().collect();
 
-            let token = match &reply.token {
-                Some(t) => *t,
-                None => continue,
-            };
-            let node_id = match &reply.from_id {
-                Some(id) => *id,
-                None => continue,
-            };
-
-            // Stored record uses caller-provided relays verbatim, matching
-            // Node `_requestAnnounce`: `ann.peer.relayAddresses = relayAddresses || []`.
-            // Closest-ack accumulation lives only in handle-state
-            // (`current_relay_addresses` below) for *subsequent* announces
-            // to consume — it is NEVER written into a stored peer record.
-            // Do not "fix" this by re-adding per-record accumulation; the
-            // TOPIC-close nodes don't hold FE for `hash(pk)`, so advertising
-            // them as PEER_HANDSHAKE relays yields "empty reply".
-            let record_relays: Vec<Ipv4Peer> = relay_addresses.iter().take(3).cloned().collect();
-
-            let peer = HyperPeer {
-                public_key: key_pair.public_key,
-                relay_addresses: record_relays,
-            };
-
-            let peer_encoded = encode_hyper_peer_to_bytes(&peer)?;
-            let signable =
-                ann_signable(&target, &token, &node_id, &peer_encoded, &[], &NS_ANNOUNCE);
-            let signature = sign_detached(&signable, &key_pair.secret_key);
-
-            let ann = AnnounceMessage {
-                peer: Some(peer),
-                refresh: None,
-                signature: Some(signature),
-                bump: 0,
-            };
-            let ann_bytes = encode_announce_to_bytes(&ann)?;
-
-            let ack = self
-                .dht
-                .request(
-                    UserRequestParams {
-                        token: Some(token),
-                        command: ANNOUNCE,
-                        target: Some(target),
-                        value: Some(ann_bytes),
-                        timeout_ms: None,
-                        retries: None,
-                    },
-                    &reply.from.host,
-                    reply.from.port,
-                )
-                .await;
-            // A node that did not take the announce is no relay for it, as
-            // Node's `Announcer._commit` returns on `res.error !== 0`.
-            if !matches!(ack, Ok(ref r) if r.error == 0) {
+        // All at once, as Node's query commits: one that does not answer only
+        // delays the announce by its own wait.
+        let mut commits = JoinSet::new();
+        for (at, reply) in replies.into_iter().enumerate() {
+            let (Some(token), Some(node_id)) = (reply.token, reply.from_id) else {
                 continue;
-            }
-            acknowledged += 1;
-
-            // Accumulate this acker into handle-state relay list (Node
-            // `Announcer._commit`: `if (relayAddresses.length < 3)
-            // relayAddresses.push({ host: msg.from.host, port: msg.from.port })`
-            // and `relays.push({ relayAddress: msg.from, peerAddress: msg.to })`).
-            // We push only once per accepted reply and cap at 3. Dedup is
-            // implicit — each `reply.from` is a distinct DHT node.
-            if accepted_relays.len() < 3 {
-                accepted_relays.push(RelayInfo {
-                    relay_address: reply.from.clone(),
-                    peer_address: reply.to.clone(),
-                });
-            }
+            };
+            let record = signed_record(
+                &target,
+                &token,
+                &node_id,
+                record_relays.clone(),
+                key_pair,
+                &NS_ANNOUNCE,
+            )?;
+            let dht = self.dht.clone();
+            commits.spawn(async move {
+                let request = UserRequestParams {
+                    token: Some(token),
+                    command: ANNOUNCE,
+                    target: Some(target),
+                    value: Some(record),
+                    timeout_ms: None,
+                    retries: None,
+                };
+                let ack = dht.request(request, &reply.from.host, reply.from.port).await;
+                // A node that did not take the announce is no relay for it, as
+                // Node's `Announcer._commit` returns on `res.error !== 0`.
+                matches!(ack, Ok(ref r) if r.error == 0).then_some((at, reply))
+            });
         }
+        let mut accepted = Vec::new();
+        while let Some(commit) = commits.join_next().await {
+            accepted.extend(commit.ok().flatten());
+        }
+        accepted.sort_by_key(|(at, _)| *at);
+        let acknowledged = accepted.len();
+
+        // The closest that took it are the handle-state relay list (Node
+        // `Announcer._commit`: `if (relayAddresses.length < 3)
+        // relayAddresses.push({ host: msg.from.host, port: msg.from.port })`
+        // and `relays.push({ relayAddress: msg.from, peerAddress: msg.to })`).
+        let accepted_relays: Vec<RelayInfo> = accepted
+            .into_iter()
+            .take(3)
+            .map(|(_, reply)| RelayInfo {
+                relay_address: reply.from,
+                peer_address: reply.to,
+            })
+            .collect();
 
         // Only update handle-state `current_relay_addresses` when announcing
         // on `hash(public_key)` (self-announce). Topic-announces also produce
@@ -1015,57 +1049,89 @@ impl HyperDhtHandle {
             })
             .await?;
 
-        for reply in &replies {
-            let token = match &reply.token {
-                Some(t) => *t,
-                None => continue,
-            };
-            let node_id = match &reply.from_id {
-                Some(id) => *id,
-                None => continue,
-            };
-
-            let peer = HyperPeer {
-                public_key: key_pair.public_key,
-                relay_addresses: vec![],
-            };
-            let peer_encoded = encode_hyper_peer_to_bytes(&peer)?;
-            let signable = ann_signable(
-                &target,
-                &token,
-                &node_id,
-                &peer_encoded,
-                &[],
-                &NS_UNANNOUNCE,
-            );
-            let signature = sign_detached(&signable, &key_pair.secret_key);
-
-            let ann = AnnounceMessage {
-                peer: Some(peer),
-                refresh: None,
-                signature: Some(signature),
-                bump: 0,
-            };
-            let ann_bytes = encode_announce_to_bytes(&ann)?;
-
-            let _ = self
-                .dht
-                .request(
-                    UserRequestParams {
-                        token: Some(token),
-                        command: UNANNOUNCE,
-                        target: Some(target),
-                        value: Some(ann_bytes),
-                        timeout_ms: None,
-                        retries: None,
-                    },
-                    &reply.from.host,
-                    reply.from.port,
-                )
-                .await;
+        let mut asked = JoinSet::new();
+        for reply in replies {
+            if let (Some(token), Some(node_id)) = (reply.token, reply.from_id) {
+                let (dht, key_pair) = (self.clone(), key_pair.clone());
+                asked.spawn(async move {
+                    dht.unannounce_at(target, &key_pair, &reply.from, token, node_id)
+                        .await
+                });
+            }
         }
-
+        while asked.join_next().await.is_some() {}
         Ok(())
+    }
+
+    /// Remove the record of `key_pair` under `target` from the nodes that
+    /// [`Self::announce`] asked to keep it, as Node's `unannounce` with
+    /// `onlyClosestNodes`: a peer that finds it dials a key nobody answers for.
+    pub async fn withdraw(&self, target: [u8; 32], key_pair: &KeyPair) {
+        let nodes = match self.announced.lock() {
+            Ok(mut announced) => announced.remove(&(target, key_pair.public_key)),
+            Err(_) => None,
+        };
+        let mut asked = JoinSet::new();
+        for (node, _) in nodes.unwrap_or_default() {
+            let (dht, key_pair) = (self.clone(), key_pair.clone());
+            asked.spawn(async move {
+                // Only for its token, which any command brings.
+                let request = UserRequestParams {
+                    token: None,
+                    command: LOOKUP,
+                    target: Some(target),
+                    value: None,
+                    timeout_ms: None,
+                    retries: None,
+                };
+                let reply = dht.dht.request(request, &node.host, node.port).await?;
+                if let (Some(token), Some(node_id)) = (reply.token, reply.id) {
+                    dht.unannounce_at(target, &key_pair, &node, token, node_id)
+                        .await?;
+                }
+                Ok::<_, HyperDhtError>(())
+            });
+        }
+        while asked.join_next().await.is_some() {}
+    }
+
+    async fn unannounce_at(
+        &self,
+        target: [u8; 32],
+        key_pair: &KeyPair,
+        node: &Ipv4Peer,
+        token: [u8; 32],
+        node_id: NodeId,
+    ) -> Result<(), HyperDhtError> {
+        let record = signed_record(
+            &target,
+            &token,
+            &node_id,
+            Vec::new(),
+            key_pair,
+            &NS_UNANNOUNCE,
+        )?;
+        let request = UserRequestParams {
+            token: Some(token),
+            command: UNANNOUNCE,
+            target: Some(target),
+            value: Some(record),
+            timeout_ms: None,
+            retries: None,
+        };
+        self.dht.request(request, &node.host, node.port).await?;
+        Ok(())
+    }
+
+    /// Note who is asked to keep a record, and forget who no longer does.
+    fn remember_announce(&self, target: [u8; 32], key_pair: &KeyPair, nodes: &[Ipv4Peer]) {
+        let Ok(mut announced) = self.announced.lock() else {
+            return;
+        };
+        let kept = announced.entry((target, key_pair.public_key)).or_default();
+        kept.retain(|(node, at)| at.elapsed() < RECORD_AGE && !nodes.contains(node));
+        let now = Instant::now();
+        kept.extend(nodes.iter().map(|node| (node.clone(), now)));
     }
 
     // ── IMMUTABLE_PUT ────────────────────────────────────────────────────────
@@ -1453,17 +1519,8 @@ impl HyperDhtHandle {
         runtime: &UdxRuntime,
         opts: &ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
-        let mut last_err = HyperDhtError::NoRelayNodes;
-        for hint in hints {
-            match self
-                .connect_through_node(key_pair, &remote_public_key, hint, runtime, opts)
-                .await
-            {
-                Ok(conn) => return Ok(conn),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        self.connect_through_nodes(key_pair, &remote_public_key, hints.to_vec(), runtime, opts)
+            .await
     }
 
     /// Like [`Self::connect_with_nodes`] but accepts a [`ConnectOpts`] options bag.
@@ -1478,23 +1535,28 @@ impl HyperDhtHandle {
         runtime: &UdxRuntime,
         opts: ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
-        let mut last_err = HyperDhtError::NoRelayNodes;
-        let mut tried: Vec<(String, u16)> = Vec::new();
-
-        // Phase 1: Optimistic pre-connect through provided relay addresses.
-        for relay in relay_addresses {
-            tried.push((relay.host.clone(), relay.port));
-            match self
-                .connect_through_node(key_pair, &remote_public_key, relay, runtime, &opts)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!(relay = %format!("{}:{}", relay.host, relay.port), err = %e, "pre-connect relay attempt failed");
-                    last_err = e;
+        let mut tried: Vec<Ipv4Peer> = Vec::new();
+        // The nodes of `found` not tried yet, which now they are.
+        let mut untried = |found: &mut dyn Iterator<Item = &Ipv4Peer>| {
+            let mut new = Vec::new();
+            for node in found {
+                if !tried.contains(node) {
+                    tried.push(node.clone());
+                    new.push(node.clone());
                 }
             }
-        }
+            new
+        };
+
+        // Phase 1: Optimistic pre-connect through provided relay addresses.
+        let relays = untried(&mut relay_addresses.iter());
+        let connected = self
+            .connect_through_nodes(key_pair, &remote_public_key, relays, runtime, &opts)
+            .await;
+        let mut last_err = match connected {
+            Ok(conn) => return Ok(conn),
+            Err(e) => e,
+        };
 
         let target = hash(&remote_public_key);
 
@@ -1502,7 +1564,7 @@ impl HyperDhtHandle {
         // returned a stored peer record under this target). Their `reply.from`
         // address is a verified PEER_HANDSHAKE forwarder. This mirrors Node's
         // `findAndConnect` which does `dht.findPeer(c.target)` and tries each
-        // `data.from`.
+        // `data.from`. The relays their records name come after them.
         let peer_replies = self.query_find_peer(target).await.unwrap_or_else(|e| {
             tracing::debug!(err = %e, "connect_with_nodes: FIND_PEER query failed");
             Vec::new()
@@ -1511,81 +1573,24 @@ impl HyperDhtHandle {
             reply_count = peer_replies.len(),
             "connect_with_nodes: FIND_PEER completed"
         );
-
-        for reply in &peer_replies {
-            if reply.value.is_none() {
-                continue;
-            }
-            if tried
-                .iter()
-                .any(|(h, p)| h == &reply.from.host && *p == reply.from.port)
-            {
-                continue;
-            }
-            tried.push((reply.from.host.clone(), reply.from.port));
-            tracing::debug!(
-                relay = %format!("{}:{}", reply.from.host, reply.from.port),
-                "connect_with_nodes: trying FE-holder"
-            );
-            match self
-                .connect_through_node(key_pair, &remote_public_key, &reply.from, runtime, &opts)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!(
-                        relay = %format!("{}:{}", reply.from.host, reply.from.port),
-                        err = %e,
-                        "FE-holder relay attempt failed"
-                    );
-                    last_err = e;
-                }
-            }
-        }
-
-        for reply in &peer_replies {
-            if let Some(value) = &reply.value {
-                if let Ok(peer) = decode_hyper_peer_from_bytes(value) {
-                    for relay in &peer.relay_addresses {
-                        if tried
-                            .iter()
-                            .any(|(h, p)| h == &relay.host && *p == relay.port)
-                        {
-                            continue;
-                        }
-                        tried.push((relay.host.clone(), relay.port));
-                        match self
-                            .connect_through_node(
-                                key_pair,
-                                &remote_public_key,
-                                relay,
-                                runtime,
-                                &opts,
-                            )
-                            .await
-                        {
-                            Ok(result) => return Ok(result),
-                            Err(e) => {
-                                tracing::debug!(
-                                    relay = %format!("{}:{}", relay.host, relay.port),
-                                    err = %e,
-                                    "peer-record relay attempt failed"
-                                );
-                                last_err = e;
-                            }
-                        }
-                    }
-                }
+        let holders = || peer_replies.iter().filter(|reply| reply.value.is_some());
+        let named: Vec<Ipv4Peer> = holders()
+            .filter_map(|reply| decode_hyper_peer_from_bytes(reply.value.as_ref()?).ok())
+            .flat_map(|peer| peer.relay_addresses)
+            .collect();
+        let relays = untried(&mut holders().map(|reply| &reply.from).chain(&named));
+        if !relays.is_empty() {
+            let connected = self
+                .connect_through_nodes(key_pair, &remote_public_key, relays, runtime, &opts)
+                .await;
+            match connected {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last_err = e,
             }
         }
 
         // Phase 3: Fallback to FIND_NODE walk for closer nodes the DHT routing
         // table reaches but that didn't return an FE record (e.g. mid-refresh).
-        let table_size = self.dht.table_size().await.unwrap_or(0);
-        tracing::debug!(
-            table_size,
-            "connect_with_nodes: routing table size before FIND_NODE"
-        );
         let node_replies = self
             .dht
             .find_node(target)
@@ -1600,58 +1605,16 @@ impl HyperDhtHandle {
             return Err(HyperDhtError::PeerNotFound);
         }
 
-        let mut candidates: Vec<Ipv4Peer> = Vec::new();
-        for reply in &node_replies {
-            candidates.push(reply.from.clone());
-            for cn in &reply.closer_nodes {
-                if !candidates
-                    .iter()
-                    .any(|c| c.host == cn.host && c.port == cn.port)
-                {
-                    candidates.push(cn.clone());
-                }
-            }
-        }
-        tracing::debug!(
-            candidate_count = candidates.len(),
-            "connect_with_nodes: total FIND_NODE candidates (replies + closer_nodes)"
-        );
-
-        for (i, candidate) in candidates.iter().enumerate() {
-            let skip = tried
+        let relays = untried(
+            &mut node_replies
                 .iter()
-                .any(|(h, p)| h == &candidate.host && *p == candidate.port);
-            tracing::debug!(
-                i,
-                candidate = %format!("{}:{}", candidate.host, candidate.port),
-                skip,
-                "connect_with_nodes: candidate check"
-            );
-            if skip {
-                continue;
-            }
-            tried.push((candidate.host.clone(), candidate.port));
-            tracing::debug!(
-                candidate = %format!("{}:{}", candidate.host, candidate.port),
-                "connect_with_nodes: trying node candidate"
-            );
-            match self
-                .connect_through_node(key_pair, &remote_public_key, candidate, runtime, &opts)
-                .await
-            {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    tracing::debug!(
-                        relay = %format!("{}:{}", candidate.host, candidate.port),
-                        err = %e,
-                        "find_node candidate attempt failed"
-                    );
-                    last_err = e;
-                }
-            }
+                .flat_map(|reply| std::iter::once(&reply.from).chain(&reply.closer_nodes)),
+        );
+        if relays.is_empty() {
+            return Err(last_err);
         }
-
-        Err(last_err)
+        self.connect_through_nodes(key_pair, &remote_public_key, relays, runtime, &opts)
+            .await
     }
 
     /// Connect directly to a peer at a known address, bypassing DHT routing.
@@ -1671,24 +1634,58 @@ impl HyperDhtHandle {
             host: target_addr.ip().to_string(),
             port: target_addr.port(),
         };
-        self.connect_through_node(
+        self.connect_through_nodes(
             key_pair,
             &remote_public_key,
-            &relay,
+            vec![relay],
             runtime,
             &ConnectOpts::default(),
         )
         .await
     }
 
-    async fn connect_through_node(
+    /// Connects through the first of `relays` that brings the peer's answer.
+    /// If the connection does not come to be, the relays that did not fail are
+    /// tried again with another handshake.
+    async fn connect_through_nodes(
         &self,
         key_pair: &KeyPair,
         remote_public_key: &[u8; 32],
-        relay: &Ipv4Peer,
+        relays: Vec<Ipv4Peer>,
         runtime: &UdxRuntime,
         opts: &ConnectOpts,
     ) -> Result<PeerConnection, HyperDhtError> {
+        let mut last_err = HyperDhtError::NoRelayNodes;
+        let mut relays = VecDeque::from(relays);
+        while !relays.is_empty() {
+            let answered = self
+                .handshake_through(key_pair, remote_public_key, &mut relays)
+                .await;
+            let connected = match answered {
+                Ok(answered) => {
+                    self.connect_answered(key_pair, remote_public_key, answered, runtime, opts)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match connected {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Sends one handshake through [`PARALLEL_HANDSHAKES`] relays at once and
+    /// keeps the first answer, so that the relays of a peer that is gone do not
+    /// add up their waits. The peer answers every copy alike. It takes from
+    /// `relays` the one that brought the answer and those that failed.
+    async fn handshake_through(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: &[u8; 32],
+        relays: &mut VecDeque<Ipv4Peer>,
+    ) -> Result<Answered, HyperDhtError> {
         let target = hash(remote_public_key);
 
         // Phase 1: Noise IK handshake via PEER_HANDSHAKE relay
@@ -1726,22 +1723,69 @@ impl HyperDhtHandle {
         let noise_bytes = nw.send(&local_payload)?;
         let handshake_value = Router::encode_client_handshake(noise_bytes, None, None)?;
 
-        let resp = self
-            .dht
-            .request(
-                UserRequestParams {
+        let mut last_err = HyperDhtError::NoRelayNodes;
+        let mut asked = JoinSet::new();
+        let mut asking: Vec<Ipv4Peer> = Vec::new();
+        loop {
+            while asking.len() < PARALLEL_HANDSHAKES {
+                let Some(relay) = relays.pop_front() else {
+                    break;
+                };
+                asking.push(relay.clone());
+                // Sent again when no answer comes, as any other request: a
+                // lost packet must not cost the relay.
+                let request = UserRequestParams {
                     token: None,
                     command: PEER_HANDSHAKE,
                     target: Some(target),
-                    value: Some(handshake_value),
-                    timeout_ms: Some(10000),
-                    retries: Some(0),
-                },
-                &relay.host,
-                relay.port,
-            )
-            .await?;
+                    value: Some(handshake_value.clone()),
+                    timeout_ms: None,
+                    retries: None,
+                };
+                let dht = self.dht.clone();
+                asked.spawn(async move {
+                    let answer = dht.request(request, &relay.host, relay.port).await;
+                    (relay, answer)
+                });
+            }
+            let Some(done) = asked.join_next().await else {
+                return Err(last_err);
+            };
+            let Ok((relay, answer)) = done else {
+                return Err(HyperDhtError::ChannelClosed);
+            };
+            asking.retain(|other| *other != relay);
+            let answer = answer
+                .map_err(HyperDhtError::Dht)
+                .and_then(|answer| self.handshake_answer(&relay, answer));
+            match answer {
+                Ok(handshake) => {
+                    // Not known to fail: for another handshake, if it is needed.
+                    for other in asking.into_iter().rev() {
+                        relays.push_front(other);
+                    }
+                    let payload = nw.recv(&handshake.noise)?;
+                    return Ok(Answered {
+                        relay,
+                        handshake,
+                        payload,
+                        noise: nw.finalize()?,
+                        local_stream_id,
+                    });
+                }
+                Err(e) => {
+                    tracing::debug!(relay = %format!("{}:{}", relay.host, relay.port), err = %e, "handshake through a relay failed");
+                    last_err = e;
+                }
+            }
+        }
+    }
 
+    fn handshake_answer(
+        &self,
+        relay: &Ipv4Peer,
+        resp: ResponseData,
+    ) -> Result<HandshakeResult, HyperDhtError> {
         if resp.error != 0 {
             return Err(HyperDhtError::HandshakeFailed(format!(
                 "error code {}",
@@ -1753,16 +1797,29 @@ impl HyperDhtHandle {
             .value
             .ok_or_else(|| HyperDhtError::HandshakeFailed("empty reply".into()))?;
 
-        let hs_result = {
-            let router = self
-                .router
-                .lock()
-                .map_err(|_| HyperDhtError::ChannelClosed)?;
-            router.validate_handshake_reply(&reply_value, relay, &resp.from)?
-        };
+        let router = self
+            .router
+            .lock()
+            .map_err(|_| HyperDhtError::ChannelClosed)?;
+        Ok(router.validate_handshake_reply(&reply_value, relay, &resp.from)?)
+    }
 
-        let remote_payload = nw.recv(&hs_result.noise)?;
-        let nw_result = nw.finalize()?;
+    /// Opens the connection a peer agreed to in its answer.
+    async fn connect_answered(
+        &self,
+        key_pair: &KeyPair,
+        remote_public_key: &[u8; 32],
+        answered: Answered,
+        runtime: &UdxRuntime,
+        opts: &ConnectOpts,
+    ) -> Result<PeerConnection, HyperDhtError> {
+        let Answered {
+            relay,
+            handshake: hs_result,
+            payload: remote_payload,
+            noise: nw_result,
+            local_stream_id,
+        } = answered;
 
         if remote_payload.error != 0 {
             return Err(HyperDhtError::FirewallRejected);
@@ -1888,8 +1945,8 @@ impl HyperDhtHandle {
             .run_holepunch_rounds(
                 &nw_result,
                 &remote_payload,
-                relay,
-                &target,
+                &relay,
+                &hash(remote_public_key),
                 &server_address,
                 runtime,
                 local_stream_id,
@@ -2921,6 +2978,7 @@ pub async fn spawn(
         server_tx,
         admin_tx,
         current_relays: Arc::new(Mutex::new(Vec::new())),
+        announced: Arc::default(),
     };
     Ok((join, handle, server_rx))
 }
