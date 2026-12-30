@@ -113,7 +113,7 @@ pub fn gateway_launch(env: &dyn Fn(&str) -> Option<String>, executable: &Path) -
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct DaemonConfig {
     pub control_plane_url: String,
     pub state_dir: PathBuf,
@@ -130,6 +130,29 @@ pub struct DaemonConfig {
     pub hub_host: String,
     pub hub_port: i64,
     pub console_dist: String,
+}
+
+/// The token is left out.
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("control_plane_url", &self.control_plane_url)
+            .field("state_dir", &self.state_dir)
+            .field("home", &self.home)
+            .field("gateway_host", &self.gateway_host)
+            .field("gateway_base_port", &self.gateway_base_port)
+            .field("gateway_path", &self.gateway_path)
+            .field("gateway_transport", &self.gateway_transport)
+            .field("poll_seconds", &self.poll_seconds)
+            .field("roster_seconds", &self.roster_seconds)
+            .field("request_timeout", &self.request_timeout)
+            .field("token_from_env", &"<redacted>")
+            .field("local", &self.local)
+            .field("hub_host", &self.hub_host)
+            .field("hub_port", &self.hub_port)
+            .field("console_dist", &self.console_dist)
+            .finish()
+    }
 }
 
 impl DaemonConfig {

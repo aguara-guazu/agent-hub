@@ -646,10 +646,19 @@ impl ToolCallForwarder {
 }
 
 /// The machine and its opaque token.
-#[derive(Debug)]
 pub struct Enrollment {
     pub machine: JsValue,
     pub token: String,
+}
+
+/// The token is left out.
+impl std::fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enrollment")
+            .field("machine", &self.machine)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 async fn direct(request: reqwest::RequestBuilder) -> Result<Response, ControlPlaneError> {

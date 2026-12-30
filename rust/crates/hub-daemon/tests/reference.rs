@@ -459,3 +459,39 @@ fn the_launch_of_the_bridge_keeps_the_command_of_1_0_2() {
         json!({ "command": "/a/Hub.AppImage", "args": ["--agenthub-headless"], "env": {} })
     );
 }
+
+#[test]
+fn concurrent_changes_of_the_state_are_all_kept() {
+    let root = std::env::temp_dir().join(format!("hub-daemon-threads-{}", std::process::id()));
+    let state = DaemonState::new(root.clone());
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let state = &state;
+            scope.spawn(move || {
+                for agent in (thread..200).step_by(8) {
+                    let agent = format!("agent-{agent}");
+                    state.gateway_token(&agent).unwrap();
+                    state.port_for(&agent, 1000, |_| true).unwrap();
+                    state
+                        .record_managed(ManagedFiles {
+                            agent_id: agent,
+                            ..ManagedFiles::default()
+                        })
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let tokens = std::fs::read_to_string(state.gateway_tokens_path()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&tokens)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .len(),
+        200
+    );
+    assert_eq!(state.ports().len(), 200);
+    assert_eq!(state.load_managed().len(), 200);
+    std::fs::remove_dir_all(root).unwrap();
+}
