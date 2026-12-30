@@ -11,8 +11,8 @@ use hub_js::{JsString, JsValue, KeyOrder, canonical, stringify};
 use crate::limits::{HAVE_LIMIT, PAGE_LIMIT, PULL_LIMIT};
 use crate::positions::{PositionRow, missing, positions, positions_schema, positions_value};
 use crate::{
-    DecodedFrame, MemberPort, NetError, NetFuture, VerifiedEnvelope, authenticate_envelope,
-    inspect_envelope,
+    DecodedFrame, MemberPort, NetError, NetFuture, PeerSession, SendGate, VerifiedEnvelope,
+    authenticate_envelope, inspect_envelope, member_gate,
 };
 
 const PAGE_EVENTS: usize = 50;
@@ -48,9 +48,39 @@ pub struct CommitResult {
     pub local_seq: Option<u64>,
 }
 
+/// A frame of the engine with the gate it has to leave through.
+pub struct SyncReply {
+    pub frame: JsValue,
+    /// Present on the frames that carry channel data.
+    pub gate: Option<SendGate>,
+}
+
+impl SyncReply {
+    fn open(frame: JsValue) -> Self {
+        Self { frame, gate: None }
+    }
+
+    pub async fn send(&self, session: &PeerSession) -> Result<(), NetError> {
+        match &self.gate {
+            Some(gate) => session.send_gated(&self.frame, Arc::clone(gate)).await,
+            None => session.send(&self.frame).await,
+        }
+    }
+}
+
+impl std::fmt::Debug for SyncReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SyncReply")
+            .field("frame", &self.frame)
+            .field("gated", &self.gate.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SyncOutcome {
-    pub replies: Vec<JsValue>,
+    pub replies: Vec<SyncReply>,
     pub committed: Vec<CommitResult>,
     /// Events dropped for good, with the reason.
     pub rejected: Vec<NetError>,
@@ -81,10 +111,12 @@ pub trait SyncStore: MemberPort {
     fn commit_event(&self, command: CommitEvent) -> NetFuture<'_, CommitResult>;
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Request {
-    Asked,
-    Applying,
+#[derive(Clone, Copy, Default)]
+struct Request {
+    applying: bool,
+    /// Asked before an `exchange` or a restore: its page is applied, and says nothing about how
+    /// far the channel has been read.
+    stale: bool,
 }
 
 #[derive(Default)]
@@ -114,6 +146,8 @@ struct State {
     connections: HashMap<ConnectionId, Connection>,
     /// By peer and channel, so that they outlive the connection.
     cursors: HashMap<(String, String), u64>,
+    /// Number of calls to `reset_cursors`.
+    resets: u64,
 }
 
 pub struct SyncEngine<S: SyncStore> {
@@ -143,19 +177,31 @@ impl<S: SyncStore> SyncEngine<S> {
     /// To be called after a restore: a restored log may have holes under a high head, so every
     /// peer is read again from the beginning.
     pub fn reset_cursors(&self) {
-        self.state().cursors.clear();
+        let mut state = self.state();
+        state.cursors.clear();
+        state.resets += 1;
+        for connection in state.connections.values_mut() {
+            for request in connection.requests.values_mut() {
+                request.stale = true;
+            }
+        }
     }
 
     /// Forgets what was announced on this connection and what the peer announced, and announces
-    /// again. Requests in course are kept.
+    /// again. Requests in course are kept, but their pages move no cursor and do not tell that the
+    /// channel is known, so the next `ih_have` compares positions again. 1.0.2 lets such a page do
+    /// both, and then does not look for holes on this connection.
     pub async fn exchange(
         &self,
         connection: ConnectionId,
         peer: &SyncPeer,
-    ) -> Result<Vec<JsValue>, NetError> {
+    ) -> Result<Vec<SyncReply>, NetError> {
         if let Some(found) = self.state().connections.get_mut(&connection) {
             found.announced.clear();
             found.remote.clear();
+            for request in found.requests.values_mut() {
+                request.stale = true;
+            }
         }
         self.announce(connection, peer).await
     }
@@ -181,6 +227,17 @@ impl<S: SyncStore> SyncEngine<S> {
         }
     }
 
+    fn gated(&self, frame: JsValue, channel_id: &str, peer: &SyncPeer) -> SyncReply {
+        SyncReply {
+            frame,
+            gate: Some(member_gate(
+                Arc::clone(&self.store),
+                channel_id,
+                &peer.identity.id,
+            )),
+        }
+    }
+
     async fn shares(&self, channel_id: &str, peer: &SyncPeer) -> Result<bool, NetError> {
         let local = self.store.local_hub_id().await?;
         Ok(self.store.is_member(channel_id, &local).await?
@@ -192,7 +249,7 @@ impl<S: SyncStore> SyncEngine<S> {
         &self,
         connection: ConnectionId,
         peer: &SyncPeer,
-    ) -> Result<Vec<JsValue>, NetError> {
+    ) -> Result<Vec<SyncReply>, NetError> {
         if peer.identity.id == self.store.local_hub_id().await? {
             return Ok(Vec::new());
         }
@@ -221,7 +278,7 @@ impl<S: SyncStore> SyncEngine<S> {
                 let local = positions(self.store.position_rows(&channel_id).await?);
                 frame.push(("positions".into(), positions_value(&local)));
             }
-            frames.push(JsValue::Object(frame));
+            frames.push(self.gated(JsValue::Object(frame), &channel_id, peer));
         }
         Ok(frames)
     }
@@ -231,7 +288,7 @@ impl<S: SyncStore> SyncEngine<S> {
         &self,
         connection: ConnectionId,
         peer: &SyncPeer,
-    ) -> Result<Vec<JsValue>, NetError> {
+    ) -> Result<Vec<SyncReply>, NetError> {
         let mut frames = self.announce(connection, peer).await?;
         let channels: Vec<String> = self
             .state()
@@ -251,7 +308,7 @@ impl<S: SyncStore> SyncEngine<S> {
         connection: ConnectionId,
         peer: &SyncPeer,
         channel_id: &str,
-    ) -> Result<Option<JsValue>, NetError> {
+    ) -> Result<Option<SyncReply>, NetError> {
         let idle = |state: &State| {
             state.connections.get(&connection).and_then(|found| {
                 let last = found.remote(channel_id)?;
@@ -276,9 +333,11 @@ impl<S: SyncStore> SyncEngine<S> {
             return Ok(None);
         }
         if let Some(found) = state.connections.get_mut(&connection) {
-            found.requests.insert(channel_id.to_owned(), Request::Asked);
+            found
+                .requests
+                .insert(channel_id.to_owned(), Request::default());
         }
-        Ok(Some(pull_value(channel_id, after)))
+        Ok(Some(SyncReply::open(pull_value(channel_id, after))))
     }
 
     /// An error means a frame that breaks the protocol: the connection is to be closed.
@@ -364,7 +423,7 @@ impl<S: SyncStore> SyncEngine<S> {
         after: u64,
     ) -> Result<SyncOutcome, NetError> {
         let reply = if !self.shares(&channel_id, peer).await? {
-            page_value(None, &channel_id, after, after, Vec::new())
+            SyncReply::open(page_value(None, &channel_id, after, after, Vec::new()))
         } else {
             let mut events = Vec::new();
             let (mut cursor, mut bytes) = (after, 0);
@@ -380,7 +439,8 @@ impl<S: SyncStore> SyncEngine<S> {
             let voided = after.saturating_add(1);
             let voided = (peer.positions && self.store.is_voided(voided).await?).then_some(voided);
             let last = self.store.last_sequence(&channel_id).await?;
-            page_value(voided, &channel_id, cursor, last, events)
+            let page = page_value(voided, &channel_id, cursor, last, events);
+            self.gated(page, &channel_id, peer)
         };
         Ok(SyncOutcome {
             replies: vec![reply],
@@ -396,28 +456,37 @@ impl<S: SyncStore> SyncEngine<S> {
         page: Page,
     ) -> Result<SyncOutcome, NetError> {
         let key = (peer.identity.id.clone(), channel_id.clone());
-        let before = {
+        let (before, resets) = {
             let mut state = self.state();
+            let resets = state.resets;
             let Some(request) = state
                 .connections
                 .get_mut(&connection)
                 .and_then(|found| found.requests.get_mut(&channel_id))
-                .filter(|request| **request == Request::Asked)
+                .filter(|request| !request.applying)
             else {
                 return Ok(SyncOutcome::default());
             };
             // The request stays in course while its page is applied.
-            *request = Request::Applying;
-            state.cursors.get(&key).copied().unwrap_or_default()
+            request.applying = true;
+            let before = state.cursors.get(&key).copied().unwrap_or_default();
+            (before, resets)
         };
         let mut outcome = SyncOutcome::default();
         let finished = |state: &mut State| {
-            if let Some(found) = state.connections.get_mut(&connection) {
-                found.requests.remove(&channel_id);
-            }
+            let request = state
+                .connections
+                .get_mut(&connection)
+                .and_then(|found| found.requests.remove(&channel_id));
+            state.resets != resets || request.is_some_and(|request| request.stale)
         };
         if page.cursor < before {
-            finished(&mut self.state());
+            let stale = finished(&mut self.state());
+            if stale {
+                outcome
+                    .replies
+                    .extend(self.pull(connection, peer, &channel_id).await?);
+            }
             return Ok(outcome);
         }
         let mut cursor = before;
@@ -441,11 +510,12 @@ impl<S: SyncStore> SyncEngine<S> {
         }
         {
             let mut state = self.state();
-            finished(&mut state);
-            state.cursors.insert(key, cursor);
-            if let Some(found) = state.connections.get_mut(&connection) {
-                let last = found.remote(&channel_id).unwrap_or_default().max(page.last);
-                found.set_remote(&channel_id, last);
+            if !finished(&mut state) {
+                state.cursors.insert(key, cursor);
+                if let Some(found) = state.connections.get_mut(&connection) {
+                    let last = found.remote(&channel_id).unwrap_or_default().max(page.last);
+                    found.set_remote(&channel_id, last);
+                }
             }
         }
         if outcome.interrupted.is_none() {

@@ -38,6 +38,8 @@ struct MemoryStore {
     voided: Vec<u64>,
     log: Mutex<Log>,
     failing: AtomicBool,
+    /// Removes every hub but the local one.
+    revoked: AtomicBool,
 }
 
 impl MemoryStore {
@@ -49,6 +51,7 @@ impl MemoryStore {
             voided: Vec::new(),
             log: Mutex::default(),
             failing: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
         }
     }
 
@@ -83,6 +86,9 @@ impl MemberPort for MemoryStore {
 
     fn is_member<'a>(&'a self, _channel: &'a str, hub: &'a str) -> NetFuture<'a, bool> {
         Box::pin(async move {
+            if hub != self.local && self.revoked.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             Ok(self
                 .members
                 .iter()
@@ -273,7 +279,12 @@ async fn replay(world: &JsValue, case: &JsValue) -> Value {
                 .handle(connection, &peer, frame(step.clone()))
                 .await
                 .map(|outcome| outcome.replies),
-        };
+        }
+        .map(|sent| {
+            sent.into_iter()
+                .map(|reply| reply.frame)
+                .collect::<Vec<_>>()
+        });
         steps.push(match sent {
             Ok(frames) => Value::Array(frames.iter().map(plain).collect()),
             Err(_) => Value::String("error".into()),
@@ -284,7 +295,7 @@ async fn replay(world: &JsValue, case: &JsValue) -> Value {
 
 #[tokio::test]
 async fn every_sequence_ends_as_in_the_transport_of_1_0_2() {
-    let mut compared = 0;
+    let (mut compared, mut differing) = (0, 0);
     for seed in [1, 977, 31_337] {
         let world = reference(seed);
         for case in list(world.get("cases").unwrap()) {
@@ -299,9 +310,19 @@ async fn every_sequence_ends_as_in_the_transport_of_1_0_2() {
                 stringify(case.get("steps").unwrap())
             );
             compared += 1;
+            if case.get("differs") == Some(&JsValue::Bool(true)) {
+                differing += 1;
+                let steps = stringify(case.get("steps").unwrap());
+                assert!(
+                    steps.contains("\"exchange\"") || steps.contains("\"reset\""),
+                    "{steps}"
+                );
+            }
         }
     }
     assert!(compared > 1200);
+    eprintln!("{differing} of {compared} sequences use the accepted difference");
+    assert!(differing > 0);
 }
 
 fn hub(seed: u8, name: &str) -> Identity {
@@ -375,7 +396,7 @@ async fn converge(left: &Side, right: &Side, connection: u64) -> usize {
     let mut queue = std::collections::VecDeque::new();
     for (from_left, side) in [(true, left), (false, right)] {
         for sent in side.engine.announce(connection, &side.peer).await.unwrap() {
-            queue.push_back((from_left, sent));
+            queue.push_back((from_left, sent.frame));
         }
     }
     let mut events = 0;
@@ -400,7 +421,7 @@ async fn converge(left: &Side, right: &Side, connection: u64) -> usize {
                     .unwrap(),
             );
         }
-        queue.extend(replies.into_iter().map(|reply| (!from_left, reply)));
+        queue.extend(replies.into_iter().map(|reply| (!from_left, reply.frame)));
     }
     left.engine.disconnected(connection);
     right.engine.disconnected(connection);
@@ -465,8 +486,39 @@ async fn a_failure_of_the_store_keeps_the_cursor_before_the_event() {
     assert!(failed.interrupted.is_some() && failed.replies.is_empty());
     left.store.failing.store(false, Ordering::Release);
     let asked = engine.tick(1, &left.peer).await.unwrap();
-    let pull = asked.iter().find(|sent| text(sent, "type") == "ih_pull");
+    let mut asked = asked.iter().map(|reply| &reply.frame);
+    let pull = asked.find(|sent| text(sent, "type") == "ih_pull");
     assert_eq!(number(pull.unwrap().get("after").unwrap()), 0);
     let done = engine.handle(1, &left.peer, page()).await.unwrap();
     assert_eq!(done.committed.len(), 1);
+}
+
+#[tokio::test]
+async fn frames_with_channel_data_stop_at_their_gate_once_the_member_is_removed() {
+    let (a, b) = (hub(1, "A"), hub(2, "B"));
+    let side = side(&a, &b, &[message(&a, 0)]);
+    let pull = || {
+        frame(
+            hub_js::parse(&format!(
+                r#"{{"type":"ih_pull","channel_id":"{CHANNEL}","after":0}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    let mut sent = side.engine.announce(1, &side.peer).await.unwrap();
+    let served = side.engine.handle(1, &side.peer, pull()).await.unwrap();
+    sent.extend(served.replies);
+    assert_eq!(sent.len(), 2);
+    let gates: Vec<_> = sent.into_iter().map(|reply| reply.gate.unwrap()).collect();
+    for gate in &gates {
+        assert!(gate().await.unwrap());
+    }
+    side.store.revoked.store(true, Ordering::Release);
+    for gate in &gates {
+        assert!(!gate().await.unwrap());
+    }
+    // The refusal carries no channel data and still has to reach the hub that asked.
+    let refused = side.engine.handle(1, &side.peer, pull()).await.unwrap();
+    assert!(refused.replies.iter().all(|reply| reply.gate.is_none()));
+    assert_eq!(refused.replies.len(), 1);
 }

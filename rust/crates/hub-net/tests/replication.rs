@@ -13,8 +13,8 @@ use hub_net::{
     Identity, JoinAccepted, JoinCoordinator, JoinLeader, JoinPeer, JoinResult, ManagedNetwork,
     MemberPort, MemberRecord, ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic,
     OutgoingJoin, PeerSession, PeeroxideFactory, PositionRow, StoredEvent, SyncEngine, SyncStore,
-    TopicGroups, authenticate_connection, channel_topic, code_key, identity, member_gate,
-    rendezvous_topic, sign,
+    TopicGroups, authenticate_connection, channel_topic, code_key, identity, rendezvous_topic,
+    sign,
 };
 
 #[macro_use]
@@ -188,8 +188,8 @@ impl ExchangePort for Exchange<'_> {
     fn exchange(&self) -> NetFuture<'_, ()> {
         Box::pin(async {
             let peer = self.session.sync_peer();
-            for frame in self.engine.exchange(self.connection, &peer).await? {
-                self.session.send(&frame).await?;
+            for reply in self.engine.exchange(self.connection, &peer).await? {
+                reply.send(self.session).await?;
             }
             self.asked.fetch_add(1, Ordering::AcqRel);
             Ok(())
@@ -370,16 +370,7 @@ impl<'a> Replica<'a> {
                     assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
                     assert!(outcome.interrupted.is_none(), "{:?}", outcome.interrupted);
                     for reply in outcome.replies {
-                        if text_field(&reply, "type").as_deref() == Some("ih_page") {
-                            let gate = member_gate(
-                                Arc::clone(self.log),
-                                &self.log.channel,
-                                &peer.identity.id,
-                            );
-                            session.send_gated(&reply, gate).await?;
-                        } else {
-                            session.send(&reply).await?;
-                        }
+                        reply.send(session).await?;
                     }
                 }
                 _ => {}
@@ -398,8 +389,8 @@ impl<'a> Replica<'a> {
         let started = tokio::time::Instant::now();
         while started.elapsed() < WAIT {
             node.command(node_command("tick", Vec::new())).await?;
-            for frame in self.engine.tick(self.connection, &peer).await? {
-                session.send(&frame).await?;
+            for reply in self.engine.tick(self.connection, &peer).await? {
+                reply.send(session).await?;
             }
             self.receive(session, QUIET).await?;
             let held = self.log.ids()?;
@@ -604,6 +595,49 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
     let reply = node.command(node_command("peers", Vec::new())).await?;
     assert_eq!(number_field(&reply, "count"), Some(1.0));
     assert!(!session.closed());
+
+    // The Rust hub is restored while a page it asked for is still to be applied. 1.0.2 announces
+    // the event it takes from Rust, and Rust asks for what follows its cursor.
+    publish(&log, &who, 1)?;
+    let peer = session.sync_peer();
+    for reply in engine.tick(4, &peer).await? {
+        reply.send(&session).await?;
+    }
+    let held = loop {
+        let frame = tokio::time::timeout(WAIT, session.next_frame())
+            .await??
+            .ok_or_else(|| std::io::Error::other("peer closed"))?;
+        match text_field(&frame.value, "type").as_deref() {
+            Some("ih_page") => break (*frame).clone(),
+            Some("ih_have" | "ih_pull") => {
+                let outcome = engine.handle(4, &peer, (*frame).clone()).await?;
+                for reply in outcome.replies {
+                    reply.send(&session).await?;
+                }
+            }
+            _ => {}
+        }
+    };
+    let holes = vec![log.of_signer(&node_hub)?[0].clone()];
+    log.forget(&holes)?;
+    engine.reset_cursors();
+    for reply in engine.exchange(4, &peer).await? {
+        reply.send(&session).await?;
+    }
+    for reply in engine.handle(4, &peer, held).await?.replies {
+        reply.send(&session).await?;
+    }
+    session
+        .send(&command(vec![
+            ("type", text("positions_request")),
+            ("request", text(&uuid::Uuid::new_v4().to_string())),
+        ]))
+        .await?;
+    let started = tokio::time::Instant::now();
+    while !log.ids()?.contains(&holes[0]) {
+        assert!(started.elapsed() < WAIT, "the Rust log keeps its hole");
+        replica.receive(&mut session, QUIET).await?;
+    }
 
     disconnect(&mut managed, session, &engine, 4).await?;
     managed.stop().await?;
