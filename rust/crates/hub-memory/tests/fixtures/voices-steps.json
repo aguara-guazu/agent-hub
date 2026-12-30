@@ -1,0 +1,1984 @@
+[
+ [
+  "entity",
+  "carla",
+  {
+   "kind": "person",
+   "title": "Carla"
+  }
+ ],
+ [
+  "entity",
+  "dora",
+  {
+   "kind": "person",
+   "title": "Dora",
+   "data": {
+    "email": "beto@example.com"
+   }
+  }
+ ],
+ [
+  "entity",
+  "alfa",
+  {
+   "kind": "project",
+   "title": "Alfa"
+  }
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings",
+  {},
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/voices",
+  {},
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/settings",
+  {},
+  null
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "lead_minutes": 5
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "retention_days": 0
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "other": 1
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "enabled": "no"
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {}
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/settings",
+  {},
+  null
+ ],
+ [
+  "directory",
+  "10000000-0000-4000-8000-000000000001",
+  "{\"schema\": 1, \"id\": \"10000000-0000-4000-8000-000000000001\", \"title\": \"Llamada\", \"started_at\": \"2025-01-02T10:00:00Z\", \"ended_at\": null, \"tracks\": {\"mic\": {\"file\": \"mic.webm\", \"started_at\": \"2025-01-02T10:00:00Z\", \"bytes\": 3}}}",
+  {
+   "mic.webm": "abc"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  {
+   "directory": "$ROOT/in/10000000-0000-4000-8000-000000000001",
+   "event": {
+    "connector_id": "20000000-0000-4000-8000-000000000001",
+    "calendar": "primary",
+    "event_id": "ev",
+    "title": "Reunión",
+    "start": "2025-01-01T10:00:00Z",
+    "end": null,
+    "platform": "Zoom",
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "name": "Ana"
+     },
+     {
+      "email": "yo@example.com",
+      "name": "Yo",
+      "self": true
+     },
+     {
+      "name": "Sin correo"
+     },
+     {
+      "email": "beto@example.com"
+     },
+     {
+      "email": "x@example.com",
+      "name": "X"
+     },
+     {
+      "email": "sin@example.com",
+      "name": ""
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "directory",
+  "10000000-0000-4000-8000-000000000002",
+  "{\"schema\": 1, \"id\": \"10000000-0000-4000-8000-000000000002\", \"title\": \"Segunda\", \"started_at\": \"2025-01-01T10:00:00Z\", \"ended_at\": null, \"tracks\": {\"mic\": {\"file\": \"mic.webm\", \"started_at\": \"2025-01-01T10:00:00Z\", \"bytes\": 3}}}",
+  {
+   "mic.webm": "abc"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  {
+   "directory": "$ROOT/in/10000000-0000-4000-8000-000000000002",
+   "event": {
+    "connector_id": "20000000-0000-4000-8000-000000000001",
+    "calendar": "primary",
+    "event_id": "ev",
+    "title": "Reunión",
+    "start": "2025-01-01T10:00:00Z",
+    "end": null,
+    "platform": "Zoom",
+    "attendees": [
+     {
+      "email": "yo@example.com",
+      "name": "Yo",
+      "self": true
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "directory",
+  "10000000-0000-4000-8000-000000000003",
+  "{\"schema\": 1, \"id\": \"10000000-0000-4000-8000-000000000003\", \"title\": \"Sin evento\", \"started_at\": \"2025-01-03T10:00:00Z\", \"ended_at\": null, \"tracks\": {\"mic\": {\"file\": \"mic.webm\", \"started_at\": \"2025-01-03T10:00:00Z\", \"bytes\": 3}}}",
+  {
+   "mic.webm": "abc"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  {
+   "directory": "$ROOT/in/10000000-0000-4000-8000-000000000003"
+  }
+ ],
+ [
+  "directory",
+  "10000000-0000-4000-8000-000000000001",
+  "{\"schema\": 1, \"id\": \"10000000-0000-4000-8000-000000000001\", \"title\": \"Llamada\", \"started_at\": \"2025-01-01T10:00:00Z\", \"ended_at\": null, \"tracks\": {\"mic\": {\"file\": \"mic.webm\", \"started_at\": \"2025-01-01T10:00:00Z\", \"bytes\": 3}}}",
+  {
+   "mic.webm": "abc"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  {
+   "directory": "$ROOT/in/10000000-0000-4000-8000-000000000001",
+   "event": {
+    "connector_id": "20000000-0000-4000-8000-000000000001",
+    "calendar": "primary",
+    "event_id": "ev",
+    "title": "Reunión",
+    "start": "2025-01-01T10:00:00Z",
+    "end": null,
+    "platform": "Zoom",
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "name": "Ana"
+     },
+     {
+      "email": "yo@example.com",
+      "name": "Yo",
+      "self": true
+     },
+     {
+      "name": "Sin correo"
+     },
+     {
+      "email": "beto@example.com"
+     },
+     {
+      "email": "x@example.com",
+      "name": "X"
+     },
+     {
+      "email": "sin@example.com",
+      "name": ""
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  {
+   "directory": "no"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings",
+  {},
+  null
+ ],
+ [
+  "import",
+  "uno",
+  {
+   "kind": "meeting",
+   "title": "uno",
+   "provider": "manual",
+   "external_id": "uno",
+   "fragments": [
+    {
+     "text": "hola soy la primera voz",
+     "offset_ms": 0,
+     "metadata": {
+      "voice": 1
+     }
+    },
+    {
+     "text": "y yo la segunda",
+     "offset_ms": 1000,
+     "metadata": {
+      "voice": 2
+     }
+    },
+    {
+     "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀cola",
+     "offset_ms": 2000,
+     "metadata": {
+      "voice": 3
+     }
+    },
+    {
+     "text": "otra vez la primera",
+     "offset_ms": 3000,
+     "metadata": {
+      "voice": 1
+     }
+    },
+    {
+     "text": "sin voz",
+     "offset_ms": 4000,
+     "metadata": {}
+    },
+    {
+     "text": "mía",
+     "offset_ms": 5000,
+     "metadata": {
+      "voice": 5
+     }
+    },
+    {
+     "text": "a",
+     "offset_ms": 6000,
+     "metadata": {
+      "voice": 6
+     }
+    }
+   ]
+  }
+ ],
+ [
+  "import",
+  "dos",
+  {
+   "kind": "meeting",
+   "title": "dos",
+   "provider": "manual",
+   "external_id": "dos",
+   "fragments": [
+    {
+     "text": "solo una",
+     "offset_ms": 0,
+     "metadata": {
+      "voice": 1
+     }
+    }
+   ]
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "ready",
+  "10000000-0000-4000-8000-000000000001",
+  "uno",
+  [
+   {
+    "voice": 1,
+    "label": "Voz 1",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved",
+    "proposal": {
+     "email": "",
+     "name": "Ana",
+     "confidence": "high",
+     "reason": "x"
+    }
+   },
+   {
+    "voice": 2,
+    "label": "Voz 2",
+    "seconds": 2.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 3,
+    "label": "Voz 3",
+    "seconds": 3.49,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 4,
+    "label": "Voz 4",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 5,
+    "label": "Voz 5",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "self"
+   },
+   {
+    "voice": 6,
+    "label": "Voz 6",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   }
+  ]
+ ],
+ [
+  "ready",
+  "10000000-0000-4000-8000-000000000002",
+  "dos",
+  [
+   {
+    "voice": 1,
+    "label": "Voz 1",
+    "seconds": 0.4,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   }
+  ]
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/voices",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "0"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1001"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "x"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1.5"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "no",
+   "voice": "1"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {}
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "otra"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "ana@example.com",
+   "person_id": "@carla"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "no"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "person_id": "no"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "dismiss",
+   "email": "ana@example.com"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "ana@example.com",
+   "extra": 1
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "ana@example.com",
+   "remember": "si"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "nadie@example.com"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "person_id": "00000000-0000-4000-8000-000000000000"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "person_id": "@alfa"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000009",
+   "voice": "1"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000003",
+   "voice": "1"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "9"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "5"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "5"
+  },
+  {
+   "decision": "confirm",
+   "person_id": "@carla"
+  }
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET state='processing' WHERE id='10000000-0000-4000-8000-000000000001'"
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/voices",
+  {},
+  null
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET state='ready' WHERE id='10000000-0000-4000-8000-000000000001'"
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "ANA@example.com",
+   "remember": true
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "2"
+  },
+  {
+   "decision": "confirm",
+   "person_id": "@carla"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "3"
+  },
+  {
+   "decision": "confirm",
+   "email": "beto@example.com",
+   "remember": false
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "4"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "ana@example.com"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000001",
+   "voice": "2"
+  },
+  {
+   "decision": "dismiss"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000002",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "email": "yo@example.com"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@uno.entity"
+  }
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/voices",
+  {},
+  null
+ ],
+ [
+  "sql",
+  "UPDATE sources SET current_version_id=NULL WHERE external_id='dos'"
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings/:id/voices/:voice",
+  {
+   "id": "10000000-0000-4000-8000-000000000002",
+   "voice": "1"
+  },
+  {
+   "decision": "confirm",
+   "person_id": "@carla"
+  }
+ ],
+ [
+  "import",
+  "tres",
+  {
+   "kind": "meeting",
+   "title": "tres",
+   "provider": "manual",
+   "external_id": "tres",
+   "fragments": [
+    {
+     "text": "voz número 1",
+     "offset_ms": 0,
+     "metadata": {
+      "voice": 1
+     }
+    },
+    {
+     "text": "voz número 2",
+     "offset_ms": 1000,
+     "metadata": {
+      "voice": 2
+     }
+    },
+    {
+     "text": "voz número 3",
+     "offset_ms": 2000,
+     "metadata": {
+      "voice": 3
+     }
+    },
+    {
+     "text": "voz número 4",
+     "offset_ms": 3000,
+     "metadata": {
+      "voice": 4
+     }
+    },
+    {
+     "text": "voz número 5",
+     "offset_ms": 4000,
+     "metadata": {
+      "voice": 5
+     }
+    },
+    {
+     "text": "voz número 6",
+     "offset_ms": 5000,
+     "metadata": {
+      "voice": 6
+     }
+    },
+    {
+     "text": "voz número 7",
+     "offset_ms": 6000,
+     "metadata": {
+      "voice": 7
+     }
+    },
+    {
+     "text": "voz número 8",
+     "offset_ms": 7000,
+     "metadata": {
+      "voice": 8
+     }
+    },
+    {
+     "text": "voz número 9",
+     "offset_ms": 8000,
+     "metadata": {
+      "voice": 9
+     }
+    },
+    {
+     "text": "voz número 10",
+     "offset_ms": 9000,
+     "metadata": {
+      "voice": 10
+     }
+    },
+    {
+     "text": "voz número 11",
+     "offset_ms": 10000,
+     "metadata": {
+      "voice": 11
+     }
+    },
+    {
+     "text": "voz número 12",
+     "offset_ms": 11000,
+     "metadata": {
+      "voice": 12
+     }
+    },
+    {
+     "text": "voz número 13",
+     "offset_ms": 12000,
+     "metadata": {
+      "voice": 13
+     }
+    },
+    {
+     "text": "voz número 14",
+     "offset_ms": 13000,
+     "metadata": {
+      "voice": 14
+     }
+    },
+    {
+     "text": "voz número 15",
+     "offset_ms": 14000,
+     "metadata": {
+      "voice": 15
+     }
+    },
+    {
+     "text": "voz número 16",
+     "offset_ms": 15000,
+     "metadata": {
+      "voice": 16
+     }
+    },
+    {
+     "text": "voz número 17",
+     "offset_ms": 16000,
+     "metadata": {
+      "voice": 17
+     }
+    },
+    {
+     "text": "voz número 18",
+     "offset_ms": 17000,
+     "metadata": {
+      "voice": 18
+     }
+    },
+    {
+     "text": "voz número 19",
+     "offset_ms": 18000,
+     "metadata": {
+      "voice": 19
+     }
+    },
+    {
+     "text": "voz número 20",
+     "offset_ms": 19000,
+     "metadata": {
+      "voice": 20
+     }
+    },
+    {
+     "text": "voz número 21",
+     "offset_ms": 20000,
+     "metadata": {
+      "voice": 21
+     }
+    },
+    {
+     "text": "voz número 22",
+     "offset_ms": 21000,
+     "metadata": {
+      "voice": 22
+     }
+    },
+    {
+     "text": "voz número 23",
+     "offset_ms": 22000,
+     "metadata": {
+      "voice": 23
+     }
+    },
+    {
+     "text": "voz número 24",
+     "offset_ms": 23000,
+     "metadata": {
+      "voice": 24
+     }
+    },
+    {
+     "text": "voz número 25",
+     "offset_ms": 24000,
+     "metadata": {
+      "voice": 25
+     }
+    },
+    {
+     "text": "voz número 26",
+     "offset_ms": 25000,
+     "metadata": {
+      "voice": 26
+     }
+    },
+    {
+     "text": "voz número 27",
+     "offset_ms": 26000,
+     "metadata": {
+      "voice": 27
+     }
+    },
+    {
+     "text": "voz número 28",
+     "offset_ms": 27000,
+     "metadata": {
+      "voice": 28
+     }
+    },
+    {
+     "text": "voz número 29",
+     "offset_ms": 28000,
+     "metadata": {
+      "voice": 29
+     }
+    },
+    {
+     "text": "voz número 30",
+     "offset_ms": 29000,
+     "metadata": {
+      "voice": 30
+     }
+    },
+    {
+     "text": "voz número 31",
+     "offset_ms": 30000,
+     "metadata": {
+      "voice": 31
+     }
+    },
+    {
+     "text": "voz número 32",
+     "offset_ms": 31000,
+     "metadata": {
+      "voice": 32
+     }
+    },
+    {
+     "text": "voz número 33",
+     "offset_ms": 32000,
+     "metadata": {
+      "voice": 33
+     }
+    },
+    {
+     "text": "voz número 34",
+     "offset_ms": 33000,
+     "metadata": {
+      "voice": 34
+     }
+    },
+    {
+     "text": "voz número 35",
+     "offset_ms": 34000,
+     "metadata": {
+      "voice": 35
+     }
+    },
+    {
+     "text": "voz número 36",
+     "offset_ms": 35000,
+     "metadata": {
+      "voice": 36
+     }
+    },
+    {
+     "text": "voz número 37",
+     "offset_ms": 36000,
+     "metadata": {
+      "voice": 37
+     }
+    },
+    {
+     "text": "voz número 38",
+     "offset_ms": 37000,
+     "metadata": {
+      "voice": 38
+     }
+    },
+    {
+     "text": "voz número 39",
+     "offset_ms": 38000,
+     "metadata": {
+      "voice": 39
+     }
+    },
+    {
+     "text": "voz número 40",
+     "offset_ms": 39000,
+     "metadata": {
+      "voice": 40
+     }
+    },
+    {
+     "text": "voz número 41",
+     "offset_ms": 40000,
+     "metadata": {
+      "voice": 41
+     }
+    },
+    {
+     "text": "voz número 42",
+     "offset_ms": 41000,
+     "metadata": {
+      "voice": 42
+     }
+    },
+    {
+     "text": "voz número 43",
+     "offset_ms": 42000,
+     "metadata": {
+      "voice": 43
+     }
+    },
+    {
+     "text": "voz número 44",
+     "offset_ms": 43000,
+     "metadata": {
+      "voice": 44
+     }
+    },
+    {
+     "text": "voz número 45",
+     "offset_ms": 44000,
+     "metadata": {
+      "voice": 45
+     }
+    },
+    {
+     "text": "voz número 46",
+     "offset_ms": 45000,
+     "metadata": {
+      "voice": 46
+     }
+    },
+    {
+     "text": "voz número 47",
+     "offset_ms": 46000,
+     "metadata": {
+      "voice": 47
+     }
+    },
+    {
+     "text": "voz número 48",
+     "offset_ms": 47000,
+     "metadata": {
+      "voice": 48
+     }
+    },
+    {
+     "text": "voz número 49",
+     "offset_ms": 48000,
+     "metadata": {
+      "voice": 49
+     }
+    },
+    {
+     "text": "voz número 50",
+     "offset_ms": 49000,
+     "metadata": {
+      "voice": 50
+     }
+    },
+    {
+     "text": "voz número 51",
+     "offset_ms": 50000,
+     "metadata": {
+      "voice": 51
+     }
+    },
+    {
+     "text": "voz número 52",
+     "offset_ms": 51000,
+     "metadata": {
+      "voice": 52
+     }
+    },
+    {
+     "text": "voz número 53",
+     "offset_ms": 52000,
+     "metadata": {
+      "voice": 53
+     }
+    },
+    {
+     "text": "voz número 54",
+     "offset_ms": 53000,
+     "metadata": {
+      "voice": 54
+     }
+    },
+    {
+     "text": "voz número 55",
+     "offset_ms": 54000,
+     "metadata": {
+      "voice": 55
+     }
+    }
+   ]
+  }
+ ],
+ [
+  "ready",
+  "10000000-0000-4000-8000-000000000003",
+  "tres",
+  [
+   {
+    "voice": 1,
+    "label": "Voz 1",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 2,
+    "label": "Voz 2",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 3,
+    "label": "Voz 3",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 4,
+    "label": "Voz 4",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 5,
+    "label": "Voz 5",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 6,
+    "label": "Voz 6",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 7,
+    "label": "Voz 7",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 8,
+    "label": "Voz 8",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 9,
+    "label": "Voz 9",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 10,
+    "label": "Voz 10",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 11,
+    "label": "Voz 11",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 12,
+    "label": "Voz 12",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 13,
+    "label": "Voz 13",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 14,
+    "label": "Voz 14",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 15,
+    "label": "Voz 15",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 16,
+    "label": "Voz 16",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 17,
+    "label": "Voz 17",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 18,
+    "label": "Voz 18",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 19,
+    "label": "Voz 19",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 20,
+    "label": "Voz 20",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 21,
+    "label": "Voz 21",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 22,
+    "label": "Voz 22",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 23,
+    "label": "Voz 23",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 24,
+    "label": "Voz 24",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 25,
+    "label": "Voz 25",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 26,
+    "label": "Voz 26",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 27,
+    "label": "Voz 27",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 28,
+    "label": "Voz 28",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 29,
+    "label": "Voz 29",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 30,
+    "label": "Voz 30",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 31,
+    "label": "Voz 31",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 32,
+    "label": "Voz 32",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 33,
+    "label": "Voz 33",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 34,
+    "label": "Voz 34",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 35,
+    "label": "Voz 35",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 36,
+    "label": "Voz 36",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 37,
+    "label": "Voz 37",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 38,
+    "label": "Voz 38",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 39,
+    "label": "Voz 39",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 40,
+    "label": "Voz 40",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 41,
+    "label": "Voz 41",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 42,
+    "label": "Voz 42",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 43,
+    "label": "Voz 43",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 44,
+    "label": "Voz 44",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 45,
+    "label": "Voz 45",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 46,
+    "label": "Voz 46",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 47,
+    "label": "Voz 47",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 48,
+    "label": "Voz 48",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 49,
+    "label": "Voz 49",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 50,
+    "label": "Voz 50",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 51,
+    "label": "Voz 51",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 52,
+    "label": "Voz 52",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 53,
+    "label": "Voz 53",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 54,
+    "label": "Voz 54",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   },
+   {
+    "voice": 55,
+    "label": "Voz 55",
+    "seconds": 12.5,
+    "embedding": [
+     1,
+     0
+    ],
+    "status": "unresolved"
+   }
+  ]
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/voices",
+  {},
+  null
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "enabled": false
+  }
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/voices",
+  {},
+  null
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "enabled": true
+  }
+ ],
+ [
+  "switch",
+  false
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/settings",
+  {},
+  null
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/recordings/settings",
+  {},
+  {
+   "notify": false
+  }
+ ],
+ [
+  "directory",
+  "10000000-0000-4000-8000-000000000004",
+  "{\"schema\": 1, \"id\": \"10000000-0000-4000-8000-000000000004\", \"title\": \"Llamada\", \"started_at\": \"2025-01-01T10:00:00Z\", \"ended_at\": null, \"tracks\": {\"mic\": {\"file\": \"mic.webm\", \"started_at\": \"2025-01-01T10:00:00Z\", \"bytes\": 3}}}",
+  {
+   "mic.webm": "abc"
+  }
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/recordings",
+  {},
+  {
+   "directory": "$ROOT/in/10000000-0000-4000-8000-000000000004"
+  }
+ ],
+ [
+  "switch",
+  true
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings/settings",
+  {},
+  null
+ ],
+ [
+  "route",
+  "DELETE",
+  "/api/memory/recordings/:id/audio",
+  {
+   "id": "no"
+  },
+  null
+ ],
+ [
+  "route",
+  "DELETE",
+  "/api/memory/recordings/:id/audio",
+  {
+   "id": "10000000-0000-4000-8000-000000000009"
+  },
+  null
+ ],
+ [
+  "route",
+  "DELETE",
+  "/api/memory/recordings/:id/audio",
+  {
+   "id": "10000000-0000-4000-8000-000000000001"
+  },
+  null
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='completed'"
+ ],
+ [
+  "route",
+  "DELETE",
+  "/api/memory/recordings/:id/audio",
+  {
+   "id": "10000000-0000-4000-8000-000000000001"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings",
+  {},
+  null
+ ]
+]
