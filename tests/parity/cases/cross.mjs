@@ -1,7 +1,7 @@
 import { cp, mkdir, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { Hub } from "../hub.mjs"
-import { backupMask, Normalizer } from "../lib.mjs"
+import { Normalizer } from "../lib.mjs"
 import { ParityError } from "../session.mjs"
 import { aliasedFiles, databaseContent, databases, homeFiles, recordingTracks, rowsOf, stateFiles } from "../state.mjs"
 
