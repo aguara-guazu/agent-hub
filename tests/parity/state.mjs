@@ -11,7 +11,7 @@ const stable = item => JSON.stringify(item).replace(INSTANT, "").replace(/[\w+/-
 const shape = item => stable(item).replace(UUID, "").replace(/-\d+>/g, ">")
 
 /** Orders by shape; among equal shapes the aliases, which match across hubs, decide. */
-const byShape = items => items.map(item => [shape(item), stable(item), item])
+export const byShape = items => items.map(item => [shape(item), stable(item), item])
   .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])).map(([, , item]) => item)
 
 const canonical = value => value === null || typeof value !== "object" ? JSON.stringify(value)
@@ -46,7 +46,7 @@ function ownedRegion(kind, node) {
  * The ownership manifest records a digest of each managed region, which holds generated identifiers. A digest
  * that matches the region on disk is named; any other stays literal and differs from the other hub.
  */
-async function checkedManifest(text) {
+export async function checkedManifest(text) {
   let result = text
   for (const [key, recorded] of Object.entries(JSON.parse(text).files ?? {})) {
     const [path, region = ""] = key.split("#")
@@ -112,7 +112,7 @@ const TIMED_ROWS = {
   floors: { omit: [], skip: () => false, counters: row => row.kind === "interhub_events" ? ["seq"] : [] },
 }
 
-function cell(normalizer, column, value) {
+export function cell(normalizer, column, value) {
   if (typeof value === "bigint") return Number.isSafeInteger(Number(value)) ? normalizer.value(Number(value), column) : `<bigint>${value}`
   if (value instanceof Uint8Array) return { sha256: digest(Buffer.from(value)), binary_bytes: value.length }
   if (typeof value === "string" && PASSWORD_HASH.test(value)) return value.replace(PASSWORD_HASH, "$1$<salt>$<hash>")

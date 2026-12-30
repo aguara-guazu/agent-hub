@@ -18,6 +18,7 @@ import { DEFAULT_COMMANDS, freePort, Hub, prepareSandbox } from "./hub.mjs"
 import { buildInventory } from "./inventory.mjs"
 import { backupMask, difference, RULES, unorderedEvidence } from "./lib.mjs"
 import { MUTATIONS, startMutationProxy } from "./proxy.mjs"
+import { normalizationFailures } from "./selfcheck.mjs"
 import { compareDatabases, homeFiles } from "./state.mjs"
 import { ANY, NIL, ParityError, Session } from "./session.mjs"
 
@@ -73,7 +74,8 @@ async function withPair(workspace, name, seed, action) {
     return await action(hubs)
   } finally {
     await Promise.all(Object.values(hubs).map(hub => hub.stop()))
-    await rm(join(workspace, name), { recursive: true, force: true })
+    // A process the hub started may still be closing its files.
+    await rm(join(workspace, name), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 }
 
@@ -225,23 +227,57 @@ async function parityRun(workspace, seed, inventory, coverage, run) {
 
 async function mutationRun(workspace, seed, inventory, mutation, index) {
   return withPair(workspace, `mutation-${index}`, seed, async ({ left, right }) => {
-    const proxy = await startMutationProxy(right.base, mutation)
-    right.base = proxy.url
+    // Response alterations go through a proxy; alterations on disk need the commands to reach the hub itself.
+    const proxy = mutation.tamper || mutation.database || mutation.state ? null : await startMutationProxy(right.base, mutation)
+    if (proxy) right.base = proxy.url
     const s = new Session({ left, right, coverage: new Coverage(inventory) })
-    const suite = SUITES.find(candidate => candidate.id === mutation.suite)
-    s.scope = suite.id
+    let applied = 0
+    s.tamper = mutation.tamper && (async (root, label) => { if (await mutation.tamper(root, label)) applied += 1 })
+    const outcome = failure => {
+      const changed = applied + (proxy?.state.applied ?? 0)
+      const passed = mutation.control ? failure === null : changed > 0 && failure !== null && mutation.failure.test(failure)
+      return { mutation: mutation.name, ok: passed, applied: changed, failure: failure?.slice(0, 220) ?? null }
+    }
     try {
-      await suite.flows(s, {})
-      return { mutation: mutation.name, detected: false, applied: proxy.state.applied }
+      const ctx = {}
+      for (const suite of SUITES.filter(candidate => mutation.suites.includes(candidate.id))) {
+        s.scope = suite.id
+        await suite.flows(s, ctx)
+      }
+      if (mutation.database || mutation.state) {
+        s.scope = "state on disk"
+        await Promise.all([left.stop(), right.stop()])
+        if (mutation.database) {
+          mutation.database(right.root)
+          applied += 1
+        }
+        await compareDatabases(s)
+      }
+      return outcome(null)
     } catch (error) {
       if (!(error instanceof ParityError)) throw error
-      return { mutation: mutation.name, detected: proxy.state.applied === 1, applied: proxy.state.applied, failure: error.message.slice(0, 220) }
-    } finally { await proxy.close() }
+      return outcome(error.message)
+    } finally { await proxy?.close() }
   })
+}
+
+/** Runs `action` over every item, a few at a time. */
+async function pooled(items, size, action) {
+  const results = []
+  let next = 0
+  await Promise.all(Array.from({ length: size }, async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await action(items[index], index)
+    }
+  }))
+  return results
 }
 
 async function main() {
   const started = Date.now()
+  const hidden = normalizationFailures()
+  if (hidden.length) throw new ParityError(`normalizations that hide a change: ${hidden.join(", ")}`)
   const workspace = await mkdtemp(join(tmpdir(), "agenthub-parity-"))
   const output = resolve(options["output-dir"])
   await mkdir(output, { recursive: true })
@@ -261,18 +297,17 @@ async function main() {
       runs.push(await parityRun(workspace, seed, inventory, coverage, run))
       console.log(`run ${run}: ${runs.at(-1).steps} paired steps, no differences`)
     }
-    const mutations = []
-    if (!options["skip-mutations"]) {
-      for (const [index, mutation] of MUTATIONS.entries()) mutations.push(await mutationRun(workspace, seed, inventory, mutation, index))
-    }
+    const mutations = options["skip-mutations"] ? []
+      : await pooled(MUTATIONS, 3, (mutation, index) => mutationRun(workspace, seed, inventory, mutation, index))
     const matrix = coverage.matrix(exclusion)
     await writeFile(join(output, "coverage.json"), `${JSON.stringify(matrix, null, 2)}\n`)
-    const missed = mutations.filter(item => !item.detected)
+    const missed = mutations.filter(item => !item.ok)
     const summary = { status: missed.length ? "fail" : "pass", right_routes_compared: Boolean(differences), seconds: Math.round((Date.now() - started) / 1000), runs, mutations, totals: matrix.totals }
     await writeFile(join(output, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`)
     console.table(runs[0].modules)
     console.table(matrix.totals)
-    console.table(mutations.map(({ mutation, detected }) => ({ mutation, detected })))
+    console.table(mutations.map(({ mutation, ok, applied }) => ({ mutation, ok, applied })))
+    for (const item of missed) console.log(`mutation not as expected: ${item.mutation}: ${item.failure}`)
     console.log(`${summary.status} in ${summary.seconds}s, results in ${output}`)
     if (missed.length) process.exitCode = 1
   } finally {

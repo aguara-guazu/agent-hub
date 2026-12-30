@@ -5,20 +5,27 @@ export const INSTANT = /\d{4}-\d{2}-\d{2}(?:T| )\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?
 const TOKENS = [["jwt", /eyJ[\w-]+\.[\w-]+\.[\w-]+/g], ["daemon-token", /ahd_[\w-]{16,}/g], ["printed-hash", /(?<=hash:\s+)(?:[0-9a-f]{64}|[0-9a-f]{16})\b/g], ["oauth-nonce", /(?<=[?&](?:code_challenge|state)=)[\w.~-]+/g]]
 const VOLATILE_HEADERS = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"])
 
+/** Title sent by the case of the accepted lone surrogate difference; no other text is affected. */
+export const SURROGATE_PROBE = "parity \ud83d probe"
+
+/** An aliased value must still have the form the Hub gives it: the alias would hide any other. */
+const hexDigest = value => typeof value === "string" && /^(?:[0-9a-f]{16}){1,4}$/.test(value)
+const opaque = value => typeof value === "string" && /^\S{8,}$/.test(value)
+
 /** Values that vary by nature, keyed by field name. `kind` keeps equality across responses of one hub. */
 export const FIELD_RULES = [
-  { field: /^(pid)$/, kind: "pid", why: "process identifiers" },
-  { field: /^(session_key)$/, kind: "session-key", why: "random per-session secret" },
-  { field: /^(encryption|signing|publicKey|public_key|origin_peer_public_key)$/, kind: "public-key", why: "key pairs generated on first use" },
+  { field: /^(pid)$/, valid: value => Number.isInteger(value) && value > 0, kind: "pid", why: "process identifiers" },
+  { field: /^(session_key)$/, valid: opaque, kind: "session-key", why: "random per-session secret" },
+  { field: /^(encryption|signing|publicKey|public_key|origin_peer_public_key)$/, valid: opaque, kind: "public-key", why: "key pairs generated on first use" },
   { field: /./, match: /^[0-9a-f]{64}$/, when: /(^id$|_id$|identity|received_from|^owner$|^author$|^signer$|^issuer$|^heads$|^content_key$|^policy$|^message$)/, kind: "key-id", why: "identifiers derived from those keys" },
-  { field: /^(recovery_phrase|invitation)$/, kind: "secret", why: "random secrets generated per project" },
+  { field: /^(recovery_phrase|invitation)$/, valid: value => typeof value === "string" && value.length >= 8, kind: "secret", why: "random secrets generated per project" },
   { field: /./, match: /^[A-Za-z0-9+/_-]{16,}={0,2}$/, when: /^(ciphertext|nonce|iv|salt|tag|signature|wrapped_key|ephemeral|enc)$/, kind: "ciphertext", why: "output of randomized encryption and signing" },
   { field: /^original_path$/, kind: "content-file", why: "file named after the hash of content that contains generated identifiers" },
   { field: /^(duration_ms|elapsed_ms)$/, valid: value => typeof value === "number" && value >= 0, kind: "duration", mask: true, why: "measured time" },
-  { field: /^scope_key$/, kind: "scope-key", why: "channel scope hashed from generated identifiers" },
-  { field: /^guidance_version$/, kind: "guidance-version", why: "hashed together with generated leader identifiers" },
+  { field: /^scope_key$/, valid: opaque, kind: "scope-key", why: "channel scope hashed from generated identifiers" },
+  { field: /^guidance_version$/, valid: hexDigest, kind: "guidance-version", why: "hashed together with generated leader identifiers" },
   { field: /./, match: /^[\w-]{43}$/, when: /^code$/, kind: "join-code", why: "random inter-hub join code; error codes are shorter words and stay literal" },
-  { field: /^(snapshot_hash|listed_hash|synced_hash|known_hash|last_snapshot_hash|last_listed_hash|expected_hash|applied_hash|memory_payload_hash|content_hash|request_hash)$/, kind: "snapshot-hash", why: "hash over content that contains generated identifiers" },
+  { field: /^(snapshot_hash|listed_hash|synced_hash|known_hash|last_snapshot_hash|last_listed_hash|expected_hash|applied_hash|memory_payload_hash|content_hash|request_hash)$/, valid: hexDigest, kind: "snapshot-hash", why: "hash over content that contains generated identifiers" },
 ]
 
 /** Largest gap accepted between the two hubs for an instant taken from the clock during the run. */
@@ -44,6 +51,7 @@ export const RULES = [
   `Epoch milliseconds in fields matching ${EPOCH_FIELD.source} follow the same window and tolerance, as numbers.`,
   `Headers ignored: ${[...VOLATILE_HEADERS].join(", ")}. Every other header is compared.`,
   "Object key order is not compared; array order is.",
+  `The text ${JSON.stringify(SURROGATE_PROBE)} and its well-formed form are the same: accepted difference of phase 1.`,
   "A base64url string that decodes to a path inside the sandbox is compared decoded.",
   "In the assistant steps only, `last_scan`, `last_error` and the `model` summary (`gap`, `projects`) are masked: a 45 s wall-clock timer writes them.",
   "In the final sweep only, the `cursor` of the scheduler feed is masked: it counts events whose number depends on timer ticks during the module cycles.",
@@ -96,7 +104,8 @@ export class Normalizer {
   }
 
   text(value) {
-    let result = value
+    // One accepted difference: this probe, once validated, may come back with U+FFFD for its lone surrogate.
+    let result = value.replaceAll(SURROGATE_PROBE, SURROGATE_PROBE.toWellFormed())
     if (this.root) result = result.replaceAll(this.root, "<sandbox>")
     if (this.port) result = result.replace(new RegExp(`(127\\.0\\.0\\.1|localhost)(:|%3A)${this.port}(?!\\d)`, "g"), "$1$2<port>")
     for (const [kind, pattern] of TOKENS) result = result.replace(pattern, match => this.alias(kind, match))

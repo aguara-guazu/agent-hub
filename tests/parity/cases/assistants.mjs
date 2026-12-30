@@ -7,7 +7,7 @@ export const BACKGROUND_FIELDS = ["last_scan", "last_error"]
 /** Only the types the timer writes are masked; any other stays literal and differs from the other side. */
 const written = value => value === null || typeof value === "string" ? "<background>" : value
 
-function background(body) {
+export function background(body) {
   if (Array.isArray(body)) return body.map(background)
   if (!body || typeof body !== "object") return body
   return Object.fromEntries(Object.entries(body).map(([key, value]) => {
