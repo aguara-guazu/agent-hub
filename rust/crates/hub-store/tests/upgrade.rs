@@ -13,10 +13,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use flate2::read::ZlibDecoder;
 use hub_js::{JsValue, stringify};
 use hub_store::migrations::{apply, migration_count};
 use hub_store::snapshot::SnapshotOptions;
@@ -97,8 +99,11 @@ impl Drop for Profile {
     }
 }
 
+/// Every version of the hub keeps its databases with a write-ahead log. On Linux, without its
+/// locks, nothing proves that a database is not in use while some process cannot be read.
 fn sql(file: &Path, batch: &str) {
     let connection = Connection::open(file).unwrap();
+    connection.execute_batch("PRAGMA journal_mode=WAL").unwrap();
     connection.execute_batch(batch).unwrap();
 }
 
@@ -250,12 +255,16 @@ impl Profile {
         names
     }
 
-    /// 0.15 writes again.
+    /// 0.15 writes again, after 1.0 opened the published memory.
+    fn older_writes(&self, batch: &str) {
+        sql(&self.file("memory-v1.sqlite"), "");
+        sql(&self.file("memory.sqlite"), batch);
+    }
+
     fn write_older(&self, title: &str) {
-        sql(
-            &self.file("memory.sqlite"),
-            &format!("UPDATE entities SET title='{title}' WHERE kind='note'"),
-        );
+        self.older_writes(&format!(
+            "UPDATE entities SET title='{title}' WHERE kind='note'"
+        ));
     }
 
     fn title(&self, file: &str) -> String {
@@ -365,6 +374,12 @@ fn past(text: &str) -> String {
 }
 
 /// Every row of a database, without the dates of now.
+fn inflated(blob: &[u8]) -> String {
+    let mut text = String::new();
+    ZlibDecoder::new(blob).read_to_string(&mut text).unwrap();
+    text
+}
+
 fn dump(file: &Path) -> BTreeMap<String, Vec<String>> {
     let connection = Connection::open(file).unwrap();
     let mut tables = connection
@@ -388,6 +403,8 @@ fn dump(file: &Path) -> BTreeMap<String, Vec<String>> {
                 let row: Vec<String> = (0..columns)
                     .map(|index| match row.get_ref(index).unwrap() {
                         ValueRef::Text(text) => past(&String::from_utf8_lossy(text)),
+                        // The same text is compressed to other bytes on another processor.
+                        ValueRef::Blob(blob) if blob.starts_with(&[0x78]) => inflated(blob),
                         value => format!("{value:?}"),
                     })
                     .collect();
@@ -499,10 +516,7 @@ fn a_second_migration_that_fails_leaves_the_published_one() {
     for hub in hubs() {
         let profile = Profile::new(48);
         profile.upgrade(hub);
-        sql(
-            &profile.file("memory.sqlite"),
-            "INSERT INTO schema_versions(version) VALUES(9999)",
-        );
+        profile.older_writes("INSERT INTO schema_versions(version) VALUES(9999)");
         let published = fs::read(profile.file("memory-v1.sqlite")).unwrap();
         profile.upgrade(hub);
         let receipt = profile.receipt();
