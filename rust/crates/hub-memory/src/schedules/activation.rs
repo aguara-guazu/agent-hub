@@ -13,6 +13,7 @@ use hub_store::{Param, Row, Transaction};
 use super::admin::{Admin, Principal};
 use super::automation::{DELEGATION, snapshot_delegation};
 use super::contract::{AttentionLine, RUN_PROFILE_CLIS, Teams};
+use super::daily::close::Automation;
 use super::git::{Git, Probe};
 use crate::AgentContext;
 use crate::agents::chat::Chat;
@@ -507,6 +508,14 @@ fn delegated_paths(sql: &Transaction<'_>, project: &str) -> Result<Vec<String>> 
 }
 
 impl Activations {
+    /// The reading side of the delegations, for whoever must not hold the whole of this.
+    pub fn delegated(&self) -> Delegated {
+        Delegated {
+            store: self.store.clone(),
+            git: self.git.clone(),
+        }
+    }
+
     async fn transaction<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
@@ -1203,7 +1212,7 @@ impl Activations {
             "La rama no está permitida por la delegación o es la principal del repositorio.",
             409,
         )?;
-        let tip = self.tip(branch, Path::new(&repo)).await?;
+        let tip = self.delegated().tip(branch, Path::new(&repo)).await?;
         require(
             tip.as_deref() == Some(local_sha),
             "local_sha no coincide con la punta actual de la rama local.",
@@ -1266,6 +1275,55 @@ impl Activations {
     }
 
     /// The commit a local branch points at.
+    /// Open candidates as recorded, without reaching the remote.
+    pub async fn open_push_candidates(&self, project: &str) -> Result<JsValue> {
+        let id = project.to_owned();
+        self.transaction(move |sql| {
+            let rows = sql.query(
+                "SELECT id AS candidate_id,branch,local_sha,reason FROM push_candidates WHERE \
+                 project_id=$1 AND state='open' ORDER BY created_at,id",
+                &[id.into()],
+            )?;
+            jsons(&rows)
+        })
+        .await
+    }
+
+    /// The close turned these candidates into items of `run`; they stop being offered.
+    pub async fn mark_proposed(&self, candidates: Vec<String>, run: String) -> Result<()> {
+        self.transaction(move |sql| {
+            for id in &candidates {
+                sql.query(
+                    "UPDATE push_candidates SET state='proposed',run_id=$2,updated_at=now() WHERE \
+                     id=$1 AND state='open'",
+                    &[id.as_str().into(), run.as_str().into()],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// What is delegated and what of it could be pushed now; it writes nothing.
+#[derive(Clone)]
+pub struct Delegated {
+    pub store: Store,
+    pub git: Arc<dyn Git>,
+}
+
+impl Delegated {
+    async fn transaction<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        sql::write(&self.store.context.db, work).await
+    }
+
+    async fn probe(&self, args: &[&str], directory: &Path) -> Result<Probe> {
+        self.git.run(args, directory).await
+    }
+
     async fn tip(&self, branch: &str, directory: &Path) -> Result<Option<String>> {
         let commit = format!("refs/heads/{branch}^{{commit}}");
         let found = self
@@ -1362,20 +1420,6 @@ impl Activations {
         ])))
     }
 
-    /// Open candidates as recorded, without reaching the remote.
-    pub async fn open_push_candidates(&self, project: &str) -> Result<JsValue> {
-        let id = project.to_owned();
-        self.transaction(move |sql| {
-            let rows = sql.query(
-                "SELECT id AS candidate_id,branch,local_sha,reason FROM push_candidates WHERE \
-                 project_id=$1 AND state='open' ORDER BY created_at,id",
-                &[id.into()],
-            )?;
-            jsons(&rows)
-        })
-        .await
-    }
-
     /// Projects whose delegation is in force, as lines of what the person follows.
     pub async fn activated_projects(&self) -> Result<Vec<AttentionLine>> {
         self.transaction(|sql| {
@@ -1443,20 +1487,15 @@ impl Activations {
         }
         Ok(lines)
     }
+}
 
-    /// The close turned these candidates into items of `run`; they stop being offered.
-    pub async fn mark_proposed(&self, candidates: Vec<String>, run: String) -> Result<()> {
-        self.transaction(move |sql| {
-            for id in &candidates {
-                sql.query(
-                    "UPDATE push_candidates SET state='proposed',run_id=$2,updated_at=now() WHERE \
-                     id=$1 AND state='open'",
-                    &[id.as_str().into(), run.as_str().into()],
-                )?;
-            }
-            Ok(())
-        })
-        .await
+impl Automation for Delegated {
+    fn activated(&self) -> Reply<'_, Vec<AttentionLine>, Error> {
+        Box::pin(self.activated_projects())
+    }
+
+    fn pushes(&self) -> Reply<'_, Vec<AttentionLine>, Error> {
+        Box::pin(self.pushable())
     }
 }
 

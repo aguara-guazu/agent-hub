@@ -1070,6 +1070,7 @@ impl Runtime {
         self.set_run(run, [("phase", "synthesize".into())]).await?;
 
         let mut synthesis = None;
+        let mut model = None;
         let mut receipt = vec![("generation", JsValue::Number(run.generation))];
         let wanted = (template.spec().kind == "synthesis")
             .then(|| template.synthesis(&package))
@@ -1094,15 +1095,17 @@ impl Runtime {
                         ]);
                         receipt = vec![
                             ("cli", js(cli)),
-                            ("model", js(result.model)),
+                            ("model", js(result.model.as_str())),
                             ("usage", usage),
                         ];
                         synthesis = Some(result.value);
+                        model = Some(result.model);
                     }
                 }
             }
         }
-        let draft = template.render(&context, &package, synthesis.as_ref());
+        let model = model.as_deref();
+        let draft = template.render(&context, &package, synthesis.as_ref(), model);
         self.check_modules(run)?;
         if !receipt.iter().any(|(name, _)| *name == "generation") {
             receipt.push(("generation", JsValue::Number(run.generation)));
@@ -1548,7 +1551,7 @@ impl Runtime {
                 }
                 let context = self.context(run, flight, None);
                 let package = template.collect(&context).await?;
-                let draft = template.render(&context, &package, None);
+                let draft = template.render(&context, &package, None, None);
                 if self
                     .rewrite(run, &artifact_id, stamp, package.project_ids, draft)
                     .await?

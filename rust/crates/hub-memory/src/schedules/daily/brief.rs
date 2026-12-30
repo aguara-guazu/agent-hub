@@ -784,7 +784,13 @@ impl Template for DailyBrief {
         Box::pin(self.package(run))
     }
 
-    fn render(&self, run: &RunContext, package: &RunPackage, _: Option<&JsValue>) -> Draft {
+    fn render(
+        &self,
+        run: &RunContext,
+        package: &RunPackage,
+        _: Option<&JsValue>,
+        _: Option<&str>,
+    ) -> Draft {
         let data = package
             .sections
             .iter()

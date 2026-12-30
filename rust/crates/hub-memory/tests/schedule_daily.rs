@@ -17,6 +17,8 @@ use hub_memory::schedules::contract::{
 };
 use hub_memory::schedules::daily::JiraGuard;
 use hub_memory::schedules::daily::brief::DailyBrief;
+use hub_memory::schedules::daily::close::{Automation, DailyClose};
+use hub_memory::schedules::daily::project::ProjectStatus;
 use hub_memory::sql::write;
 use hub_memory::store::Store;
 use hub_memory::{Cancel, Clock, Error, Reply};
@@ -28,6 +30,9 @@ struct World {
     account: Mutex<Value>,
     pending: Mutex<Value>,
     carryover: Mutex<Value>,
+    activated: Mutex<Value>,
+    pushes: Mutex<Value>,
+    assignees: Mutex<Value>,
 }
 
 impl Clock for World {
@@ -111,9 +116,115 @@ impl JiraGuard for World {
         let account = self.account.lock().unwrap().as_str().map(str::to_owned);
         Box::pin(async { Ok(account) })
     }
-    fn assignee_of<'a>(&'a self, _: &'a str) -> Reply<'a, (Option<String>, bool), Error> {
-        Box::pin(async { Ok((None, false)) })
+    fn assignee_of<'a>(&'a self, key: &'a str) -> Reply<'a, (Option<String>, bool), Error> {
+        let seen = self.assignees.lock().unwrap()[key].clone();
+        Box::pin(async move {
+            if seen == "error" {
+                return Err(unreadable());
+            }
+            let account = seen[0].as_str().map(str::to_owned);
+            Ok((account, seen[1] == true))
+        })
     }
+}
+
+fn unreadable() -> Error {
+    Error::Refused(hub_contracts::ContractError::internal())
+}
+
+fn reading<'a>(value: &Value) -> Reply<'a, Vec<AttentionLine>, Error> {
+    let lines = (!value.is_null()).then(|| lines(value));
+    Box::pin(async move { lines.ok_or_else(unreadable) })
+}
+
+impl Automation for World {
+    fn activated(&self) -> Reply<'_, Vec<AttentionLine>, Error> {
+        reading(&self.activated.lock().unwrap())
+    }
+    fn pushes(&self) -> Reply<'_, Vec<AttentionLine>, Error> {
+        reading(&self.pushes.lock().unwrap())
+    }
+}
+
+/// What a synthesis template collects, asks, renders from `asked.answer` and writes.
+async fn narrated(template: &dyn Template, asked: &Value, db: &hub_store::Database) -> JsValue {
+    let text = |key: &str| asked[key].as_str().map(str::to_owned);
+    let run = RunContext {
+        run_id: text("run_id").unwrap(),
+        schedule_id: "schedule".into(),
+        generation: 1.0,
+        scheduled_for: text("scheduled_for").unwrap(),
+        scope: template.spec().scope.into(),
+        project_id: text("project_id"),
+        title: "T".into(),
+        params: JsValue::Object(Vec::new()),
+        instructions: String::new(),
+        covered_since: text("covered_since"),
+        trigger: "clock".into(),
+        deferred_until: None,
+        extend_from: text("extend_from"),
+        cancel: Cancel::never(),
+    };
+    let package = template.collect(&run).await.unwrap();
+    let wanted = template.synthesis(&package);
+    let answer = (!asked["answer"].is_null()).then(|| JsValue::from(&asked["answer"]));
+    let accepted = answer
+        .as_ref()
+        .is_some_and(|answer| template.accepts(answer));
+    let draft = template.render(&run, &package, answer.as_ref(), asked["model"].as_str());
+    let field = |key: &str, value: JsValue| (key.into(), value);
+    let said = |value: &str| JsValue::from(&json!(value));
+    let sections = package.sections.iter().map(|section| {
+        JsValue::Object(vec![
+            field("id", said(&section.id)),
+            field("title", said(&section.title)),
+            field("data", section.data.clone()),
+            field("sources", JsValue::Array(section.sources.clone())),
+            field("model_visible", JsValue::Bool(section.model_visible)),
+        ])
+    });
+    let sections = JsValue::Array(sections.collect());
+    let wanted = wanted.map_or(JsValue::Null, |wanted| {
+        JsValue::Object(vec![
+            field("system", said(wanted.system)),
+            field("output", wanted.output),
+            field(
+                "max_input_chars",
+                JsValue::from(&json!(wanted.max_input_chars)),
+            ),
+        ])
+    });
+    let snapshots = draft.snapshots;
+    let writers = draft.writers;
+    let versions = write(db, move |sql| {
+        for writer in writers {
+            writer(sql)?;
+        }
+        snapshots
+            .into_iter()
+            .map(|(project, snapshot)| Ok(json!([project, snapshot(sql)? as i64])))
+            .collect::<Result<Vec<Value>, Error>>()
+    })
+    .await
+    .unwrap();
+    JsValue::Object(vec![
+        field("project_ids", JsValue::from(&json!(package.project_ids))),
+        field("remote_allowed", JsValue::Bool(package.remote_allowed)),
+        field("sections", sections),
+        field("synthesis", wanted),
+        field("accepted", JsValue::Bool(accepted)),
+        field(
+            "draft",
+            JsValue::Object(vec![
+                field("kind", said(draft.kind)),
+                field("title", said(&draft.title)),
+                field("body_md", said(&draft.body_md)),
+                field("items", JsValue::Array(draft.items)),
+                field("proposed_effects", JsValue::Array(draft.proposed_effects)),
+            ]),
+        ),
+        field("versions", JsValue::from(&Value::Array(versions))),
+    ])
 }
 
 async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String> {
@@ -132,6 +243,35 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
             write(&db, move |sql| Ok(sql.query(&query, &[]).map(drop)?))
                 .await
                 .unwrap();
+        } else if let Some(query) = step["dump"].as_str() {
+            let query = query.to_owned();
+            answer = write(&db, move |sql| {
+                hub_memory::sql::jsons(&sql.query(&query, &[])?)
+            })
+            .await
+            .unwrap();
+        } else if let Some(asked) = step.get("status") {
+            let template = ProjectStatus {
+                store: store.clone(),
+                zone: Arc::new(move || zone.to_owned()),
+            };
+            answer = narrated(&template, asked, &db).await;
+        } else if let Some(asked) = step.get("close") {
+            *world.account.lock().unwrap() = asked["account"].clone();
+            *world.activated.lock().unwrap() = asked["activated"].clone();
+            *world.pushes.lock().unwrap() = asked["pushes"].clone();
+            *world.assignees.lock().unwrap() = asked["assignees"].clone();
+            let template = DailyClose {
+                store: store.clone(),
+                zone: Arc::new(move || zone.to_owned()),
+                automation: (asked["automation"] != false)
+                    .then(|| world.clone() as Arc<dyn Automation>),
+                jira: asked
+                    .get("account")
+                    .map(|_| world.clone() as Arc<dyn JiraGuard>),
+                workday_hours: asked["workday_hours"].as_f64(),
+            };
+            answer = narrated(&template, asked, &db).await;
         } else {
             let asked = &step["brief"];
             let text = |key: &str| asked[key].as_str().map(str::to_owned);
@@ -165,7 +305,7 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
                 cancel: Cancel::never(),
             };
             let package = template.collect(&run).await.unwrap();
-            let draft = template.render(&run, &package, None);
+            let draft = template.render(&run, &package, None, None);
             let ids: Vec<Value> = package.project_ids.iter().map(|id| json!(id)).collect();
             let field = |key: &str, value: JsValue| (key.into(), value);
             let text = |value: &str| JsValue::from(&json!(value));
@@ -422,5 +562,359 @@ fn steps() -> Vec<Value> {
 async fn the_brief_matches_the_reference() {
     for zone in ["America/Argentina/Buenos_Aires", "America/Santiago"] {
         compare(&steps(), zone).await;
+    }
+}
+
+fn sql(query: String) -> Value {
+    json!({ "sql": query })
+}
+
+fn quoted(value: Option<&str>) -> String {
+    value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"))
+}
+
+struct Seed<'a> {
+    id: &'a str,
+    status: &'a str,
+    updated: &'a str,
+    closed: Option<&'a str>,
+    account: &'a str,
+    kind: &'a str,
+}
+
+fn work(number: u32, seed: Seed<'_>) -> Value {
+    let Seed {
+        id,
+        status,
+        updated,
+        closed,
+        account,
+        kind,
+    } = seed;
+    let closed = quoted(closed);
+    let key = if kind == "jira" {
+        format!("'OPS-{id}'")
+    } else {
+        "NULL".into()
+    };
+    sql(format!(
+        "INSERT INTO tasks(id,project_id,kind,title,status,external_key,external_site,issue_type,assignee,assignee_account_id,created_by,updated_by,created_at,updated_at,closed_at) VALUES('{id}','{}','{kind}','Tarea {id}','{status}',{key},'{}','Task','Ana','{account}','t','t','2026-08-01T00:00:00.000Z','{updated}',{closed})",
+        project(number),
+        if id == "t1" {
+            ""
+        } else {
+            "https://jira.example"
+        }
+    ))
+}
+
+fn note(id: &str, number: u32, task: Option<&str>, state: &str, at: &str, text: &str) -> Value {
+    let task = quoted(task);
+    sql(format!(
+        "INSERT INTO agent_notes(id,agent_id,agent_label,project_id,task_id,text,state,created_at,updated_at) VALUES('{id}','a','A','{}',{task},'{text}','{state}','{at}','{at}')",
+        project(number)
+    ))
+}
+
+fn moved(task: &str, action: &str, at: &str) -> Value {
+    sql(format!(
+        "INSERT INTO task_events(task_id,action,actor,created_at) VALUES('{task}','{action}','t','{at}')"
+    ))
+}
+
+fn linked(from: &str, to: &str, kind: &str, data: &str) -> Value {
+    sql(format!(
+        "INSERT INTO links(id,from_id,to_id,type,data) VALUES('{from}-{kind}-{to}','{from}','{to}','{kind}','{data}')"
+    ))
+}
+
+fn daily_steps() -> Vec<Value> {
+    let now = "2026-09-06T20:30:00.000Z";
+    let today = "2026-09-06T14:00:00.000Z";
+    let earlier = "2026-09-04T14:00:00.000Z";
+    let old = "2026-07-01T00:00:00.000Z";
+    let mut steps = vec![json!({ "clock": now })];
+    for (number, title, data) in [
+        (
+            1,
+            "Zeta",
+            json!({ "jira_project_key": "OPS", "jira_synced_at": "2026-09-06T19:00:00.000Z", "jira_site_url": "https://site.example", "description": "d".repeat(1600) }),
+        ),
+        (2, "alfa", json!({ "remote_processing": false })),
+        (3, "Vacío", json!({ "jira_project_key": "" })),
+        (4, "Sin seguimiento", json!({})),
+        (5, "Archivado", json!({})),
+    ] {
+        steps.push(entity(&project(number), "project", title, data));
+        if number != 4 {
+            steps.push(follow(number, "project_status"));
+        }
+    }
+    steps.push(sql(format!("INSERT INTO project_archive_state(project_id,archived_at,version) VALUES('{}','2026-09-01T00:00:00.000Z',1)", project(5))));
+    let status = |run: &str, number: u32, answer: Value| json!({ "status": { "id": "project_status", "run_id": run, "scheduled_for": now, "project_id": project(number), "covered_since": null, "answer": answer, "model": "m-1" } });
+    steps.push(sql(
+        "UPDATE entities SET created_at='2026-09-05T00:00:00.000Z'".into(),
+    ));
+    // Nothing recorded yet.
+    steps.push(status("s0", 3, Value::Null));
+    for (id, state, updated, closed, account) in [
+        ("t1", "in_progress", today, None, "me"),
+        ("t2", "blocked", earlier, None, "me"),
+        ("t3", "todo", old, None, "me"),
+        ("t4", "done", today, Some(today), "me"),
+        ("t5", "done", old, Some(old), "me"),
+        ("t6", "in_progress", today, None, "other"),
+        ("t7", "dropped", today, Some(today), "me"),
+        ("t8", "blocked", old, None, "me"),
+    ] {
+        steps.push(work(
+            1,
+            Seed {
+                id,
+                status: state,
+                updated,
+                closed,
+                account,
+                kind: "jira",
+            },
+        ));
+    }
+    steps.push(work(
+        1,
+        Seed {
+            id: "p1",
+            status: "todo",
+            updated: today,
+            closed: None,
+            account: "me",
+            kind: "pending",
+        },
+    ));
+    steps.push(work(
+        2,
+        Seed {
+            id: "u1",
+            status: "in_progress",
+            updated: today,
+            closed: None,
+            account: "me",
+            kind: "jira",
+        },
+    ));
+    steps.push(sql("UPDATE tasks SET created_at='2026-08-01T00:00:00.000Z',closed_at='2026-08-20T12:00:00.000Z' WHERE id='t5'".into()));
+    steps.push(sql(format!("INSERT INTO hour_estimates(id,project_id,task_id,approved_seconds,state) VALUES('h0','{}','t5',5400,'approved')", project(1))));
+    for (task, action, at) in [
+        ("t1", "updated", today),
+        ("t1", "created", today),
+        ("t2", "moved", earlier),
+        ("t4", "moved", today),
+        ("t6", "moved", today),
+        ("t8", "moved", today),
+        ("u1", "moved", today),
+    ] {
+        steps.push(moved(task, action, at));
+    }
+    let long = "n".repeat(350);
+    for (id, task, state, at, text) in [
+        (
+            "n1",
+            Some("t1"),
+            "working",
+            "2026-09-06T12:00:00.000Z",
+            "primera",
+        ),
+        (
+            "n2",
+            Some("t1"),
+            "blocked",
+            "2026-09-06T13:00:00.000Z",
+            "falta   la clave",
+        ),
+        (
+            "n3",
+            Some("t1"),
+            "done",
+            "2026-09-06T15:00:00.000Z",
+            long.as_str(),
+        ),
+        (
+            "n4",
+            Some("t1"),
+            "working",
+            "2026-09-06T16:00:00.000Z",
+            "cuarta",
+        ),
+        ("n5", Some("t6"), "blocked", today, "de otra persona"),
+        ("n6", None, "working", today, "sin tarea"),
+        ("n7", Some("t2"), "blocked", today, "espera revisión"),
+        ("n8", Some("t3"), "blocked", today, "reasignada"),
+    ] {
+        steps.push(note(id, 1, task, state, at, text));
+    }
+    steps.push(entity(
+        "src",
+        "document",
+        "Fuente",
+        json!({ "remote_processing": false }),
+    ));
+    for (id, number, data, link) in [
+        (
+            "f1",
+            1,
+            json!({ "category": "decision", "text": "x".repeat(700), "occurred_at": today }),
+            "{}",
+        ),
+        (
+            "f2",
+            1,
+            json!({ "category": "risk", "text": "vieja", "occurred_at": old }),
+            "{}",
+        ),
+        (
+            "f3",
+            1,
+            json!({ "category": "risk", "text": "archivada", "memory_state": "archived" }),
+            "{}",
+        ),
+        (
+            "f4",
+            1,
+            json!({ "category": "risk", "text": "propuesta" }),
+            "{\"proposed\":1}",
+        ),
+        (
+            "f5",
+            1,
+            json!({ "category": "risk", "text": "caducada", "stale": true }),
+            "{}",
+        ),
+        (
+            "f6",
+            1,
+            json!({ "category": "risk", "text": "rechazada", "review_state": "rejected" }),
+            "{}",
+        ),
+        (
+            "f7",
+            1,
+            json!({ "category": "finding", "text": "local", "remote_processing": false }),
+            "{}",
+        ),
+        (
+            "f8",
+            1,
+            json!({ "category": "summary", "text": "de fuente local", "occurred_at": earlier }),
+            "{}",
+        ),
+        (
+            "f9",
+            1,
+            json!({ "category": "preference", "text": "otra categoría" }),
+            "{}",
+        ),
+        (
+            "c1",
+            1,
+            json!({ "category": "hour_correction", "text": "Corrigió OPS-1", "occurred_at": old }),
+            "{}",
+        ),
+    ] {
+        steps.push(entity(id, "fact", id, data));
+        steps.push(linked(id, &project(number), "project", link));
+    }
+    steps.push(linked("f8", "src", "derived_from", "{}"));
+    steps.push(sql(
+        "UPDATE entities SET created_at='2026-09-05T00:00:00.000Z'".into(),
+    ));
+    steps.push(sql("INSERT INTO connectors(id,provider,name,enabled,last_success_at,last_error) VALUES('k1','slack','S',1,'2026-09-06T18:00:00.000Z','x'),('k2','google','G',1,'2026-09-01T00:00:00.000Z',''),('k3','jira','J',1,NULL,NULL)".into()));
+    for (id, at) in [
+        ("e1", "2026-09-06T13:00:00Z"),
+        ("e2", "2026-09-05T13:00:00Z"),
+    ] {
+        steps.push(entity(id, "event", id, json!({ "occurred_at": at })));
+        steps.push(linked(id, &project(1), "project", "{}"));
+    }
+    let paragraphs = json!({ "where": "  en curso ", "changed": "algo", "proposes": "seguir", "refs": ["t1", "f1", "zz", "t1", "n1"] });
+    steps.push(status("s1", 1, paragraphs.clone()));
+    steps.push(status("s2", 1, paragraphs.clone()));
+    steps.push(status(
+        "s3",
+        1,
+        json!({ "where": "w", "changed": "c", "proposes": "p" }),
+    ));
+    steps.push(status(
+        "s4",
+        1,
+        json!({ "where": " ", "changed": "c", "proposes": "p" }),
+    ));
+    steps.push(status("s5", 2, Value::Null));
+    steps.push(status(
+        "s6",
+        1,
+        json!({ "where": "w", "changed": "c", "proposes": "p", "more": 1 }),
+    ));
+    let mut covered = status("s7", 1, Value::Null);
+    covered["status"]["covered_since"] = json!("2026-09-06T12:30:00Z");
+    steps.push(covered);
+    // Without a failed connector, only the age of a source makes the status outdated.
+    steps.push(sql("UPDATE connectors SET last_error=NULL".into()));
+    steps.push(status("s8", 1, Value::Null));
+
+    let activated = json!([1, 2, 3, 4, 5].map(|number| json!({ "ref": project(number), "summary": "a", "at": now, "project_id": project(number) })));
+    let push = |reference: &str, number: u32| json!({ "ref": reference, "summary": format!("Empujar {reference}"), "at": now, "project_id": project(number), "kind": "git_push", "effect": { "repo_id": "r", "ref": "refs/heads/x", "local_sha": reference } });
+    let pushes = json!([push("abc", 1), push("def", 4), push("fed", 3)]);
+    let assignees = json!({ "OPS-t1": ["me", true], "OPS-t2": [null, false], "OPS-t3": ["other", true], "OPS-t4": "error", "OPS-t8": ["me", false], "OPS-u1": ["me", true] });
+    let estimate = |task: &str, seconds: u32, extra: Value| {
+        let mut entry = json!({ "task_id": task, "seconds": seconds, "basis": " según   notas ", "confidence": "medium", "changes_if": "si faltan datos" });
+        for (key, value) in extra.as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+        entry
+    };
+    let answer = json!({ "estimates": [
+        estimate("t1", 4000, json!({ "assumptions": ["uno", "dos"], "adjusted_by_corrections": true, "transition": { "to_category": "done", "basis": "terminada" } })),
+        estimate("t1", 7200, json!({})),
+        estimate("t2", 61, json!({ "confidence": "low" })),
+        estimate("t4", 86400, json!({ "confidence": "high", "transition": { "to_category": "done", "basis": "cerrada" } })),
+        estimate("u1", 2700, json!({ "adjusted_by_corrections": true })),
+        estimate("zz", 3600, json!({})),
+    ] });
+    let close = |run: &str, extra: Value| {
+        let mut asked = json!({ "id": "daily_close", "run_id": run, "scheduled_for": "2026-09-06T20:30:00.000Z", "covered_since": null, "extend_from": null, "account": "me", "activated": activated, "pushes": pushes, "assignees": assignees, "answer": answer, "model": "m-2", "workday_hours": null });
+        for (key, value) in extra.as_object().unwrap() {
+            match value.as_str() {
+                Some("absent") => drop(asked.as_object_mut().unwrap().remove(key)),
+                _ => asked[key] = value.clone(),
+            }
+        }
+        json!({ "close": asked })
+    };
+    steps.push(close("c1", json!({})));
+    steps.push(close("c2", json!({ "answer": null, "model": null })));
+    steps.push(close("c3", json!({ "account": null })));
+    steps.push(close(
+        "c4",
+        json!({ "account": "absent", "activated": null, "pushes": null }),
+    ));
+    steps.push(close("c5", json!({ "automation": false })));
+    steps.push(close(
+        "c6",
+        json!({ "extend_from": "2026-09-04T03:00:00Z", "workday_hours": 2.0 }),
+    ));
+    steps.push(close(
+        "c7",
+        json!({ "answer": { "estimates": [estimate("t1", 59, json!({}))] } }),
+    ));
+    steps.push(close("c9", json!({ "answer": { "estimates": [estimate("t1", 1800, json!({}))] }, "workday_hours": 0.5 })));
+    steps.push(close("c8", json!({ "activated": [], "pushes": [] })));
+    steps.push(json!({ "dump": "SELECT id,run_id,project_id,task_id,issue_key,estimated_seconds,basis,confidence,assumptions,method,model,state FROM hour_estimates ORDER BY id" }));
+    steps.push(json!({ "dump": "SELECT project_id,version,as_of,coverage,pending,deterministic,synthesis,model,source_watermark,freshness FROM project_status_snapshots ORDER BY project_id,version" }));
+    steps
+}
+
+#[tokio::test]
+async fn the_status_and_the_close_match_the_reference() {
+    for zone in ["America/Argentina/Buenos_Aires", "America/Santiago"] {
+        compare(&daily_steps(), zone).await;
     }
 }
