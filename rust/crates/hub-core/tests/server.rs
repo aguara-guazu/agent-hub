@@ -230,7 +230,7 @@ impl Side {
         }
         seen = format!("{seen}\n{text}");
         // The short names of Windows have a letter that the address of a file encodes.
-        let encoded = self.folder.replace('~', "%7E");
+        let encoded = self.folder.replace('~', "%7E").replace('\\', "/");
         for (value, name) in [
             (&self.folder, "FOLDER"),
             (&encoded, "FOLDER"),
