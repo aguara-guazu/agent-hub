@@ -127,16 +127,26 @@ fn write(
     Err(Failure(CHANGED.into()))
 }
 
-fn link(change: &FileChange, target: &Path, manifest: &mut Manifest) -> Result<(), Failure> {
+fn link(
+    change: &FileChange,
+    target: &Path,
+    manifest: &mut Manifest,
+    applied: &mut Applied,
+) -> Result<(), Failure> {
     let previous = manifest.intended(&change.path, &change.region);
-    let linked = create_link(change, target, manifest);
+    let linked = create_link(change, target, manifest, applied);
     if linked.is_err() {
         manifest.withdraw(&change.path, &change.region, previous);
     }
     linked
 }
 
-fn create_link(change: &FileChange, target: &Path, manifest: &mut Manifest) -> Result<(), Failure> {
+fn create_link(
+    change: &FileChange,
+    target: &Path,
+    manifest: &mut Manifest,
+    applied: &mut Applied,
+) -> Result<(), Failure> {
     let intended = object([("symlink", text(&target.to_string_lossy()))]);
     if let Some(digest) = digest(Some(&intended)) {
         manifest.intend(&change.path, &change.region, &digest)?;
@@ -147,20 +157,25 @@ fn create_link(change: &FileChange, target: &Path, manifest: &mut Manifest) -> R
     files::remove_path(&change.path)?;
     #[cfg(unix)]
     let linked = std::os::unix::fs::symlink(target, &change.path);
-    // A link needs a privilege or the developer mode on Windows; a junction does not, but it is
-    // not offered by the standard library.
+    // A symbolic link needs a privilege or the developer mode on Windows; a junction does not.
     #[cfg(windows)]
     let linked = match target.is_dir() {
-        true => std::os::windows::fs::symlink_dir(target, &change.path),
+        true => std::os::windows::fs::symlink_dir(target, &change.path)
+            .or_else(|_| junction::create(target, &change.path)),
         false => std::os::windows::fs::symlink_file(target, &change.path),
     };
     let Err(error) = linked else {
         return Ok(());
     };
-    // Without the privilege, a copy is the intended fallback.
+    // Where no link can be made, a copy is the fallback.
     if !cfg!(windows) {
         return Err(error.into());
     }
+    applied.drift.push(DriftItem::new(
+        &change.path,
+        change.region.label(),
+        "no se pudo crear el enlace; quedó una copia que no sigue los cambios del original",
+    ));
     if target.is_dir() {
         fs::create_dir_all(&change.path)?;
         for (relative, source) in files_under(target)? {
@@ -257,7 +272,7 @@ fn carry_out(
         }
         Action::Write(edit) => write(change, edit, manifest, applied)?,
         Action::Symlink(target) => {
-            link(change, target, manifest)?;
+            link(change, target, manifest, applied)?;
             applied.written.push(shown(&change.path));
         }
         Action::Delete => {

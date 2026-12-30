@@ -33,6 +33,7 @@ getrandom = "=0.3.4"
 half = "=2.7.1"
 hex = "=0.4.3"
 hmac = "=0.12.1"
+junction = { version = "=2.1.0", default-features = false }
 hkdf = "=0.12.4"
 hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "aes", "getrandom", "x25519"] }
 iana-time-zone = "=0.1.65"
