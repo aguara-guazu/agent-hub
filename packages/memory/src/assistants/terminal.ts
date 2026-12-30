@@ -171,6 +171,7 @@ async function run(input: AssistantTerminalInput, team?: TeamBridge): Promise<As
   })
   let id: string | undefined, value: unknown, text = '', inputTokens = 0, outputTokens = 0
   let completed = false, started = false, failed = false, diagnostic = '', pending = ''
+  let loginExpired = false
   let problem: unknown, hardStop: NodeJS.Timeout | undefined
   let linger: NodeJS.Timeout | undefined, closingAfterResult = false
   function terminate() {
@@ -259,6 +260,7 @@ async function run(input: AssistantTerminalInput, team?: TeamBridge): Promise<As
     if (!e || typeof e.type !== 'string') return
     if (provider === 'claude_code') {
       if (e.type === 'assistant' || e.type === 'user') started = true
+      if (e.type === 'assistant' && e.error === 'authentication_failed') loginExpired = true
       if (e.type !== 'result') return
       finish()
       if (e.is_error || e.subtype !== 'success') { failed = true; diagnostic += '\n' + [e.subtype, e.result, e.errors].join('\n'); return }
@@ -326,6 +328,8 @@ async function run(input: AssistantTerminalInput, team?: TeamBridge): Promise<As
     event(pending)
     if ((code !== 0 && !acp && !closingAfterResult) || failed || !completed) {
       const detail = stripVTControlCharacters(diagnostic)
+      if (loginExpired)
+        throw new MemoryError(409, 'La sesión de Claude Code venció. Iniciá sesión y volvé a pedir la tarea.', false, 'login_required')
       if (sessionId && !started && missingSession.test(detail))
         throw new MemoryError(404, `${label} ya no tiene guardada la sesión del asistente.`, false, 'assistant_session_missing')
       if (/not a valid JSON Schema|invalid .*schema|no schema with key or ref|invalid_json_schema/i.test(detail))

@@ -92,7 +92,7 @@ export class UsageNotices {
     if(!team)return false
     const names=event.members.join(', ')
     const message=event.state==='required'
-      ?`Claude Code session expired. Stopped so far: ${names}; team status lists any later ones with the same cause. The Hub asked the person to sign in; wait for the restored notice before starting them.`
+      ?`Claude Code session expired. Stopped so far: ${names}; team status lists any later ones with the same cause. The Hub asked the person to sign in; wait for the restored notice before starting them. If it does not arrive, start one member to check: a session that is still expired is reported again.`
       :`Claude Code session restored. Members stopped by the expiry: ${names}. The Hub restarted none of them: start the ones you still need.`
     const payload={kind:'claude_session',key:event.key,state:event.state,observed_at:event.observed_at,members:event.members,message,
       routing:{direct_channel:false,team_ids:[event.team_id]}}

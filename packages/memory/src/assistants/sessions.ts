@@ -20,6 +20,8 @@ export interface AssistantTerminalPorts {
   openTeams?: OpenResidentTeams | undefined
   kiroKey?: () => string | undefined
   readTools?: ((provider: TerminalInput['provider']) => string[]) | undefined
+  /** Evidence about the Claude Code login taken from the result of each turn. */
+  claudeSession?: ((state: 'required' | 'working') => void) | undefined
 }
 
 async function workspace(db: MemoryDatabase, project: string, configured: string, shared: boolean) {
@@ -65,14 +67,21 @@ export class AssistantSessions {
         prompt: teams ? teams.guidance + '\n\n' + input.prompt : input.prompt,
       }
       try {
+        const request = (value: TerminalInput) => this.terminal(value).then(answer => {
+          if (input.provider === 'claude_code') this.ports.claudeSession?.('working')
+          return answer
+        }, (error: unknown) => {
+          if (error instanceof MemoryError && error.code === 'login_required') this.ports.claudeSession?.('required')
+          throw error
+        })
         let result
         try {
-          result = await this.terminal({ ...params, ...(previous ? { sessionId: previous } : {}) })
+          result = await request({ ...params, ...(previous ? { sessionId: previous } : {}) })
         } catch (error) {
           // A rejected resume did not start a turn. The Hub transcript in the prompt can seed its replacement.
           if (!previous || !(error instanceof MemoryError) || error.code !== 'assistant_session_missing') throw error
           input.signal.throwIfAborted()
-          result = await this.terminal(params)
+          result = await request(params)
         }
         input.signal.throwIfAborted()
         if (turn.conversation && result.sessionId) await this.db.query(

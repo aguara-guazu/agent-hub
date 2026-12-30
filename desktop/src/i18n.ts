@@ -45,6 +45,8 @@ const es = {
     body: "Se detuvieron: {agents}. Abrí Agent Hub para iniciar sesión.",
     memory: "Se detuvo el procesamiento de la memoria. Abrí Agent Hub para iniciar sesión.",
     both: "Se detuvieron: {agents} y el procesamiento de la memoria. Abrí Agent Hub para iniciar sesión.",
+    assistant: "Se detuvo un asistente. Abrí Agent Hub para iniciar sesión.",
+    alsoAssistant: "También se detuvo un asistente.",
   },
   recording: {
     noWindow: "No se pudo leer la ventana de la llamada. Revisá los permisos de pantalla y el módulo OCR en Ajustes. El audio sigue grabándose.",
@@ -239,6 +241,8 @@ const en: Messages<typeof es> = {
     body: "Stopped: {agents}. Open Agent Hub to sign in.",
     memory: "Memory processing stopped. Open Agent Hub to sign in.",
     both: "Stopped: {agents} and memory processing. Open Agent Hub to sign in.",
+    assistant: "An assistant stopped. Open Agent Hub to sign in.",
+    alsoAssistant: "An assistant also stopped.",
   },
   recording: {
     noWindow: "Could not read the call window. Check screen permissions and the OCR module in Settings. Audio recording continues.",
