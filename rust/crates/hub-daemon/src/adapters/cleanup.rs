@@ -55,6 +55,17 @@ impl Kept {
     }
 }
 
+/// Whether `path` is a configuration, hook or skill file of a client.
+pub fn belongs_to(
+    system: &System<'_>,
+    home: &Path,
+    cli_kind: &str,
+    windows: bool,
+    path: &Path,
+) -> bool {
+    Kept::of(system, home, &[cli_kind], windows).holds(path)
+}
+
 /// `path#kind:keys:prefix`.
 fn parse_key(key: &str) -> Option<(PathBuf, Region)> {
     let (path, region) = key.rsplit_once('#')?;

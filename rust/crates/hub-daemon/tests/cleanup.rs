@@ -275,3 +275,48 @@ fn a_write_that_fails_is_not_left_in_course() {
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_written_file_keeps_its_mark_and_its_open_last_line() {
+    let home = fresh("mark");
+    let config = write(&home, ".codex/config.toml", "\u{feff}a = 1\r\nb = 2");
+    assert!(sync(&home, "codex_cli", &[]).is_empty());
+    let written = std::fs::read_to_string(&config).unwrap();
+    assert!(written.starts_with("\u{feff}a = 1\r\n"), "{written:?}");
+    assert!(!written.ends_with('\n'), "{written:?}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_entry_of_the_hub_edited_by_the_person_stays() {
+    let home = fresh("entry");
+    let config = write(&home, ".claude.json", "{\"mine\": 1}\n");
+    assert!(sync(&home, "claude_code", &[]).is_empty());
+    let edited = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"/hub\"", "\"/theirs\"");
+    std::fs::write(&config, edited).unwrap();
+    let drift = remove_all(&home, &[]);
+    assert!(!drift.is_empty());
+    let left = std::fs::read_to_string(&config).unwrap();
+    assert!(left.contains("\"/theirs\""), "{left}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_dropped_skill_goes_with_the_temporary_of_a_cut_write() {
+    let home = fresh("leftover");
+    assert!(sync(&home, "claude_code", &["alpha"]).is_empty());
+    let temporary = write(&home, ".agenthub/skills/alpha/.SKILL.md.1.2.tmp", "half");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&temporary)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let drift = sync(&home, "claude_code", &[]);
+    assert!(drift.is_empty(), "{drift:?}");
+    assert!(!home.join(".agenthub/skills/alpha").exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
