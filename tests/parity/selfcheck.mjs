@@ -23,6 +23,8 @@ function probes() {
     ["port in an address", text("http://127.0.0.1:4000/a"), text("http://127.0.0.1:4001/a")],
     ["daemon token", pair("ahd_aaaaaaaaaaaaaaaaaaaa", "ahd_aaaaaaaaaaaaaaaaaaaa"), pair("ahd_aaaaaaaaaaaaaaaaaaaa", "ahd_bbbbbbbbbbbbbbbbbbbb")],
     ["uuid repetition", pair(UUIDS[0], UUIDS[0]), pair(UUIDS[0], UUIDS[1])],
+    ["native session repetition", pair(`native:${HEX}`, `native:${HEX}`), pair(`native:${HEX}`, `native:${"b".repeat(64)}`)],
+    ["native session form", text(`native:${HEX}`), text("native:other")],
     ["uuid case", text(UUIDS[0]), text(UUIDS[0].toUpperCase())],
     ["instant three hours off", value("created_at", at(0)), value("created_at", at(-3 * 3_600_000))],
     ["fixed instant shifted by a second", value("occurred_at", "2026-03-02T15:00:00.000Z"), value("occurred_at", "2026-03-02T15:00:01.000Z")],

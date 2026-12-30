@@ -7,6 +7,8 @@ import assistants from "./cases/assistants.mjs"
 import commands from "./cases/commands.mjs"
 import connections from "./cases/connections.mjs"
 import core from "./cases/core.mjs"
+import extras from "./cases/extras.mjs"
+import { restorePhase } from "./cases/restore.mjs"
 import mcp from "./cases/mcp.mjs"
 import memory from "./cases/memory.mjs"
 import schedules from "./cases/schedules.mjs"
@@ -23,7 +25,7 @@ import { compareDatabases, homeFiles } from "./state.mjs"
 import { ANY, NIL, ParityError, Session } from "./session.mjs"
 
 // Order matters: later suites reuse identifiers created by earlier ones.
-const SUITES = [memory, mcp, agents, core, skills, connections, schedules, transcriptions, sharing, assistants, commands]
+const SUITES = [memory, mcp, agents, core, skills, connections, schedules, transcriptions, sharing, assistants, extras, commands]
 const MODULES = [connections, assistants, agents, memory, mcp, skills, transcriptions, schedules, sharing]
 
 /** Routes that stay reachable with their module off (packages/core/src/modules/routes.ts). */
@@ -220,6 +222,7 @@ async function parityRun(workspace, seed, inventory, coverage, run) {
       await Promise.all(Object.values(s.hubs).map(hub => hub.stop()))
       await compareDatabases(s)
     })
+    await timed("restore", () => restorePhase(s, ctx, seed))
     if (s.unexpected.length) throw new ParityError(`${s.unexpected.length} steps failed on the reference without declaring it:\n${s.unexpected.join("\n")}`)
     return { run, steps: s.steps, modules }
   })

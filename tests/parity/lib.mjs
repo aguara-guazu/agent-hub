@@ -2,7 +2,7 @@
 export const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const KEY_ID = /^[0-9a-f]{64}$/
 export const INSTANT = /\d{4}-\d{2}-\d{2}(?:T| )\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/g
-const TOKENS = [["jwt", /eyJ[\w-]+\.[\w-]+\.[\w-]+/g], ["daemon-token", /ahd_[\w-]{16,}/g], ["printed-hash", /(?<=hash:\s+)(?:[0-9a-f]{64}|[0-9a-f]{16})\b/g], ["oauth-nonce", /(?<=[?&](?:code_challenge|state)=)[\w.~-]+/g]]
+const TOKENS = [["native-session", /native:[0-9a-f]{64}/g], ["jwt", /eyJ[\w-]+\.[\w-]+\.[\w-]+/g], ["daemon-token", /ahd_[\w-]{16,}/g], ["printed-hash", /(?<=hash:\s+)(?:[0-9a-f]{64}|[0-9a-f]{16})\b/g], ["oauth-nonce", /(?<=[?&](?:code_challenge|state)=)[\w.~-]+/g]]
 const VOLATILE_HEADERS = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"])
 
 /** Title sent by the case of the accepted lone surrogate difference; no other text is affected. */
@@ -25,14 +25,14 @@ export const FIELD_RULES = [
   { field: /^scope_key$/, valid: opaque, kind: "scope-key", why: "channel scope hashed from generated identifiers" },
   { field: /^guidance_version$/, valid: hexDigest, kind: "guidance-version", why: "hashed together with generated leader identifiers" },
   { field: /./, match: /^[\w-]{43}$/, when: /^code$/, kind: "join-code", why: "random inter-hub join code; error codes are shorter words and stay literal" },
-  { field: /^(snapshot_hash|listed_hash|synced_hash|known_hash|last_snapshot_hash|last_listed_hash|expected_hash|applied_hash|memory_payload_hash|content_hash|request_hash)$/, valid: hexDigest, kind: "snapshot-hash", why: "hash over content that contains generated identifiers" },
+  { field: /^(snapshot_hash|listed_hash|synced_hash|known_hash|last_snapshot_hash|last_listed_hash|expected_hash|applied_hash|memory_payload_hash|content_hash|request_hash|snapshot)$/, valid: hexDigest, kind: "snapshot-hash", why: "hash over content that contains generated identifiers" },
 ]
 
 /** Largest gap accepted between the two hubs for an instant taken from the clock during the run. */
 export const TOLERANCE_MS = 30_000
 const EPOCH_FIELD = /(At|_at|_ms|[Uu]ntil|^next|^now)$/
 /** Fields the Hub computes from the current time plus an interval, so they fall outside the run window. */
-const RELATIVE_FIELDS = /^(archive_due_at)$/
+const RELATIVE_FIELDS = /^(archive_due_at|audio_expires_at|deadline_at|force_at)$/
 const ZONED = /(Z|[+-]\d{2}:?\d{2})$/
 /** A date-time without zone is what SQLite writes, which is UTC. */
 const epoch = text => Date.parse(ZONED.test(text) ? text : `${text.replace(" ", "T")}Z`)
@@ -45,6 +45,7 @@ export const RULES = [
   "The sandbox root of each hub becomes <sandbox>; its HTTP port becomes <port>.",
   "The OAuth `state` and `code_challenge` query parameters become an alias: they are random per authorization.",
   "Snapshot hashes printed by the CLI after `hash:` become an alias.",
+  "Session ids of native clients, hashed from the agent id, become an alias.",
   "UUIDs, JWTs and daemon tokens become an alias numbered by order of first appearance, per hub and for the whole run.",
   `Date-times are compared literally. Two that fall inside the run window may differ by ${TOLERANCE_MS / 1000} s; their format must match.`,
   `The fields ${RELATIVE_FIELDS.source} hold the current time plus an interval: the same tolerance applies to them outside the window.`,
@@ -54,6 +55,7 @@ export const RULES = [
   `The text ${JSON.stringify(SURROGATE_PROBE)} and its well-formed form are the same: accepted difference of phase 1.`,
   "A base64url string that decodes to a path inside the sandbox is compared decoded.",
   "In the assistant steps only, `last_scan`, `last_error` and the `model` summary (`gap`, `projects`) are masked: a 45 s wall-clock timer writes them.",
+  "In the extras steps only, the milliseconds left of a drain lease and the instant of a CLI status are masked.",
   "In the final sweep only, the `cursor` of the scheduler feed is masked: it counts events whose number depends on timer ticks during the module cycles.",
   ...FIELD_RULES.map(rule => `Field ${(rule.when ?? rule.field).source}${rule.match ? ` holding ${rule.match.source}` : ""} becomes ${rule.mask ? "a mask" : "an alias"} (${rule.why}).`),
 ]
