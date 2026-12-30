@@ -21,8 +21,8 @@ mod sync;
 mod wire;
 
 pub use crypto::{
-    BoxValue, Envelope, Identity, decrypt, digest, encrypt, identity, random_key, recovery, seal,
-    sign, unseal, validate_identity, verify,
+    BoxValue, Envelope, Identity, decrypt, digest, encrypt, identity, lenient_base64, random_key,
+    recovery, seal, sign, unseal, validate_identity, verify,
 };
 pub use error::NetError;
 pub use events::{EventContext, OpenedEvent, open_shared_event};
