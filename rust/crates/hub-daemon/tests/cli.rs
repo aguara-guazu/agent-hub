@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(unix)]
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -162,11 +162,25 @@ impl Stage {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = stdin.write_all(input.as_bytes());
+        // The bridge answers while its input is open: it stays so until every request has its line.
+        let answers = if arguments.first() == Some(&"gateway") {
+            input.matches("\"id\":").count()
+        } else {
+            0
+        };
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut out = String::new();
+        for _ in 0..answers {
+            stdout.read_line(&mut out).unwrap();
+        }
+        drop(stdin);
+        stdout.read_to_string(&mut out).unwrap();
         let done = child.wait_with_output().unwrap();
         Outcome {
             code: done.status.code(),
-            out: String::from_utf8(done.stdout).unwrap(),
+            out,
             err: String::from_utf8(done.stderr).unwrap(),
         }
     }
@@ -204,7 +218,12 @@ fn play(stage: &Stage, side: Side, steps: &[Step]) -> Vec<(Outcome, Vec<String>)
                 stage.hub(path);
             }
             let outcome = stage.run(side, &step.arguments, &step.env, step.input);
-            (outcome, stage.requests())
+            let mut requests = stage.requests();
+            // The bridge sends its report without waiting: the exit may get there first.
+            if step.arguments.first() == Some(&"gateway") {
+                requests.retain(|request| request != "POST /api/sync/report");
+            }
+            (outcome, requests)
         })
         .collect()
 }
@@ -297,7 +316,7 @@ fn the_commands_of_the_person_as_in_1_0_x() {
     assert!(
         outcomes
             .iter()
-            .any(|found| found.out.contains("serverInfo"))
+            .any(|found| found.out.contains("serverInfo") && found.out.contains("\"tools\":["))
     );
     stage.close();
 }
