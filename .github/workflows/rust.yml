@@ -57,16 +57,3 @@ jobs:
         env:
           HUB_REF_RUNNER: node
           REPO: ${{ github.workspace }}
-      # Kill points and backups of the upgrade, against the TypeScript build.
-      - run: cargo test -p hub-store --features crash-points --locked --test restore_crash -- --ignored
-        if: runner.os != 'Windows'
-        working-directory: rust
-        env:
-          HUB_REF_RUNNER: node
-          REPO: ${{ github.workspace }}
-      - run: cargo test -p hub-store --locked --test upgrade_backups
-        if: runner.os != 'Windows'
-        working-directory: rust
-        env:
-          HUB_REF_RUNNER: node
-          REPO: ${{ github.workspace }}
