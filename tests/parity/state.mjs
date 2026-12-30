@@ -110,7 +110,8 @@ const TIMED_ROWS = {
   interhub_events: {
     omit: ["seq", "id"],
     skip: (row, db) => ["project", "presence"].includes(JSON.parse(row.envelope).kind) && deleted(db, row.channel_id),
-    // Presence is republished on a timer, with whatever state it finds: only the layout of the announcements is compared.
+    // Presence is republished on a timer, with whatever state it finds: the layout of the announcements and the
+    // agents they name are compared, each once. The first announcement of an agent also fixes its state.
     repeats: row => JSON.parse(row.envelope).kind === "presence",
   },
   // A presence announcement waits in the outbox only until the next timer pass sends it.
@@ -141,17 +142,28 @@ export function databaseContent(path, normalizer) {
       const statement = db.prepare(`SELECT * FROM "${name}"`)
       statement.setReadBigInts(true)
       const rule = TIMED_ROWS[name]
-      const seen = new Set()
-      const rows = statement.all().filter(row => !rule?.skip(row, db)).map(row => {
+      const seen = new Set(), announced = new Set()
+      const once = entry => {
+        const key = stable(entry)
+        return !seen.has(key) && Boolean(seen.add(key))
+      }
+      const rows = []
+      for (const row of statement.all().sort((a, b) => Number((a.seq ?? 0n) - (b.seq ?? 0n)))) {
+        if (rule?.skip(row, db)) continue
         const normalized = Object.fromEntries(Object.entries(row).filter(([column]) => !rule?.omit.includes(column))
           .map(([column, value]) => [column, rule?.counters?.(row).includes(column) && value > 0n ? "<count>" : cell(normalizer, column, value)]))
-        const repeated = rule?.repeats?.(row)
-        return { normalized: repeated ? structure(normalized) : normalized, repeated }
-      }).filter(({ normalized, repeated }) => {
-        const key = stable(normalized)
-        return !repeated || (!seen.has(key) && Boolean(seen.add(key)))
-      })
-      return [name, byShape(rows.map(row => row.normalized))]
+        if (!rule?.repeats?.(row)) {
+          rows.push(normalized)
+          continue
+        }
+        const { session } = normalized.envelope["<json>"].payload.presence
+        const { payload } = JSON.parse(row.envelope)
+        const agent = `${row.channel_id} ${payload.presence.session.id}`
+        rows.push(...[{ ...structure(normalized), session }].filter(once))
+        if (!announced.has(agent)) rows.push(...[{ first_announcement: session, state: payload.presence.state }].filter(once))
+        announced.add(agent)
+      }
+      return [name, byShape(rows)]
     }))
     return { schema, tables }
   } finally { db.close() }
