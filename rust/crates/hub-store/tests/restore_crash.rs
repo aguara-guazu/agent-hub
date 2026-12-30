@@ -1,9 +1,13 @@
 //! A restore killed at every durable step and taken up again, by this crate and by 1.0.1.
 //!
-//! The parent never opens the profile through the Hub: each step runs in a child process. With
-//! `HUB_REF_RUNNER` naming a script that runs JavaScript with the 1.0.1 build (`REPO` set), 1.0.1
-//! also takes up every interrupted profile, and is itself killed at each of its renames and
-//! removals. `HUB_CRASH_NESTED=N` also kills the resumption of every Nth interrupted profile.
+//! The parent never opens the profile through the Hub: each step runs in a child process. The
+//! kill points are shared out between `PARTS` profiles that run at the same time.
+//! `HUB_CRASH_NESTED=N` also kills the resumption of every Nth interrupted profile.
+//!
+//! The round with 1.0.1 is ignored by default: run it with `--ignored` and `HUB_REF_RUNNER`
+//! naming a program that runs JavaScript with the 1.0.1 build (`REPO` set), such as `node`.
+//! 1.0.1 then takes up every interrupted profile, and is itself killed at each of its renames
+//! and removals.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+/// Profiles, and so processes, running at once.
+const PARTS: u64 = 4;
 const RECORDING: &str = "11111111-1111-4111-8111-111111111111";
 
 /// Runs 1.0.1; `HUB_CRASH_AT` kills it at that rename or removal.
@@ -337,25 +343,20 @@ impl Run {
     }
 }
 
-#[test]
-fn a_killed_restore_ends_on_one_whole_side() {
-    if std::env::var_os("HUB_CHILD").is_some() {
-        return;
-    }
-    let base = std::env::temp_dir().join(format!("hub-crash-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&base).unwrap();
-    let base = fs::canonicalize(base).unwrap();
-    let mut reference = None;
-    if let Ok(runner) = std::env::var("HUB_REF_RUNNER") {
-        let script = base.join("reference.mjs");
-        fs::write(&script, REFERENCE).unwrap();
-        reference = Some(Hub::Reference {
-            runner: runner.into(),
-            script,
-        });
-    }
+type Table = BTreeMap<(String, &'static str, &'static str), u32>;
+
+/// What one part saw with one writer.
+#[derive(Default)]
+struct Seen {
+    table: Table,
+    kills: u32,
+    indeterminate: u32,
+}
+
+/// A profile of its own, since journals hold absolute paths.
+fn profile(base: &Path) -> Run {
     let root = base.join("profile");
-    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     assert!(run(child("prepare"), &root, 0).is_some());
     let pristine = base.join("pristine");
     copy(&root, &pristine);
@@ -367,73 +368,138 @@ fn a_killed_restore_ends_on_one_whole_side() {
     let audio = format!("desktop/{RECORDING}/audio.bin");
     assert_eq!(previous[&audio], "changed");
     assert_eq!(restored[&audio], "at backup");
-    let run = Run {
+    Run {
         crashed: base.join("crashed"),
         root,
         pristine,
         previous,
         restored,
-    };
+    }
+}
+
+/// The kill points of `writer` that fall to `part`.
+fn kill_points(
+    run: &Run,
+    part: u64,
+    writer: &(&'static str, Hub),
+    readers: &[(&'static str, Hub)],
+    nested: Option<u64>,
+) -> Seen {
+    let (writer_name, writer) = writer;
+    let mut seen = Seen::default();
+    for step in (part + 1..).step_by(usize::try_from(PARTS).unwrap()) {
+        copy(&run.pristine, &run.root);
+        if writer.recover(&run.root, step).is_some() {
+            break;
+        }
+        seen.kills += 1;
+        let state = journal_state(&run.root);
+        copy(&run.root, &run.crashed);
+        for (reader_name, reader) in readers {
+            copy(&run.crashed, &run.root);
+            let context = format!("{writer_name} killed at {step} ({state}), {reader_name}");
+            let (side, _) = run.settle(reader, &context);
+            *seen
+                .table
+                .entry((state.clone(), reader_name, side))
+                .or_default() += 1;
+        }
+        if *writer_name == "rust" && matches!(state.as_str(), "restoring" | "final_prepared") {
+            let mut ends = Vec::new();
+            for (reader_name, reader) in readers {
+                let context =
+                    format!("{writer_name} killed at {step}, saved files lost, {reader_name}");
+                if let Some(end) = run.settle_damaged(reader, &context) {
+                    seen.indeterminate += u32::from(end == "indeterminate");
+                    ends.push(end);
+                    *seen
+                        .table
+                        .entry((format!("{state}, damaged"), reader_name, end))
+                        .or_default() += 1;
+                }
+            }
+            assert!(
+                ends.windows(2).all(|pair| pair[0] == pair[1]),
+                "{step}: {ends:?}"
+            );
+        }
+        if nested.is_some_and(|every| step % every == 0) {
+            for again in 1.. {
+                copy(&run.crashed, &run.root);
+                if writer.recover(&run.root, again).is_some() {
+                    break;
+                }
+                let context = format!("{writer_name} killed at {step} then at {again}");
+                run.settle(writer, &context);
+                seen.kills += 1;
+            }
+        }
+    }
+    seen
+}
+
+fn killed_restores(reference: Option<PathBuf>) {
+    let base = std::env::temp_dir().join(format!("hub-crash-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&base).unwrap();
+    let base = fs::canonicalize(base).unwrap();
     let nested: Option<u64> = std::env::var("HUB_CRASH_NESTED")
         .ok()
         .and_then(|every| every.parse().ok());
-    let mut indeterminate = 0;
-    let mut writers = vec![("rust", Hub::Rust)];
-    writers.extend(reference.clone().map(|hub| ("1.0.1", hub)));
-    for (writer_name, writer) in &writers {
-        let mut table: BTreeMap<(String, &str, &str), u32> = BTreeMap::new();
-        let mut kills = 0;
-        for step in 1.. {
-            copy(&run.pristine, &run.root);
-            if writer.recover(&run.root, step).is_some() {
-                break;
-            }
-            kills += 1;
-            let state = journal_state(&run.root);
-            copy(&run.root, &run.crashed);
-            for (reader_name, reader) in &writers {
-                copy(&run.crashed, &run.root);
-                let context = format!("{writer_name} killed at {step} ({state}), {reader_name}");
-                let (side, _) = run.settle(reader, &context);
-                *table
-                    .entry((state.clone(), *reader_name, side))
-                    .or_default() += 1;
-            }
-            if *writer_name == "rust" && matches!(state.as_str(), "restoring" | "final_prepared") {
-                let mut ends = Vec::new();
-                for (reader_name, reader) in &writers {
-                    let context =
-                        format!("{writer_name} killed at {step}, saved files lost, {reader_name}");
-                    if let Some(end) = run.settle_damaged(reader, &context) {
-                        indeterminate += u32::from(end == "indeterminate");
-                        ends.push(end);
-                        *table
-                            .entry((format!("{state}, damaged"), *reader_name, end))
-                            .or_default() += 1;
+    let parts: Vec<Vec<(&str, Seen)>> = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..PARTS)
+            .map(|part| {
+                let base = base.join(part.to_string());
+                let reference = reference.clone();
+                scope.spawn(move || {
+                    let run = profile(&base);
+                    let mut writers = vec![("rust", Hub::Rust)];
+                    if let Some(runner) = reference {
+                        let script = base.join("reference.mjs");
+                        fs::write(&script, REFERENCE).unwrap();
+                        writers.push(("1.0.1", Hub::Reference { runner, script }));
                     }
-                }
-                assert!(
-                    ends.windows(2).all(|pair| pair[0] == pair[1]),
-                    "{step}: {ends:?}"
-                );
-            }
-            if nested.is_some_and(|every| step % every == 0) {
-                for again in 1.. {
-                    copy(&run.crashed, &run.root);
-                    if writer.recover(&run.root, again).is_some() {
-                        break;
-                    }
-                    let context = format!("{writer_name} killed at {step} then at {again}");
-                    run.settle(writer, &context);
-                    kills += 1;
-                }
-            }
+                    writers
+                        .iter()
+                        .map(|writer| {
+                            let seen = kill_points(&run, part, writer, &writers, nested);
+                            (writer.0, seen)
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    let mut totals: BTreeMap<&str, Seen> = BTreeMap::new();
+    for (writer, seen) in parts.into_iter().flatten() {
+        let total = totals.entry(writer).or_default();
+        total.kills += seen.kills;
+        total.indeterminate += seen.indeterminate;
+        for (key, count) in seen.table {
+            *total.table.entry(key).or_default() += count;
         }
-        eprintln!("{writer_name}: {kills} kills");
-        for ((state, reader, side), count) in table {
+    }
+    for (writer, total) in &totals {
+        eprintln!("{writer}: {} kills", total.kills);
+        for ((state, reader, side), count) in &total.table {
             eprintln!("  journal {state:<23} resumed by {reader:<5} -> {side}: {count}");
         }
     }
-    assert!(indeterminate > 0, "no kill left an indeterminate restore");
+    assert!(
+        totals["rust"].indeterminate > 0,
+        "no kill left an indeterminate restore"
+    );
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_killed_restore_ends_on_one_whole_side() {
+    killed_restores(None);
+}
+
+#[test]
+#[ignore = "needs the 1.0.1 build: set HUB_REF_RUNNER and REPO"]
+fn a_killed_restore_is_taken_up_by_1_0_1() {
+    let runner = std::env::var_os("HUB_REF_RUNNER").unwrap();
+    killed_restores(Some(runner.into()));
 }
