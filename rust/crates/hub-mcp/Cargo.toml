@@ -14,6 +14,7 @@ hub-contracts.workspace = true
 hub-js.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 reqwest.workspace = true
+rustls.workspace = true
 webpki-root-certs.workspace = true
 
 [target.'cfg(unix)'.dependencies]

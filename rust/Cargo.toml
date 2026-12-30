@@ -53,6 +53,8 @@ md-5 = "=0.10.6"
 regress = "=0.12.0"
 rusqlite = { version = "=0.41.0", features = ["bundled", "functions", "backup", "column_decltype", "column_metadata"] }
 reqwest = { version = "=0.13.6", default-features = false, features = ["rustls", "gzip", "brotli", "deflate"] }
+# Same version and provider as the ones of reqwest.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ryu-js = "=1.0.4"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["preserve_order", "arbitrary_precision", "unbounded_depth"] }
