@@ -28,7 +28,7 @@ const MOST_TURNS: usize = 256;
 /// What the last lines have to arrive once the process is gone.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
-pub(crate) type Later<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type Later<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) type Heard = Result<Value, Fault>;
 
 /// What an answer settles besides whoever waits for it.

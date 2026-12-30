@@ -4,4 +4,7 @@
 mod commands;
 #[cfg(unix)]
 mod dependencies;
+pub mod launch;
+pub mod runtime;
+pub mod stopping;
 pub mod workspaces;
