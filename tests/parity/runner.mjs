@@ -16,6 +16,8 @@ import sharing from "./cases/sharing.mjs"
 import skills from "./cases/skills.mjs"
 import transcriptions from "./cases/transcriptions.mjs"
 import { Coverage } from "./coverage.mjs"
+import { explain } from "./reasons.mjs"
+import { NOT_EXERCISED } from "./accepted.mjs"
 import { DEFAULT_COMMANDS, freePort, Hub, prepareSandbox } from "./hub.mjs"
 import { buildInventory } from "./inventory.mjs"
 import { backupMask, difference, RULES, unorderedEvidence } from "./lib.mjs"
@@ -303,16 +305,21 @@ async function main() {
     const mutations = options["skip-mutations"] ? []
       : await pooled(MUTATIONS, 3, (mutation, index) => mutationRun(workspace, seed, inventory, mutation, index))
     const matrix = coverage.matrix(exclusion)
+    const unexplained = explain(matrix.rows)
+    const without = matrix.rows.filter(row => row.kind !== "command" && row.level !== "success")
+      .map(({ kind, key, level, reason, pending, answers }) => ({ kind, key, level, reason, pending, answers }))
     await writeFile(join(output, "coverage.json"), `${JSON.stringify(matrix, null, 2)}\n`)
     const missed = mutations.filter(item => !item.ok)
-    const summary = { status: missed.length ? "fail" : "pass", right_routes_compared: Boolean(differences), seconds: Math.round((Date.now() - started) / 1000), runs, mutations, totals: matrix.totals }
+    const summary = { status: missed.length || unexplained.length ? "fail" : "pass", right_routes_compared: Boolean(differences), seconds: Math.round((Date.now() - started) / 1000), runs, mutations, totals: matrix.totals, modules: matrix.modules, without_success: without, unexplained, not_exercised: NOT_EXERCISED }
     await writeFile(join(output, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`)
     console.table(runs[0].modules)
     console.table(matrix.totals)
+    console.table(matrix.modules)
+    for (const item of unexplained) console.log(`coverage: ${item}`)
     console.table(mutations.map(({ mutation, ok, applied }) => ({ mutation, ok, applied })))
     for (const item of missed) console.log(`mutation not as expected: ${item.mutation}: ${item.failure}`)
     console.log(`${summary.status} in ${summary.seconds}s, results in ${output}`)
-    if (missed.length) process.exitCode = 1
+    if (summary.status !== "pass") process.exitCode = 1
   } finally {
     await rm(workspace, { recursive: true, force: true })
   }

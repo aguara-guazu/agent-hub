@@ -60,7 +60,7 @@ export class Session {
   async http(label, method, path, { body, auth, expect, headers, mask, timeout } = {}) {
     const raw = await this.both((hub, side) => hub.request(method, this.resolve(path, side), { body: this.resolve(body, side), auth, headers, timeout }))
     this.expect(label, raw.left, expect)
-    this.coverage.route(method, this.resolve(path, "left"), raw.left.status, `${this.scope}: ${label}`)
+    this.coverage.route(method, this.resolve(path, "left"), raw.left.status, `${this.scope}: ${label}`, raw.left.body)
     const normalized = {}
     for (const side of SIDES) {
       const response = mask ? { ...raw[side], body: mask(structuredClone(raw[side].body)) } : raw[side]
@@ -76,7 +76,7 @@ export class Session {
       auth, headers: MCP_HEADERS, body: { jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params: this.resolve(params, side) }) },
     }))
     this.expect(label, raw.left, expect)
-    this.coverage.route("POST", "/api/memory/mcp", raw.left.status, `${this.scope}: ${label}`)
+    this.coverage.route("POST", "/api/memory/mcp", raw.left.status, `${this.scope}: ${label}`, raw.left.body)
     const normalized = Object.fromEntries(SIDES.map(side => [side, this.normalizers[side].response(raw[side])]))
     this.check(`${label} (MCP ${method})`, normalized)
     return { left: raw.left.body, right: raw.right.body, normalized }
@@ -94,7 +94,7 @@ export class Session {
     if (error === undefined) {
       if (failed) this.unexpected.push(`${this.scope} / ${label}: tool ${name}: ${String(text).slice(0, 220)}`)
     } else if (error !== ANY && failed !== error) throw new ParityError(`${this.scope} / ${label}: tool ${name} ${failed ? "failed" : "succeeded"} on the reference: ${String(text).slice(0, 300)}`)
-    this.coverage.tool(name, failed, `${this.scope}: ${label}`)
+    this.coverage.tool(name, failed, `${this.scope}: ${label}`, text)
     const masked = response => {
       if (!mask || response.body?.result?.isError !== false && response.body?.result?.isError !== undefined) return response
       const copy = structuredClone(response)
