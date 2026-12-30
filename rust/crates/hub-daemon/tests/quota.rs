@@ -621,6 +621,12 @@ async fn the_statusline_as_in_1_0_x() {
     let mut newer = claude.clone();
     newer["cost"]["total_api_duration_ms"] = json!(2);
     let antigravity = json!({"workspace": {"current_dir": cwd}, "quota": {"m": {"remaining_fraction": 0.5, "reset_time": "2099-01-01T00:00:00Z"}}});
+    let mut no_session = claude.clone();
+    no_session["session_id"] = Value::Null;
+    no_session["conversation_id"] = json!("c");
+    let mut no_cwd = claude.clone();
+    no_cwd["cwd"] = Value::Null;
+    no_cwd["workspace"] = json!({"current_dir": cwd});
     let env = stage.env();
     let statusline = Statusline {
         env: &env,
@@ -629,7 +635,7 @@ async fn the_statusline_as_in_1_0_x() {
     for (cli, inputs) in [
         (
             "claude_code",
-            json!([claude, claude, newer, {"session_id": "s"}, {"session_id": "t", "cwd": cwd}]),
+            json!([claude, claude, newer, {"session_id": "s"}, {"session_id": "t", "cwd": cwd}, no_session, no_cwd]),
         ),
         ("antigravity", json!([antigravity])),
         ("codex_cli", json!([claude])),
@@ -718,6 +724,25 @@ async fn claude_is_told_to_stop_before_it_is_killed() {
     let answer = hub_daemon::quota::claude::read_claude_usage(&claude, &root, &env, limit).await;
     assert_eq!(answer.unwrap_err().0, "native_usage_timeout");
     assert_eq!(std::fs::read_to_string(told).unwrap().trim(), "term");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_claude_answer_is_invalid() {
+    let root = scratch("oversized");
+    // Lines of 16 bytes past 1 MiB without a control response: the limit falls on a line end.
+    let script = executable(
+        root.join("claude"),
+        "#!/bin/sh\nyes '{\"a\":\"1234567\"}' | head -n 70000\n",
+    );
+    let claude = hub_daemon::chat::protocol::Executable {
+        command: script.to_string_lossy().into_owned(),
+        prefix: Vec::new(),
+    };
+    let limit = std::time::Duration::from_secs(10);
+    let env = [("PATH".to_owned(), "/bin:/usr/bin".to_owned())];
+    let answer = hub_daemon::quota::claude::read_claude_usage(&claude, &root, &env, limit).await;
+    assert_eq!(answer.unwrap_err().0, "native_usage_invalid");
     std::fs::remove_dir_all(root).unwrap();
 }
 

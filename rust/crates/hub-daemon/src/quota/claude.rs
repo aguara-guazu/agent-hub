@@ -84,7 +84,9 @@ pub async fn read_claude_usage(
 async fn exchange(input: &mut ChildStdin, output: ChildStdout) -> Result<JsValue, QuotaError> {
     let initialize = object([("subtype", text("initialize"))]);
     send(input, "init", initialize).await?;
-    let mut lines = BufReader::new(output.take(OUTPUT_LIMIT)).split(b'\n');
+    // One byte over the limit tells an oversized output from one that ended.
+    let mut output = output.take(OUTPUT_LIMIT + 1);
+    let mut lines = BufReader::new(&mut output).split(b'\n');
     while let Ok(Some(line)) = lines.next_segment().await {
         let packet = hub_js::parse(&String::from_utf8_lossy(&line))
             .map_err(|_| failure("native_usage_invalid"))?;
@@ -107,5 +109,9 @@ async fn exchange(input: &mut ChildStdin, output: ChildStdout) -> Result<JsValue
             return Ok(response.get("response").cloned().unwrap_or(JsValue::Null));
         }
     }
-    Err(failure("native_usage_unavailable"))
+    Err(failure(if output.limit() == 0 {
+        "native_usage_invalid"
+    } else {
+        "native_usage_unavailable"
+    }))
 }
