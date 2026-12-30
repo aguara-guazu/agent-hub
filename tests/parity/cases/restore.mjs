@@ -18,7 +18,7 @@ export async function restorePhase(s, ctx, seed) {
   const path = name => side => join(s.hubs[side].root, "tmp", name)
   const reads = async label => {
     await s.tool(`${label}: projects`, "list_entities", { kind: "project", limit: 100, offset: 0 })
-    await s.tool(`${label}: sources`, "list_entities", { kind: "source", limit: 100, offset: 0 })
+    await s.tool(`${label}: documents`, "list_entities", { kind: "document", limit: 100, offset: 0 })
     await s.http(`${label}: recordings`, "GET", "/api/memory/recordings", { expect: 200 })
     await s.http(`${label}: backups`, "GET", "/api/memory/backups", { expect: 200, mask: backupMask })
   }
