@@ -341,12 +341,7 @@ impl Runtime {
                 () = sleep(LONGEST_WAIT) => (),
             }
         };
-        let told = tokio::select! {
-            biased;
-            () = ends => None,
-            told = shared.something_to_tell(session) => Some(told?),
-        };
-        if let Some(told) = told {
+        if let Some(told) = shared.something_to_tell(session, ends).await? {
             return Ok(told);
         }
         let mut nothing = Data::default();
@@ -839,20 +834,31 @@ impl Shared {
         Ok(())
     }
 
-    async fn something_to_tell(&self, session: &str) -> Result<JsValue> {
+    /// `None` when it `ends` first.
+    async fn something_to_tell(
+        &self,
+        session: &str,
+        ends: impl Future<Output = ()>,
+    ) -> Result<Option<JsValue>> {
+        let mut ends = std::pin::pin!(ends);
         let mut changes = self.chat.changes();
         loop {
             // Seen before the database is read, so that what arrives meanwhile is not missed.
             changes.borrow_and_update();
+            // Never cut short: what it marks as told has to be in the answer.
             if let Some(told) = self.look_for(session).await? {
-                return Ok(told);
+                return Ok(Some(told));
             }
             let changed = async {
                 if changes.changed().await.is_err() {
                     std::future::pending::<()>().await;
                 }
             };
-            let _ = timeout(EVERY, changed).await;
+            tokio::select! {
+                biased;
+                () = &mut ends => return Ok(None),
+                _ = timeout(EVERY, changed) => (),
+            }
         }
     }
 

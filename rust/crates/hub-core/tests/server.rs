@@ -147,7 +147,15 @@ impl Side {
             saved: given.into(),
             person: Vec::new(),
         };
-        let credential = std::fs::read_to_string(side.credential()).unwrap();
+        // It listens before the memory is open.
+        let limit = Instant::now() + Duration::from_secs(60);
+        let credential = loop {
+            match std::fs::read_to_string(side.credential()) {
+                Ok(credential) if !credential.is_empty() => break credential,
+                read => assert!(Instant::now() < limit, "no credential: {read:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         side.saved.insert("memory".to_owned(), credential);
         side
     }
