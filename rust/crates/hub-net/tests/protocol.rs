@@ -3,9 +3,7 @@ use std::io;
 
 use hub_contracts::Secret;
 use hub_js::{JsValue, stringify};
-use hub_net::{
-    MAX_ENVELOPE_BYTES, digest, hello_at, identity, sign, verify_envelope_at, verify_hello_at,
-};
+use hub_net::{MAX_ENVELOPE_BYTES, hello_at, identity, sign, verify_envelope_at, verify_hello_at};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const NOW_MS: i64 = 1_798_574_400_000;
