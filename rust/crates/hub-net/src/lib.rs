@@ -10,6 +10,7 @@ mod limits;
 mod network;
 mod offers;
 mod payload;
+mod positions;
 mod protocol;
 mod schema;
 mod session;
@@ -46,6 +47,7 @@ pub use offers::{
     offer_retry_at_ms,
 };
 pub use payload::validate_payload;
+pub use positions::{POSITIONS_V1, Position, PositionRow, missing, positions};
 pub use protocol::{
     AuthenticatedHello, EnvelopeShape, VerifiedEnvelope, authenticate_envelope, hello_at,
     hello_now, inspect_envelope, inspect_envelope_at, verify_envelope, verify_envelope_at,
@@ -53,5 +55,8 @@ pub use protocol::{
 };
 pub use schema::{validate_invitation, validate_policy};
 pub use session::{PeerSession, ReceivedFrame, SendGate, authenticate_connection};
-pub use sync::{CommitEvent, CommitResult, StoredEvent, SyncEngine, SyncOutcome, SyncStore};
+pub use sync::{
+    CommitEvent, CommitResult, ConnectionId, MemberRecord, StoredEvent, SyncEngine, SyncOutcome,
+    SyncPeer, SyncStore,
+};
 pub use wire::{DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, encode_frame};
