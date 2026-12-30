@@ -20,6 +20,63 @@ pub struct VerifiedSharedEvent {
     pub origin_seq: Option<i64>,
 }
 
+fn public_identity_schema() -> Schema {
+    schema::object(vec![
+        ("id", schema::string().regex(HEX_64)),
+        ("signing", schema::string().max(200)),
+        ("encryption", schema::string().max(200)),
+        ("name", schema::string().min(1).max(120)),
+    ])
+    .strict()
+}
+
+fn envelope_schema() -> Schema {
+    schema::object(vec![
+        ("enc", schema::string().max(200)),
+        ("ciphertext", schema::string().max(200_000)),
+    ])
+    .strict()
+}
+
+fn member_schema() -> Schema {
+    schema::object(vec![
+        ("identity", public_identity_schema()),
+        ("role", schema::one_of(&["owner", "maintainer", "reader"])),
+        ("invite", schema::boolean()),
+        ("expires_at", schema::string().datetime(false).nullable()),
+        ("revoked", schema::boolean()),
+    ])
+    .strict()
+}
+
+fn policy_schema() -> Schema {
+    schema::object(vec![
+        ("project", schema::string().uuid()),
+        ("revision", schema::number().int().min(0)),
+        ("parent", schema::string().nullable()),
+        ("issuer", schema::string()),
+        ("epoch", schema::string().uuid()),
+        ("created_at", schema::string().datetime(false)),
+        ("members", schema::array(member_schema()).min(1).max(100)),
+        ("keys", schema::record(envelope_schema())),
+        ("recovery_keys", schema::record(envelope_schema())),
+        ("history", schema::array(schema::string()).max(100_000)),
+        ("supersedes", schema::array(schema::string()).max(1_000)),
+        ("signature", schema::string().max(200)),
+    ])
+    .strict()
+}
+
+pub fn validate_policy(value: &JsValue) -> Result<(), NetError> {
+    policy_schema()
+        .parse(Some(&value.to_serde()))
+        .map(|_| ())
+        .map_err(|failure| {
+            let error = hub_contracts::ContractError::from(failure);
+            NetError::new(error.status, "policy_invalid", error.message)
+        })
+}
+
 fn box_schema() -> Schema {
     schema::object(vec![
         ("nonce", schema::string().max(30)),
