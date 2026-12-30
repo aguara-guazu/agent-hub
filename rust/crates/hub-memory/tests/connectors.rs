@@ -16,6 +16,7 @@ use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, stringify};
 use hub_memory::connectors::Connections;
+use hub_memory::connectors::calendar_window::CalendarAvailability;
 use hub_memory::connectors::google_auth::{GoogleAuth, GoogleBearer};
 use hub_memory::connectors::http::{
     Login, Pages, ProviderHttp, Web, WebAnswer, WebBody, WebRequest,
@@ -31,7 +32,9 @@ use regress::Regex;
 use serde_json::{Map, Value, json};
 
 const REDIRECT: &str = "http://127.0.0.1:4100/api/memory/google/callback";
-const TABLES: [&str; 7] = [
+const TABLES: [&str; 9] = [
+    "links",
+    "identities",
     "connectors",
     "jobs",
     "settings",
@@ -156,6 +159,7 @@ impl JobRun for Running {
 }
 
 struct World {
+    calendars: CalendarAvailability,
     connections: Arc<Connections>,
     store: Store,
     google: Arc<GoogleAuth>,
@@ -188,6 +192,7 @@ fn open(memory: &Path) -> World {
     World {
         registry: Registry::new(modules, records, switch.clone(), wake).unwrap(),
         connections,
+        calendars: CalendarAvailability::new(store.clone(), google.clone(), outside.clone()),
         store,
         google,
         outside,
@@ -382,12 +387,17 @@ async fn run(world: &World, step: &str, args: &[Value]) -> Value {
         }
         "job" => {
             let mut payload = json!({ "connector_id": args[0] });
+            let mut kind = "sync".to_owned();
             if let Some(extra) = args.get(1).and_then(Value::as_object) {
-                payload.as_object_mut().unwrap().extend(extra.clone());
+                let mut extra = extra.clone();
+                if let Some(asked) = extra.remove("kind") {
+                    asked.as_str().unwrap().clone_into(&mut kind);
+                }
+                payload.as_object_mut().unwrap().extend(extra);
             }
             let job = Job {
                 id: "job".to_owned(),
-                kind: "sync".to_owned(),
+                kind,
                 payload: JsValue::from(&payload),
                 attempts: 1,
                 max_attempts: 5,
@@ -403,6 +413,20 @@ async fn run(world: &World, step: &str, args: &[Value]) -> Value {
             };
             told["progress"] = running.progress.into_inner().unwrap().into();
             told
+        }
+        "window" => {
+            let window = world.calendars.read(args[0].as_i64().unwrap()).await;
+            match window {
+                Err(error) => refused(error.into()),
+                Ok(window) => {
+                    let slots: Vec<Value> = window.slots.iter().map(JsValue::to_serde).collect();
+                    let mut told = json!({ "slots": slots, "calendars": window.calendars });
+                    if window.unverified {
+                        told["unverified"] = true.into();
+                    }
+                    told
+                }
+            }
         }
         "schedule" => {
             let next = world.connections.schedule().await.unwrap();
@@ -446,10 +470,19 @@ fn minutes_ahead(next: Option<i64>) -> Value {
     })
 }
 
+const LINKS: &str = "SELECT f.title AS source,t.title AS target,l.type,l.data FROM links l JOIN entities f ON f.id=l.from_id JOIN entities t ON t.id=l.to_id ORDER BY 1,2,3";
+
+/// A time of the run as its distance in days, which the windows of a sync are made of.
+fn days_away(time: &str) -> String {
+    let at = hub_js::parse_date(&time.replace("%3A", ":")).unwrap();
+    let days = (at - SystemClock.now_ms() + 43_200_000).div_euclid(86_400_000);
+    format!("<time {days}>")
+}
+
 /// Ids, times and random values by their order of appearance. The times of the fixture are of 2025.
 struct Names {
     ids: Regex,
-    masked: [(Regex, &'static str); 5],
+    masked: [(Regex, &'static str); 6],
     seen: HashMap<String, usize>,
 }
 
@@ -460,6 +493,10 @@ impl Names {
             ids: regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
             masked: [
                 (regex("20(?!25)\\d\\d-\\d\\d-\\d\\dT[\\d:.]+Z"), "<time>"),
+                (
+                    regex("20(?!25)\\d\\d-\\d\\d-\\d\\dT\\d\\d%3A\\d\\d%3A[\\d.]+Z"),
+                    "<time>",
+                ),
                 (
                     regex("(?<=(?:state|code_challenge)=)[A-Za-z0-9_-]{43}"),
                     "<random>",
@@ -488,7 +525,11 @@ impl Names {
                 .map(|found| found.range())
                 .collect();
             for range in found.into_iter().rev() {
-                text.replace_range(range, mask);
+                let shown = match *mask {
+                    "<time>" => days_away(&text[range.clone()]),
+                    mask => mask.to_owned(),
+                };
+                text.replace_range(range, &shown);
             }
         }
         let mut replaced = String::new();
@@ -563,7 +604,11 @@ async fn the_same_steps_leave_the_same_sources_as_1_0_3() {
         } else {
             "1"
         };
-        let query = format!("SELECT * FROM {table} WHERE {filter} ORDER BY rowid");
+        // A merge of people writes its links again in an order of its own.
+        let query = match table {
+            "links" => LINKS.to_owned(),
+            table => format!("SELECT * FROM {table} WHERE {filter} ORDER BY rowid"),
+        };
         let rows = world.store.context.db.query(query, vec![]).await.unwrap();
         let mine = left.replace(&jsons(&rows).unwrap().to_serde());
         let reference = right.replace(&expected["tables"][table]);
