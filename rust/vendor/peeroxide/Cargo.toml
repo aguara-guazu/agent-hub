@@ -21,3 +21,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
+
+# Unoptimized, a server handshake costs several milliseconds of cryptography, and
+# the tests that load a swarm measure that instead of the swarm.
+[profile.dev.package."*"]
+opt-level = 2
