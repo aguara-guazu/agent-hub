@@ -14,6 +14,8 @@ const { MemoryStore } = await load("store.js")
 const { Vault } = await load("config.js")
 const { SharedPublications } = await load("sharing/publications.js")
 const { SharedNetwork } = await load("sharing/network.js")
+const { UpdateHints } = await load("sharing/update-hint.js")
+const { observeReceipts } = await load("sharing/events.js")
 const DHT = createRequire(`${repository}/packages/memory/dist/sharing/network.js`)("hyperdht")
 
 const loopback = { ephemeral: false, firewalled: false, host: "127.0.0.1" }
@@ -35,6 +37,8 @@ dirty = () => sharing.markDirty()
 await db.query("INSERT INTO settings(key,value) VALUES('sharing-network',$1)",
   [JSON.stringify({ enabled: true, bootstrap: [`127.0.0.1:${port}`], bind_host: "127.0.0.1" })])
 const network = new SharedNetwork(sharing)
+const hints = new UpdateHints(db, sharing, async () => { await network.refresh() }, () => {})
+observeReceipts(store, (message) => hints.observe(message))
 let project = null
 
 const texts = async (query, values) => (await db.query(query, values)).map((row) => row.text)
@@ -67,6 +71,12 @@ const commands = {
   async forget({ text }) {
     await db.query("DELETE FROM shared_events WHERE payload->>'text'=$1", [text])
     return {}
+  },
+  async announce({ version }) {
+    return hints.announce(version)
+  },
+  async hinted() {
+    return { generation: await hints.generation() }
   },
   async tick() {
     await network.tick()

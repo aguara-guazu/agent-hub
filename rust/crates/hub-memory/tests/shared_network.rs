@@ -24,8 +24,8 @@ use hub_memory::sharing::projects::Book;
 use hub_memory::sql::{text, write};
 use hub_memory::store::Store;
 use hub_memory::{
-    Call, Caller, Cancel, Clock as _, Context, Error, Module as _, Scope, Signals, Switches,
-    SystemClock,
+    Body, Call, Caller, Cancel, Clock as _, Context, Error, Module as _, Request, Scope, Signals,
+    Switches, SystemClock,
 };
 use hub_store::Secret;
 use serde_json::{Value, json};
@@ -216,6 +216,32 @@ macro_rules! until {
     }};
 }
 
+/// What a route of the update hints answers to the desktop.
+async fn hint_route(module: &Sharing, method: &str, path: &str, body: Option<Value>) -> Value {
+    let mut routes = module.routes().iter();
+    let route = routes
+        .find(|route| route.path == path && route.method == method)
+        .unwrap();
+    let request = Request {
+        params: Vec::new(),
+        query: JsValue::from(&json!({})),
+        headers: Vec::new(),
+        body: body.as_ref().map(JsValue::from),
+        actor: Some("user".to_owned()),
+        cancel: Cancel::never(),
+    };
+    match module.handle(route, request).await.unwrap().body {
+        Body::Json(body) => body.to_serde(),
+        _ => Value::Null,
+    }
+}
+
+/// How many hints this hub accepted; no answer body stands for none.
+async fn generation(module: &Sharing) -> f64 {
+    let answer = hint_route(module, "GET", "/api/internal/update-hint", None).await;
+    answer["generation"].as_f64().unwrap_or_default()
+}
+
 fn synced(status: &Value) -> bool {
     let peers = status["peers"].as_array().unwrap();
     !peers.is_empty()
@@ -293,6 +319,24 @@ async fn a_project_is_replicated_with_a_1_0_3_hub_in_both_directions() {
     });
     assert_eq!(ours.status().await["error"], Value::Null);
     assert_eq!(theirs.ask(json!({ "do": "state" }))["error"], Value::Null);
+
+    // A hint travels each way, and only the hub that receives it counts it.
+    let sent = theirs.ask(json!({ "do": "announce", "version": "2.0.0" }));
+    assert_eq!(sent["announced"].as_f64(), Some(1.0), "{sent}");
+    until!(
+        "hinted here",
+        ours,
+        theirs,
+        generation(&module).await == 1.0
+    );
+    let path = "/api/internal/update-hint/announce";
+    let version = Some(json!({ "version": "2.0.1" }));
+    let sent = hint_route(&module, "POST", path, version).await;
+    assert_eq!(sent["announced"].as_f64(), Some(1.0), "{sent}");
+    until!("hinted there", ours, theirs, {
+        theirs.ask(json!({ "do": "hinted" }))["generation"].as_f64() == Some(1.0)
+    });
+    assert_eq!(generation(&module).await, 1.0);
 
     // Each side loses a message it had received: only the positions tell that it is missing.
     ours.say(&project, "later from the maintainer").await;
