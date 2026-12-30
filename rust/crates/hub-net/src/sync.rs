@@ -11,7 +11,8 @@ use hub_js::{JsString, JsValue, KeyOrder, canonical, stringify};
 use crate::limits::{HAVE_LIMIT, PAGE_LIMIT, PULL_LIMIT};
 use crate::positions::{PositionRow, missing, positions, positions_schema, positions_value};
 use crate::{
-    DecodedFrame, NetError, NetFuture, VerifiedEnvelope, authenticate_envelope, inspect_envelope,
+    DecodedFrame, MemberPort, NetError, NetFuture, VerifiedEnvelope, authenticate_envelope,
+    inspect_envelope,
 };
 
 const PAGE_EVENTS: usize = 50;
@@ -32,12 +33,6 @@ pub struct SyncPeer {
 pub struct StoredEvent {
     pub seq: u64,
     pub envelope: JsValue,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MemberRecord {
-    pub identity: InterhubPeerIdentity,
-    pub removed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,18 +58,9 @@ pub struct SyncOutcome {
     pub interrupted: Option<NetError>,
 }
 
-/// The log and membership of this hub. A failure of the store itself has a status of 500 or more;
-/// a lower one rejects the event for good.
-pub trait SyncStore: Send + Sync + 'static {
-    fn local_hub_id(&self) -> NetFuture<'_, String>;
-    fn is_member<'a>(&'a self, channel_id: &'a str, hub_id: &'a str) -> NetFuture<'a, bool>;
-    fn member_channels(&self) -> NetFuture<'_, Vec<String>>;
-    /// Includes removed members.
-    fn member<'a>(
-        &'a self,
-        channel_id: &'a str,
-        hub_id: &'a str,
-    ) -> NetFuture<'a, Option<MemberRecord>>;
+/// The log of this hub. A failure of the store itself has a status of 500 or more; a lower one
+/// rejects the event for good.
+pub trait SyncStore: MemberPort {
     fn last_sequence<'a>(&'a self, channel_id: &'a str) -> NetFuture<'a, u64>;
     fn page<'a>(
         &'a self,

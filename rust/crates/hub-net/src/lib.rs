@@ -7,12 +7,14 @@ mod invitation;
 mod join;
 mod join_protocol;
 mod limits;
+mod members;
 mod network;
 mod offers;
 mod payload;
 mod positions;
 mod protocol;
 mod restore;
+mod roster;
 mod schema;
 mod session;
 mod sync;
@@ -33,11 +35,13 @@ pub use join::{
 };
 pub use join_protocol::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, JoinAccepted,
-    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep, OutgoingJoin,
+    JoinCoordinator, JoinLeader, JoinPeer, JoinReply, JoinResult, JoinSchedule, JoinStep,
+    OutgoingJoin,
 };
 pub use limits::{
     JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, check_frame, frame_limit,
 };
+pub use members::{MemberPort, MemberRecord, member_gate};
 pub use network::{
     HubNetwork, ManagedNetwork, ModuleState, NetFuture, NetworkConfig, NetworkDriver,
     NetworkFactory, NetworkTopic, PeeroxideFactory, TopicGroups,
@@ -58,8 +62,8 @@ pub use restore::ExchangePort;
 pub use schema::{validate_invitation, validate_policy};
 pub use session::{PeerSession, ReceivedFrame, SendGate, authenticate_connection};
 pub use sync::{
-    CommitEvent, CommitResult, ConnectionId, MemberRecord, StoredEvent, SyncEngine, SyncOutcome,
-    SyncPeer, SyncStore,
+    CommitEvent, CommitResult, ConnectionId, StoredEvent, SyncEngine, SyncOutcome, SyncPeer,
+    SyncStore,
 };
 pub use wire::{
     DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, MAX_HELLO_BYTES, MAX_PENDING_FRAMES,
