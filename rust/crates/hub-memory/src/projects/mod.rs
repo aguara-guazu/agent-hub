@@ -1,8 +1,11 @@
 //! Projects, people, notes and the rest of what the memory keeps.
 
 pub mod archive;
+pub mod deletion;
 pub mod entities;
+pub mod evidence;
 pub mod listing;
+pub mod operations;
 pub mod people;
 pub mod records;
 pub mod sources;

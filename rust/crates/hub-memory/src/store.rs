@@ -1,5 +1,9 @@
 //! What the modules ask of the memory, with the locks and the notices each change needs.
 
+use std::fs;
+use std::io::ErrorKind;
+use std::sync::Arc;
+
 use hub_contracts::ContractError;
 use hub_contracts::error::parse;
 use hub_contracts::memory::{ENTITY_PATCH, EntityPatch};
@@ -7,13 +11,16 @@ use hub_js::JsValue;
 use hub_store::Transaction;
 use serde_json::Value;
 
-use crate::Context;
 use crate::data::Data;
 use crate::error::{Error, Result};
+use crate::module::{Call, Reply};
+use crate::presence::touch_session;
 use crate::projects::archive;
+use crate::projects::deletion::{self, Farewell};
 use crate::projects::entities::{self, Entity};
 use crate::projects::sources::{self, Imported, Prepared};
 use crate::sql::{read, read_blocking, write, write_blocking};
+use crate::{AgentContext, Context, Records};
 
 #[derive(Clone)]
 pub struct Store {
@@ -125,6 +132,23 @@ impl Store {
         .await
     }
 
+    /// Deletes an entity and the originals only it used.
+    pub async fn delete(&self, entity: &str, others: Arc<dyn Farewell>) -> Result<()> {
+        let entity = entity.to_owned();
+        self.with_originals(move |store| {
+            let work = move |sql: &Transaction<'_>| deletion::delete(sql, &entity, &*others);
+            for name in write_blocking(&store.context.db, work)? {
+                match fs::remove_file(sources::originals(&store.context.directory).join(name)) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            store.changed();
+            Ok(())
+        })
+        .await
+    }
+
     /// Archives a project or brings it back, and tells whether that changed anything.
     pub async fn set_archived(
         &self,
@@ -134,5 +158,23 @@ impl Store {
         let (project, raw) = (project.to_owned(), raw.cloned());
         let work = move |sql: &Transaction<'_>| archive::set_archived(sql, &project, raw.as_ref());
         Ok(write(&self.context.db, work).await?)
+    }
+}
+
+impl Records for Store {
+    fn read_scope(&self, call: Call) -> Reply<'_, Call> {
+        Box::pin(async { Ok(self.read(|sql| archive::read_scope(sql, call)).await?) })
+    }
+
+    fn writable<'a>(&'a self, raw: Option<&'a JsValue>) -> Reply<'a, ()> {
+        let raw = raw.cloned();
+        let work = move |sql: &Transaction<'_>| entities::check_targets(sql, raw.as_ref());
+        Box::pin(async { Ok(self.read(work).await?) })
+    }
+
+    fn touch_session<'a>(&'a self, agent: &'a AgentContext) -> Reply<'a, ()> {
+        let agent = agent.clone();
+        let work = move |sql: &Transaction<'_>| touch_session(sql, &agent).map(|_| ());
+        Box::pin(async { Ok(write(&self.context.db, work).await?) })
     }
 }

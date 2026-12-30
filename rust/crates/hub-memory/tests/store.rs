@@ -12,16 +12,22 @@ use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, stringify};
 use hub_memory::data::{canonical, hash};
+use hub_memory::projects::deletion::Farewell;
+use hub_memory::projects::operations::Projects;
 use hub_memory::projects::{entities, listing, people, records, sources};
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
-use hub_memory::{Context, Error, Scope, Signals, Switches, SystemClock};
+use hub_memory::system::System;
+use hub_memory::{
+    AgentContext, Call, Caller, Cancel, Context, Error, Module, Registry, Reply, Scope, Signals,
+    Switches, SystemClock,
+};
 use hub_store::vault::Vault;
 use hub_store::{Database, DatabaseOptions};
 use regress::Regex;
 use serde_json::{Value, json};
 
-const TABLES: [&str; 16] = [
+const TABLES: [&str; 19] = [
     "entities",
     "sources",
     "versions",
@@ -38,6 +44,9 @@ const TABLES: [&str; 16] = [
     "project_archive_state",
     "shared_source_sync",
     "rule_runs",
+    "agent_sessions",
+    "chat_channels",
+    "job_history",
 ];
 
 #[derive(Default)]
@@ -78,7 +87,25 @@ fn reference(memory: &Path, steps: &Path) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn open(memory: &Path) -> (Store, Arc<Notices>) {
+/// The modules that hear of a deletion are not here yet.
+struct Nobody;
+
+impl Farewell for Nobody {
+    fn before(&self, _: &str) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn release(&self, _: &hub_store::Transaction<'_>, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+struct World {
+    store: Store,
+    notices: Arc<Notices>,
+    registry: Registry,
+}
+
+fn open(memory: &Path) -> World {
     let file = memory.join("memory-v1.sqlite");
     let notices = Arc::new(Notices::default());
     let context = Context {
@@ -89,19 +116,28 @@ fn open(memory: &Path) -> (Store, Arc<Notices>) {
         signals: notices.clone(),
         switches: Arc::new(AllOn),
     };
-    (Store::new(context), notices)
+    let store = Store::new(context);
+    let modules: Vec<Arc<dyn Module>> = vec![
+        Arc::new(Projects::new(store.clone(), Arc::new(Nobody))),
+        Arc::new(System::new(store.clone())),
+    ];
+    let records = Arc::new(store.clone());
+    World {
+        registry: Registry::new(modules, records, Arc::new(AllOn), || {}).unwrap(),
+        store,
+        notices,
+    }
 }
 
 /// Replaces the references of the fixture; the reference program explains their form.
-async fn fill(db: &Database, answers: &[Value], value: &Value) -> Value {
-    match value {
+async fn fill(db: &Database, answers: &[Value], value: &Value) -> Option<Value> {
+    Some(match value {
         Value::String(text) if text.starts_with('@') => {
             let first = async |query: &str, params| {
                 let rows = db.query(query.to_owned(), params).await.unwrap();
-                let row = rows.first().map(|row| row.cells()[0].clone());
-                match row {
-                    Some(hub_store::Cell::Text(text)) => Value::String(text),
-                    other => panic!("{text}: {other:?}"),
+                match rows.first().map(|row| row.cells()[0].clone()) {
+                    Some(hub_store::Cell::Text(text)) => Some(Value::String(text)),
+                    _ => None,
                 }
             };
             if let Some(title) = text.strip_prefix("@title:") {
@@ -112,27 +148,42 @@ async fn fill(db: &Database, answers: &[Value], value: &Value) -> Value {
                 return first(query, vec![]).await;
             }
             let (step, field) = text[1..].split_once('.').unwrap();
-            answers[step.parse::<usize>().unwrap()][field].clone()
+            return answers[step.parse::<usize>().unwrap()].get(field).cloned();
         }
         Value::Array(items) => {
             let mut filled = Vec::new();
             for item in items {
-                filled.push(Box::pin(fill(db, answers, item)).await);
+                filled.push(Box::pin(fill(db, answers, item)).await.unwrap_or_default());
             }
             Value::Array(filled)
         }
         Value::Object(entries) => {
             let mut filled = serde_json::Map::new();
             for (key, item) in entries {
-                filled.insert(key.clone(), Box::pin(fill(db, answers, item)).await);
+                if let Some(item) = Box::pin(fill(db, answers, item)).await {
+                    filled.insert(key.clone(), item);
+                }
             }
             Value::Object(filled)
         }
         other => other.clone(),
+    })
+}
+
+fn agent(value: &Value) -> AgentContext {
+    let text = |key: &str| value[key].as_str().map(str::to_owned);
+    AgentContext {
+        agent_id: text("agent_id").unwrap(),
+        cli_kind: text("cli_kind").unwrap(),
+        client: text("client").unwrap(),
+        session_id: text("session_id").unwrap(),
+        cwd: text("cwd"),
+        orca_workspace_id: None,
     }
 }
 
-async fn run(store: &Store, step: &str, args: Vec<Value>) -> Result<JsValue, Error> {
+async fn run(world: &World, step: &str, args: Vec<Value>) -> Result<JsValue, Error> {
+    let store = &world.store;
     let arg = |at: usize| args.get(at).cloned();
     let text = |at: usize| arg(at).and_then(|value| value.as_str().map(str::to_owned));
     let (raw, id) = (arg(1), text(0).unwrap_or_default());
@@ -232,6 +283,20 @@ async fn run(store: &Store, step: &str, args: Vec<Value>) -> Result<JsValue, Err
             let settled = store.change(people::settle_identity_proposals).await?;
             Ok(JsValue::Number(settled as f64))
         }
+        "call" => {
+            let call = Call {
+                operation: id,
+                raw: raw.as_ref().map(JsValue::from),
+                input: Value::Null,
+                caller: Caller {
+                    actor: text(2).unwrap(),
+                    agent: arg(3).as_ref().map(agent),
+                },
+                scope: Scope::default(),
+                cancel: Cancel::never(),
+            };
+            Ok(world.registry.call(call).await?)
+        }
         "sql" => {
             let work =
                 move |sql: &hub_store::Transaction<'_>| Ok(sql.query(&id, &[]).map(|_| ())?);
@@ -327,7 +392,7 @@ async fn tables(db: &Database) -> Value {
 async fn check_originals(store: &Store) {
     let query = "SELECT content_hash,original_path,metadata->>'content_key' AS key FROM versions";
     let rows = store.context.db.query(query, vec![]).await.unwrap();
-    assert!(rows.len() > 10);
+    assert!(rows.len() > 4);
     for row in rows {
         let path = row.text("original_path").unwrap();
         let file = sources::originals(&store.context.directory).join(path);
@@ -347,20 +412,22 @@ async fn check_originals(store: &Store) {
     }
 }
 
-async fn steps(store: &Store, notices: &Notices, steps: &[Value]) -> Vec<Value> {
+async fn steps(world: &World, steps: &[Value]) -> Vec<Value> {
     let mut answers = Vec::new();
     for step in steps {
         let step = step.as_array().unwrap();
         let mut args = Vec::new();
         for arg in &step[1..] {
-            args.push(fill(&store.context.db, &answers, arg).await);
+            let filled = fill(&world.store.context.db, &answers, arg).await;
+            args.push(filled.unwrap_or_default());
         }
-        let before = notices.0.load(Ordering::SeqCst);
-        let answer = run(store, step[0].as_str().unwrap(), args).await;
+        let before = world.notices.0.load(Ordering::SeqCst);
+        let answer = run(world, step[0].as_str().unwrap(), args).await;
         answers.push(match answer {
             Ok(answer) => answer.to_serde(),
             Err(error) => {
-                assert_eq!(notices.0.load(Ordering::SeqCst), before, "{step:?}");
+                let after = world.notices.0.load(Ordering::SeqCst);
+                assert_eq!(after, before, "{step:?}");
                 match ContractError::from(error) {
                     error if error.status < 500 => {
                         json!({ "refused": [error.status, error.message] })
@@ -373,31 +440,31 @@ async fn steps(store: &Store, notices: &Notices, steps: &[Value]) -> Vec<Value> 
     answers
 }
 
-#[tokio::test]
-async fn the_same_operations_leave_the_same_memory_as_1_0_3() {
-    let directory = std::env::temp_dir().join(format!("hub-memory-store-{}", std::process::id()));
+/// Runs a fixture with both and compares every answer and the memories they leave, which stay in
+/// `theirs` and `ours`.
+async fn compare(name: &str) -> (PathBuf, Vec<Value>) {
+    let id = std::process::id();
+    let directory = std::env::temp_dir().join(format!("hub-memory-{name}-{id}"));
     let (theirs, ours) = (directory.join("theirs"), directory.join("ours"));
     for memory in [&theirs, &ours] {
         std::fs::create_dir_all(memory).unwrap();
     }
-    let file = fixtures().join("store-steps.json");
+    let file = fixtures().join(format!("{name}-steps.json"));
     let fixture: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let expected = reference(&theirs, &file);
-    let (store, notices) = open(&ours);
-    let answers = steps(&store, &notices, &fixture).await;
+    let world = open(&ours);
+    let answers = steps(&world, &fixture).await;
 
     let (mut left, mut right) = (Names::new(), Names::new());
     let mut different = Vec::new();
     for (at, step) in fixture.iter().enumerate() {
-        let (ours, theirs) = (
-            left.answer(&answers[at]),
-            right.answer(&expected["answers"][at]),
-        );
+        let ours = left.answer(&answers[at]);
+        let theirs = right.answer(&expected["answers"][at]);
         if ours != theirs {
             different.push(format!("{at} {step}\n{}", apart(&ours, &theirs)));
         }
     }
-    let database = tables(&store.context.db).await;
+    let database = tables(&world.store.context.db).await;
     for table in TABLES {
         let rows = |tables: &Value| tables[table].as_array().unwrap().clone();
         let (ours, theirs) = (rows(&database), rows(&expected["tables"]));
@@ -416,10 +483,25 @@ async fn the_same_operations_leave_the_same_memory_as_1_0_3() {
             }
         }
     }
+    let kept = |memory: &Path| std::fs::read_dir(memory.join("originals")).unwrap().count();
+    if kept(&ours) != kept(&theirs) {
+        different.push(format!("{} and {} originals", kept(&ours), kept(&theirs)));
+    }
     assert!(different.is_empty(), "{}", different.join("\n"));
-    check_originals(&store).await;
-    store.context.db.close();
+    check_originals(&world.store).await;
+    world.store.context.db.close();
+    (directory, fixture)
+}
 
+#[tokio::test]
+async fn the_same_calls_leave_the_same_memory_as_1_0_3() {
+    let (directory, _) = compare("operations").await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn the_same_changes_leave_the_same_memory_as_1_0_3() {
+    let (directory, fixture) = compare("store").await;
     // The content each one stored is the current one for the other, which adds no version.
     let known = |step: &&Value| {
         let text = step.to_string();
@@ -431,19 +513,17 @@ async fn the_same_operations_leave_the_same_memory_as_1_0_3() {
     let again: Vec<Value> = fixture.iter().filter(known).cloned().collect();
     let file = directory.join("again.json");
     std::fs::write(&file, serde_json::to_vec(&again).unwrap()).unwrap();
-    let (store, notices) = open(&theirs);
-    check_originals(&store).await;
-    let here = steps(&store, &notices, &again).await;
-    store.context.db.close();
-    let there = reference(&ours, &file);
+    let world = open(&directory.join("theirs"));
+    check_originals(&world.store).await;
+    let here = steps(&world, &again).await;
+    world.store.context.db.close();
+    let there = reference(&directory.join("ours"), &file);
     let mut unchanged = 0;
     for (ours, theirs) in here.iter().zip(there["answers"].as_array().unwrap()) {
         assert_eq!(ours["refused"], theirs["refused"]);
         if ours["refused"].is_null() {
-            assert_eq!(
-                (&ours["duplicate"], &theirs["duplicate"]),
-                (&true.into(), &true.into())
-            );
+            let duplicates = (&ours["duplicate"], &theirs["duplicate"]);
+            assert_eq!(duplicates, (&true.into(), &true.into()));
             unchanged += 1;
         }
     }

@@ -10,11 +10,13 @@ const { MemoryStore, canonical } = await load("store.js")
 const { MemoryError } = await load("contracts.js")
 const { setProjectArchive, withArchivedProject } = await load("projects/archive.js")
 const { mergePeople, settleIdentityProposals } = await load("projects/people.js")
+const { MemoryOperations } = await load("operations.js")
 
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
 await db.migrate()
 const store = new MemoryStore(db, directory)
+const operations = new MemoryOperations(store, {})
 const answers = []
 /** "@3.id" is that field of the answer of step 3; "@title:Ana" is the entity with that title. */
 const lookup = async (reference) => {
@@ -36,13 +38,14 @@ const run = {
   assign: ([id, projects, person]) => store.assignFragment(id, projects, person, "tester"), add: ([id, raw]) => store.addRecord(id, raw), change: ([id, raw]) => store.updateRecord(id, raw),
   records: ([id, limit, offset, filter]) => store.records(id, limit, offset, filter), archive: ([id, raw]) => setProjectArchive(store, id, raw), original: ([id]) => store.original(id),
   merge: ([from, into]) => db.transaction((sql) => mergePeople(sql, from, into, "tester", "manual")).then(() => null), settle: () => db.transaction((sql) => settleIdentityProposals(sql)),
+  call: ([operation, raw, actor, agent]) => operations.call(operation, raw, actor, agent),
   sql: ([query]) => db.query(query).then(() => null),
 }
 for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
   try { answers.push((await run[name](await fill(args))) ?? null) } catch (error) { answers.push({ refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] }) }
 }
 const tables = {}
-for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs"])
+for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history"])
   tables[table] = await db.query(`SELECT * FROM ${table} ORDER BY rowid`)
 let originals = []
 try { originals = readdirSync(join(directory, "originals")).sort().map((name) => [name, canonical(JSON.parse(readFileSync(join(directory, "originals", name), "utf8"))) === readFileSync(join(directory, "originals", name), "utf8")]) } catch {}

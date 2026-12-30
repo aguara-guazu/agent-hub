@@ -7,11 +7,13 @@ pub mod context;
 pub mod data;
 pub mod error;
 pub mod module;
+pub mod presence;
 pub mod projects;
 pub mod queue;
 pub mod registry;
 pub mod sql;
 pub mod store;
+pub mod system;
 pub mod transcriptions;
 
 pub use caller::{AgentContext, Caller};

@@ -114,7 +114,7 @@ pub fn originals(directory: &Path) -> PathBuf {
 }
 
 /// A name the service gave: never a path that came from outside.
-fn is_original(name: &str) -> bool {
+pub(crate) fn is_original(name: &str) -> bool {
     let hexadecimal = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
     name.strip_suffix(".json")
         .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(hexadecimal))
