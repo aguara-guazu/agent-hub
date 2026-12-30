@@ -303,6 +303,16 @@ impl Side {
                 }
             }
             "route" => self.route(&text(0), &text(1), &args[2], &args[3]).await,
+            "schedule" => {
+                // A registry that reads the switch the steps turn, unlike the one of the calls.
+                let registry = Registry::new(
+                    vec![Arc::new(self.module.clone())],
+                    Arc::new(Open(self.counted.clone())),
+                    self.switches.clone(),
+                    || {},
+                );
+                json!(registry.unwrap().schedule().await.unwrap())
+            }
             "capabilities" => {
                 let module = self.module.clone();
                 let found = self.store.read(move |sql| module.capabilities(sql));
@@ -483,7 +493,7 @@ async fn compare(steps_file: &str) {
         (
             "audit",
             "SELECT entity_id,action,actor,before_value,after_value FROM changes WHERE \
-             action='fragment.assigned' ORDER BY rowid",
+             action='fragment.assigned' OR actor='recording' ORDER BY rowid",
         ),
     ] {
         let rows = read(&side.store.context.db, move |sql| {

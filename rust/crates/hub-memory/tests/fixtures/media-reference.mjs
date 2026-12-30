@@ -13,6 +13,7 @@ const { MemoryError, parse } = await load("contracts.js")
 const { transcriptionDefinitions, callTranscription, rebuildMediaEmbeddings } = await load("transcriptions/operations.js")
 const { mediaCapabilities } = await load("transcriptions/context.js")
 const { registerTranscriptions } = await load("transcriptions/routes.js")
+const { scheduleTranscriptions } = await load("transcriptions/jobs.js")
 
 const [, , root, steps] = process.argv
 const memory = join(root, "memory")
@@ -77,6 +78,7 @@ const run = {
     const answer = reply.json()
     return [reply.statusCode, reply.statusCode < 300 ? answer : answer.message]
   },
+  schedule: () => on ? scheduleTranscriptions(store, media) : null,
   capabilities: () => mediaCapabilities(store),
   rebuild: (model) => rebuildMediaEmbeddings(store, media, model),
   jobs,
@@ -107,7 +109,7 @@ const tables = {
   fragments: await db.query("SELECT id,speaker_id,metadata FROM fragments ORDER BY version_id,ordinal"),
   fragment_projects: await db.query("SELECT fragment_id,project_id FROM fragment_projects ORDER BY fragment_id,project_id"),
   links: await db.query("SELECT from_id,to_id,type FROM links ORDER BY from_id,to_id,type"),
-  audit: await db.query("SELECT entity_id,action,actor,before_value,after_value FROM changes WHERE action='fragment.assigned' ORDER BY rowid"),
+  audit: await db.query("SELECT entity_id,action,actor,before_value,after_value FROM changes WHERE action='fragment.assigned' OR actor='recording' ORDER BY rowid"),
 }
 await app.close()
 await db.close()

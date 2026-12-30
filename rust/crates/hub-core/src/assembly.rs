@@ -24,7 +24,7 @@ use hub_memory::sharing::operations::Sharing;
 use hub_memory::skills::Skills;
 use hub_memory::store::Store;
 use hub_memory::system::System;
-use hub_memory::transcriptions::MediaIndex;
+use hub_memory::transcriptions::operations::Transcriptions;
 use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
 
@@ -103,15 +103,6 @@ impl Farewell for Absent {
     }
 }
 
-impl MediaIndex for Absent {
-    fn rebuild<'a>(&'a self, _: &'a str) -> Reply<'a, usize> {
-        Box::pin(async { Ok(0) })
-    }
-    fn capabilities(&self, _: &Transaction<'_>) -> Result<JsValue> {
-        Ok(JsValue::Object(Vec::new()))
-    }
-}
-
 impl Tracking for Absent {
     fn changed<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
         Box::pin(async { Ok(()) })
@@ -139,12 +130,14 @@ fn modules(
         store.context.clock.clone(),
         redirect_url.to_owned(),
     ));
+    // Without the local models every media file and recording stays queued.
+    let transcriptions = Arc::new(Transcriptions::new(store.clone(), Arc::new(Absent)));
     let projects = Projects::new(
         store.clone(),
         Neighbors {
             farewell: Arc::new(Absent),
             infer: outside.infer.clone(),
-            media: Arc::new(Absent),
+            media: transcriptions.clone(),
             tracking: Arc::new(Absent),
             agenda: Arc::new(Absent),
             forum: sharing.clone(),
@@ -162,6 +155,7 @@ fn modules(
     vec![
         Arc::new(Skills),
         Arc::new(projects),
+        transcriptions,
         Arc::new(Connections::new(store.clone(), google, web.clone())),
         Arc::new(System::new(store.clone(), None)),
         sharing,

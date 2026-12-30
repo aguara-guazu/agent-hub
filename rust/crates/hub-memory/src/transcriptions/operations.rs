@@ -331,6 +331,17 @@ impl Module for Transcriptions {
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
         Box::pin(async move { Ok(self.route(route, request).await?) })
     }
+
+    fn schedule_requires(&self) -> &'static [ModuleId] {
+        &[ModuleId::Memory, ModuleId::Transcriptions]
+    }
+
+    fn schedule(&self) -> Reply<'_, Option<i64>> {
+        Box::pin(async {
+            self.queue(None, false, true).await?;
+            Ok(recordings::schedule(&self.store).await?)
+        })
+    }
 }
 
 impl MediaIndex for Transcriptions {
