@@ -1,0 +1,337 @@
+//! What a worker says and does, for the person that looks at it. Never part of its status, of the
+//! database or of what the tools of the agents answer.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::LazyLock;
+
+use hub_js::{JsValue, stringify};
+use regress::Regex;
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::moment;
+
+const MOST_ITEMS: usize = 500;
+const MOST_BYTES: usize = 262_144;
+const LONGEST_ITEM: usize = 32_768;
+const PIECE: usize = 512;
+const BATCH: usize = 2048;
+const MOST_SECRETS: usize = 128;
+const MOST_SECRET_BYTES: usize = 16_384;
+const LONGEST_KEY: usize = 1024;
+
+static SECRETS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    let pattern = r#"(?:invitation|session_key|AGENTHUB_CHAT_SESSION_KEY)["']?\s*[:=]\s*["']?([A-Za-z0-9_./+\-=]{16,500})"#;
+    Regex::with_flags(pattern, "i").ok()
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Item {
+    pub seq: u64,
+    pub at: String,
+    pub kind: Kind,
+    pub text: String,
+}
+
+/// What there is after a cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Activity {
+    pub generation: String,
+    pub items: Vec<Item>,
+    pub next_cursor: u64,
+    pub truncated: bool,
+}
+
+struct Batch {
+    key: String,
+    kind: Kind,
+    text: String,
+}
+
+struct Stream {
+    key: String,
+    /// In UTF-16 units, as the final text is measured.
+    length: usize,
+    ended: bool,
+    /// The end of what came, while it can be the beginning of a secret.
+    tail: String,
+}
+
+pub(crate) struct Record {
+    generation: String,
+    items: VecDeque<(Item, usize)>,
+    seq: u64,
+    bytes: usize,
+    secrets: HashSet<String>,
+    secret_bytes: usize,
+    /// With more secrets than those kept, nothing else is shown.
+    full: bool,
+    tail_bytes: usize,
+    batch: Option<Batch>,
+    streams: VecDeque<Stream>,
+    /// When the last output of the agent or of its tools came.
+    pub worked_at: Option<i64>,
+}
+
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The byte where the text has that many UTF-16 units; never inside a character.
+fn at_unit(text: &str, unit: usize) -> usize {
+    let mut seen = 0;
+    for (at, character) in text.char_indices() {
+        if seen + character.len_utf16() > unit {
+            return at;
+        }
+        seen += character.len_utf16();
+    }
+    text.len()
+}
+
+fn split(text: &str, at: usize) -> (&str, &str) {
+    text.split_at_checked(at).unwrap_or((text, ""))
+}
+
+impl Record {
+    pub fn new(prompt: &str) -> Self {
+        let mut record = Self {
+            generation: Uuid::new_v4().to_string(),
+            items: VecDeque::new(),
+            seq: 0,
+            bytes: 0,
+            secrets: HashSet::new(),
+            secret_bytes: 0,
+            full: false,
+            tail_bytes: 0,
+            batch: None,
+            streams: VecDeque::new(),
+            worked_at: None,
+        };
+        record.learn(prompt);
+        record
+    }
+
+    fn learn(&mut self, text: &str) {
+        let Some(pattern) = SECRETS.as_ref() else {
+            self.full = true;
+            return;
+        };
+        for found in pattern.find_iter(text) {
+            if let Some(secret) = found.group(1).and_then(|range| text.get(range)) {
+                self.hide(secret);
+            }
+        }
+    }
+
+    pub fn hide(&mut self, secret: &str) {
+        if secret.is_empty() || self.secrets.contains(secret) {
+            return;
+        }
+        let bytes = self.secret_bytes + secret.len();
+        if self.secrets.len() >= MOST_SECRETS || bytes > MOST_SECRET_BYTES {
+            self.full = true;
+            return;
+        }
+        self.secret_bytes = bytes;
+        self.secrets.insert(secret.to_owned());
+    }
+
+    fn redacted(&mut self, text: &str) -> Option<String> {
+        self.learn(text);
+        if self.full {
+            return None;
+        }
+        let mut text = text.to_owned();
+        // The longest first: one can be inside another.
+        let mut secrets: Vec<&String> = self.secrets.iter().collect();
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        for secret in secrets {
+            if text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), "[redacted]");
+            }
+        }
+        Some(text)
+    }
+
+    fn flush(&mut self) {
+        if let Some(batch) = self.batch.take() {
+            self.emit(batch.kind, &batch.text);
+        }
+    }
+
+    fn works(&mut self, kind: Kind) {
+        if kind != Kind::User {
+            self.worked_at = Some(moment::now_ms());
+        }
+    }
+
+    pub fn add(&mut self, kind: Kind, text: &str) {
+        self.flush();
+        if !text.is_empty() {
+            self.works(kind);
+            self.emit(kind, text);
+        }
+    }
+
+    fn emit(&mut self, kind: Kind, text: &str) {
+        let Some(mut text) = self.redacted(text).filter(|text| !text.is_empty()) else {
+            return;
+        };
+        if let Some(start) = text.as_bytes().get(..LONGEST_ITEM)
+            && text.len() > LONGEST_ITEM
+        {
+            text = format!("{}\n[truncated]", String::from_utf8_lossy(start));
+        }
+        self.seq += 1;
+        let item = Item {
+            seq: self.seq,
+            at: moment::now(),
+            kind,
+            text,
+        };
+        let size = serde_json::to_string(&item).map_or(0, |item| item.len());
+        self.bytes += size;
+        self.items.push_back((item, size));
+        while self.items.len() > MOST_ITEMS || self.bytes > MOST_BYTES {
+            let Some((_, size)) = self.items.pop_front() else {
+                break;
+            };
+            self.bytes -= size;
+        }
+    }
+
+    /// How much of the end of a text can be the beginning of a secret.
+    fn unsure(&self, text: &str) -> usize {
+        let mut keep = 0;
+        for secret in &self.secrets {
+            let longest = secret.len().saturating_sub(1).min(text.len());
+            let ends = |length: &usize| {
+                secret
+                    .as_bytes()
+                    .get(..*length)
+                    .is_some_and(|start| text.as_bytes().ends_with(start))
+            };
+            if let Some(length) = (keep + 1..=longest).rev().find(ends) {
+                keep = length;
+            }
+        }
+        keep
+    }
+
+    /// A piece of a text that comes in pieces, or the whole of it when it `ended`: then only what
+    /// had not come is new.
+    pub fn stream(&mut self, key: &str, kind: Kind, value: &str, ended: bool) {
+        if value.is_empty() {
+            return;
+        }
+        let key = split(key, at_unit(key, LONGEST_KEY)).0;
+        let known = self.streams.iter().position(|stream| stream.key == key);
+        let previous = known.and_then(|at| self.streams.get_mut(at));
+        if previous.as_ref().is_some_and(|previous| previous.ended) {
+            return;
+        }
+        let (length, tail) = previous.map_or_else(Default::default, |previous| {
+            (previous.length, std::mem::take(&mut previous.tail))
+        });
+        self.tail_bytes -= tail.len();
+        let new = match ended {
+            true => split(value, at_unit(value, length)).1,
+            false => value,
+        };
+        if !new.is_empty() {
+            self.works(kind);
+        }
+        let mut safe = tail + new;
+        let mut kept = String::new();
+        if !ended {
+            let keep = self.unsure(&safe);
+            if keep > 0 {
+                let (start, end) = split(&safe, safe.len() - keep);
+                kept = end.to_owned();
+                safe = start.to_owned();
+                self.tail_bytes += kept.len();
+                if self.tail_bytes > MOST_SECRET_BYTES {
+                    self.tail_bytes -= kept.len();
+                    self.full = true;
+                    kept.clear();
+                }
+            }
+        }
+        // Another stream closes the batch, so what is interleaved stays in order.
+        let other = |batch: &Batch| batch.key != key || batch.kind != kind;
+        if self.batch.as_ref().is_some_and(other) {
+            self.flush();
+        }
+        if let Some(text) = self.redacted(&safe) {
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let (piece, after) = split(rest, at_unit(rest, PIECE));
+                rest = after;
+                let full = |batch: &Batch| batch.text.len() + piece.len() > BATCH;
+                if self.batch.as_ref().is_some_and(full) {
+                    self.flush();
+                }
+                let batch = self.batch.get_or_insert_with(|| Batch {
+                    key: key.to_owned(),
+                    kind,
+                    text: String::new(),
+                });
+                batch.text.push_str(piece);
+                if batch.text.len() >= BATCH {
+                    self.flush();
+                }
+            }
+        }
+        if ended {
+            self.flush();
+        }
+        let length = match ended {
+            true => units(value),
+            false => length + units(value),
+        };
+        let stream = Stream {
+            key: key.to_owned(),
+            length,
+            ended,
+            tail: kept,
+        };
+        match known.and_then(|at| self.streams.get_mut(at)) {
+            Some(slot) => *slot = stream,
+            None => self.streams.push_back(stream),
+        }
+        while self.streams.len() > MOST_ITEMS {
+            let Some(oldest) = self.streams.pop_front() else {
+                break;
+            };
+            self.tail_bytes -= oldest.tail.len();
+        }
+    }
+
+    pub fn read(&mut self, after: u64) -> Activity {
+        self.flush();
+        let first = self.items.front().map_or(1, |(item, _)| item.seq);
+        let later = self.items.iter().filter(|(item, _)| item.seq > after);
+        Activity {
+            generation: self.generation.clone(),
+            items: later.map(|(item, _)| item.clone()).collect(),
+            next_cursor: self.seq,
+            truncated: first > after.saturating_add(1),
+        }
+    }
+}
+
+/// The call of a tool in one line: its name and what it was given.
+pub(crate) fn call(name: &str, input: Option<&serde_json::Value>) -> String {
+    let input = input.filter(|input| !input.is_null());
+    let input = input.map_or_else(|| "{}".to_owned(), |input| stringify(&JsValue::from(input)));
+    format!("{name} {input}")
+}

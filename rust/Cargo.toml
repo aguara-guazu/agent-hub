@@ -11,6 +11,7 @@ publish = false
 
 # Exact versions, shared by every crate. Member manifests reference them with `workspace = true`.
 [workspace.dependencies]
+hub-fleet = { path = "crates/hub-fleet" }
 hub-gateway = { path = "crates/hub-gateway" }
 toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
 hub-contracts = { path = "crates/hub-contracts" }
