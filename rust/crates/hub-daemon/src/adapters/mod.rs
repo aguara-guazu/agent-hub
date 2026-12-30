@@ -21,7 +21,8 @@ pub use apply::{Applied, apply_changes, detect_drift, sweep_stale_temporaries};
 pub use base::{CLI_KINDS, Detection, Endpoint, denied_tool_names};
 pub use cleanup::cleanup;
 pub use clients::{
-    config_path, desktop_data_dirs, detect, plan, read_drift, server_entry, skills_roots,
+    config_path, config_paths, desktop_data_dirs, detect, plan, read_drift, server_entry,
+    skills_roots,
 };
 pub use document::Document;
 pub use files::hub_dir;

@@ -3,11 +3,13 @@
 pub mod adapters;
 pub mod chat;
 pub mod config;
+pub mod external_skills;
 mod js;
 pub mod naming;
 mod paths;
 pub mod state;
 pub mod sync;
+pub mod unmanaged;
 
 /// A failure with the text the person sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
