@@ -320,3 +320,29 @@ fn a_dropped_skill_goes_with_the_temporary_of_a_cut_write() {
     assert!(!home.join(".agenthub/skills/alpha").exists());
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_hook_of_the_person_inside_a_group_of_the_hub_stays() {
+    for existing in [true, false] {
+        let home = fresh(if existing { "group" } else { "group-new" });
+        let settings = home.join(".claude/settings.json");
+        if existing {
+            write(&home, ".claude/settings.json", "{\"model\": \"x\"}\n");
+        }
+        assert!(sync(&home, "claude_code", &[]).is_empty());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let own = json!({ "type": "command", "command": "echo mio" });
+        value["hooks"]["Stop"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(own.clone());
+        std::fs::write(&settings, value.to_string()).unwrap();
+        assert!(remove_all(&home, &[]).is_empty());
+        let left = std::fs::read_to_string(&settings).unwrap();
+        assert!(!left.contains("--agenthub-memory-hook"), "{left}");
+        let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["hooks"]["Stop"][0]["hooks"], json!([own]), "{left}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
