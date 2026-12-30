@@ -1,2 +1,4 @@
 .claude export-ignore
 design-system export-ignore
+
+rust/** text=auto eol=lf
