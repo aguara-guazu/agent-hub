@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 const MIB: u128 = 1024 * 1024;
 
-fn size(path: &Path) -> Result<u128> {
+fn size(path: &Path, visited: &dyn Fn()) -> Result<u128> {
     let info = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     };
+    visited();
     if info.is_file() {
         return Ok(u128::from(info.len()));
     }
@@ -25,7 +26,7 @@ fn size(path: &Path) -> Result<u128> {
     }
     let mut bytes = 0;
     for entry in fs::read_dir(path)? {
-        bytes += size(&entry?.path())?;
+        bytes += size(&entry?.path(), visited)?;
     }
     Ok(bytes)
 }
@@ -36,16 +37,17 @@ pub(super) fn require_backup_space(
     databases: &[PathBuf],
     roots: &[PathBuf],
     reserve: u128,
+    visited: &dyn Fn(),
 ) -> Result<()> {
     let mut estimate = reserve;
     // The database image, compressed payload and final archive may coexist.
     for file in databases {
         let mut wal = file.clone().into_os_string();
         wal.push("-wal");
-        estimate += 4 * (size(file)? + size(Path::new(&wal))?);
+        estimate += 4 * (size(file, visited)? + size(Path::new(&wal), visited)?);
     }
     for root in roots {
-        estimate += 3 * size(root)?;
+        estimate += 3 * size(root, visited)?;
     }
     let needed = estimate + estimate / 10 + 128 * MIB;
     let available = available_space(directory)?;

@@ -4,6 +4,7 @@ use super::format::{
     Compression, Entry, MAGIC, MAX_ENTRY_BYTES, MAX_MANIFEST_BYTES, Manifest, is_authentic,
     read_header, safe_entry_name,
 };
+use super::progress::{Progress, SnapshotProgress, Transfer};
 use crate::backup_key::{BackupAuthKey, backup_auth_keys};
 use crate::platform::{stat_file, stat_path};
 use crate::vault::Vault;
@@ -89,10 +90,25 @@ pub fn write_entry(
     offset: u64,
     source: &Path,
 ) -> Result<Entry> {
+    write_entry_observed(payload, name, kind, offset, source, &mut |_| {})
+}
+
+/// `write_entry` reporting the uncompressed bytes of each chunk read.
+pub(super) fn write_entry_observed(
+    payload: &mut File,
+    name: &str,
+    kind: super::EntryKind,
+    offset: u64,
+    source: &Path,
+    read: &mut dyn FnMut(u64),
+) -> Result<Entry> {
     safe_entry_name(name)?;
     let mut raw = Hashing::new(File::open(source)?);
     let mut encoder = zstd::stream::write::Encoder::new(Hashing::new(payload), ZSTD_LEVEL)?;
-    std::io::copy(&mut raw, &mut encoder)?;
+    chunks(&mut raw, |chunk| {
+        read(chunk.len() as u64);
+        Ok(encoder.write_all(chunk)?)
+    })?;
     let (sha256, length) = encoder.finish()?.finish();
     let (raw_sha256, raw_bytes) = raw.finish();
     Ok(Entry {
@@ -108,6 +124,15 @@ pub fn write_entry(
 
 /// Writes header, manifest and payload to a new file.
 pub fn write_archive(payload: &Path, destination: &Path, manifest: &JsValue) -> Result<()> {
+    write_archive_observed(payload, destination, manifest, &Progress::default())
+}
+
+pub(super) fn write_archive_observed(
+    payload: &Path,
+    destination: &Path,
+    manifest: &JsValue,
+    progress: &Progress,
+) -> Result<()> {
     let body = stringify(manifest).into_bytes();
     let length = u32::try_from(body.len())
         .ok()
@@ -117,14 +142,30 @@ pub fn write_archive(payload: &Path, destination: &Path, manifest: &JsValue) -> 
     out.write_all(MAGIC)?;
     out.write_all(&length.to_le_bytes())?;
     out.write_all(&body)?;
-    chunks(File::open(payload)?, |chunk| Ok(out.write_all(chunk)?))?;
+    let mut written = 0;
+    chunks(File::open(payload)?, |chunk| {
+        out.write_all(chunk)?;
+        written += chunk.len() as u64;
+        progress.emit(SnapshotProgress::Transfer(Transfer::Write, written));
+        Ok(())
+    })?;
     out.sync_all()?;
     Ok(())
 }
 
 /// Checks signature, entry layout and entry hashes with the keys of this installation.
 pub fn verify(vault: &Vault, path: &Path, require_auth: bool) -> Result<Manifest> {
-    verify_keyed(path, require_auth, |key_id| backup_auth_keys(vault, key_id))
+    verify_observed(vault, path, require_auth, &Progress::default())
+}
+
+pub(super) fn verify_observed(
+    vault: &Vault,
+    path: &Path,
+    require_auth: bool,
+    progress: &Progress,
+) -> Result<Manifest> {
+    let keys = |key_id: Option<&str>| backup_auth_keys(vault, key_id);
+    verify_keyed(path, require_auth, keys, progress)
 }
 
 /// `verify` against a given set of keys.
@@ -133,13 +174,14 @@ pub fn verify_with_keys(
     keys: &[BackupAuthKey],
     require_auth: bool,
 ) -> Result<Manifest> {
-    verify_keyed(path, require_auth, |_| Ok(keys))
+    verify_keyed(path, require_auth, |_| Ok(keys), &Progress::default())
 }
 
 fn verify_keyed<K: AsRef<[BackupAuthKey]>>(
     path: &Path,
     require_auth: bool,
     keys: impl FnOnce(Option<&str>) -> Result<K>,
+    progress: &Progress,
 ) -> Result<Manifest> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -177,6 +219,8 @@ fn verify_keyed<K: AsRef<[BackupAuthKey]>>(
         let mut hashed = Hashing::new(());
         chunks((&file).take(entry.length), |chunk| {
             hashed.update(chunk);
+            let done = offset + hashed.bytes;
+            progress.emit(SnapshotProgress::Transfer(Transfer::Verify, done));
             Ok(())
         })?;
         let (sha256, length) = hashed.finish();
@@ -222,9 +266,19 @@ pub fn extract_entry(
     entry: &Entry,
     target: &Path,
 ) -> Result<()> {
+    extract_entry_observed(archive, manifest, entry, target, &Progress::default())
+}
+
+pub(super) fn extract_entry_observed(
+    archive: &mut File,
+    manifest: &Manifest,
+    entry: &Entry,
+    target: &Path,
+    progress: &Progress,
+) -> Result<()> {
     safe_entry_name(&entry.name)?;
     secure_directory(target.parent().unwrap_or(Path::new(".")), &[])?;
-    decompress(archive, manifest, entry, target)
+    decompress(archive, manifest, entry, target, progress)
 }
 
 /// Decompresses one entry to its name under `staging`. The name is validated before any path is
@@ -235,16 +289,32 @@ pub fn stage_entry(
     entry: &Entry,
     staging: &Path,
 ) -> Result<PathBuf> {
+    stage_entry_observed(archive, manifest, entry, staging, &Progress::default())
+}
+
+pub(super) fn stage_entry_observed(
+    archive: &mut File,
+    manifest: &Manifest,
+    entry: &Entry,
+    staging: &Path,
+    progress: &Progress,
+) -> Result<PathBuf> {
     let parts = safe_entry_name(&entry.name)?;
     let Some((last, parents)) = parts.split_last() else {
         return Err(rejected("snapshot_path_escape"));
     };
     let target = secure_directory(staging, parents)?.join(last);
-    decompress(archive, manifest, entry, &target)?;
+    decompress(archive, manifest, entry, &target, progress)?;
     Ok(target)
 }
 
-fn decompress(archive: &mut File, manifest: &Manifest, entry: &Entry, target: &Path) -> Result<()> {
+fn decompress(
+    archive: &mut File,
+    manifest: &Manifest,
+    entry: &Entry,
+    target: &Path,
+    progress: &Progress,
+) -> Result<()> {
     let start = entry
         .offset
         .and_then(|offset| manifest.data_start.checked_add(offset))
@@ -263,7 +333,9 @@ fn decompress(archive: &mut File, manifest: &Manifest, entry: &Entry, target: &P
             if raw.bytes > entry.raw_bytes || raw.bytes > MAX_ENTRY_BYTES {
                 return Err(rejected("snapshot_entry_too_large"));
             }
-            Ok(out.write_all(chunk)?)
+            out.write_all(chunk)?;
+            progress.emit(SnapshotProgress::Transfer(Transfer::Extract, raw.bytes));
+            Ok(())
         })?;
     }
     out.sync_all()?;

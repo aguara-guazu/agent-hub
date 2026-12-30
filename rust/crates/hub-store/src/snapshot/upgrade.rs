@@ -2,9 +2,10 @@
 //! provisional one and the list that retirement removes. The receipt of the upgrade, owned by
 //! the caller, persists `ProvisionalBackup`.
 
-use super::capture::{self, list_files};
+use super::capture::{self, list_files_observed};
 use super::format::{EntryKind, Manifest, is_snapshot_id, read_header};
 use super::journal::{journal_file, read_journals, write_journal};
+use super::progress::{Progress, SnapshotProgress};
 use super::space::require_backup_space;
 use super::store::{SnapshotStore, put, text, with_snapshot_lock};
 use crate::gate::{GateOptions, GatedDatabase};
@@ -75,13 +76,14 @@ fn version_number(version: &str) -> Option<u32> {
         .checked_add(patch)
 }
 
-pub(super) fn file_sha256(path: &Path) -> Result<String> {
-    image_sha256(path, None)
+/// `sourceHash` of `snapshot.ts`: the hash of a source file, reporting the bytes read.
+pub(super) fn file_sha256_observed(path: &Path, progress: &Progress) -> Result<String> {
+    image_sha256(path, None, progress)
 }
 
 /// The hash of a file; with `writer`, that of a database image whose header names that library
 /// version (bytes 96 to 99, https://www.sqlite.org/fileformat2.html#the_database_header).
-fn image_sha256(path: &Path, writer: Option<u32>) -> Result<String> {
+fn image_sha256(path: &Path, writer: Option<u32>, progress: &Progress) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     if let Some(writer) = writer {
@@ -92,6 +94,7 @@ fn image_sha256(path: &Path, writer: Option<u32>) -> Result<String> {
         }
         hash.update(header);
     }
+    let mut bytes = writer.map_or(0, |_| 100_u64);
     let mut buffer = vec![0; 1024 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
@@ -99,6 +102,8 @@ fn image_sha256(path: &Path, writer: Option<u32>) -> Result<String> {
             return Ok(hex::encode(hash.finalize()));
         }
         hash.update(buffer.get(..read).unwrap_or_default());
+        bytes += read as u64;
+        progress.emit(SnapshotProgress::SourceCheck(bytes));
     }
 }
 
@@ -388,7 +393,7 @@ impl SnapshotStore {
                     continue;
                 };
                 plain_single_file(&path, &info)?;
-                let manifest = self.verify_good(&path)?;
+                let manifest = self.verify_good_checked(&path, true)?;
                 if manifest.id != journal.backup_id
                     || manifest.generation != journal.generation
                     || upgrade_field(&manifest.value, "source").as_ref() != Some(source)
@@ -476,18 +481,24 @@ impl SnapshotStore {
                 &[],
                 &[],
                 u128::from(pages) * u128::from(count),
+                &|| {},
             )?;
             let mut destination = Connection::open(temp)?;
             let backup = Backup::new(source, &mut destination)?;
             loop {
-                match backup.step(100)? {
+                let step = backup.step(100)?;
+                let state = backup.progress();
+                let done = state.pagecount.saturating_sub(state.remaining);
+                let bytes = u64::from(done.unsigned_abs()) * pages;
+                self.progress().emit(SnapshotProgress::SourceCheck(bytes));
+                match step {
                     StepResult::Done => break,
                     StepResult::More => {}
                     _ => thread::sleep(Duration::from_millis(25)),
                 }
             }
         }
-        image_sha256(temp, writer)
+        image_sha256(temp, writer, self.progress())
     }
 
     /// Every file outside the databases is the one the backup holds, with none added or missing.
@@ -543,7 +554,7 @@ impl SnapshotStore {
                 None => vec![root.clone()],
             };
             for folder in folders {
-                for file in list_files(&folder)? {
+                for file in list_files_observed(&folder, &|| self.space_entry())? {
                     let relative = file
                         .strip_prefix(root)
                         .map_err(|_| rejected("snapshot_path_escape"))?;
@@ -555,9 +566,12 @@ impl SnapshotStore {
                     let Some((bytes, hash)) = expected.remove(name.as_str()) else {
                         return Ok(false);
                     };
-                    if fs::symlink_metadata(&file)?.len() != bytes || file_sha256(&file)? != hash {
+                    if fs::symlink_metadata(&file)?.len() != bytes
+                        || file_sha256_observed(&file, self.progress())? != hash
+                    {
                         return Ok(false);
                     }
+                    self.space_entry();
                 }
             }
         }

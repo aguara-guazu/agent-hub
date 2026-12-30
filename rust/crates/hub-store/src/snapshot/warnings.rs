@@ -6,9 +6,11 @@ use super::capture;
 use super::store::{object, put, text};
 use crate::functions::locked;
 use crate::locks::{ExclusiveLock, LockOptions, acquire_file_lock};
+use crate::log::backup_event;
 use crate::{Error, Result, durable};
 use hub_js::{JsValue, parse, parse_date, stringify};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -179,9 +181,21 @@ fn visible(warning: &JsValue) -> bool {
         .is_none_or(|created| now - created < TTL_MS)
 }
 
+thread_local! {
+    /// Profiles whose warnings this thread has locked.
+    static HELD: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
 struct Held {
     _lock: ExclusiveLock,
     _writer: MutexGuard<'static, ()>,
+    directory: PathBuf,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|held| held.retain(|item| *item != self.directory));
+    }
 }
 
 /// The warnings of one profile.
@@ -211,12 +225,16 @@ impl Diagnostics {
     }
 
     fn lock(&self) -> Result<Held> {
+        if HELD.with_borrow(|held| held.contains(&self.directory)) {
+            backup_event(&self.directory, "restore_diagnostics_reentrant", &[]);
+            return Err(Error::rejected("restore_diagnostics_reentrant"));
+        }
         let waited = *locked(&self.waited);
         let budget = waited.map_or(LOCK_TIMEOUT, |waited| {
             LOCK_TIMEOUT.min(RECOVERY_WAIT_BUDGET.saturating_sub(waited))
         });
         if budget.is_zero() {
-            return Err(busy());
+            return Err(self.timed_out(busy()));
         }
         let started = Instant::now();
         let writer = locked(&WRITER);
@@ -239,10 +257,22 @@ impl Diagnostics {
         if let Some(total) = locked(&self.waited).as_mut() {
             *total += started.elapsed();
         }
+        let lock = outcome.map_err(|error| self.timed_out(error))?;
+        HELD.with_borrow_mut(|held| held.push(self.directory.clone()));
         Ok(Held {
-            _lock: outcome?,
+            _lock: lock,
             _writer: writer,
+            directory: self.directory.clone(),
         })
+    }
+
+    fn timed_out(&self, error: Error) -> Error {
+        let message = error.to_string();
+        if message == "restore_diagnostics_busy" {
+            let fields = [("error", text(&message))];
+            backup_event(&self.directory, "restore_diagnostics_lock_timeout", &fields);
+        }
+        error
     }
 
     /// Runs `work` while no other writer of the warnings runs.

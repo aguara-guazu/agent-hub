@@ -29,7 +29,7 @@ pub use database::{Database, DatabaseOptions, Transaction};
 pub use engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
 pub use error::{Error, Result};
 pub use functions::entity_text;
-pub use log::set_log_sink;
+pub use log::{EventSink, set_event_sink, set_log_sink};
 pub use pending::Pending;
 pub use secret::Secret;
 pub use value::{Cell, Param, Row};

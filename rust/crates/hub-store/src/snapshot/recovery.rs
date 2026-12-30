@@ -718,7 +718,17 @@ impl<'a> Engine<'a> {
         put(&mut durable, "sha256", text(&detail.1));
         self.record(journal, &with_status(&durable, "completed"))?;
         put(journal, "updated_at", text(&capture::now()));
-        self.save(journal)
+        self.save(journal)?;
+        let fields = [
+            ("database", text(key)),
+            ("sidecar_component", text(component.name())),
+            ("component_name", text(component.name())),
+            ("quarantine_path", text(&target.to_string_lossy())),
+            ("bytes", number(detail.0)),
+            ("sha256", text(&detail.1)),
+        ];
+        crate::log::backup_event(self.directory(), "restore_sidecar_quarantined", &fields);
+        Ok(())
     }
 
     /// A second sidecar at the source of an intent that had already moved.
@@ -951,7 +961,11 @@ impl<'a> Engine<'a> {
         let pause = match inspection {
             Ok(pause) => pause,
             Err(discrepancy) => {
-                crate::log::report("pause_identity_mismatch", &rejected(discrepancy));
+                let fields = [
+                    ("generation", text(generation)),
+                    ("discrepancy", text(discrepancy)),
+                ];
+                crate::log::backup_event(self.directory(), "pause_identity_mismatch", &fields);
                 return Ok(());
             }
         };

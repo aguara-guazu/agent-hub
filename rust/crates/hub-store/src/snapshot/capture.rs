@@ -5,6 +5,7 @@
 //! trees are copied.
 
 use super::format::SNAPSHOT_DATABASES;
+use super::progress::CopyMeter;
 use crate::locks::{
     LockOptions, SharedLock, acquire_shared_lock, is_reserved_recordings_lock_name,
     lock_database_path,
@@ -301,26 +302,31 @@ pub(super) fn sanitize_database(path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn copy_file(from: &Path, to: &Path, deadline: Deadline) -> Result<()> {
+fn copy_file(from: &Path, to: &Path, deadline: Deadline, meter: &CopyMeter<'_>) -> Result<()> {
     // `fs::copy` clones the file on volumes that support it.
     deadline.check()?;
-    fs::copy(from, to)?;
+    let bytes = fs::copy(from, to)?;
+    meter.add(bytes, true);
     deadline.check()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn copy_file(from: &Path, to: &Path, deadline: Deadline) -> Result<()> {
+fn copy_file(from: &Path, to: &Path, deadline: Deadline, meter: &CopyMeter<'_>) -> Result<()> {
     use std::io::{Read, Write};
     let mut source = fs::File::open(from)?;
     let mut target = crate::durable::create_new(to)?;
     let mut buffer = vec![0; 1024 * 1024];
+    let mut written = 0;
     loop {
         deadline.check()?;
         let read = source.read(&mut buffer)?;
         if read == 0 {
+            meter.add(written, true);
             return Ok(());
         }
         target.write_all(buffer.get(..read).unwrap_or_default())?;
+        written += read as u64;
+        meter.add(written, false);
     }
 }
 
@@ -383,6 +389,7 @@ fn copy_tree(
     destination: &Path,
     profile: &Identities,
     deadline: Deadline,
+    meter: &CopyMeter<'_>,
 ) -> Result<()> {
     if !source.exists() {
         return Ok(());
@@ -401,13 +408,13 @@ fn copy_tree(
             return Err(rejected("snapshot_symlink_unsupported"));
         }
         if kind.is_dir() {
-            copy_tree(&entry.path(), &to, profile, deadline)?;
+            copy_tree(&entry.path(), &to, profile, deadline, meter)?;
         } else if kind.is_file() {
             let info = stat_path(&entry.path())?;
             if profile.contains(&(info.dev, info.ino)) {
                 return Err(rejected("snapshot_profile_file_in_tree"));
             }
-            copy_file(&entry.path(), &to, deadline)?;
+            copy_file(&entry.path(), &to, deadline, meter)?;
         }
     }
     Ok(())
@@ -415,6 +422,11 @@ fn copy_tree(
 
 /// Regular files under `root`, in name order.
 pub(super) fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
+    list_files_observed(root, &|| {})
+}
+
+/// `list_files` calling `visited` for each directory entry.
+pub(super) fn list_files_observed(root: &Path, visited: &dyn Fn()) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     if !root.exists() {
         return Ok(files);
@@ -422,6 +434,7 @@ pub(super) fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut entries = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
+        visited();
         let name = entry.file_name();
         if name.to_str().is_some_and(is_reserved_recordings_lock_name) {
             continue;
@@ -431,7 +444,7 @@ pub(super) fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
             return Err(rejected("snapshot_symlink_unsupported"));
         }
         if kind.is_dir() {
-            files.append(&mut list_files(&entry.path())?);
+            files.append(&mut list_files_observed(&entry.path(), visited)?);
         } else if kind.is_file() {
             files.push(entry.path());
         }
@@ -498,6 +511,7 @@ pub(super) fn cut(
     temp: &Path,
     recording_ids: &[String],
     deadline: Deadline,
+    meter: &CopyMeter<'_>,
 ) -> Result<Cut> {
     let mut leases = Vec::new();
     let mut present = Vec::new();
@@ -564,7 +578,7 @@ pub(super) fn cut(
     ] {
         let root = temp.join("cut").join(prefix);
         let exists = source.exists();
-        copy_tree(source, &root, &profile, deadline)?;
+        copy_tree(source, &root, &profile, deadline, meter)?;
         if exists {
             clones.push(Clone {
                 root,
@@ -599,7 +613,7 @@ pub(super) fn cut(
             }
             let source = desktop.join(id);
             if source.exists() {
-                copy_tree(&source, &root.join(id), &profile, deadline)?;
+                copy_tree(&source, &root.join(id), &profile, deadline, meter)?;
             }
         }
         if exists {
@@ -622,7 +636,12 @@ pub(super) fn cut(
 
 impl Cut {
     /// Writes each database of the cut to `temp/databases`, closing its reader afterwards.
-    pub fn backup(&mut self, temp: &Path, deadline: Deadline) -> Result<Vec<Copy>> {
+    pub fn backup(
+        &mut self,
+        temp: &Path,
+        deadline: Deadline,
+        meter: &CopyMeter<'_>,
+    ) -> Result<Vec<Copy>> {
         let directory = temp.join("databases");
         private_directory(&directory, true)?;
         let mut copies = Vec::new();
@@ -630,6 +649,7 @@ impl Cut {
             let path = directory.join(reader.name);
             {
                 let mut destination = Connection::open(&path)?;
+                let page = integer(&reader.connection, "PRAGMA page_size")?.unsigned_abs();
                 let backup = Backup::new(&reader.connection, &mut destination)?;
                 loop {
                     deadline.check()?;
@@ -638,8 +658,12 @@ impl Cut {
                         StepResult::More => {}
                         _ => thread::sleep(Duration::from_millis(25)),
                     }
+                    let progress = backup.progress();
+                    let done = progress.pagecount.saturating_sub(progress.remaining);
+                    meter.add(u64::from(done.unsigned_abs()) * page, false);
                 }
             }
+            meter.add(fs::metadata(&path)?.len(), true);
             copies.push(Copy {
                 name: reader.name,
                 path,

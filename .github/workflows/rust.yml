@@ -51,7 +51,7 @@ jobs:
         env:
           HUB_REF_RUNNER: node
           REPO: ${{ github.workspace }}
-      - run: cargo test -p hub-store --locked --test upgrade_backups
+      - run: cargo test -p hub-store --features crash-points --locked --test upgrade_backups --test snapshot_progress
         if: runner.os != 'Windows'
         working-directory: rust
         env:

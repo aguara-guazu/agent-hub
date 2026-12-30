@@ -1,7 +1,7 @@
 //! Backups of the version upgrade, made and handled by this crate and by 1.0.1.
 //!
-//! The steps of 1.0.1 run only when `HUB_REF_RUNNER` names a script that runs JavaScript with its
-//! build (`REPO` set).
+//! The steps of 1.0.1 run only when `HUB_REF_RUNNER` names a program that runs JavaScript with its
+//! build (`REPO` set). The kills in the middle of a backup need the `crash-points` feature.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,7 +23,23 @@ const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
 const ATTEMPT: &str = "22222222-2222-4222-8222-222222222222";
 
 const REFERENCE: &str = r#"
+import fs from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { join } from "node:path"
+let steps = 0
+const at = Number(process.env.HUB_CRASH_AT ?? 0)
+const step = () => { if (++steps === at) process.kill(process.pid, "SIGKILL") }
+for (const [object, name] of [[fs, "renameSync"], [fs.promises, "rename"]]) {
+  const original = object[name]
+  object[name] = (...args) => {
+    step()
+    const result = original(...args)
+    if (result?.then) return result.then(value => { step(); return value })
+    step()
+    return result
+  }
+}
+syncBuiltinESMExports()
 const m = p => import(`${process.env.REPO}/packages/memory/dist/${p}`)
 const snapshot = await m("snapshot.js")
 const [operation, root, ...args] = process.argv.slice(2)
@@ -48,6 +64,9 @@ try {
     })
   } else if (operation === "restore") {
     await store.prepareRestore(join(directory, "backups", args[0] + ".ahb"))
+    const { Vault } = await m("config.js")
+    out = snapshot.recoverSnapshotsAtStartup(directory, new Vault(join(root, "vault")), { hubDatabase: join(root, "hub.db") }).action
+  } else if (operation === "recover") {
     const { Vault } = await m("config.js")
     out = snapshot.recoverSnapshotsAtStartup(directory, new Vault(join(root, "vault")), { hubDatabase: join(root, "hub.db") }).action
   } else if (operation === "discard") {
@@ -175,7 +194,10 @@ impl Profile {
         Ok(match operation {
             "create" => {
                 let mut store = self.store();
-                let parent = args.first().map(|p| (*p).to_owned());
+                let parent = args
+                    .first()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (*p).to_owned());
                 if parent.is_some() {
                     store.set_memory_database(self.work().join("memory-v1.sqlite"));
                 }
@@ -211,6 +233,7 @@ impl Profile {
                 store.prepare_restore(&path, PrepareOptions::default())?;
                 format!("{:?}", store.recover_at_startup()?.action).to_lowercase()
             }
+            "recover" => format!("{:?}", self.store().recover_at_startup()?.action).to_lowercase(),
             "discard" => {
                 let backup = ProvisionalBackup {
                     id: args[0].into(),
@@ -389,5 +412,268 @@ fn concurrent_publications_move_the_backup_once() {
                 .join(format!("backups/{id}.ahb"))
                 .exists()
         );
+    }
+}
+
+/// A backup killed at the given durable step; `false` once the step is past the last one.
+#[cfg(feature = "crash-points")]
+fn create_killed(profile: &Profile, hub: Hub, parent: Option<&str>, step: u64) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    let mut command = match hub {
+        Hub::Rust => {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "child_process", "--nocapture"])
+                .env(
+                    "HUB_CHILD",
+                    format!("create {}", parent.unwrap_or_default()),
+                )
+                .env("HUB_CHILD_ROOT", &profile.root)
+                .env("HUB_CRASH_AT", step.to_string());
+            command
+        }
+        Hub::Reference => {
+            let script = profile.root.join("crash.mjs");
+            let at = step.to_string();
+            fs::write(
+                &script,
+                REFERENCE.replace("process.env.HUB_CRASH_AT ?? 0", &at),
+            )
+            .unwrap();
+            let mut command = Command::new(profile.runner.as_ref().unwrap());
+            command.arg(script).arg("create").arg(&profile.root);
+            command.args(parent);
+            command
+        }
+    };
+    let output = command.output().unwrap();
+    output.status.signal() == Some(9)
+}
+
+#[cfg(feature = "crash-points")]
+fn assert_whole_backups(profile: &Profile, context: &str) {
+    for listed in profile.store().list().unwrap() {
+        assert!(listed.verified, "{context}: {:?}", listed.path);
+    }
+}
+
+#[cfg(feature = "crash-points")]
+fn assert_live_data(profile: &Profile, context: &str) {
+    let value: String = Connection::open(profile.root.join("hub.db"))
+        .unwrap()
+        .query_row("SELECT k FROM kv", [], |row| row.get(0))
+        .unwrap();
+    let kept = fs::read_to_string(profile.directory().join("originals/kept.txt")).unwrap();
+    assert_eq!(
+        (value.as_str(), kept.as_str()),
+        ("one", "kept"),
+        "{context}"
+    );
+}
+
+#[cfg(feature = "crash-points")]
+#[test]
+fn a_second_migration_survives_a_backup_killed_halfway() {
+    set_key();
+    let parent = "33333333-3333-4333-8333-333333333333";
+    let hubs = Profile::new().hubs();
+    for creator in hubs.clone() {
+        for reader in hubs.clone() {
+            let (mut kills, mut publishable, mut refused) = (0, 0, 0);
+            for step in 1.. {
+                let profile = Profile::new();
+                if !create_killed(&profile, creator, Some(parent), step) {
+                    break;
+                }
+                kills += 1;
+                let context = format!("{creator:?} killed at {step}, {reader:?}");
+                let journaled = read_journals(&profile.work()).unwrap();
+                if let Some(journal) = journaled.first() {
+                    let id = journal.backup_id.clone();
+                    let done = profile.run(reader, "replace", &[&id]);
+                    if done.starts_with(&id) {
+                        publishable += 1;
+                    } else {
+                        assert_eq!(done, "error upgrade_backup_changed", "{context}");
+                        refused += 1;
+                    }
+                }
+                assert_whole_backups(&profile, &context);
+                assert_live_data(&profile, &context);
+                // The upgrade drops the work directory of a dead attempt and starts over.
+                fs::remove_dir_all(profile.work()).unwrap();
+                memory(&profile.work().join("memory-v1.sqlite"));
+                let id = profile.run(reader, "create", &[parent]);
+                assert!(!id.starts_with("error"), "{context}: {id}");
+                let done = profile.run(reader, "replace", &[&id]);
+                assert!(done.starts_with(&id), "{context}: {done}");
+                assert_whole_backups(&profile, &context);
+            }
+            assert!(kills > 0);
+            eprintln!(
+                "second migration, {creator:?} killed, {reader:?}: {kills} kills, \
+                 {publishable} published, {refused} refused"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "crash-points")]
+#[test]
+fn a_first_migration_survives_a_backup_killed_halfway() {
+    set_key();
+    let hubs = Profile::new().hubs();
+    for creator in hubs.clone() {
+        for reader in hubs.clone() {
+            let (mut kills, mut reused) = (0, 0);
+            for step in 1.. {
+                let profile = Profile::new();
+                if !create_killed(&profile, creator, None, step) {
+                    break;
+                }
+                kills += 1;
+                let context = format!("{creator:?} killed at {step}, {reader:?}");
+                let recovered = profile.run(reader, "recover", &[]);
+                assert!(!recovered.starts_with("error"), "{context}: {recovered}");
+                let found = profile.run(reader, "reusable", &[]);
+                assert!(!found.starts_with("error"), "{context}: {found}");
+                reused += u32::from(found != "none");
+            }
+            assert!(kills > 0);
+            eprintln!(
+                "first migration, {creator:?} killed, {reader:?}: {kills} kills, {reused} reused"
+            );
+        }
+    }
+}
+
+#[test]
+fn round_trips_keep_one_backup_per_version_until_retirement() {
+    set_key();
+    let hubs = Profile::new().hubs();
+    for changing in [false, true] {
+        let profile = Profile::new();
+        for trip in 0..3 {
+            for hub in hubs.clone() {
+                if changing {
+                    let value = format!("UPDATE kv SET k='{trip} {hub:?}'");
+                    sql(&profile.root.join("hub.db"), &value);
+                }
+                if profile.run(hub, "reusable", &[]) == "none" {
+                    let id = profile.run(hub, "create", &[]);
+                    assert!(!id.starts_with("error"), "{id}");
+                }
+            }
+        }
+        let receipt = profile.store().create(CreateOptions::default()).unwrap();
+        assert!(receipt.retention.removed.is_empty(), "{receipt:?}");
+        let listed = profile.run(Hub::Rust, "names", &[]);
+        for hub in hubs.clone() {
+            assert_eq!(profile.run(hub, "names", &[]), listed);
+        }
+        eprintln!(
+            "3 round trips of {hubs:?}, data changing: {changing}: {} upgrade backups",
+            listed.split(',').count()
+        );
+    }
+}
+
+fn tree_bytes(directory: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.metadata() {
+            Ok(info) if info.is_dir() => tree_bytes(&entry.path()),
+            Ok(info) => info.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Runs a step and reports its time and the peak size of the profile meanwhile.
+fn measured(profile: &Profile, label: &str, step: impl FnOnce() -> String) -> String {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let (running, peak) = (AtomicBool::new(true), AtomicU64::new(0));
+    let before = tree_bytes(&profile.root);
+    let started = std::time::Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while running.load(Ordering::Relaxed) {
+                peak.fetch_max(tree_bytes(&profile.root), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        let outcome = step();
+        running.store(false, Ordering::Relaxed);
+        outcome
+    });
+    let elapsed = started.elapsed().as_secs_f64();
+    let (after, peak) = (tree_bytes(&profile.root), peak.into_inner());
+    eprintln!(
+        "{label}: {elapsed:.1} s, profile {} MB -> {} MB, peak {} MB, {outcome}",
+        before >> 20,
+        after >> 20,
+        peak >> 20
+    );
+    outcome
+}
+
+/// `HUB_LARGE_MB` of incompressible data in `hub.db`, the last tenth only in its WAL.
+#[test]
+#[ignore = "writes several gigabytes; run with --release"]
+fn a_large_wal_database_is_reused_across_versions() {
+    set_key();
+    let megabytes: u32 = std::env::var("HUB_LARGE_MB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1024);
+    let hubs = Profile::new().hubs();
+    for creator in hubs.clone() {
+        let profile = Profile::new();
+        let hub_db = profile.root.join("hub.db");
+        let writers: Vec<Connection> = [&hub_db, &profile.directory().join("decisions.sqlite")]
+            .into_iter()
+            .map(|file| {
+                let writer = Connection::open(file).unwrap();
+                writer
+                    .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE big(b BLOB)")
+                    .unwrap();
+                writer
+            })
+            .collect();
+        let fill = |rows: u32| {
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{rows}) \
+                 INSERT INTO big SELECT randomblob(1048576) FROM n"
+            )
+        };
+        writers[0].execute_batch(&fill(megabytes * 9 / 10)).unwrap();
+        writers[0]
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0")
+            .unwrap();
+        writers[0].execute_batch(&fill(megabytes / 10)).unwrap();
+        writers[0]
+            .execute_batch("DELETE FROM big WHERE rowid % 50 = 0")
+            .unwrap();
+        writers[1].execute_batch(&fill(4)).unwrap();
+        let size = |suffix: &str| {
+            fs::metadata(profile.root.join(format!("hub.db{suffix}"))).map_or(0, |m| m.len() >> 20)
+        };
+        eprintln!("hub.db {} MB, WAL {} MB", size(""), size("-wal"));
+        let id = measured(&profile, &format!("create by {creator:?}"), || {
+            profile.run(creator, "create", &[])
+        });
+        assert!(!id.starts_with("error"), "{id}");
+        for reader in hubs.clone() {
+            let found = measured(&profile, &format!("reusable by {reader:?}"), || {
+                profile.run(reader, "reusable", &[])
+            });
+            if reader == creator || reader == Hub::Rust {
+                assert_eq!(found, id, "{creator:?} {reader:?}");
+            }
+        }
+        assert!(size("-wal") > 0, "the WAL was checkpointed");
     }
 }
