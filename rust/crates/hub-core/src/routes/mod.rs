@@ -4,6 +4,7 @@ mod audit;
 mod catalog;
 mod local;
 mod machines;
+mod oauth;
 mod people;
 mod policy;
 mod settings;
@@ -25,6 +26,7 @@ pub use crate::input::refusal;
 use crate::input::refuse;
 use crate::session;
 use crate::store::{Agent, Machine, Sql, User};
+pub(crate) use oauth::Pending;
 
 pub type Answer = Pin<Box<dyn Future<Output = Result<Response>> + Send>>;
 
@@ -72,10 +74,11 @@ const fn slow(
     }
 }
 
-pub const ENDPOINTS: [&[Endpoint]; 9] = [
+pub const ENDPOINTS: [&[Endpoint]; 10] = [
     people::ENDPOINTS,
     machines::ENDPOINTS,
     catalog::ENDPOINTS,
+    oauth::ENDPOINTS,
     skills::ENDPOINTS,
     policy::ENDPOINTS,
     sync::ENDPOINTS,
@@ -93,9 +96,11 @@ pub async fn answer(
 ) -> Result<Response> {
     let required = route_modules(endpoint.path);
     if let Err(off) = ensure_enabled(&required, |module| hub.store.enabled(module)) {
-        // Nobody unknown learns which modules are off.
-        let known = |sql: &Sql<'_>| session::user_or_daemon(sql, &hub.signer, &request);
-        hub.store.work(known)?;
+        // Nobody unknown learns which modules are off. The browser that comes back has no session.
+        if endpoint.path != oauth::CALLBACK {
+            let known = |sql: &Sql<'_>| session::user_or_daemon(sql, &hub.signer, &request);
+            hub.store.work(known)?;
+        }
         return Ok(disabled(off.module, off.error));
     }
     let work = move || match endpoint.handler {

@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use hub_js::{JSON_THREAD_STACK, JsValue, stringify};
-use hub_mcp::child::spawn;
+use hub_mcp::child::{Errors, spawn};
 use hub_mcp::client::Client;
 use hub_mcp::http::{HttpOptions, connect};
 use hub_mcp::network::remote_client;
@@ -68,7 +68,7 @@ fn deep_results_over_stdio() {
     on_json_stack(|| async {
         let args = [fixture(), "stdio".to_owned()];
         let env: [(OsString, OsString); 0] = [];
-        let (channels, _server) = spawn("node", &args, env, None).unwrap();
+        let (channels, _server) = spawn("node", &args, env, None, Errors::Discarded).unwrap();
         exercise(
             Client::connect(channels, "agenthub", "0.2.0", LIMIT)
                 .await

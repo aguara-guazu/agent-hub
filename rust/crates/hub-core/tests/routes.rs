@@ -2,9 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -15,9 +15,12 @@ use flate2::{Compression, Crc};
 use hmac::{Hmac, Mac};
 use hub_contracts::ContractError;
 use hub_core::catalog::reconcile::{self, Discovered};
+use hub_core::catalog::retry;
 use hub_core::hub::{Config, Hub};
 use hub_core::routes::{ENDPOINTS, Endpoint, answer};
+use hub_gateway::secrets::{EnvBackend, FileSecretBackend, SecretResolver};
 use hub_js::{JsValue, parse, stringify};
+use hub_mcp::network;
 use hub_memory::data::{js, object, string};
 use hub_memory::log::Log;
 use hub_memory::{Body, Cancel, Request, Response};
@@ -112,6 +115,11 @@ impl Ours {
             hostname: hostname.to_owned(),
             user_name: user_name.to_owned(),
             long_poll: Duration::from_secs(2),
+            // Never the keychain of who runs the tests.
+            secrets: Arc::new(SecretResolver::new(vec![
+                Box::new(EnvBackend::from_process()),
+                Box::new(FileSecretBackend),
+            ])),
             log: Arc::new(Log::new(&folder.join("hub.log"))),
         });
         let hub = hub.map_err(|error| error.to_string()).unwrap();
@@ -126,7 +134,8 @@ impl Ours {
     fn filled(&self, value: &JsValue) -> JsValue {
         let mut text = stringify(value);
         for (name, saved) in &self.saved {
-            text = text.replace(&format!("{{{{{name}}}}}"), saved);
+            let saved = stringify(&js(saved.as_str()));
+            text = text.replace(&format!("{{{{{name}}}}}"), saved.trim_matches('"'));
         }
         parse(&text).unwrap()
     }
@@ -200,6 +209,19 @@ impl Ours {
                 self.probe(body);
                 return plain(JsValue::Null);
             }
+            "retry" => {
+                let done = retry::round(&self.hub).await;
+                done.map_err(|error| error.to_string()).unwrap();
+                return plain(JsValue::Null);
+            }
+            "browser" => {
+                let url = string(Some(body)).unwrap();
+                let client = network::loopback_client().unwrap();
+                let answer = client.get(url).send().await.unwrap();
+                let answer = parse(&answer.text().await.unwrap()).unwrap();
+                let saved = saved(&answer, more);
+                return (plain(answer).0, saved);
+            }
             "session" => {
                 let id = string(Some(item(body, 1))).unwrap();
                 let saved = string(Some(item(body, 0))).unwrap();
@@ -226,6 +248,12 @@ impl Ours {
         let (endpoint, mut request) = matched(&what);
         let session = session.map(|token| ("authorization".to_owned(), format!("Bearer {token}")));
         request.headers.extend(session);
+        if let Some(JsValue::Object(headers)) = more.get("headers") {
+            let headers = headers.iter();
+            let headers =
+                headers.map(|(name, value)| (name.to_string_lossy(), string(Some(value)).unwrap()));
+            request.headers.extend(headers);
+        }
         request.body = (*body != JsValue::Null).then(|| body.clone());
         let archive = string(more.get("archive")).unwrap_or_default();
         let archive = STANDARD.decode(archive).unwrap();
@@ -234,14 +262,10 @@ impl Ours {
             let error: ContractError = error.into();
             Response::json(error.status, hub_core::routes::refusal(&error))
         });
-        let mut saved = Vec::new();
-        if let (Body::Json(value), Some(JsValue::Object(names))) = (&answer.body, more.get("save"))
-        {
-            for (name, pointer) in names {
-                let pointer = string(Some(pointer)).unwrap();
-                saved.push((name.to_string_lossy(), at(value, &pointer)));
-            }
-        }
+        let saved = match &answer.body {
+            Body::Json(value) => saved(value, more),
+            _ => Vec::new(),
+        };
         (seen(answer), saved)
     }
 
@@ -271,7 +295,18 @@ fn at(value: &JsValue, pointer: &str) -> String {
             Ok(index) => item(value, index),
             Err(_) => value.get(key).unwrap_or(&JsValue::Null),
         });
-    string(Some(found)).unwrap()
+    string(Some(found)).unwrap_or_default()
+}
+
+/// What `save` asks to keep of an answer, by its name.
+fn saved(answer: &JsValue, more: &JsValue) -> Vec<(String, String)> {
+    let Some(JsValue::Object(names)) = more.get("save") else {
+        return Vec::new();
+    };
+    let pointer = |pointer| string(Some(pointer)).unwrap();
+    let names = names.iter();
+    let names = names.map(|(name, at_)| (name.to_string_lossy(), at(answer, &pointer(at_))));
+    names.collect()
 }
 
 /// The content of a file goes in base64 and with its headers, as in the reference program.
@@ -283,16 +318,19 @@ fn seen(answer: Response) -> JsValue {
             .find(|(own, _)| own.eq_ignore_ascii_case(name));
         found.map_or(JsValue::Null, |(_, value)| js(value.as_str()))
     };
-    let headers = ["content-type", "content-disposition"].map(header).into();
+    let headers = ["content-type", "content-disposition"].map(header);
     let status = js(f64::from(answer.status));
     JsValue::Array(match answer.body {
         Body::Empty => vec![status, JsValue::Null],
         Body::Json(value) => vec![status, value],
-        Body::Bytes(content) => vec![
-            status,
-            js(STANDARD.encode(content)),
-            JsValue::Array(headers),
-        ],
+        Body::Bytes(content) => {
+            let page = string(Some(&headers[0])).is_some_and(|kind| kind.starts_with("text/html"));
+            let content = match page {
+                true => String::from_utf8(content).unwrap(),
+                false => STANDARD.encode(content),
+            };
+            vec![status, js(content), JsValue::Array(headers.into())]
+        }
         Body::File(_) => panic!(),
     })
 }
@@ -380,7 +418,7 @@ fn plain(answers: &[JsValue], shared: bool) -> Vec<String> {
         Regex::new(concat!(
             r"(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)",
             r"|(?<id>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})",
-            r"|(?<hash>\b[0-9a-f]{64}\b)|(?<token>ahd_[\w-]{43}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
+            r"|(?<hash>\b[0-9a-f]{64}\b)|(?<token>ahd_[\w-]{43}|(?<=code_challenge=)[\w-]{43}|(?<=\bstate\W{1,3})[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
         ))
         .unwrap()
     });
@@ -413,6 +451,8 @@ struct World {
     asked: JsValue,
     /// Migrations and rows of the database it starts with.
     before: Option<(usize, Vec<String>)>,
+    /// What its steps can name.
+    given: Vec<(&'static str, String)>,
     /// Both sides open copies of the same database: the ids have to be the same too.
     shared: bool,
 }
@@ -423,6 +463,7 @@ impl World {
             name: name.to_owned(),
             asked,
             before: None,
+            given: Vec::new(),
             shared: false,
         }
     }
@@ -456,7 +497,9 @@ fn theirs(worlds: &[(World, Pair)]) -> JsValue {
             ("syncLongPollSeconds", js(2.0)),
             ("localMode", js(false)),
         ]);
-        let saved = strangers().into_iter();
+        let given = world.given.iter();
+        let given = given.map(|(name, value)| ((*name).to_owned(), value.clone()));
+        let saved = strangers().into_iter().chain(given);
         let saved = saved.map(|(name, token)| (name.as_str().into(), js(token)));
         let before = world.before.as_ref().map(|(version, rows)| {
             object([
@@ -490,6 +533,12 @@ fn theirs(worlds: &[(World, Pair)]) -> JsValue {
     parse(&String::from_utf8(output.stdout).unwrap()).unwrap()
 }
 
+/// What this side says of a failure and 1.0.3 left out.
+const CLEARER: [&str; 2] = [
+    ": no se pudo conectar",
+    "el servidor de autorización respondió invalid_grant: ",
+];
+
 /// Asks both sides and compares each answer. The statuses of the answers of each world.
 async fn compare(worlds: &[(World, Pair)]) -> Vec<Vec<u16>> {
     let theirs = theirs(worlds);
@@ -498,13 +547,21 @@ async fn compare(worlds: &[(World, Pair)]) -> Vec<Vec<u16>> {
     let (mut different, mut statuses) = (Vec::new(), Vec::new());
     for (index, (world, pair)) in worlds.iter().enumerate() {
         let mut hub = Ours::open(&pair.ours.0, &hostname, &username);
+        let given = world.given.iter();
+        let given = given.map(|(name, value)| ((*name).to_owned(), value.clone()));
+        hub.saved.extend(given);
         let ours = hub.all(&world.asked).await;
         let status = |answer: &JsValue| match item(answer, 0) {
             JsValue::Number(status) => *status as u16,
             _ => 0,
         };
         statuses.push(ours.iter().map(status).collect());
-        let ours = plain(&ours, world.shared);
+        let mut ours = plain(&ours, world.shared);
+        for said in &mut ours {
+            *said = CLEARER
+                .iter()
+                .fold(said.clone(), |said, more| said.replace(more, ""));
+        }
         let theirs = plain(
             items(item(theirs.get("answers").unwrap(), index)),
             world.shared,
@@ -537,6 +594,80 @@ async fn the_same_answers() {
         (World::new(name, asked), Pair::new(name))
     };
     compare(&[world("people"), world("catalog"), world("clients")]).await;
+}
+
+/// The synthetic servers, that both sides ask one after the other.
+struct Servers {
+    process: Child,
+    port: String,
+    folder: Folder,
+}
+
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/servers.mjs")
+}
+
+impl Servers {
+    fn start(name: &str) -> Self {
+        let mut process = Command::new("node")
+            .arg(script())
+            .arg("http")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        let output = process.stdout.take().unwrap();
+        BufReader::new(output).read_line(&mut port).unwrap();
+        let port = port.trim().to_owned();
+        let folder = Folder::new(name);
+        std::fs::write(folder.0.join("key"), "synthetic value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(folder.0.join("key"), private).unwrap();
+        }
+        Self {
+            process,
+            port,
+            folder,
+        }
+    }
+
+    fn world(&self, name: &str) -> (World, Pair) {
+        let mut world = World::new(name, steps(&format!("{name}-steps.json")));
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        world.given = vec![
+            ("port", self.port.clone()),
+            ("script", text(&script())),
+            ("folder", text(&self.folder.0)),
+            (
+                "reference",
+                format!("file://{}", text(&self.folder.0.join("key"))),
+            ),
+            ("module", "module_mcp_enabled".to_owned()),
+        ];
+        (world, Pair::new(name))
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_answer_the_same() {
+    let servers = Servers::start("servers-given");
+    compare(&[servers.world("servers")]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_accounts_are_authorized_the_same() {
+    let servers = Servers::start("accounts-given");
+    compare(&[servers.world("accounts")]).await;
 }
 
 /// Each side opens what the other wrote, before anything of it was changed by hand.

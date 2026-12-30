@@ -13,6 +13,7 @@ flate2.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 hub-contracts.workspace = true
+hub-gateway.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
 hub-memory = { path = "../hub-memory" }
