@@ -240,7 +240,8 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         Ok(waiting)
     }
 
-    /// Forgets the requests whose answer time passed and returns the peers to ask again.
+    /// Forgets the requests whose answer time passed and returns the peers to ask again. Until
+    /// then a late answer still counts, as in 1.0.2.
     pub fn drop_unanswered(&self, now_ms: i64) -> Result<Vec<String>, NetError> {
         let mut peers = Vec::new();
         self.lock(&self.pending)?.retain(|_, request| {
@@ -499,9 +500,6 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         let Some(refusals) = pending.join.upgrade() else {
             return Ok(JoinResult::Ignored);
         };
-        if now_ms > pending.deadline {
-            return Ok(JoinResult::Ignored);
-        }
         let Some((proof, roster)) = answer.grant else {
             let ask_again = pending.protocol == 2 && !answer.version_two;
             let mut retry_legacy = false;

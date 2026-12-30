@@ -252,9 +252,36 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
         joiner
             .handle_result(&joiner_peer, &third_response, 1_024, NOW + 20_001)
             .await?,
+        JoinResult::Accepted { legacy: false }
+    );
+
+    let fourth = joiner.begin(
+        &outgoing,
+        &joiner_peer,
+        JoinLeader {
+            id: "leader".into(),
+            label: "Líder".into(),
+        },
+        "018f47f2-a66c-7ba4-a43f-f4ac61844f4f",
+        "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK",
+        NOW,
+    )?;
+    let fourth_response = creator
+        .handle_request(&creator_peer, &fourth, 4_096, NOW)
+        .await?
+        .frame;
+    assert!(
+        joiner
+            .drop_unanswered(NOW + 20_001)?
+            .contains(&joiner_peer.identity.id)
+    );
+    assert_eq!(
+        joiner
+            .handle_result(&joiner_peer, &fourth_response, 1_024, NOW + 20_001)
+            .await?,
         JoinResult::Ignored
     );
-    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
+    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 2);
     Ok(())
 }
 

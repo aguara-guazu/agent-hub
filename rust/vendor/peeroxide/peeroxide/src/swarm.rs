@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use rand::Rng;
@@ -33,7 +33,7 @@ use crate::connection_set::{ConnectionSet, ConnectionSlot, Released, SlotRelease
 use crate::error::SwarmError;
 use crate::peer_discovery::{run_discovery, DiscoveryEvent, PeerDiscoveryConfig};
 use crate::peer_info::{PeerInfo, PeerTopics, Priority};
-use crate::server_setups::{ServerSetup, ServerSetups, Stage};
+use crate::server_setups::{Origin, ServerSetup, ServerSetups, Stage};
 
 /// A stream id from the counter `peeroxide-dht` takes its own from: the
 /// swarm's streams share the DHT's sockets, where two streams may not hold
@@ -65,10 +65,9 @@ const HANDSHAKE_REPLY_TTL: Duration = Duration::from_secs(20);
 const HANDSHAKE_REPLY_CACHE_CAPACITY: usize = 1024;
 
 /// How long a connection the server side accepts has to be set up: its
-/// stream connected and its setup exchanged, as long as `peeroxide-dht` gives
-/// a connect's stream setup, past the time a stream's transport takes to give
-/// up on a lost packet.
-const SERVER_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// stream connected and its setup exchanged. Node gives an unfinished server
+/// handshake the same.
+const SERVER_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The same for a connection through a blind relay: the 15 s the connection
 /// to the relay has, the 15 s Node gives the pairing (`relayTimeout`), and
@@ -76,8 +75,10 @@ const SERVER_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVER_RELAY_SETUP_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// How many accepted connections are set up at once. They take no `max_peers`
-/// slot until they are done; past this the oldest is given up.
-const MAX_SERVER_SETUPS: usize = 64;
+/// slot until they are done; past this `ServerSetups` picks one to give up. A
+/// peer stays in the table for a round trip at least, so the limit over that
+/// time is the rate of new handshakes it outlasts.
+const MAX_SERVER_SETUPS: usize = 4_096;
 
 /// How long a dial has, all of it, before it counts as failed and is tried
 /// again later. Each step of one has its own limit (a handshake 10 s, the
@@ -1708,18 +1709,24 @@ impl SwarmActor {
         }
     }
 
-    /// Track an accepted connection, giving up the oldest past the limit.
-    fn track_server_setup(&mut self, id: u64, peer: [u8; 32], stage: Stage) {
-        let Some(oldest) = self.server_setups.add(ServerSetup { id, peer, stage }) else {
+    /// Track an accepted connection, giving up another past the limit.
+    fn track_server_setup(&mut self, id: u64, peer: [u8; 32], origin: Origin, stage: Stage) {
+        let setup = ServerSetup {
+            id,
+            peer,
+            origin,
+            stage,
+        };
+        let Some(dropped) = self.server_setups.add(setup) else {
             return;
         };
-        match oldest.stage {
+        match dropped.stage {
             Stage::Connecting(task) => task.abort(),
             Stage::Punching(punch) => {
                 self.release_punch(punch);
             }
         }
-        self.server_setup_failed(oldest.peer);
+        self.server_setup_failed(dropped.peer);
     }
 
     /// Give up the staged holepunch `id`, returning its setup's id and peer.
@@ -1801,6 +1808,11 @@ impl SwarmActor {
     ) {
         let initial_client_address = peer_address.clone().unwrap_or_else(|| from.clone());
         let is_forwarded = peer_address.is_some();
+        let host = |address: &Ipv4Peer| address.host.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let origin = Origin {
+            sender: host(&from),
+            claimed: host(&initial_client_address),
+        };
 
         if is_forwarded {
             tracing::debug!(
@@ -2053,7 +2065,7 @@ impl SwarmActor {
         // staged state into the actor's `connects` map and return. The slot
         // is taken once its stream is up, as for any accepted connection.
         if let Some(setup) = holepunch_setup {
-            self.commit_passive_holepunch(setup, remote_pk, nw_result);
+            self.commit_passive_holepunch(setup, remote_pk, origin, nw_result);
             return;
         }
 
@@ -2103,7 +2115,12 @@ impl SwarmActor {
                     result,
                 });
             });
-            self.track_server_setup(id, remote_pk, Stage::Connecting(task.abort_handle()));
+            self.track_server_setup(
+                id,
+                remote_pk,
+                origin,
+                Stage::Connecting(task.abort_handle()),
+            );
         } else {
             let rh = self.runtime_handle.clone();
             let dht = self.dht.clone();
@@ -2134,7 +2151,12 @@ impl SwarmActor {
                     result,
                 });
             });
-            self.track_server_setup(id, remote_pk, Stage::Connecting(task.abort_handle()));
+            self.track_server_setup(
+                id,
+                remote_pk,
+                origin,
+                Stage::Connecting(task.abort_handle()),
+            );
         }
     }
 
@@ -2263,6 +2285,7 @@ impl SwarmActor {
         &mut self,
         setup: HolepunchSetup,
         remote_pk: [u8; 32],
+        origin: Origin,
         noise_result: NoiseWrapResult,
     ) {
         if let Some(old_id) = self.pending_handshakes.insert(remote_pk, setup.id) {
@@ -2303,7 +2326,7 @@ impl SwarmActor {
                 local_punch_addrs,
             },
         );
-        self.track_server_setup(tracked, remote_pk, Stage::Punching(punch));
+        self.track_server_setup(tracked, remote_pk, origin, Stage::Punching(punch));
     }
 
     async fn handle_peer_holepunch(
