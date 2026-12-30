@@ -458,3 +458,144 @@ async fn closed_with_data() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("the slot was not freed once what arrived was read")?;
     net.destroy().await
 }
+
+#[tokio::test]
+async fn handshakes_never_finished_do_not_keep_others_out() {
+    let _ = tracing_subscriber::fmt::try_init();
+    tokio::time::timeout(Duration::from_secs(90), unfinished_handshakes())
+        .await
+        .expect("timed out")
+        .expect("failed");
+}
+
+/// Start `count` handshakes the server answers and then waits on: each says it
+/// came through a relay, so the server listens for a first packet that never
+/// comes.
+async fn start_unfinished(
+    client: &peeroxide_dht::hyperdht::HyperDhtHandle,
+    server_pk: [u8; 32],
+    server_port: u16,
+    count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use peeroxide_dht::Router;
+    use peeroxide_dht::crypto::hash;
+    use peeroxide_dht::hyperdht::KeyPair;
+    use peeroxide_dht::hyperdht_messages::{
+        FIREWALL_UNKNOWN, NoisePayload, PEER_HANDSHAKE, UdxInfo,
+    };
+    use peeroxide_dht::messages::Ipv4Peer;
+    use peeroxide_dht::noise::Keypair as NoiseKeypair;
+    use peeroxide_dht::noise_wrap::NoiseWrap;
+    use peeroxide_dht::rpc::UserRequestParams;
+
+    for index in 0..count {
+        let stalled = KeyPair::generate();
+        let mut nw = NoiseWrap::new_initiator(
+            NoiseKeypair {
+                public_key: stalled.public_key,
+                secret_key: stalled.secret_key,
+            },
+            server_pk,
+        );
+        let noise = nw.send(&NoisePayload {
+            version: 1,
+            error: 0,
+            firewall: FIREWALL_UNKNOWN,
+            holepunch: None,
+            addresses4: vec![],
+            addresses6: vec![],
+            udx: Some(UdxInfo {
+                version: 1,
+                reusable_socket: false,
+                id: index as u64 + 1,
+                seq: 0,
+            }),
+            secret_stream: None,
+            relay_through: None,
+            relay_addresses: None,
+        })?;
+        let mut params = UserRequestParams::default();
+        params.command = PEER_HANDSHAKE;
+        params.target = Some(hash(&server_pk));
+        let client_address = Ipv4Peer {
+            host: "127.0.0.1".to_string(),
+            port: client.local_port().await?,
+        };
+        params.value = Some(Router::encode_client_handshake(
+            noise,
+            Some(client_address),
+            None,
+        )?);
+        let resp = client
+            .dht()
+            .request(params, "127.0.0.1", server_port)
+            .await?;
+        if resp.value.is_none() {
+            return Err(format!("handshake {index} was not answered").into());
+        }
+    }
+    Ok(())
+}
+
+/// More handshakes than the server has slots or tracks are left unfinished.
+/// A peer that completes its own still gets in at once, and the server's own
+/// dials are not held up.
+async fn unfinished_handshakes() -> Result<(), Box<dyn std::error::Error>> {
+    use peeroxide_dht::hyperdht::KeyPair;
+    let rt = libudx::UdxRuntime::new()?;
+    let (_bs_join, bs, _bs_rx) = spawn(&rt, local_dht(vec![], false)).await?;
+    let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+
+    let mut config = SwarmConfig::default();
+    config.dht = local_dht(bootstrap.clone(), false);
+    config.max_peers = 32;
+    let (_server_task, server, mut server_rx) = spawn_swarm(config).await?;
+    let mut opts = JoinOpts::default();
+    opts.client = false;
+    server.join([0x77; 32], opts).await?;
+    let server_pk = server.key_pair().public_key;
+    let server_port = server.dht().local_port().await?;
+
+    // A swarm the server dials by key while the handshakes are pending.
+    let mut config = SwarmConfig::default();
+    config.dht = local_dht(bootstrap.clone(), false);
+    let (_other_task, other, mut other_rx) = spawn_swarm(config).await?;
+    let mut opts = JoinOpts::default();
+    opts.client = false;
+    other.join([0x78; 32], opts).await?;
+    other.flush().await?;
+
+    let (_client_join, client, _client_rx) = spawn(&rt, local_dht(bootstrap, false)).await?;
+    client.bootstrapped().await?;
+    start_unfinished(&client, server_pk, server_port, 78).await?;
+
+    let server_addr = format!("127.0.0.1:{server_port}").parse()?;
+    let peer = KeyPair::generate();
+    let _conn = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.connect_to(&peer, server_pk, server_addr, &rt),
+    )
+    .await
+    .map_err(|_| "a new peer could not connect")??;
+    let accepted = tokio::time::timeout(Duration::from_secs(3), server_rx.recv())
+        .await
+        .map_err(|_| "the server delivered no connection")?
+        .ok_or("connection channel closed")?;
+    assert_eq!(accepted.remote_public_key(), &peer.public_key);
+
+    server.join_peer(other.key_pair().public_key).await?;
+    let dialed = tokio::time::timeout(Duration::from_secs(10), server_rx.recv())
+        .await
+        .map_err(|_| "the server's own dial was held up")?
+        .ok_or("connection channel closed")?;
+    assert_eq!(dialed.remote_public_key(), &other.key_pair().public_key);
+    let _other_side = tokio::time::timeout(Duration::from_secs(10), other_rx.recv())
+        .await
+        .map_err(|_| "the dialed swarm delivered no connection")?;
+
+    server.destroy().await?;
+    other.destroy().await?;
+    client.destroy().await?;
+    bs.destroy().await?;
+    Ok(())
+}

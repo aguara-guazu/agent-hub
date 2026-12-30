@@ -11,6 +11,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::wire::Block;
 use crate::{
     DecodedFrame, FrameDecoder, Identity, MAX_PENDING_FRAMES, MAX_QUEUED_BYTES, NetError,
     NetFuture, encode_frame, hello_now, verify_hello,
@@ -89,11 +90,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn decode(
-        &self,
-        decoder: &mut FrameDecoder,
-        block: &[u8],
-    ) -> Result<Vec<DecodedFrame>, NetError> {
+    fn decode(&self, decoder: &mut FrameDecoder, block: &[u8]) -> Result<Block, NetError> {
         let frames = MAX_PENDING_FRAMES.saturating_sub(self.frames.load(Ordering::Acquire));
         let bytes = MAX_QUEUED_BYTES.saturating_sub(self.bytes.load(Ordering::Acquire));
         let decoded = decoder.push_within(block, frames, bytes);
@@ -256,7 +253,11 @@ impl PeerSession {
                     }
                     Ok(Some(frame))
                 }
-                Some(Err(error)) => Err(error),
+                Some(Err(error)) => {
+                    // An invalid line closes here, once the frames before it were handed out.
+                    self.stream.destroy();
+                    Err(error)
+                }
                 None => Ok(None),
             };
         }
@@ -311,6 +312,19 @@ fn deliver(
     true
 }
 
+/// Destroys the stream of a connection that did not get authenticated, whatever ends the
+/// attempt. A stream only dropped goes on delivering, and keeps its `max_peers` slot, for up to
+/// 30 s.
+struct Unauthenticated(Option<UdxStreamHandle>);
+
+impl Drop for Unauthenticated {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            stream.destroy();
+        }
+    }
+}
+
 pub async fn authenticate_connection(
     connection: SwarmConnection,
     identity: &Identity,
@@ -321,12 +335,13 @@ pub async fn authenticate_connection(
     let topics = connection.peer_topics();
     let topic_updates = topics.subscribe();
     let stream_handle = connection.peer.stream.get_ref().handle();
+    let mut unauthenticated = Unauthenticated(Some(stream_handle.clone()));
     let mut stream = connection.peer.stream;
 
     let hello = hello_now(identity, &local_noise, projects)?;
     let hello_bytes = encode_frame(&hello)?;
     let mut decoder = FrameDecoder::default();
-    let greeting = tokio::time::timeout(HELLO_TIMEOUT, async {
+    let authenticated = tokio::time::timeout(HELLO_TIMEOUT, async {
         for chunk in hello_bytes.chunks(WRITE_CHUNK) {
             stream.write(chunk).await.map_err(stream_error)?;
         }
@@ -340,15 +355,8 @@ pub async fn authenticate_connection(
         }
     })
     .await
-    .map_err(|_| NetError::new(408, "hello_timeout", "El peer no envió hello a tiempo"))
-    .and_then(|result| result);
-    let authenticated = match greeting {
-        Ok(authenticated) => authenticated,
-        Err(error) => {
-            stream_handle.destroy();
-            return Err(error);
-        }
-    };
+    .map_err(|_| NetError::new(408, "hello_timeout", "El peer no envió hello a tiempo"))??;
+    unauthenticated.0 = None;
 
     let (mut reader, writer) = stream.into_split();
     let (outbound, outgoing) = mpsc::channel::<Outbound>(MAX_PENDING_FRAMES);
@@ -371,8 +379,12 @@ pub async fn authenticate_connection(
         let mut block = Vec::new();
         loop {
             let failure = match reader_pending.decode(&mut decoder, &block) {
-                Ok(frames) => {
-                    if !deliver(&incoming, &reader_pending, frames) {
+                Ok(decoded) => {
+                    if !deliver(&incoming, &reader_pending, decoded.frames) {
+                        return;
+                    }
+                    if let Some(invalid) = decoded.invalid {
+                        let _ = incoming.send(Err(invalid)).await;
                         return;
                     }
                     match reader.read().await {

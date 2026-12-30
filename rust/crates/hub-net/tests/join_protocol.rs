@@ -37,6 +37,9 @@ impl AdmissionPort for Port {
 
     fn complete(&self, _accepted: hub_net::JoinAccepted) -> NetFuture<'_, ()> {
         Box::pin(async move {
+            if self.key.expose().starts_with("ee") {
+                return Err(NetError::new(409, "join_rejected", "no se pudo completar"));
+            }
             *self.completed.lock().map_err(|_| lock_error())? += 1;
             Ok(())
         })
@@ -119,11 +122,11 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
     assert!(matches!(result, JoinResult::Accepted { legacy: false }));
     assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
 
-    assert!(
+    assert_eq!(
         joiner
             .handle_result(&joiner_peer, &response, 1_024, NOW + 2)
-            .await
-            .is_err()
+            .await?,
+        JoinResult::Ignored
     );
     assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
 
@@ -145,17 +148,62 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
         identity: identity('c'),
         ..joiner_peer.clone()
     };
-    assert!(
+    assert_eq!(
         joiner
             .handle_result(&wrong_peer, &second_response, 1_024, NOW + 1)
+            .await?,
+        JoinResult::Ignored
+    );
+    let mut forged = second_response.clone();
+    if let JsValue::Object(entries) = &mut forged {
+        for (key, value) in entries.iter_mut() {
+            if key.to_utf8().as_deref() == Some("proof") {
+                *value = text(&"0".repeat(64));
+            }
+        }
+    }
+    let mut unknown = second_response.clone();
+    if let JsValue::Object(entries) = &mut unknown {
+        entries.push(("extra".into(), JsValue::Null));
+    }
+    assert!(
+        joiner
+            .handle_result(&joiner_peer, &unknown, 1_024, NOW + 1)
             .await
             .is_err()
     );
     assert!(
         joiner
-            .handle_result(&joiner_peer, &second_response, 1_024, NOW + 20_001)
+            .handle_result(&joiner_peer, &second_response, 60_000_000, NOW + 1)
             .await
             .is_err()
+    );
+    assert_eq!(
+        joiner
+            .handle_result(&joiner_peer, &forged, 1_024, NOW + 1)
+            .await?,
+        JoinResult::Ignored
+    );
+
+    let third = joiner.begin(
+        &outgoing,
+        &joiner_peer,
+        JoinLeader {
+            id: "leader".into(),
+            label: "Líder".into(),
+        },
+        "018f47f2-a66b-7ba4-a43f-f4ac61844f4f",
+        "JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ",
+        NOW,
+    )?;
+    let third_response = creator
+        .handle_request(&creator_peer, &third, 4_096, NOW)
+        .await?;
+    assert_eq!(
+        joiner
+            .handle_result(&joiner_peer, &third_response, 1_024, NOW + 20_001)
+            .await?,
+        JoinResult::Ignored
     );
     assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
     Ok(())
@@ -244,6 +292,7 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
         assert_eq!(
             result,
             JoinResult::Refused {
+                ask_again: true,
                 retry_legacy: index == 1
             }
         );
@@ -313,11 +362,11 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
         .await?;
     drop(abandoned);
     let completed = *port.completed.lock().map_err(|_| lock_error())?;
-    assert!(
+    assert_eq!(
         joiner
             .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
-            .await
-            .is_err()
+            .await?,
+        JoinResult::Ignored
     );
     assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, completed);
     Ok(())
@@ -355,5 +404,37 @@ async fn a_leader_label_with_a_lone_surrogate_is_admitted_unchanged() -> TestRes
         .handle_request(&creator_peer, &request, 4_096, NOW)
         .await?;
     assert_eq!(response.get("ok"), Some(&JsValue::Bool(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_join_this_hub_cannot_complete_ends_with_the_port_error() -> TestResult {
+    let port = Arc::new(Port {
+        key: Secret::new("ee".repeat(32)),
+        admitted: Mutex::new(0),
+        completed: Mutex::new(0),
+    });
+    let joiner = JoinCoordinator::new(Arc::clone(&port));
+    let creator = JoinCoordinator::new(Arc::clone(&port));
+    let (joiner_peer, creator_peer) = peers();
+    let outgoing = OutgoingJoin::new(port.key.clone());
+    let request = joiner.begin(
+        &outgoing,
+        &joiner_peer,
+        JoinLeader {
+            id: "leader".into(),
+            label: "Líder".into(),
+        },
+        "018f47f2-a66c-7ba4-a43f-f4ac61844f4f",
+        "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK",
+        NOW,
+    )?;
+    let response = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW)
+        .await?;
+    let result = joiner
+        .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
+        .await?;
+    assert!(matches!(result, JoinResult::Failed(error) if error.code == "join_rejected"));
     Ok(())
 }
