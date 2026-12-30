@@ -27,9 +27,10 @@ use hub_memory::{
     Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
     Switches, SystemClock,
 };
+use hub_store::migrations::{MigrationOptions, migrate_file};
 use hub_store::snapshot::SnapshotOptions;
 use hub_store::vault::Vault;
-use hub_store::{Database, DatabaseOptions, Param, Secret};
+use hub_store::{DEFAULT_BUSY_TIMEOUT, Database, DatabaseOptions, Param, Role, Secret};
 use machine::Machine;
 use serde_json::{Value, json};
 
@@ -1484,7 +1485,7 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
         entries(copy, &["tables"]).retain(|(name, _)| required.contains(&&*name.to_string_lossy()));
         put(copy, &["schema_version"], 2.into());
     });
-    add("least", came_in(least), &|_| {});
+    add("least", came_in(least.clone()), &|_| {});
     // Other ways to write the same.
     let spaced = changed(&|_| {});
     let path = spaced["body"]["path"].as_str().unwrap();
@@ -1531,6 +1532,33 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
     requests.extend(everything());
     requests.extend(came_in(same()));
     add("over", requests, &over);
+
+    // What a person may have without any entity stays as it was.
+    for (name, own) in [
+        (
+            "with-chat",
+            "INSERT INTO chat_channels(id,scope_key,name,path,kind,created_at,updated_at) \
+             VALUES('00000000-0000-4000-8000-0000000000a1','mine','mine','/mine','workspace',\
+             '2026-01-01T10:00:00.000Z','2026-01-01T10:00:00.000Z')",
+        ),
+        (
+            "with-connector",
+            "INSERT INTO connectors(id,provider,name,created_at,updated_at) \
+             VALUES('00000000-0000-4000-8000-0000000000a2','slack','mine',\
+             '2026-01-01T10:00:00.000Z','2026-01-01T10:00:00.000Z')",
+        ),
+    ] {
+        let used = |folder: &Folder| {
+            let file = folder.0.join("memory-v1.sqlite");
+            migrate_file(&file, MigrationOptions::default()).unwrap();
+            let engine = hub_store::Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT);
+            let engine = engine.unwrap();
+            engine.exec(own).unwrap();
+        };
+        let mut requests = came_in(same());
+        requests.extend(came_in(least.clone()));
+        add(name, requests, &used);
+    }
 
     let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
         // Dates of the opening and of the build, that no copy brings.
