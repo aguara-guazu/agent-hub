@@ -180,7 +180,7 @@ pub fn validate_identity(identity: &InterhubPeerIdentity) -> Result<(), NetError
         ));
     }
     if identity.id != identity_digest(&identity.signing, &identity.encryption) {
-        return Err(NetError::invalid("identity_invalid", "identidad alterada"));
+        return Err(NetError::invalid("identity_invalid", "Identidad alterada"));
     }
     Ok(())
 }

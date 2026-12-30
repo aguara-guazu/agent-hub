@@ -88,16 +88,8 @@ impl Imported {
     }
 }
 
-/// The error of `hub-net` with the status and text of 1.0.x: a phrase outside the word list is not
-/// a domain refusal there, and the altered identity is capitalised.
 pub(crate) fn net(error: NetError) -> Error {
-    match error.message.as_str() {
-        "Frase de recuperación inválida" => {
-            Error::Store(hub_store::Error::rejected(error.message))
-        }
-        "identidad alterada" => Error::Refused(ContractError::new(422, "Identidad alterada")),
-        _ => Error::Refused(ContractError::new(error.status, error.message)),
-    }
+    Error::Refused(ContractError::new(error.status, error.message))
 }
 
 /// The shared projects within one transaction. The first use of the identity creates it, so that

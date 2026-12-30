@@ -278,6 +278,10 @@ async fn every_sequence_ends_as_in_the_shared_projects_of_1_0_3() {
     let seeds = array(fixture.get("seeds").unwrap());
     let cases = array(fixture.get("cases").unwrap());
     let (mut steps, mut refusals, mut differences) = (0, BTreeSet::new(), Vec::new());
+    // Accepted difference: a phrase outside the word list is refused here with its reason, where
+    // 1.0.3 answers 500.
+    let unlisted = json!([422, "Frase de recuperación inválida"]);
+    let mut accepted = 0;
     for (number, case) in cases.iter().enumerate() {
         let who = match case.get("as") {
             Some(JsValue::Number(who)) => *who as usize,
@@ -294,8 +298,12 @@ async fn every_sequence_ends_as_in_the_shared_projects_of_1_0_3() {
         let actual = replay(&context, case).await;
         let expected = array(case.get("expected").unwrap());
         for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-            let expected = expected.to_serde();
+            let mut expected = expected.to_serde();
             steps += 1;
+            if actual["error"] == unlisted && expected["error"] == json!([500, ""]) {
+                expected["error"] = unlisted.clone();
+                accepted += 1;
+            }
             if let Some(refusal) = expected.get("error") {
                 refusals.insert(refusal.to_string());
             }
@@ -307,6 +315,7 @@ async fn every_sequence_ends_as_in_the_shared_projects_of_1_0_3() {
         assert_eq!(actual.len(), expected.len());
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+    assert_eq!(accepted, 1);
     eprintln!(
         "{} cases, {steps} steps, {} distinct refusals",
         cases.len(),
