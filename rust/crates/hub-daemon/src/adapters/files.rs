@@ -129,6 +129,8 @@ pub(crate) fn backup(home: &Path, path: &Path, source: &Path) -> io::Result<Opti
     let original = directory.join(format!("{base}.bak"));
     if fs::symlink_metadata(&original).is_err() {
         fs::copy(source, &original)?;
+    } else {
+        History::of(home, path).adopt()?;
     }
     set_mode(&original, 0o600)?;
     let last = directory.join(format!("{base}.last.bak"));
@@ -259,6 +261,18 @@ impl History {
     pub(crate) fn untouched(&self, current: &[u8]) -> bool {
         !self.file(".edited").exists()
             && fs::read_to_string(self.file(".left")).is_ok_and(|left| left == sha256(current))
+    }
+
+    /// A first copy that this history did not follow is of 1.0.x: the file counts as edited,
+    /// since whatever happened after that copy is unknown.
+    fn adopt(&self) -> io::Result<()> {
+        if self.created() || self.file(".left").exists() {
+            return Ok(());
+        }
+        if let Some(parent) = self.base.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(self.file(".edited"), "")
     }
 
     /// Ends the history once nothing of the hub is left; the first copy is kept aside.

@@ -62,13 +62,17 @@ fn system() -> System<'static> {
 
 /// One pass over a client in the order of the daemon; returns the reported drift.
 fn sync(home: &Path, kind: &str, skills: &[&str]) -> Vec<String> {
+    sync_with(home, kind, skills, &endpoint())
+}
+
+fn sync_with(home: &Path, kind: &str, skills: &[&str], endpoint: &Endpoint) -> Vec<String> {
     let snapshot = snapshot(kind, skills);
     let mut drift = Vec::new();
     for step in 0..3 {
         let planned = match step {
-            0 => plan(&system(), kind, &snapshot, &endpoint(), home, &[]),
-            1 => plan_memory_hooks(&system(), &snapshot, &endpoint(), home, false),
-            _ => plan_usage_statusline(&snapshot, &endpoint(), home, false),
+            0 => plan(&system(), kind, &snapshot, endpoint, home, &[]),
+            1 => plan_memory_hooks(&system(), &snapshot, endpoint, home, false),
+            _ => plan_usage_statusline(&snapshot, endpoint, home, false),
         };
         let applied = apply_changes(&planned.changes).unwrap();
         drift.extend(
@@ -365,4 +369,47 @@ fn a_comment_keeps_a_file_the_hub_created() {
         assert_eq!(left.trim(), "# mi nota", "above: {above}");
         std::fs::remove_dir_all(home).unwrap();
     }
+}
+
+/// Without a history of its own, as when 1.0.x connected the client.
+fn connected_by_1_0(home: &Path, kind: &str) {
+    assert!(sync(home, kind, &[]).is_empty());
+    std::fs::remove_dir_all(home.join(".agenthub/history")).unwrap();
+}
+
+#[test]
+fn what_was_written_while_1_0_was_connected_stays() {
+    let moved = Endpoint {
+        command: "/moved/hub".into(),
+        ..endpoint()
+    };
+    let home = fresh("previous");
+    let config = write(&home, ".codex/config.toml", "model = \"m\"\n");
+    let json = write(&home, ".claude.json", "{\"big\": 9007199254740992}\n");
+    for kind in ["codex_cli", "claude_code"] {
+        connected_by_1_0(&home, kind);
+    }
+    let edit = |path: &Path, from: &str, to: &str| {
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(content.contains(from), "{content}");
+        std::fs::write(path, content.replacen(from, to, 1)).unwrap();
+    };
+    edit(
+        &config,
+        "model = \"m\"",
+        "# mi nota\nmodel = \"m\" # favorito",
+    );
+    edit(&json, "9007199254740992", "9007199254740993");
+    for kind in ["codex_cli", "claude_code"] {
+        assert!(sync_with(&home, kind, &[], &moved).is_empty());
+    }
+    assert!(remove_all(&home, &[]).is_empty());
+    let left = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        left.contains("# mi nota") && left.contains("# favorito"),
+        "{left}"
+    );
+    let left = std::fs::read_to_string(&json).unwrap();
+    assert!(left.contains("9007199254740993"), "{left}");
+    std::fs::remove_dir_all(home).unwrap();
 }
