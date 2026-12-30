@@ -40,6 +40,11 @@ jobs:
           ONNXRUNTIME_NODE_INSTALL: skip
       # The differential tests run the compiled TypeScript packages as their reference.
       - run: npm run build
+      # The reference orders the texts in the language of the system, which Windows does not take
+      # from the environment.
+      - run: Set-Culture es-AR
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
       # rust-toolchain.toml selects the version and its components.
       - run: rustup toolchain install
         working-directory: rust

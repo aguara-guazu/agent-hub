@@ -90,7 +90,7 @@ fn case_mappings_over_every_scalar_value() {
 }
 
 #[test]
-fn root_collation_order() {
+fn spanish_collation_order() {
     let expected: Vec<String> =
         serde_json::from_str(include_str!("fixtures/collate.json")).unwrap();
     for pair in expected.windows(2) {
