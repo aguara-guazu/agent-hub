@@ -82,6 +82,46 @@ fn group<'t>(text: &'t str, found: &Match, index: usize) -> &'t str {
     found.group(index).map_or("", |range| &text[range])
 }
 
+/// [`replace`] for a pattern with a bounded repetition, which JavaScript counts in UTF-16 units:
+/// each character beyond the basic plane is matched as two. `with` receives the groups of a match
+/// as they are in `text`.
+fn replace_units(
+    text: &str,
+    pattern: &Regex,
+    mut with: impl FnMut(&dyn Fn(usize) -> String) -> Option<String>,
+) -> String {
+    let wide = |char: char| char.len_utf16() == 2;
+    let mut view = String::with_capacity(text.len());
+    // For every boundary of `view`, the start and the end of the character of `text` it is in.
+    let mut bounds = Vec::with_capacity(text.len() + 1);
+    for (at, char) in text.char_indices() {
+        let start = view.len();
+        if wide(char) {
+            view.push_str("\u{e000}\u{e000}");
+        } else {
+            view.push(char);
+        }
+        bounds.resize(view.len(), (at, at + char.len_utf8()));
+        bounds[start] = (at, at);
+    }
+    bounds.push((text.len(), text.len()));
+    let original = |range: std::ops::Range<usize>| bounds[range.start].0..bounds[range.end].1;
+    let mut replaced = String::with_capacity(text.len());
+    let mut from = 0;
+    for found in pattern.find_iter(&view) {
+        let group = |index: usize| {
+            let range = found.group(index).map(original);
+            range.map_or_else(String::new, |range| text[range].to_owned())
+        };
+        let Some(value) = with(&group) else { continue };
+        let range = original(found.start()..found.end());
+        replaced += &text[from..range.start.max(from)];
+        replaced += &value;
+        from = range.end;
+    }
+    replaced + &text[from..]
+}
+
 /// The value of a label has a digit, a symbol or both cases; «Clave: definir alcance» is prose.
 fn looks_like_credential(value: &str) -> bool {
     let plain = |char: char| char.is_ascii_alphanumeric() || "áéíóúñÁÉÍÓÚÑ".contains(char);
@@ -104,18 +144,17 @@ pub fn secrets(text: &str) -> (String, usize) {
             Some(REDACTED.to_owned())
         });
     }
-    result = replace(&result, &patterns.url_password, |found| {
+    result = replace_units(&result, &patterns.url_password, |group| {
         count += 1;
-        Some(format!("{}{REDACTED}@", group(&result, found, 1)))
+        Some(format!("{}{REDACTED}@", group(1)))
     });
-    result = replace(&result, &patterns.labelled, |found| {
-        let value = group(&result, found, 3);
-        if REDACTED.starts_with(value) || !looks_like_credential(value) {
+    result = replace_units(&result, &patterns.labelled, |group| {
+        let value = group(3);
+        if REDACTED.starts_with(&value) || !looks_like_credential(&value) {
             return None;
         }
         count += 1;
-        let (label, separator) = (group(&result, found, 1), group(&result, found, 2));
-        Some(format!("{label}{separator}{REDACTED}"))
+        Some(format!("{}{}{REDACTED}", group(1), group(2)))
     });
     (result, count)
 }
