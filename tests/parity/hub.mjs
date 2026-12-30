@@ -143,11 +143,24 @@ async function terminate(child) {
   }
 }
 
+/** `node <script>` or a binary, with paths relative to the repository. */
+export function launcherOf(command) {
+  const words = [...command.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(match => match[1] ?? match[2] ?? match[3])
+  return words[0] === "node"
+    ? { runtime: realpathSync(process.execPath), entry: resolve(ROOT, words[1]) }
+    : { runtime: resolve(ROOT, words[0]) }
+}
+
 export class Hub {
   constructor({ label, root, port, commands, env = {} }) {
     Object.assign(this, { label, root, port, commands, extraEnv: env })
     this.base = `http://127.0.0.1:${port}`
     this.output = ""
+  }
+
+  /** What the hub writes into client configurations to start its gateway. */
+  get launcher() {
+    return launcherOf(this.commands.daemon)
   }
 
   async start() {

@@ -14,6 +14,8 @@ const text = item => new Normalizer({ root: "/sandbox/x", port: 4000 }).value(it
 /** Two references to identifiers, to show that an alias keeps which one repeats. */
 const pair = (a, b) => text([a, b])
 
+const launched = item => new Normalizer({ launcher: { runtime: "/n/node", entry: "/r/dist/cli.js" } }).value(item)
+
 /** For each normalization: two inputs that must still differ after it, one for a type or value change. */
 function probes() {
   const config = { root: "/sandbox/x", port: 4000 }
@@ -59,6 +61,10 @@ function probes() {
     ["rows ordered by shape keep repeats", byShape([{ a: 1 }, { a: 1 }]), byShape([{ a: 1 }, { a: 2 }])],
     ["surrogate probe", text(SURROGATE_PROBE), text("parity ? probe")],
     ["other lone surrogate", text("other \ud83d"), text("other \ufffd")],
+    ["argument after the launcher", launched(["/r/dist/cli.js", "gateway", "--agent", "a"]), launched(["/r/dist/cli.js", "gateway", "--agent", "b"])],
+    ["argument after the launcher line", launched("'/n/node' '/r/dist/cli.js' memory-hook"), launched("'/n/node' '/r/dist/cli.js' gateway")],
+    ["another entry script", launched(["/r/dist/cli.js", "gateway"]), launched(["/other/cli.js", "gateway"])],
+    ["longer entry path", launched("/n/node /r/dist/cli.js"), launched("/n/node /r/dist/cli.json")],
     ["zip entry content", zipEntries(zipOf("one")), zipEntries(zipOf("two"))],
   ]
 }

@@ -1,5 +1,6 @@
 /* global Buffer, fetch, structuredClone */
-import { chmod, readFile, writeFile } from "node:fs/promises"
+import { readdirSync } from "node:fs"
+import { chmod, readFile, writeFile, readdir } from "node:fs/promises"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -90,6 +91,16 @@ const file = (name, change, failure) => ({
   },
 })
 
+/** The database of the hub that has `table`. */
+function holding(root, table) {
+  const found = readdirSync(join(root, "state"), { recursive: true }).filter(name => /\.(db|sqlite)$/.test(name)).find(name => {
+    const db = new DatabaseSync(join(root, "state", name), { readOnly: true })
+    try { return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) } finally { db.close() }
+  })
+  if (!found) throw new Error(`no database under ${root} has the table ${table}`)
+  return join(root, "state", found)
+}
+
 export const MUTATIONS = [
   field("time: fixed instant three hours off", ["memory"], /occurred_at/, (key, value) => key === "occurred_at" && zoned(value) ? shifted(value, -3) : undefined),
   field("time: run instant replaced by 1970", ["memory"], /(created|updated)_at/, (key, value) => /^(created|updated)_at$/.test(key) && zoned(value) ? "1970-01-01T00:00:00.000Z" : undefined),
@@ -110,6 +121,37 @@ export const MUTATIONS = [
   }, /files after sync/),
   file("file: permissions changed after sync", path => chmod(path, 0o755), /\.mode/),
   // A table without triggers: those of the memory database call functions only the Hub registers.
+  { name: "launcher: argument after it changed", suites: ["memory", "mcp", "agents", "commands"], failure: /files after sync/, tamper: async (root, label) => {
+    if (label !== "files after sync") return false
+    const path = join(root, "home/cli/.claude.json")
+    const config = JSON.parse(await readFile(path, "utf8"))
+    config.mcpServers.hub.args.push("--parity")
+    await writeFile(path, `${JSON.stringify(config, null, 2)}\n`)
+    return true
+  } },
+  // The same daemon started from another directory has to pass: only its launcher differs.
+  { name: "control: daemon installed elsewhere", suites: ["memory", "mcp", "agents", "commands"], control: true, state: true, daemonElsewhere: true },
+  // What a candidate that hashes the daemon token in another way finds in the data of 1.0.x.
+  { name: "cross: daemon token hash of another value", suites: ["memory"], failure: /reads .* data, opened: daemon with its token/, cross: root => {
+    const db = new DatabaseSync(join(root, "state/hub.db"))
+    try { db.exec("UPDATE api_tokens SET token_hash = substr(token_hash,2) || substr(token_hash,1,1)") } finally { db.close() }
+  } },
+  { name: "restore: originals overwritten", suites: ["memory"], failure: /restore \/ after restart/, restore: true, tamper: async (root, label) => {
+    if (label !== "restore") return false
+    const directory = join(root, "state/memory/originals")
+    const names = await readdir(directory)
+    await Promise.all(names.map(name => writeFile(join(directory, name), "{}")))
+    return names.length > 0
+  } },
+  { name: "presence: another agent announced", suites: ["memory", "mcp", "agents", "sharing"], failure: /table interhub_events/, database: root => {
+    const db = new DatabaseSync(holding(root, "interhub_events"))
+    try {
+      db.exec(`UPDATE interhub_events SET envelope = json_set(envelope,
+        '$.payload.presence.state', 'unknown', '$.payload.presence.session.label', 'mal',
+        '$.payload.presence.session.cli_kind', 'kiro', '$.payload.presence.session.role', 'member')
+        WHERE json_extract(envelope,'$.kind') = 'presence'`)
+    } finally { db.close() }
+  } },
   { name: "database: stored row changed", suites: ["memory"], failure: /hub\.db table users/, database: root => {
     const db = new DatabaseSync(join(root, "state/hub.db"))
     try { db.exec("UPDATE users SET email = 'changed@parity.invalid'") } finally { db.close() }

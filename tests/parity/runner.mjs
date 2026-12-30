@@ -3,11 +3,12 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agents from "./cases/agents.mjs"
-import assistants from "./cases/assistants.mjs"
+import assistants, { background } from "./cases/assistants.mjs"
 import commands from "./cases/commands.mjs"
 import connections from "./cases/connections.mjs"
 import core from "./cases/core.mjs"
-import extras from "./cases/extras.mjs"
+import { crossPhase } from "./cases/cross.mjs"
+import extras, { snapshot } from "./cases/extras.mjs"
 import { restorePhase } from "./cases/restore.mjs"
 import mcp from "./cases/mcp.mjs"
 import memory from "./cases/memory.mjs"
@@ -18,12 +19,12 @@ import transcriptions from "./cases/transcriptions.mjs"
 import { Coverage } from "./coverage.mjs"
 import { explain } from "./reasons.mjs"
 import { NOT_EXERCISED } from "./accepted.mjs"
-import { DEFAULT_COMMANDS, freePort, Hub, prepareSandbox } from "./hub.mjs"
+import { DEFAULT_COMMANDS, freePort, Hub, prepareSandbox, ROOT } from "./hub.mjs"
 import { buildInventory } from "./inventory.mjs"
 import { backupMask, difference, RULES, unorderedEvidence } from "./lib.mjs"
 import { MUTATIONS, startMutationProxy } from "./proxy.mjs"
 import { normalizationFailures } from "./selfcheck.mjs"
-import { compareDatabases, homeFiles } from "./state.mjs"
+import { compareDatabases, compareStateFiles, homeFiles } from "./state.mjs"
 import { ANY, NIL, ParityError, Session } from "./session.mjs"
 
 // Order matters: later suites reuse identifiers created by earlier ones.
@@ -120,6 +121,16 @@ function unchanged(s, label, before, after) {
       if (found) throw new ParityError(`${s.scope} / ${label}: ${step.label} changed on the ${side} hub: ${found}`)
     }
   })
+}
+
+/** Every read of the API that needs no identifier; the assistant timer writes into the assistant ones. */
+function crossOptions(inventory) {
+  const routes = inventory.routes.filter(route => route.method === "GET" && !route.path.includes(":")).map(route => route.path)
+  const assistantReads = routes.filter(path => path.startsWith("/api/assistants")).map(path => {
+    const key = `GET ${path}`
+    return [key, MASKS[key] ? body => MASKS[key](background(body)) : background]
+  })
+  return { routes, masks: { ...MASKS, ...Object.fromEntries(assistantReads) } }
 }
 
 const concrete = path => path.replace(/:[A-Za-z]+/g, NIL)
@@ -222,21 +233,32 @@ async function parityRun(workspace, seed, inventory, coverage, run) {
     await timed("state on disk", async () => {
       s.same("files under HOME at the end", await s.both(hub => homeFiles(hub.root)))
       await Promise.all(Object.values(s.hubs).map(hub => hub.stop()))
+      await compareStateFiles(s, "files of the memory directory at the end")
       await compareDatabases(s)
     })
+    await timed("cross", () => crossPhase(s, crossOptions(inventory)))
     await timed("restore", () => restorePhase(s, ctx, seed))
     if (s.unexpected.length) throw new ParityError(`${s.unexpected.length} steps failed on the reference without declaring it:\n${s.unexpected.join("\n")}`)
     return { run, steps: s.steps, modules }
   })
 }
 
+/** Copies the built daemon inside the repository, where it still finds its dependencies, and points `hub` to it. */
+async function installElsewhere(hub, index) {
+  const directory = join(ROOT, "packages/daemon", `parity-elsewhere-${index}`)
+  await cp(join(ROOT, "packages/daemon/dist"), join(directory, "dist"), { recursive: true })
+  hub.commands = { ...hub.commands, daemon: `node ${join("packages/daemon", `parity-elsewhere-${index}`, "dist/cli.js")}` }
+  return directory
+}
+
 async function mutationRun(workspace, seed, inventory, mutation, index) {
   return withPair(workspace, `mutation-${index}`, seed, async ({ left, right }) => {
     // Response alterations go through a proxy; alterations on disk need the commands to reach the hub itself.
-    const proxy = mutation.tamper || mutation.database || mutation.state ? null : await startMutationProxy(right.base, mutation)
+    const proxy = mutation.tamper || mutation.database || mutation.state || mutation.cross ? null : await startMutationProxy(right.base, mutation)
     if (proxy) right.base = proxy.url
+    const elsewhere = mutation.daemonElsewhere ? await installElsewhere(right, index) : null
     const s = new Session({ left, right, coverage: new Coverage(inventory) })
-    let applied = 0
+    let applied = elsewhere ? 1 : 0
     s.tamper = mutation.tamper && (async (root, label) => { if (await mutation.tamper(root, label)) applied += 1 })
     const outcome = failure => {
       const changed = applied + (proxy?.state.applied ?? 0)
@@ -258,11 +280,30 @@ async function mutationRun(workspace, seed, inventory, mutation, index) {
         }
         await compareDatabases(s)
       }
+      if (mutation.cross) {
+        s.scope = "cross"
+        await Promise.all([left.stop(), right.stop()])
+        const alter = (root, writer) => {
+          if (writer !== left) return
+          mutation.cross(root)
+          applied += 1
+        }
+        await crossPhase(s, { ...crossOptions(inventory), alter })
+      }
+      if (mutation.restore) {
+        s.scope = "restore"
+        await snapshot(s, ctx)
+        await Promise.all([left.stop(), right.stop()])
+        await restorePhase(s, ctx, seed)
+      }
       return outcome(null)
     } catch (error) {
       if (!(error instanceof ParityError)) throw error
       return outcome(error.message)
-    } finally { await proxy?.close() }
+    } finally {
+      await proxy?.close()
+      if (elsewhere) await rm(elsewhere, { recursive: true, force: true })
+    }
   })
 }
 
