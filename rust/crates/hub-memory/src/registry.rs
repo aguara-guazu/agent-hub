@@ -133,7 +133,7 @@ impl Registry {
         self.switches.enabled(module)
     }
 
-    /// The `tools/list` of this moment.
+    /// The `tools/list` of this moment, among the [`published`].
     pub fn tools(&self) -> Vec<JsValue> {
         let collaboration = self.switches.collaboration();
         let visible = |tool: &&JsValue| {
@@ -202,6 +202,23 @@ impl Registry {
             (self.wake_jobs)();
         }
         Ok(result)
+    }
+
+    /// The first notice a module has for the agent that called `operation`.
+    pub async fn notice(
+        &self,
+        operation: &str,
+        raw: Option<&JsValue>,
+        result: &JsValue,
+        agent: Option<&AgentContext>,
+    ) -> Result<Option<JsValue>, ContractError> {
+        for module in &self.modules {
+            let notice = module.notice(operation, raw, result, agent).await?;
+            if notice.is_some() {
+                return Ok(notice);
+            }
+        }
+        Ok(None)
     }
 
     fn owner_of_prefix(&self, name: &str) -> Result<usize, ContractError> {
@@ -343,6 +360,11 @@ impl Registry {
         }
         Ok(total)
     }
+}
+
+/// Every tool, whether or not its module is on.
+pub fn published() -> &'static [JsValue] {
+    &TOOLS
 }
 
 /// Name and description of every tool, whether or not its module is on.

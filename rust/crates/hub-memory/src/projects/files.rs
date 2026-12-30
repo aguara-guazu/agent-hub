@@ -169,7 +169,7 @@ fn windows_1252(data: &[u8]) -> String {
 /// content must be UTF-8, except in the files that Notepad and Excel save in the code page of the
 /// system. UTF-16 and Windows-1252 accept almost any bytes, so there a control character other than
 /// a space tells a binary.
-fn file_text(data: &[u8], name: &str) -> Option<String> {
+pub fn file_text(data: &[u8], name: &str) -> Option<String> {
     const TEXT: [&str; 10] = [
         "txt", "md", "csv", "tsv", "json", "yaml", "yml", "log", "vtt", "srt",
     ];

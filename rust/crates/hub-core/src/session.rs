@@ -89,6 +89,11 @@ fn now_seconds() -> u64 {
     now.map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// Compares digests: how long it takes tells nothing of the secret.
+pub fn same_secret(given: &str, expected: &str) -> bool {
+    sha256(given.as_bytes()) == sha256(expected.as_bytes())
+}
+
 pub fn token_hash(token: &str) -> String {
     sha256(token.as_bytes())
 }

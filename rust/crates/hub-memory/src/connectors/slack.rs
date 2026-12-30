@@ -8,6 +8,7 @@ use hub_js::{JsValue, iso_string, parse_date};
 use url::form_urlencoded::Serializer;
 
 use crate::connectors::jobs::Import;
+use crate::connectors::values::{filled, given, items as array};
 use crate::data::{Data, head, js, object, string, to_text, truthy};
 use crate::decisions::exclusions::is_excluded_any;
 use crate::module::JobFailure;
@@ -22,21 +23,6 @@ const KNOWN: [&str; 5] = [
     "channel_not_found",
 ];
 const DAY: f64 = 86_400.0;
-
-fn array(value: Option<&JsValue>) -> Vec<JsValue> {
-    match value {
-        Some(JsValue::Array(items)) => items.clone(),
-        _ => Vec::new(),
-    }
-}
-
-fn filled(value: Option<&JsValue>) -> Option<&JsValue> {
-    value.filter(|value| truthy(Some(value)))
-}
-
-fn given(value: Option<&JsValue>) -> Option<&JsValue> {
-    value.filter(|value| **value != JsValue::Null)
-}
 
 /// `Number(value)` of a text or a number.
 fn number(value: &JsValue) -> f64 {
@@ -414,7 +400,7 @@ impl Import<'_> {
         let Some(title) = title else {
             return Ok(false);
         };
-        let params = [("conversation_id", channel), ("message_ts", ts)];
+        let params = [("channel", channel), ("message_ts", ts)];
         let link = self
             .call(&session.token, "chat.getPermalink", &params)
             .await?;

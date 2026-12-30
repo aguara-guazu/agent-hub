@@ -11,7 +11,8 @@ use url::Url;
 
 use crate::connectors::http::{encode_component, rich_text};
 use crate::connectors::jobs::Import;
-use crate::data::{Data, js, object, to_text, truthy};
+use crate::connectors::values::{given, items as array, present, shown};
+use crate::data::{js, object, to_text, truthy};
 use crate::module::JobFailure;
 use crate::projects::tasks::jira::{mirror, normalize};
 
@@ -31,33 +32,6 @@ const FIELDS: [&str; 13] = [
     "labels",
 ];
 const COVERAGE: &str = "Issues que coinciden con el JQL y todos sus comentarios accesibles";
-
-fn given(value: Option<&JsValue>) -> Option<&JsValue> {
-    value.filter(|value| **value != JsValue::Null)
-}
-
-fn array(value: Option<&JsValue>) -> Vec<JsValue> {
-    match value {
-        Some(JsValue::Array(items)) => items.clone(),
-        _ => Vec::new(),
-    }
-}
-
-/// An object without the entries that are absent.
-fn present<const N: usize>(entries: [(&str, Option<JsValue>); N]) -> JsValue {
-    let mut data = Data::default();
-    for (key, value) in entries {
-        if let Some(value) = value {
-            data.put(key.into(), value);
-        }
-    }
-    data.into_value()
-}
-
-/// A value inside a template literal.
-fn shown(value: Option<&JsValue>) -> String {
-    value.map_or_else(|| "undefined".to_owned(), to_text)
-}
 
 fn instant(value: &JsValue) -> Result<JsValue, JobFailure> {
     let text = to_text(value);

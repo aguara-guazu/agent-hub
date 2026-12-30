@@ -6,7 +6,7 @@ use std::io;
 use std::process::Stdio as Pipe;
 use std::time::Duration;
 
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 
 use crate::stdio::{Stdio, stdio};
@@ -119,12 +119,21 @@ pub struct ChildServer {
     writer: JoinHandle<()>,
 }
 
-/// Starts `command` with the default environment plus `env`. Its stderr is discarded.
+/// What becomes of the stderr of a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Errors {
+    Discarded,
+    /// To be read from `ChildServer::errors`, or the child blocks once the pipe is full.
+    Kept,
+}
+
+/// Starts `command` with the default environment plus `env`.
 pub fn spawn(
     command: &str,
     args: &[String],
     env: impl IntoIterator<Item = (OsString, OsString)>,
     cwd: Option<&str>,
+    errors: Errors,
 ) -> io::Result<(Channels, ChildServer)> {
     let environment: BTreeMap<OsString, OsString> =
         default_environment().into_iter().chain(env).collect();
@@ -137,7 +146,10 @@ pub fn spawn(
         .envs(environment)
         .stdin(Pipe::piped())
         .stdout(Pipe::piped())
-        .stderr(Pipe::null())
+        .stderr(match errors {
+            Errors::Discarded => Pipe::null(),
+            Errors::Kept => Pipe::piped(),
+        })
         .kill_on_drop(true);
     if let Some(cwd) = cwd {
         process.current_dir(cwd);
@@ -155,6 +167,11 @@ pub fn spawn(
 impl ChildServer {
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    /// Only once, and only of a child started with `Errors::Kept`.
+    pub fn errors(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// Ends the input, then terminates and finally kills a child that does not exit.

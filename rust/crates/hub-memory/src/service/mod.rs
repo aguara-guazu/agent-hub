@@ -18,10 +18,11 @@ use hub_contracts::error::check;
 use hub_contracts::memory::id;
 use hub_contracts::schema::{Schema, any, array, coerced_number, object, string};
 use hub_js::JsValue;
-use hub_store::paths::{MEMORY_FILE, PREVIOUS_MEMORY_FILE};
+use hub_store::locks::admission_for_lock;
+use hub_store::paths::{MEMORY_FILE, PREVIOUS_MEMORY_FILE, database_lock_path};
 use hub_store::snapshot::{RecoveryAction, SnapshotOptions, SnapshotStore};
-use hub_store::vault::Vault;
-use hub_store::{Database, DatabaseOptions, Transaction};
+use hub_store::vault::{McpCredential, Vault};
+use hub_store::{Database, DatabaseOptions, Transaction, sequences};
 use tokio::task::JoinHandle;
 
 use crate::Caller;
@@ -224,6 +225,46 @@ fn unopened(error: hub_store::Error) -> ContractError {
     }
 }
 
+/// Completes or undoes a restore that was left prepared. To be called before anything opens a
+/// database of the hub.
+pub fn recover_restore(directory: &Path, logs: &Path, options: &SnapshotOptions) -> Result<()> {
+    let snapshots = SnapshotStore::new(directory, directory, options.clone());
+    let log = Log::new(&logs.join("hub.log"));
+    let recovery = snapshots.recover_at_startup()?;
+    let mut logged = Vec::new();
+    for warning in &recovery.warnings {
+        let field = |key: &str| warning.get(key).cloned().unwrap_or(JsValue::Null);
+        if field("logged_at") != JsValue::Null {
+            continue;
+        }
+        logged.extend(crate::data::string(warning.get("id")));
+        let names = [
+            "id",
+            "code",
+            "generation",
+            "database",
+            "component",
+            "source",
+            "quarantine_path",
+            "bytes",
+            "sha256",
+            "status",
+        ];
+        let fields = names.map(|name| (name, field(name)));
+        log.event("backup", "restore_warning", &fields);
+    }
+    snapshots.mark_restore_warnings_logged(&logged)?;
+    match recovery.action {
+        RecoveryAction::Restored => log.event("backup", "restore_applied", &[]),
+        RecoveryAction::Discarded => {
+            let error = recovery.error.map_or(JsValue::Null, js);
+            log.event("backup", "restore_rolled_back", &[("error", error)]);
+        }
+        RecoveryAction::None => {}
+    }
+    Ok(())
+}
+
 impl Memory {
     /// `build` makes the modules in the order in which a change of the switches reaches them.
     pub fn new(
@@ -252,51 +293,6 @@ impl Memory {
         }
     }
 
-    /// Completes or undoes a restore that was left prepared. To be called before anything opens a
-    /// database of the hub.
-    pub async fn recover_restore(&self) -> Result<()> {
-        let (snapshots, log) = (self.snapshots.clone(), self.log.clone());
-        blocking(move || {
-            let recovery = snapshots.recover_at_startup()?;
-            let mut logged = Vec::new();
-            for warning in &recovery.warnings {
-                let field = |key: &str| warning.get(key).cloned().unwrap_or(JsValue::Null);
-                if field("logged_at") != JsValue::Null {
-                    continue;
-                }
-                logged.extend(crate::data::string(warning.get("id")));
-                let names = [
-                    "id",
-                    "code",
-                    "generation",
-                    "database",
-                    "component",
-                    "source",
-                    "quarantine_path",
-                    "bytes",
-                    "sha256",
-                    "status",
-                ];
-                log.event(
-                    "backup",
-                    "restore_warning",
-                    &names.map(|name| (name, field(name))),
-                );
-            }
-            snapshots.mark_restore_warnings_logged(&logged)?;
-            match recovery.action {
-                RecoveryAction::Restored => log.event("backup", "restore_applied", &[]),
-                RecoveryAction::Discarded => {
-                    let error = recovery.error.map_or(JsValue::Null, js);
-                    log.event("backup", "restore_rolled_back", &[("error", error)]);
-                }
-                RecoveryAction::None => {}
-            }
-            Ok(())
-        })
-        .await
-    }
-
     /// Opens it if it is not. A failure is not kept: the next request tries again.
     pub async fn open(&self) -> Result<Arc<Open>, ContractError> {
         let mut current = self.current.lock().await;
@@ -310,6 +306,33 @@ impl Memory {
         Ok(open)
     }
 
+    /// The memory when it is open. It waits for an opening in course, and starts none.
+    pub async fn opened(&self) -> Option<Arc<Open>> {
+        match &*self.current.lock().await {
+            State::Open(open) => Some(open.clone()),
+            State::Waiting | State::Closed => None,
+        }
+    }
+
+    /// Refuses while a restore waits for the hub to start again.
+    pub fn check_admission(&self) -> Result<()> {
+        let lock = database_lock_path(&self.config.directory.join(MEMORY_FILE))?;
+        match admission_for_lock(&lock)? {
+            hub_store::locks::Admission::Open => Ok(()),
+            closed => Err(closed.error().into()),
+        }
+    }
+
+    /// What the last restore left for the person to know.
+    pub fn restore_warnings(&self) -> Result<Vec<JsValue>> {
+        Ok(self.snapshots.restore_warnings()?)
+    }
+
+    /// The credential of the MCP server of the memory.
+    pub fn credential(&self) -> Result<McpCredential> {
+        Ok(self.vault.mcp_credential()?)
+    }
+
     async fn connect(&self) -> Result<Arc<Open>, ContractError> {
         let (directory, vault) = (self.config.directory.clone(), self.vault.clone());
         let file = directory.join(MEMORY_FILE);
@@ -321,7 +344,13 @@ impl Memory {
             Error::Refused(error) => error,
             Error::Store(error) => unopened(error),
         })?;
-        let open = self.assemble(db.clone()).await;
+        let vault = self.vault.clone();
+        // A restored copy may be behind what the shared projects already saw of this computer.
+        let resumed = db.write(move |sql| sequences::resume(sql, &vault)).await;
+        let open = match resumed {
+            Ok(()) => self.assemble(db.clone()).await,
+            Err(error) => Err(Error::from(error).into()),
+        };
         if open.is_err() {
             let _ = tokio::task::spawn_blocking(move || db.close()).await;
         }
@@ -455,7 +484,8 @@ impl Memory {
         let since = query["since"].as_f64().unwrap_or_default() as u64;
         self.open().await?;
         let revisions = &self.signals.revisions;
-        let current = revisions.wait(since, POLL).await;
+        let moved = request.cancel.or(revisions.wait(since, POLL)).await;
+        let current = moved.unwrap_or(since);
         Ok(value([
             ("revision", JsValue::Number(current as f64)),
             ("resources", js(revisions.since(since))),

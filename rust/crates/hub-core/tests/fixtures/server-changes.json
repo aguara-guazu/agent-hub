@@ -1,0 +1,12 @@
+[
+  ["GET /api/catalog/servers", null, {"as": "owner", "save": {"server": "/3/id", "deleted": "/4/id"}}],
+  ["GET /api/catalog/skills", null, {"as": "owner", "save": {"skill": "/0/id"}}],
+  ["PATCH /api/catalog/servers/{{server}}", {"description": "Lo que escribió la persona"}, {"as": "owner"}],
+  ["DELETE /api/catalog/servers/{{deleted}}", null, {"as": "owner"}],
+  ["PATCH /api/catalog/skills/{{skill}}", {"body": "Lo que escribió la persona"}, {"as": "owner"}],
+  ["PUT /api/modules/skills", {"enabled": false}, {"as": "owner"}],
+  ["PUT /api/automations", {"workday_hours": 7}, {"as": "owner"}],
+  ["PUT /api/collaboration", {"priority_enabled": false}, {"as": "owner"}],
+  ["POST /api/memory/call", {"operation": "create_entity", "input": {"kind": "project", "title": "Proyecto sintético"}}, {"as": "owner", "save": {"project": "/id"}}],
+  ["POST /api/memory/call", {"operation": "write_note", "input": {"project_id": "{{project}}", "text": "nota de prueba"}}, {"as": "owner"}]
+]

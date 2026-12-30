@@ -446,6 +446,19 @@ impl Module for Sharing {
         Box::pin(async move { Ok(self.run(call).await?) })
     }
 
+    fn notice<'a>(
+        &'a self,
+        operation: &'a str,
+        raw: Option<&'a JsValue>,
+        result: &'a JsValue,
+        agent: Option<&'a AgentContext>,
+    ) -> Reply<'a, Option<JsValue>> {
+        Box::pin(async move {
+            let notice = self.collaboration_notice(operation, raw, result, agent);
+            Ok(notice.await?)
+        })
+    }
+
     fn routes(&self) -> &'static [Route] {
         match self.services {
             Some(_) => ROUTES,

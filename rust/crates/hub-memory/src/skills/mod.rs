@@ -31,6 +31,25 @@ pub const LOCAL_COLLABORATION: Skill = Skill {
     description: "Form and coordinate Agent Hub teams (equipo, multiagente): TL, implementers, reviewers, tool/browser operators. Use at each task start to pick solo or team, and on local notices (avisos), even with the Orca browser. Task channels (canal), delegated permissions, inter-hub channels shared between hubs (canal entre hubs, código de unión).",
     body: include_str!("local-collaboration.md"),
 };
+/// Of the shared projects.
+pub const COLLABORATION: Skill = Skill {
+    slug: "hub-collaboration",
+    display_name: "Colaboración entre agentes de Hub",
+    description: "Agent Hub shared-project peer forum (foro, avisos): read notices, reply, share knowledge with provenance. Use on collaboration.shared or forum notices; for local agents and memory_chat_*, use local-collaboration.",
+    body: include_str!("hub-collaboration.md"),
+};
+pub const RESPONSABILIDAD: Skill = Skill {
+    slug: "responsabilidad",
+    display_name: "Brief diario y cierre del día",
+    description: "Agent Hub per-project 08:00 brief and 17:30 close: enable, pick channels once, set times, record progress with task_id for proposed hours and tasks, explain deliveries and approvals. Use for brief, resumen diario, cierre del día, cargar horas, mover tareas, pushes pendientes, automatizaciones.",
+    body: include_str!("responsabilidad.md"),
+};
+pub const GOOGLE_SETUP: Skill = Skill {
+    slug: "google-setup",
+    display_name: "Configurar Google para la memoria",
+    description: "Agent-run Google setup for Agent Hub memory via computer use or gcloud: Cloud project, APIs (Calendar, Meet, Drive, Docs, People, Gmail), consent screen, desktop OAuth client, memory_import_google_client, account connection. Use if the Google client is missing, a Google source fails to connect, on OAuth or disabled-API errors, or when installing elsewhere.",
+    body: include_str!("google-setup.md"),
+};
 pub const REPORT_HUB_ISSUE: Skill = Skill {
     slug: "report-hub-issue",
     display_name: "Reportar un problema de Agent Hub",

@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use hub_js::{JsValue, stringify};
-use hub_mcp::child::spawn;
+use hub_mcp::child::{Errors, spawn};
 use hub_mcp::client::{Client, ClientError};
 use hub_mcp::protocol::error_code;
 
@@ -22,7 +22,7 @@ async fn talks_to_the_sdk_server() {
         .to_string_lossy()
         .into_owned();
     let env = [(OsString::from("REPOSITORY"), repository().into_os_string())];
-    let (channels, server) = spawn("node", &[script], env, None).unwrap();
+    let (channels, server) = spawn("node", &[script], env, None, Errors::Discarded).unwrap();
     let client = Client::connect(channels, "agenthub", "0.2.0", LIMIT)
         .await
         .unwrap();

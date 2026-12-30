@@ -91,7 +91,8 @@ fn snapshot(hub: Arc<Hub>, request: Request) -> Answer {
                 return ok(payload);
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !changes.changed(left).await {
+            let changed = request.cancel.or(changes.changed(left)).await;
+            if left.is_zero() || changed != Some(true) {
                 return Ok(empty(304));
             }
         }

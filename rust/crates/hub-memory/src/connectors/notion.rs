@@ -8,19 +8,13 @@ use url::Url;
 
 use crate::connectors::http::{Failed, Login, encode_component, rich_text};
 use crate::connectors::jobs::Import;
+use crate::connectors::values::items as array;
 use crate::data::{Data, js, object, string, to_text, truthy};
 use crate::module::{JobFailure, Reply};
 use crate::sql::write;
 
 const API: &str = "https://api.notion.com/v1";
 const MAX_DEPTH: u32 = 100;
-
-fn array(value: Option<&JsValue>) -> Vec<JsValue> {
-    match value {
-        Some(JsValue::Array(items)) => items.clone(),
-        _ => Vec::new(),
-    }
-}
 
 /// The cursor of the page that follows, when there is one.
 fn following(answer: &JsValue) -> Option<String> {
