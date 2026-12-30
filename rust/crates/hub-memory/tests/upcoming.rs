@@ -319,5 +319,7 @@ async fn the_same_steps_offer_the_meetings_of_1_0_3() {
         let (answered, expected) = (masked(&answered), masked(&expected[at]));
         assert_eq!(answered, expected, "step {at} {step}");
     }
+    // Windows does not remove a file that is open.
+    store.context.db.close();
     fs::remove_dir_all(base).unwrap();
 }

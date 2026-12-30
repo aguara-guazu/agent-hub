@@ -509,6 +509,8 @@ async fn compare(steps_file: &str) {
         }
     }
     assert!(different.is_empty(), "{}", different.join("\n"));
+    // Windows does not remove a file that is open.
+    side.store.context.db.close();
     fs::remove_dir_all(base).unwrap();
 }
 
