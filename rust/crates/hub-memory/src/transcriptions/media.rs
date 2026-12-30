@@ -13,7 +13,7 @@ use crate::sql::one;
 use crate::transcriptions::settings::MediaSettings;
 
 /// Part of the key of an analysis: a change of it makes every file due again.
-const REVISION: &str = "media-v1";
+pub(crate) const REVISION: &str = "media-v1";
 
 /// The models as the routes of the media name them.
 pub const MODELS: [(&str, LocalModel); 7] = [
@@ -30,14 +30,18 @@ pub fn status(engines: &dyn Engines) -> JsValue {
     object(MODELS.map(|(name, model)| (name, engines.model(model))))
 }
 
-fn installed(engines: &dyn Engines, model: LocalModel) -> bool {
+pub(crate) fn installed(engines: &dyn Engines, model: LocalModel) -> bool {
     let status = engines.model(model);
     status.get("state") == Some(&js("ready"))
 }
 
 /// The features of `saved` whose models are here now. A file read meanwhile gets the key of what
 /// was used, so that it is due again once the rest arrives.
-fn available(saved: &MediaSettings, engines: &dyn Engines, decoder: bool) -> MediaSettings {
+pub(crate) fn available(
+    saved: &MediaSettings,
+    engines: &dyn Engines,
+    decoder: bool,
+) -> MediaSettings {
     let here = |model| installed(engines, model);
     MediaSettings {
         ocr: saved.ocr && here(LocalModel::Ocr),
@@ -48,7 +52,7 @@ fn available(saved: &MediaSettings, engines: &dyn Engines, decoder: bool) -> Med
     }
 }
 
-fn processing_key(settings: &MediaSettings) -> String {
+pub(crate) fn processing_key(settings: &MediaSettings) -> String {
     hash(&object([
         ("revision", js(REVISION)),
         ("pdf", js(settings.pdf)),

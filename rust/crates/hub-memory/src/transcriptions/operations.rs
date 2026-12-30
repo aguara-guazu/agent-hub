@@ -19,14 +19,18 @@ use crate::connectors::http::Web;
 use crate::data::{js, object};
 use crate::engines::{Engines, LocalModel};
 use crate::error::Result;
-use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::module::{
+    Access, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request, Response,
+    Route,
+};
 use crate::projects::{listing, sources};
 use crate::store::Store;
 use crate::transcriptions::media::{self, Asked, MODELS};
 use crate::transcriptions::recordings::{self, RecordingSettings, SETTINGS_PATCH};
+use crate::transcriptions::runtime::MediaEngines;
 use crate::transcriptions::settings::{MEDIA, MediaSettings};
 use crate::transcriptions::upcoming::Upcoming;
-use crate::transcriptions::{MediaIndex, voices};
+use crate::transcriptions::{MediaIndex, processing, voices};
 
 static PROCESS_FILES: LazyLock<Schema> = LazyLock::new(|| {
     shape(vec![
@@ -118,6 +122,7 @@ pub struct Transcriptions {
     store: Store,
     engines: Arc<dyn Engines>,
     upcoming: Option<Arc<Upcoming>>,
+    runtime: Option<Arc<dyn MediaEngines>>,
 }
 
 #[derive(Deserialize)]
@@ -158,7 +163,14 @@ impl Transcriptions {
             store,
             engines,
             upcoming: None,
+            runtime: None,
         }
+    }
+
+    /// Lets the queued files be read with the local models. Without it their jobs stay queued.
+    pub fn running(mut self, runtime: Arc<dyn MediaEngines>) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     /// Lets the next meetings be read from the calendars of the connected accounts.
@@ -365,6 +377,25 @@ impl Module for Transcriptions {
 
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
         Box::pin(async move { Ok(self.route(route, request).await?) })
+    }
+
+    fn jobs(&self) -> &'static [&'static str] {
+        match self.runtime {
+            Some(_) => &["media"],
+            None => &[],
+        }
+    }
+
+    fn run_job<'a>(&'a self, job: &'a Job, run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
+        Box::pin(async move {
+            let runtime = self
+                .runtime
+                .as_deref()
+                .ok_or_else(ContractError::internal)?;
+            let told = processing::run(&self.store, &*self.engines, runtime, job, run).await?;
+            run.progress(told).await?;
+            Ok(JobEnd::Completed)
+        })
     }
 
     fn schedule_requires(&self) -> &'static [ModuleId] {
