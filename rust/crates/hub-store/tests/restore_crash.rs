@@ -24,11 +24,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
 /// Profiles, and so processes, running at once.
 const PARTS: u64 = 4;
+/// A start takes less than a second; its longest wait for a lock is 30 seconds.
+const START_LIMIT: Duration = Duration::from_secs(180);
 const RECORDING: &str = "11111111-1111-4111-8111-111111111111";
 
 /// Runs 1.0.1; `HUB_CRASH_AT` kills it at that rename or removal.
@@ -133,6 +136,34 @@ fn child_process() {
     }
 }
 
+fn outcome(output: &Output) -> Option<String> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("OUTCOME ").map(str::to_owned))
+}
+
+/// The output of `command`, and whether it had to be ended at [`START_LIMIT`].
+fn output(command: &mut Command) -> (Output, bool) {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let limit = Instant::now() + START_LIMIT;
+    let mut ended = false;
+    // Both ends print less than a pipe holds.
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > limit {
+            ended = true;
+            child.kill().unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (child.wait_with_output().unwrap(), ended)
+}
+
 /// `None` when the process was killed; otherwise what it reported.
 fn run(mut command: Command, root: &Path, crash_at: u64) -> Option<String> {
     command
@@ -142,18 +173,29 @@ fn run(mut command: Command, root: &Path, crash_at: u64) -> Option<String> {
     if crash_at > 0 {
         command.env("HUB_CRASH_AT", crash_at.to_string());
     }
-    let output = command.output().unwrap();
+    let (output, ended) = output(&mut command);
+    let outcome = outcome(&output);
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if ended {
+        // Node can deadlock while it exits (nodejs/node#54918), with the restore already over.
+        let node = command.get_program() != std::env::current_exe().unwrap();
+        assert!(
+            node && outcome.is_some(),
+            "a start did not end at {}: {printed}",
+            root.display()
+        );
+        eprintln!("node did not exit after reporting: {printed}");
+        return outcome;
+    }
     if output.status.signal() == Some(9) {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "{text}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let outcome = text.lines().find_map(|line| line.strip_prefix("OUTCOME "));
-    Some(outcome.unwrap_or_default().to_owned())
+    assert!(output.status.success(), "{printed}");
+    Some(outcome.unwrap_or_default())
 }
 
 fn child(mode: &str) -> Command {
