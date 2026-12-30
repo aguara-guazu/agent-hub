@@ -216,7 +216,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         // ── Phase 2: ID header exchange ──────────────────────────────────
         // Create encryptor → produces the 24-byte secretstream header.
         let tx_key: [u8; KEYBYTES] = hr.tx;
-        let (encrypt, ss_header) = secretstream::Push::new(&tx_key);
+        let (encrypt, ss_header) = secretstream::Push::new(&tx_key)?;
 
         // Build local ID message: [32B stream_id][24B secretstream_header]
         let local_id = stream_id(&hr.handshake_hash, is_initiator);
@@ -277,7 +277,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         handshake_hash: [u8; 64],
         remote_public_key: [u8; 32],
     ) -> Result<Self, SecretStreamError> {
-        let (encrypt, ss_header) = secretstream::Push::new(&tx);
+        let (encrypt, ss_header) = secretstream::Push::new(&tx)?;
 
         let local_id = stream_id(&handshake_hash, is_initiator);
         let mut id_msg = Vec::with_capacity(IDHEADERBYTES);

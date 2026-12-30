@@ -1,6 +1,8 @@
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use peeroxide_dht::messages::Ipv4Peer;
+use tokio::sync::watch;
 
 const PROVEN_THRESHOLD_SECS: u64 = 15;
 
@@ -28,6 +30,50 @@ pub enum Priority {
     VeryHigh = 4,
 }
 
+/// Live discovery topics associated with one peer.
+#[derive(Clone, Debug)]
+pub struct PeerTopics {
+    topics: Arc<RwLock<Vec<[u8; 32]>>>,
+    version: watch::Sender<u64>,
+}
+
+impl Default for PeerTopics {
+    fn default() -> Self {
+        let (version, _) = watch::channel(0);
+        Self {
+            topics: Arc::new(RwLock::new(Vec::new())),
+            version,
+        }
+    }
+}
+
+impl PeerTopics {
+    /// Current topic snapshot.
+    pub fn snapshot(&self) -> Vec<[u8; 32]> {
+        self.topics
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Subscribe to additions and removals after a connection opens.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    fn replace(&self, topics: &[[u8; 32]]) {
+        let mut current = self
+            .topics
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if current.as_slice() == topics {
+            return;
+        }
+        *current = topics.to_vec();
+        self.version.send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
 /// Per-peer metadata tracking connection attempts, priority, and topic associations.
 ///
 /// Modelled after `lib/peer-info.js` in the Node.js Hyperswarm.
@@ -49,8 +95,12 @@ pub struct PeerInfo {
     pub connecting: bool,
     /// Whether this peer was explicitly added (not discovered via DHT).
     pub explicit: bool,
+    /// One outgoing duplicate-resolution dial requested by an incoming handshake.
+    /// It never implies discovery through a topic and is cleared when the dial starts.
+    pub(crate) tie_breaker: bool,
     /// Topics this peer is associated with.
     pub topics: Vec<[u8; 32]>,
+    pub(crate) live_topics: PeerTopics,
     /// Number of connection attempts since the last successful connection.
     pub attempts: u32,
     /// Current computed priority level for connection scheduling.
@@ -71,7 +121,9 @@ impl PeerInfo {
             queued: false,
             connecting: false,
             explicit: false,
+            tie_breaker: false,
             topics: Vec::new(),
+            live_topics: PeerTopics::default(),
             attempts: 0,
             priority: Priority::Normal,
             connected_at: None,
@@ -99,6 +151,22 @@ impl PeerInfo {
             }
             3 => Priority::Low,
             _ => Priority::VeryLow,
+        }
+    }
+
+    pub(crate) fn add_topic(&mut self, topic: [u8; 32]) {
+        if self.topics.contains(&topic) {
+            return;
+        }
+        self.topics.push(topic);
+        self.live_topics.replace(&self.topics);
+    }
+
+    pub(crate) fn remove_topic(&mut self, topic: &[u8; 32]) {
+        let previous = self.topics.len();
+        self.topics.retain(|candidate| candidate != topic);
+        if self.topics.len() != previous {
+            self.live_topics.replace(&self.topics);
         }
     }
 

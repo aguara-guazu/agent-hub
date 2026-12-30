@@ -171,6 +171,18 @@ fn frame_decoder_preserves_lone_surrogates_across_chunks() -> TestResult {
 }
 
 #[test]
+fn frame_decoder_reports_payload_bytes_for_protocol_limits() -> TestResult {
+    let mut decoder = FrameDecoder::default();
+    let wire = b"{\"type\":\"ih_pull\"}\n";
+    let frames = decoder.push_sized(wire)?;
+
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].bytes, wire.len() - 1);
+    assert_eq!(stringify(&frames[0].value), r#"{"type":"ih_pull"}"#);
+    Ok(())
+}
+
+#[test]
 fn frame_decoder_rejects_more_than_max_frame_without_a_delimiter() -> TestResult {
     let mut decoder = FrameDecoder::default();
     let result = decoder.push(&vec![b'x'; MAX_FRAME + 1]);

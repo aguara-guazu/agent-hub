@@ -2,6 +2,7 @@
 //! A profile is applied after the owner's and client's rules, and denies whatever it does not list.
 
 use crate::core::text_enum;
+use crate::js;
 
 text_enum!(
     /// `HubRunAction` reads memory and reports through the run channel; `HubEffects` is the executor's identity
@@ -74,10 +75,8 @@ pub struct ProfileToolRef<'a> {
 
 fn https_host(endpoint: Option<ProfileEndpoint<'_>>) -> Option<String> {
     let endpoint = endpoint.filter(|endpoint| endpoint.transport == "http")?;
-    let url = url::Url::parse(endpoint.url)
-        .ok()
-        .filter(|url| url.scheme() == "https")?;
-    url.host_str().map(|host| host.to_ascii_lowercase())
+    let parsed = js::url(endpoint.url).filter(|parsed| parsed.url.scheme() == "https")?;
+    parsed.host.map(|host| host.to_ascii_lowercase())
 }
 
 fn in_domain(host: &str, domain: &str) -> bool {

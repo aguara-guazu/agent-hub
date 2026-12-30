@@ -503,7 +503,7 @@ impl Schema {
                 Check::Url => {
                     if let Some(Value::String(text)) = &mut outcome.value {
                         let trimmed = js::trim(text);
-                        if url::Url::parse(trimmed).is_ok() {
+                        if js::url(trimmed).is_some() {
                             *text = trimmed.to_owned();
                         } else {
                             outcome.issues.push(Issue::invalid_url());

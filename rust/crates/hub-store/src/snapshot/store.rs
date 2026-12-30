@@ -10,6 +10,7 @@ use super::format::{
 };
 use super::journal::{Journal, journal_file, read_journals, write_journal};
 use super::space::require_backup_space;
+use super::upgrade::{UpgradeOrigin, file_sha256};
 use crate::backup_key::backup_auth_key;
 use crate::gate::{GateOptions, GatedDatabase};
 use crate::locks::{
@@ -61,6 +62,8 @@ pub struct SnapshotOptions {
     pub retention_bytes: Option<u64>,
     pub cut_timeout: Option<Duration>,
     pub backup_timeout: Option<Duration>,
+    /// Set while the version upgrade takes its backup.
+    pub upgrade: Option<UpgradeOrigin>,
 }
 
 #[derive(Default)]
@@ -277,8 +280,8 @@ pub(super) fn remove_verification(path: &Path, finished: Option<&Owner>) -> bool
     attempt().is_some()
 }
 
-struct PauseGuard {
-    finalized: Vec<String>,
+pub(super) struct PauseGuard {
+    pub(super) finalized: Vec<String>,
     release: Option<Resume>,
 }
 
@@ -293,6 +296,17 @@ impl Drop for PauseGuard {
 struct Captured {
     manifest: JsValue,
     compression: Compression,
+}
+
+/// Serializes the operations on the backups of a data directory across processes.
+pub(super) fn with_snapshot_lock<T>(
+    directory: &Path,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let backups = directory.join("backups");
+    private_directory(&backups, true)?;
+    let _lock = acquire_file_lock(&backups.join(".snapshot.lock"), LockOptions::default())?;
+    work()
 }
 
 #[derive(Debug)]
@@ -340,10 +354,18 @@ impl SnapshotStore {
     }
 
     pub(super) fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        private_directory(&self.backups(), true)?;
-        let lock = self.backups().join(".snapshot.lock");
-        let _lock = acquire_file_lock(&lock, LockOptions::default())?;
-        work()
+        with_snapshot_lock(&self.directory, work)
+    }
+
+    /// Takes the memory database of the next backups from `file`, the private copy the upgrade
+    /// works on.
+    pub fn set_memory_database(&mut self, file: PathBuf) {
+        self.targets.memory_db = file;
+    }
+
+    /// Changes what the next backups record about the upgrade.
+    pub fn set_upgrade(&mut self, upgrade: Option<UpgradeOrigin>) {
+        self.options.upgrade = upgrade;
     }
 
     pub fn create(&self, options: CreateOptions<'_>) -> Result<Receipt> {
@@ -364,7 +386,16 @@ impl SnapshotStore {
         if restore_pending_reason(&self.directory)?.is_some() {
             return Err(rejected("snapshot_restore_pending"));
         }
-        let backups = self.backups();
+        let upgrade = self.options.upgrade.as_ref();
+        // A second migration may fail without leaving a public backup: its backup stays beside
+        // the memory database it was taken from, under the locks of the real profile.
+        let root = upgrade
+            .filter(|upgrade| upgrade.parent.is_some())
+            .and_then(|_| self.targets.memory_db.parent())
+            .map_or_else(|| self.directory.clone(), Path::to_path_buf);
+        let backups = root.join("backups");
+        private_directory(&backups, true)?;
+        let upgrading = options.reason == Some("upgrade-v1");
         let mut roots = vec![
             self.targets.originals.clone(),
             self.targets.recordings.clone(),
@@ -386,7 +417,7 @@ impl SnapshotStore {
             put(&mut journal, "reason", text(reason));
         }
         put(&mut journal, "updated_at", text(&created_at));
-        write_journal(&self.directory, &journal)?;
+        write_journal(&root, &journal)?;
         let temp = backups.join(format!(".tmp-{generation}"));
         private_directory(&temp, false)?;
         let mut owner = None;
@@ -394,28 +425,47 @@ impl SnapshotStore {
             let made = Owner::of(&temp)?;
             put(&mut journal, "capture_owner", object(made.fields()));
             owner = Some(made);
-            write_journal(&self.directory, &journal)?;
+            write_journal(&root, &journal)?;
             let captured = self.capture(&temp, &id, &generation, &created_at, options)?;
             let partial = temp.join(format!("{id}.ahb.tmp"));
             write_archive(&temp.join("payload.bin"), &partial, &captured.manifest)?;
-            verify(&self.vault(), &partial, true)?;
+            if upgrading {
+                self.verify_good(&partial)?;
+                // The verified generation and its signed origin are recorded before the rename.
+                put(&mut journal, "manifest", captured.manifest.clone());
+                write_journal(&root, &journal)?;
+            } else {
+                verify(&self.vault(), &partial, true)?;
+            }
             durable::rename(&partial, &target)?;
             durable::sync_directory(&backups)?;
             put(&mut journal, "state", text("published"));
             put(&mut journal, "manifest", captured.manifest.clone());
             put(&mut journal, "updated_at", text(&capture::now()));
-            write_journal(&self.directory, &journal)?;
+            write_journal(&root, &journal)?;
             Ok::<_, Error>(captured)
         })();
-        if let Err(error) = &outcome {
+        let published_upgrade = journal
+            .get("manifest")
+            .is_some_and(|manifest| manifest.get("upgrade").is_some())
+            && target.exists();
+        // A published archive keeps its journal, for the next start to recover it.
+        if let Err(error) = &outcome
+            && !published_upgrade
+        {
             put(&mut journal, "state", text("failed"));
             put(&mut journal, "error", text(&error.to_string()));
             put(&mut journal, "updated_at", text(&capture::now()));
             // The original failure is the one reported.
-            let _ = write_journal(&self.directory, &journal);
+            let _ = write_journal(&root, &journal);
         }
         let retention = outcome.as_ref().ok().map(|_| {
-            self.rotate_locked().unwrap_or_else(|error| Retention {
+            let rotated = if upgrading {
+                self.measure(&backups)
+            } else {
+                self.rotate_locked()
+            };
+            rotated.unwrap_or_else(|error| Retention {
                 kept: 1,
                 cap: self.cap(),
                 errors: vec![error.to_string()],
@@ -440,9 +490,32 @@ impl SnapshotStore {
         })
     }
 
+    /// What the upgrade reports instead of rotating: it keeps every earlier archive.
+    fn measure(&self, backups: &Path) -> Result<Retention> {
+        let (mut kept, mut bytes) = (0, 0);
+        for entry in fs::read_dir(backups)? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().ends_with(".ahb") {
+                continue;
+            }
+            let info = fs::symlink_metadata(entry.path())?;
+            if info.is_file() {
+                kept += 1;
+                bytes += info.len();
+            }
+        }
+        Ok(Retention {
+            kept,
+            bytes,
+            cap: self.cap(),
+            excess: bytes.saturating_sub(self.cap()),
+            ..Retention::default()
+        })
+    }
+
     /// Asks the desktop recorder to finish its writes, or takes the finished recordings when no
     /// recording is running.
-    fn pause_desktop_recordings(&self, generation: &str) -> Result<PauseGuard> {
+    pub(super) fn pause_desktop_recordings(&self, generation: &str) -> Result<PauseGuard> {
         let Some(directory) = self.targets.desktop_recordings.clone() else {
             return Ok(PauseGuard {
                 finalized: Vec::new(),
@@ -628,8 +701,13 @@ impl SnapshotStore {
         let mut databases = Vec::new();
         let mut offset = 0;
         let mut memory = None;
+        let mut auxiliary: Vec<(&str, JsValue)> = Vec::new();
         for copy in &copies {
             whole.check()?;
+            // Hashed before sanitizing, which may change bytes of an identical source.
+            if self.options.upgrade.is_some() && copy.name != "memory.sqlite" {
+                auxiliary.push((copy.name, text(&file_sha256(&copy.path)?)));
+            }
             sanitize_database(&copy.path)?;
             let info = inspect_database(&copy.path)?;
             let name = format!("databases/{}", copy.name);
@@ -707,6 +785,17 @@ impl SnapshotStore {
         if !cut.excluded_recordings.is_empty() {
             let excluded = strings(&cut.excluded_recordings);
             put(&mut manifest, "excluded_recordings", excluded);
+        }
+        if let Some(upgrade) = &self.options.upgrade {
+            let mut record = vec![
+                ("source", text(&upgrade.source)),
+                ("attempt", text(&upgrade.attempt)),
+            ];
+            if let Some(parent) = &upgrade.parent {
+                record.push(("parent", text(parent)));
+            }
+            record.push(("auxiliary", object(auxiliary)));
+            put(&mut manifest, "upgrade", object(record));
         }
         let key = backup_auth_key(&self.vault(), true)?
             .ok_or_else(|| rejected("snapshot_auth_key_unavailable"))?;

@@ -2,6 +2,7 @@ use hmac::{Hmac, Mac};
 use hub_contracts::Secret;
 use hub_js::{JsValue, KeyOrder, canonical};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::NetError;
 
@@ -63,9 +64,11 @@ fn string(value: String) -> JsValue {
 }
 
 fn hmac(key: &Secret, value: &JsValue) -> Result<String, NetError> {
-    let key = hex::decode(key.expose())
-        .map_err(|_| NetError::invalid("join_proof_invalid", "clave de prueba inválida"))?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+    let key = Zeroizing::new(
+        hex::decode(key.expose())
+            .map_err(|_| NetError::invalid("join_proof_invalid", "clave de prueba inválida"))?,
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_slice())
         .map_err(|_| NetError::invalid("join_proof_invalid", "clave de prueba inválida"))?;
     mac.update(canonical(value, KeyOrder::CodeUnits).as_bytes());
     Ok(hex::encode(mac.finalize().into_bytes()))

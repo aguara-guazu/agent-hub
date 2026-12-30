@@ -7,6 +7,7 @@ import { userInfo } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
+import { digest, firstEvent, zipEntries } from "./payload.mjs"
 
 export const HERE = dirname(fileURLToPath(import.meta.url))
 export const ROOT = resolve(HERE, "../..")
@@ -18,6 +19,43 @@ const SYNTHETIC = {
   drain: "parity-drain-0000000000000000000000000000000000",
 }
 const REQUEST_TIMEOUT_MS = 30_000
+
+/**
+ * Stand-in for `security`: synthetic keys kept in files under the sandbox HOME, with the exit codes
+ * the Hub reads (44 for a missing item). The real tool is never on PATH and securityd is denied.
+ */
+const FAKE_KEYCHAIN = `#!/bin/sh
+store="$HOME/.parity-keychain"
+mkdir -p "$store"
+item() {
+  service=""; account=""; value=""; update=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -s) service="$2"; shift 2 ;;
+      -a) account="$2"; shift 2 ;;
+      -U) update=1; shift ;;
+      -w) if [ $# -gt 1 ]; then value="$2"; shift 2; else shift; fi ;;
+      *) shift ;;
+    esac
+  done
+}
+case "$1" in
+  find-generic-password)
+    shift; item "$@"
+    [ -f "$store/$service.$account" ] && { cat "$store/$service.$account"; exit 0; }
+    echo "security: The specified item could not be found in the keychain." >&2
+    exit 44 ;;
+  -i)
+    while read -r command rest; do
+      [ "$command" = add-generic-password ] || exit 1
+      item $rest
+      [ -z "$update" ] && [ -f "$store/$service.$account" ] && exit 45
+      printf '%s\\n' "$value" > "$store/$service.$account"
+    done
+    exit 0 ;;
+esac
+exit 1
+`
 
 export const DEFAULT_COMMANDS = {
   hub: "node packages/core/dist/server.js",
@@ -55,7 +93,7 @@ export async function prepareSandbox(directory, seed) {
   const root = await realpath(directory)
   for (const name of ["home", "tmp", "bin", "state"]) await mkdir(join(root, name), { recursive: true })
   if (seed) await cp(seed, join(root, "state"), { recursive: true })
-  await writeFile(join(root, "bin/security"), "#!/bin/sh\nexit 1\n")
+  await writeFile(join(root, "bin/security"), FAKE_KEYCHAIN)
   await chmod(join(root, "bin/security"), 0o755)
   await symlink(process.execPath, join(root, "bin/node")).catch(error => { if (error.code !== "EEXIST") throw error })
   return root
@@ -147,7 +185,7 @@ export class Hub {
     const authorization = token ? `Bearer ${token}` : this.credential(auth)
     const sent = {
       ...(authorization ? { authorization } : {}),
-      ...(auth === "drain" ? { "x-agenthub-drain-secret": SYNTHETIC.drain } : {}),
+      ...(auth === "drain" ? { "x-agenthub-update-secret": SYNTHETIC.drain } : {}),
       ...(body === undefined ? {} : { "content-type": "application/json" }),
       ...headers,
     }
@@ -157,15 +195,13 @@ export class Hub {
     }).catch(error => { throw new Error(`${this.label} hub: ${method} ${path} ${String(body?.params?.name ?? "")} did not answer (${error.cause?.code ?? error.name})`) })
     const received = Object.fromEntries(response.headers)
     const type = received["content-type"] ?? ""
-    if (type.startsWith("text/event-stream")) {
-      await response.body.cancel()
-      return { status: response.status, headers: received, body: "<event-stream>" }
-    }
+    if (type.startsWith("text/event-stream")) return { status: response.status, headers: received, body: { "<event-stream>": await firstEvent(response.body) } }
     const bytes = Buffer.from(await response.arrayBuffer())
     let parsed = bytes.toString("utf8")
     if (type.includes("json") && parsed) {
       try { parsed = JSON.parse(parsed) } catch { /* compared as text */ }
-    } else if (/zip|octet-stream|audio|image|pdf/.test(type)) parsed = { binary_bytes: bytes.length }
+    } else if (/zip/.test(type)) parsed = { zip: zipEntries(bytes) }
+    else if (/octet-stream|audio|image|pdf/.test(type)) parsed = { sha256: digest(bytes), binary_bytes: bytes.length }
     const raw = /zip/.test(type) ? bytes : undefined
     return { status: response.status, headers: received, body: parsed, raw }
   }

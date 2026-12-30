@@ -1,8 +1,10 @@
 /* global setTimeout, structuredClone */
-import { difference, Normalizer } from "./lib.mjs"
+import { difference, jsonFormat, Normalizer, runWindow } from "./lib.mjs"
 
 const SIDES = ["left", "right"]
 export const NIL = "00000000-0000-4000-8000-000000000000"
+/** `expect` / `error` of a step whose outcome is not part of what it checks. */
+export const ANY = "any"
 export const from = (result, pick) => side => pick(result[side])
 const MCP_HEADERS = { accept: "application/json, text/event-stream" }
 
@@ -13,15 +15,18 @@ export class Session {
   constructor({ left, right, coverage }) {
     this.hubs = { left, right }
     this.coverage = coverage
+    this.window = runWindow()
     this.normalizers = Object.fromEntries(SIDES.map(side => [side, new Normalizer(this.hubs[side])]))
     this.steps = 0
     this.rpcId = 0
     this.scope = "core"
+    /** Steps that declare no outcome and failed on the reference. */
+    this.unexpected = []
   }
 
   /** Identity the gateway attaches to memory calls; tools restricted to agents require it. */
-  agentMeta(side) {
-    return { "agenthub/agent": { agent_id: this.agentId?.(side) ?? "parity-agent", cli_kind: "claude_code", client: "parity", session_id: "parity-session-0001", cwd: `${this.hubs[side].root}/home` } }
+  agentMeta(side, conversation = 1, folder = "home") {
+    return { "agenthub/agent": { agent_id: this.agentId?.(side) ?? "parity-agent", cli_kind: "claude_code", client: "parity", session_id: `parity-session-000${conversation}`, cwd: `${this.hubs[side].root}/${folder}` } }
   }
 
   resolve(value, side) {
@@ -30,7 +35,7 @@ export class Session {
 
   check(label, results) {
     this.captured?.push({ label, ...results })
-    const found = difference(results.left, results.right)
+    const found = difference(results.left, results.right, this.window)
     this.steps += 1
     if (found) throw new ParityError(`${this.scope} / ${label}: ${found}`)
   }
@@ -40,8 +45,13 @@ export class Session {
     return { left, right }
   }
 
+  /** A step without `expect` has to succeed on the reference: two equal errors would otherwise pass for parity. */
   expect(label, response, expected) {
-    if (expected === undefined) return
+    if (expected === ANY) return
+    if (expected === undefined) {
+      if (response.status >= 400 || response.body?.error || response.body?.result?.isError) this.unexpected.push(`${this.scope} / ${label}: ${response.status} ${JSON.stringify(response.body).slice(0, 220)}`)
+      return
+    }
     const allowed = [expected].flat()
     if (!allowed.includes(response.status)) throw new ParityError(`${this.scope} / ${label}: reference answered ${response.status}, fixture expects ${allowed.join(" or ")}: ${JSON.stringify(response.body).slice(0, 300)}`)
   }
@@ -59,7 +69,7 @@ export class Session {
     return { left: raw.left.body, right: raw.right.body, status: raw.left.status, normalized }
   }
 
-  async rpc(label, method, params, { auth = "mcp", expect = 200 } = {}) {
+  async rpc(label, method, params, { auth = "mcp", expect } = {}) {
     const id = ++this.rpcId
     const raw = await this.both((hub, side) => hub.request("POST", "/api/memory/mcp", {
       auth, headers: MCP_HEADERS, body: { jsonrpc: "2.0", id, method, ...(params === undefined ? {} : { params: this.resolve(params, side) }) },
@@ -71,19 +81,30 @@ export class Session {
     return { left: raw.left.body, right: raw.right.body, normalized }
   }
 
-  /** `tools/call` over MCP. `error` states what the reference must answer; omit it when either outcome is valid. */
-  async tool(label, name, args = {}, { error, asAgent } = {}) {
+  /** `tools/call` over MCP. `error` states what the reference must answer; omitted, the call has to succeed. */
+  async tool(label, name, args = {}, { error, asAgent, mask, conversation, folder } = {}) {
     const id = ++this.rpcId
     const raw = await this.both((hub, side) => hub.request("POST", "/api/memory/mcp", {
       auth: "mcp", headers: MCP_HEADERS,
-      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: this.resolve(args, side), ...(asAgent ? { _meta: this.agentMeta(side) } : {}) } },
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: this.resolve(args, side), ...(asAgent ? { _meta: this.agentMeta(side, conversation, folder) } : {}) } },
     }))
     const failed = Boolean(raw.left.body?.error || raw.left.body?.result?.isError)
     const text = raw.left.body?.result?.content?.[0]?.text ?? JSON.stringify(raw.left.body)
-    if (error !== undefined && failed !== error) throw new ParityError(`${this.scope} / ${label}: tool ${name} ${failed ? "failed" : "succeeded"} on the reference: ${String(text).slice(0, 300)}`)
+    if (error === undefined) {
+      if (failed) this.unexpected.push(`${this.scope} / ${label}: tool ${name}: ${String(text).slice(0, 220)}`)
+    } else if (error !== ANY && failed !== error) throw new ParityError(`${this.scope} / ${label}: tool ${name} ${failed ? "failed" : "succeeded"} on the reference: ${String(text).slice(0, 300)}`)
     this.coverage.tool(name, failed, `${this.scope}: ${label}`)
+    const masked = response => {
+      if (!mask || response.body?.result?.isError !== false && response.body?.result?.isError !== undefined) return response
+      const copy = structuredClone(response)
+      const content = copy.body.result.content[0]
+      const parsed = JSON.parse(content.text)
+      content.format = jsonFormat(content.text, parsed)
+      content.text = JSON.stringify(mask(parsed))
+      return copy
+    }
     const normalized = {}
-    for (const side of SIDES) normalized[side] = this.normalizers[side].response(raw[side])
+    for (const side of SIDES) normalized[side] = this.normalizers[side].response(masked(raw[side]))
     this.check(`${label} (tool ${name})`, normalized)
     const data = side => {
       try { return JSON.parse(raw[side].body.result.content[0].text) } catch { return null }
