@@ -9,8 +9,8 @@ use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::JsValue;
 use hub_net::{
-    BoxValue, FrameDecoder, decrypt, digest, encode_frame, validate_policy, verify,
-    verify_shared_event_at,
+    BoxValue, EventContext, FrameDecoder, decrypt, digest, encode_frame, open_shared_event,
+    validate_policy, verify,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -102,7 +102,17 @@ fn lone_surrogates_from_1_0_1_verify_and_travel_unchanged() -> TestResult {
     // The event payload carries it encrypted, in the canonical key order it was sent with.
     let event = hub_js::parse(&text(&data, "event")?)?;
     let now = chrono::DateTime::parse_from_rfc3339("2026-12-29T20:00:01.000Z")?.timestamp_millis();
-    verify_shared_event_at(&event, text(&data, "event")?.len(), &signer, now)?;
+    let key = Secret::new(text(&data, "key")?);
+    let context = EventContext {
+        policy: Some(&policy),
+        current: &policy,
+        current_hash: "policy",
+        recovery_id: "",
+        key: Some(&key),
+        archive: None,
+    };
+    let opened = open_shared_event(&event, text(&data, "event")?.len(), &context, now)?;
+    assert_eq!(hub_js::stringify(&opened.payload), text(&data, "stored")?);
     let body = event.get("body").ok_or("falta body")?;
     let header = hub_js::parse(&text(&data, "header")?)?;
     let payload = decrypt(
@@ -111,7 +121,7 @@ fn lone_surrogates_from_1_0_1_verify_and_travel_unchanged() -> TestResult {
             ciphertext: text(body, "ciphertext")?,
             tag: text(body, "tag")?,
         },
-        &Secret::new(text(&data, "key")?),
+        &key,
         &format!("event:{}", digest(&header)),
     )?;
     let expected = text(&data, "payload")?;

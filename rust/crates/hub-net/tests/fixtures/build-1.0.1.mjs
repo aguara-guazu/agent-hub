@@ -47,6 +47,8 @@ if (proofStart < 0 || proofEnd <= proofStart) throw new Error('no se encontró e
 const cryptoSource = path.join(source, 'packages/memory/src/sharing/crypto.ts')
 await writeFile(interhubEntry, `import { createHmac, timingSafeEqual } from 'node:crypto'\nimport { canonical, digest } from ${JSON.stringify(cryptoSource)}\n${interhubSource.slice(proofStart, proofEnd)}\n`)
 await esbuild.build({ ...options, entryPoints: [interhubEntry], outfile: path.join(output, 'real-interhub.mjs') })
+await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/events.ts')], outfile: path.join(output, 'real-events.mjs'),
+  banner: { js: "import { createRequire as hubRequire } from 'node:module'; const require = hubRequire(import.meta.url);" } })
 await symlink(path.join(repository, 'node_modules'), path.join(output, 'node_modules'), 'dir')
 await mkdir(path.join(output, 'node'), { recursive: true })
 await cp(new URL('./node/bootstrap.mjs', import.meta.url), path.join(output, 'node/bootstrap.mjs'))
@@ -54,3 +56,4 @@ await cp(new URL('./node/real-hub.mjs', import.meta.url), path.join(output, 'nod
 await cp(new URL('./node/invitation.mjs', import.meta.url), path.join(output, 'node/invitation.mjs'))
 await cp(new URL('./node/schema.mjs', import.meta.url), path.join(output, 'node/schema.mjs'))
 await cp(new URL('./node/surrogate.mjs', import.meta.url), path.join(output, 'node/surrogate.mjs'))
+await cp(new URL('./node/events.mjs', import.meta.url), path.join(output, 'node/events.mjs'))

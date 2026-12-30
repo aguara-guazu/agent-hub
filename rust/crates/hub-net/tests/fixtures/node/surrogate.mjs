@@ -18,4 +18,4 @@ const policy = { project: header.project, revision: 0, parent: null, issuer: who
 const signed = policySchema.parse({ ...policy, signature: signature(policy, who) })
 
 process.stdout.write(JSON.stringify({ key, author: JSON.stringify(author), header: JSON.stringify(header), event: JSON.stringify(event),
-  payload: canonical(payload), payload_digest: digest(payload), policy: JSON.stringify(signed), policy_digest: digest(policy) }))
+  payload: canonical(payload), stored: JSON.stringify(payload), payload_digest: digest(payload), policy: JSON.stringify(signed), policy_digest: digest(policy) }))
