@@ -22,6 +22,7 @@ use crate::catalog::{self, factory, starter};
 use crate::routes::Pending;
 use crate::session::{NO_PASSWORD, Signer};
 use crate::store::{NewUser, Sql, Store, User};
+use crate::upstream::Upstream;
 
 pub struct Config {
     /// File of `hub.db`.
@@ -54,6 +55,8 @@ pub struct Hub {
     /// The authorizations that wait for the browser.
     pub(crate) authorizing: Pending,
     pub memory: Memory,
+    /// The tools of the catalog, for what the hub does on its own.
+    pub upstream: Arc<Upstream>,
     pub config: Config,
     /// Id of the person this hub belongs to.
     pub owner: String,
@@ -114,7 +117,10 @@ impl Hub {
     }
 
     /// `memory` makes the memory, not opened, with the switches of the store.
-    pub fn open(config: Config, memory: impl FnOnce(&Store) -> Memory) -> Result<Self> {
+    pub fn open(
+        config: Config,
+        memory: impl FnOnce(&Store, Arc<Upstream>) -> Memory,
+    ) -> Result<Self> {
         let store = Store::open(&config.database)?;
         let oauth = OAuthStore::new(&config.oauth_directory);
         let accounts = oauth.clone();
@@ -126,8 +132,10 @@ impl Hub {
             }
         });
         purge(&store, &config.log)?;
-        let memory = memory(&store);
         let owner = store.work(|sql| local_owner(sql, &config))?;
+        let upstream = Upstream::new(&store, &owner.id, &oauth, &config.secrets);
+        let upstream = Arc::new(upstream);
+        let memory = memory(&store, upstream.clone());
         Ok(Self {
             signer: Signer::new(&config.session_secret, config.session_seconds),
             prober: Prober {
@@ -140,6 +148,7 @@ impl Hub {
             owner: owner.id,
             store,
             memory,
+            upstream,
             config,
         })
     }
@@ -162,6 +171,7 @@ impl Hub {
     /// Ends the open memory, and then the database that has its switches.
     pub async fn close(&self) -> Result<()> {
         let memory = self.memory.close().await;
+        self.upstream.close().await;
         self.store.close()?;
         Ok(memory?)
     }

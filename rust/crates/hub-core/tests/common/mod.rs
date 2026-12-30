@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock};
 use hub_contracts::ContractError;
 use hub_core::assembly::{self, Outside};
 use hub_core::store::Store;
+use hub_core::upstream::Upstream;
 use hub_js::{JsValue, parse};
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
@@ -172,7 +173,7 @@ impl Engines for Nobody {
 }
 
 /// The memory of a hub whose folder is `folder`.
-pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store) -> Memory {
+pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upstream>) -> Memory {
     let config = |store: &Store| Config {
         directory: folder.join("memory"),
         logs: folder.join("logs"),
@@ -189,11 +190,11 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store) -> Memor
         },
         engines: Arc::new(Nobody),
     };
-    move |store| {
+    move |store, upstream| {
         let outside = Outside {
             infer: Arc::new(Nobody),
             web: Arc::new(Nobody),
         };
-        assembly::memory(config(store), outside)
+        assembly::memory(config(store), outside, upstream)
     }
 }

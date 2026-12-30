@@ -35,6 +35,10 @@ pub struct JiraRequest {
     pub agent: Option<String>,
     /// Only what Jira changed in these minutes.
     pub updated_minutes: Option<u32>,
+    /// Only these issues.
+    pub issues: Vec<String>,
+    /// Only what names this company.
+    pub company: Option<String>,
 }
 
 pub trait JiraPages: Send + Sync {
@@ -637,6 +641,7 @@ async fn pull(
                 site,
                 agent: agent.map(str::to_owned),
                 updated_minutes: since,
+                ..JiraRequest::default()
             };
             jira.reader.read(request, &pages).await?;
         }

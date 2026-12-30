@@ -5,7 +5,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -642,6 +642,203 @@ fn upgraded(server: Command, folder: &Path, pages: &Path) -> Vec<String> {
     let query = "SELECT title FROM entities WHERE kind='note'";
     seen.push(memory.query_row(query, [], |row| row.get(0)).unwrap());
     seen
+}
+
+/// Without a token for Jira, the tasks come through the Atlassian server of the catalog.
+#[test]
+fn both_servers_read_the_same_from_jira() {
+    let pages = Folder::new("jira-pages");
+    console(&pages.0);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atlassian.mjs");
+    let mut atlassian = Command::new("node");
+    let mut atlassian = Atlassian(
+        atlassian
+            .arg(script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    let output = atlassian.0.stdout.take().unwrap();
+    BufReader::new(output).read_line(&mut port).unwrap();
+    let base = format!("http://127.0.0.1:{}", port.trim());
+
+    let owner = r#"{"as":"owner"}"#;
+    let sync = |project: &str| {
+        format!(
+            r#"["POST /api/memory/call",{{"operation":"sync_tasks","input":{{"project_id":"{project}"}}}},{owner}]"#
+        )
+    };
+    let agent_sync = r#"["POST /api/memory/mcp",{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sync_tasks","arguments":{"project_id":"{{faro}}"},"_meta":{"agenthub/agent":{"agent_id":"{{agent}}","cli_kind":"claude_code","client":"test","session_id":"session-0001","cwd":"/synthetic"}}}},{"headers":{"Authorization":"{{memory}}","Accept":"application/json, text/event-stream"}}]"#;
+    let rule = |scope: &str, kind: &str, id: &str, state: &str| {
+        format!(
+            r#"["PUT /api/policy/rules",{{{scope},"resource_type":"{kind}","resource_id":"{id}","state":"{state}"}},{owner}]"#
+        )
+    };
+    let (person, client) = (
+        r#""scope":"user""#,
+        r#""scope":"client","scope_id":"{{agent}}""#,
+    );
+    let mut asked = vec![
+        // They read Jira on their own.
+        format!(r#"["PUT /api/modules/assistants",{{"enabled":false}},{owner}]"#),
+        sync("{{none}}").replace("{{none}}", "00000000-0000-4000-8000-000000000001"),
+        r#"["POST /api/memory/call",{"operation":"create_entity","input":{"kind":"project","title":"Faro","data":{"jira_project_key":"FARO","jira_site_url":"https://acme.atlassian.net"}}},{"as":"owner","save":{"faro":"/id"}}]"#.to_owned(),
+        r#"["POST /api/memory/call",{"operation":"create_entity","input":{"kind":"project","title":"Libre","data":{"jira_project_key":"LIBRE"}}},{"as":"owner","save":{"free":"/id"}}]"#.to_owned(),
+        r#"["POST /api/memory/call",{"operation":"create_entity","input":{"kind":"project","title":"Mal","data":{"jira_project_key":"no sirve"}}},{"as":"owner"}]"#.to_owned(),
+        sync("{{faro}}"),
+        format!(r#"["POST /api/catalog/servers",{{"slug":"rovo","display_name":"Rovo","transport":"http","url":"{base}/pages"}},{{"as":"owner","save":{{"rovo":"/id"}}}}]"#),
+        sync("{{faro}}"),
+        r#"["POST /api/catalog/servers/{{rovo}}/probe",null,{"as":"owner","save":{"search":"/tools/0/id"}}]"#.to_owned(),
+        r#"["POST /api/machines/enroll",{"hostname":"mac-uno","os":"darwin","daemon_version":"1.0.3"},{"as":"owner","save":{"daemon":"/token","machine":"/machine/id"}}]"#.to_owned(),
+        r#"["POST /api/machines/{{machine}}/agents",{"agents":[{"cli_kind":"claude_code","cli_version":"2.1","config_path":"/h/.claude.json"}]},{"as":"daemon"}]"#.to_owned(),
+        r#"["GET /api/machines",null,{"as":"owner","save":{"agent":"/0/agents/0/id"}}]"#.to_owned(),
+        sync("{{faro}}"),
+        sync("{{free}}"),
+        agent_sync.to_owned(),
+        agent_sync.replace("{{agent}}", "00000000-0000-4000-8000-000000000002"),
+    ];
+    let listed = r#"["POST /api/memory/call",{"operation":"list_tasks","input":{"limit":200}},{"as":"owner"}]"#;
+    asked.push(listed.to_owned());
+    // Off for the client, for the person and for everybody.
+    for (scope, off) in [
+        (client, "off"),
+        (client, "inherit"),
+        (person, "off"),
+        (person, "inherit"),
+    ] {
+        for (kind, id) in [("mcp_tool", "{{search}}"), ("mcp_server", "{{rovo}}")] {
+            asked.extend([
+                rule(scope, kind, id, off),
+                sync("{{faro}}"),
+                agent_sync.to_owned(),
+            ]);
+        }
+    }
+    for module in ["mcp", "connections"] {
+        for on in ["false", "true"] {
+            asked.push(format!(
+                r#"["PUT /api/modules/{module}",{{"enabled":{on}}},{owner}]"#
+            ));
+            asked.push(sync("{{faro}}"));
+        }
+    }
+    let modes = [
+        "two-sites",
+        "same-site-twice",
+        "no-sites",
+        "other-site",
+        "no-scope",
+        "no-scopes",
+        "strange-sites",
+        "sites-not-a-list",
+        "sites-denied",
+        "sites-broken",
+        "empty",
+        "full-without-cursor",
+        "small-page-full",
+        "total-reached",
+        "total-missing",
+        "null-total",
+        "no-cursor",
+        "contradictory",
+        "repeated",
+        "strange-cursor",
+        "warned",
+        "no-warnings",
+        "not-issues",
+        "denied-code",
+        "denied-status",
+        "denied-text",
+        "denied-word",
+        "similar-word",
+        "failed",
+        "not-json",
+        "structured",
+        "one-tool",
+    ];
+    for mode in modes {
+        asked.extend([
+            format!(
+                r#"["PATCH /api/catalog/servers/{{{{rovo}}}}",{{"url":"{base}/{mode}"}},{owner}]"#
+            ),
+            format!(r#"["POST /api/catalog/servers/{{{{rovo}}}}/probe",null,{owner}]"#),
+            sync("{{faro}}"),
+            sync("{{free}}"),
+        ]);
+    }
+    asked.extend([
+        format!(r#"["PATCH /api/catalog/servers/{{{{rovo}}}}",{{"url":"{base}/pages"}},{owner}]"#),
+        format!(r#"["POST /api/catalog/servers/{{{{rovo}}}}/probe",null,{owner}]"#),
+        format!(
+            r#"["PATCH /api/catalog/servers/{{{{rovo}}}}",{{"url":"http://127.0.0.1:1/"}},{owner}]"#
+        ),
+        sync("{{faro}}"),
+        sync("{{faro}}"),
+        listed.to_owned(),
+        r#"["GET /api/audit/tool-calls?limit=500",null,{"as":"owner"}]"#.to_owned(),
+    ]);
+    let asked = parse(&format!("[{}]", asked.join(","))).unwrap();
+    let programs = [
+        (ours as fn() -> Command, "jira-ours"),
+        (theirs, "jira-theirs"),
+    ];
+    let seen = programs.map(|(server, name)| {
+        let (asked, pages) = (asked.clone(), pages.0.clone());
+        std::thread::spawn(move || answers(server(), &Folder::new(name).0, &pages, &asked))
+    });
+    let [ours, theirs] = seen.map(|seen| in_any_order(seen.join().unwrap()));
+    let read = theirs.iter().filter(|seen| seen.contains("FARO-3")).count();
+    assert!(read > 0);
+    let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// The tasks and the calls of the same instant come in any order.
+fn in_any_order(answers: Vec<String>) -> Vec<String> {
+    let one = |answer: String| {
+        let (_, body) = answer.rsplit_once('\n').unwrap();
+        let body = parse(body).unwrap_or(JsValue::Null);
+        let rows = body.get("items").unwrap_or(&body);
+        let JsValue::Array(rows) = rows else {
+            return answer;
+        };
+        let fields = [
+            "external_key",
+            "title",
+            "status",
+            "external_url",
+            "due_at",
+            "project_title",
+            "last_event",
+            "server_slug",
+            "tool_name",
+            "decision",
+            "error",
+            "principal",
+            "agent_instance_id",
+        ];
+        let row = |row: &JsValue| {
+            let of = |field| row.get(field).map(stringify).unwrap_or_default();
+            // The reason of a failed connection is longer here.
+            let text = fields.map(of).join(" ");
+            text.replace("fetch failed: no se pudo conectar", "fetch failed")
+        };
+        let mut rows: Vec<String> = rows.iter().map(row).collect();
+        rows.sort();
+        rows.join("\n")
+    };
+    answers.into_iter().map(one).collect()
+}
+
+struct Atlassian(Child);
+
+impl Drop for Atlassian {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Closing with the rest of the body unread would reset the connection.

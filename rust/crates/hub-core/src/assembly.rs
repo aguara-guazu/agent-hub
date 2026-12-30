@@ -13,7 +13,7 @@ use hub_memory::engines::{Engines, LocalModel, OllamaModel, Program};
 use hub_memory::error::Result;
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::{Neighbors, Projects, Tracking};
-use hub_memory::projects::tasks::jira::{Jira, JiraPages, JiraReader, JiraRequest};
+use hub_memory::projects::tasks::jira::Jira;
 use hub_memory::schedules::Agenda;
 use hub_memory::service::{Config, Memory, Wiring};
 use hub_memory::sharing::operations::Sharing;
@@ -22,6 +22,8 @@ use hub_memory::system::System;
 use hub_memory::transcriptions::MediaIndex;
 use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
+
+use crate::upstream::Upstream;
 
 /// What the memory uses of the computer and of the network.
 #[derive(Clone)]
@@ -114,13 +116,12 @@ impl Agenda for Absent {
     }
 }
 
-impl JiraReader for Absent {
-    fn read<'a>(&'a self, _: JiraRequest, _: &'a dyn JiraPages) -> Reply<'a, (), JobFailure> {
-        Box::pin(async { Err(JobFailure::default()) })
-    }
-}
-
-fn modules(wiring: &Wiring, outside: &Outside, redirect_url: &str) -> Vec<Arc<dyn Module>> {
+fn modules(
+    wiring: &Wiring,
+    outside: &Outside,
+    upstream: &Arc<Upstream>,
+    redirect_url: &str,
+) -> Vec<Arc<dyn Module>> {
     let (store, web) = (&wiring.store, &outside.web);
     let sharing = Arc::new(Sharing::new(store.clone()));
     let google = Arc::new(GoogleAuth::new(
@@ -141,7 +142,7 @@ fn modules(wiring: &Wiring, outside: &Outside, redirect_url: &str) -> Vec<Arc<dy
             shift: sharing.clone(),
             jira: Jira {
                 web: web.clone(),
-                reader: Arc::new(Absent),
+                reader: upstream.clone(),
             },
         },
     );
@@ -154,9 +155,9 @@ fn modules(wiring: &Wiring, outside: &Outside, redirect_url: &str) -> Vec<Arc<dy
     ]
 }
 
-pub fn memory(config: Config, outside: Outside) -> Memory {
+pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>) -> Memory {
     let redirect_url = config.google_redirect_url.clone();
     Memory::new(config, move |wiring| {
-        modules(wiring, &outside, &redirect_url)
+        modules(wiring, &outside, &upstream, &redirect_url)
     })
 }

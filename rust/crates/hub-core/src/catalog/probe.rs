@@ -104,7 +104,7 @@ async fn list(channels: Channels) -> Result<Vec<Discovered>, ClientError> {
     Ok(tools)
 }
 
-fn spec(server: &Server) -> UpstreamSpec {
+pub(crate) fn spec(server: &Server) -> UpstreamSpec {
     UpstreamSpec::from_snapshot(&json!({
         "id": server.id,
         "slug": server.slug,

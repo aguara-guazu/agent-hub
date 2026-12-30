@@ -210,7 +210,7 @@ pub async fn start(
         secrets: Arc::new(SecretResolver::default()),
         log: Arc::new(Log::new(&logs.join("core.log"))),
     };
-    let hub = Hub::open(config, |store| {
+    let hub = Hub::open(config, |store, upstream| {
         let config = service::Config {
             directory: memory,
             logs,
@@ -224,7 +224,7 @@ pub async fn start(
             snapshots,
             engines,
         };
-        assembly::memory(config, outside)
+        assembly::memory(config, outside, upstream)
     });
     let hub = hub.map_err(|error| error.to_string())?;
     hub.stock(settings.starter)
