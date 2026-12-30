@@ -199,7 +199,7 @@ pub async fn build_fixture() -> TestResult<Fixture> {
     ));
     std::fs::create_dir_all(&root)?;
     let status = Command::new("node")
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-1.0.1.mjs"))
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-reference.mjs"))
         .arg(&repository)
         .arg(&root)
         .current_dir(&repository)
