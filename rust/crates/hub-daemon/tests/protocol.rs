@@ -269,3 +269,87 @@ async fn protocols_match_the_reference() {
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A client written for one failure of the pipes.
+fn synthetic(script: &str) -> Arc<ChatProtocol> {
+    let args = vec!["-e".to_owned(), script.to_owned()];
+    let launch = Launch {
+        command: "node",
+        args: &args,
+        cwd: Path::new(env!("CARGO_MANIFEST_DIR")),
+        env: &[],
+    };
+    Arc::new(ChatProtocol::spawn(Format::Acp, &launch).unwrap())
+}
+
+/// More than a pipe holds.
+fn large(bytes: usize) -> hub_js::JsValue {
+    parsed(&json!({ "text": "x".repeat(bytes) }))
+}
+
+const WAIT: Duration = Duration::from_secs(30);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_does_not_wait_for_a_blocked_write() {
+    // It never reads its input.
+    let protocol = synthetic("setInterval(() => {}, 1000)");
+    let writing = protocol.clone();
+    let stuck = tokio::spawn(async move { writing.request("first", large(3_000_000), WAIT).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let closed = tokio::time::timeout(Duration::from_secs(8), protocol.close()).await;
+    assert!(closed.is_ok(), "close() is blocked");
+    assert!(stuck.await.unwrap().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_request_does_not_cut_its_line() {
+    // It reads late, answers each whole line and ends on a broken one.
+    let protocol = synthetic(
+        r#"setTimeout(() => require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+            const packet = JSON.parse(line)
+            process.stdout.write(JSON.stringify({ id: packet.id, result: packet.method }) + "\n")
+        }), 1500)"#,
+    );
+    let limit = Duration::from_millis(500);
+    let expired = protocol.request("first", large(300_000), limit).await;
+    assert_eq!(expired.unwrap_err().0, "La CLI no respondió a first.");
+    let answered = protocol.request("second", large(10), WAIT).await;
+    assert_eq!(plain(&answered.unwrap()), json!("second"));
+    protocol.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_answer_of_an_exiting_client_is_read() {
+    const SCRIPT: &str = r#"process.stdin.once("data", () => {
+        const chunk = JSON.stringify({ method: "session/update", params: { sessionId: "", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(500) } } } }) + "\n"
+        process.stdout.write(chunk.repeat(50) + JSON.stringify({ id: 1, result: "last" }) + "\n", () => process.exit(0))
+    })"#;
+    let mut lost = 0;
+    for _ in 0..10 {
+        let runs: Vec<_> = (0..6)
+            .map(|_| {
+                let protocol = synthetic(SCRIPT);
+                tokio::spawn(async move { protocol.request("ask", large(1), WAIT).await })
+            })
+            .collect();
+        for run in runs {
+            lost += usize::from(run.await.unwrap().is_err());
+        }
+    }
+    assert_eq!(lost, 0, "of 60 answers");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grandchild_with_the_output_does_not_delay_the_end() {
+    let args = vec!["-c".to_owned(), "sleep 8 & exit 0".to_owned()];
+    let launch = Launch {
+        command: "/bin/sh",
+        args: &args,
+        cwd: Path::new(env!("CARGO_MANIFEST_DIR")),
+        env: &[],
+    };
+    let protocol = ChatProtocol::spawn(Format::Acp, &launch).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), protocol.closed()).await;
+    assert!(ended.is_ok(), "the end waits for the grandchild");
+}
