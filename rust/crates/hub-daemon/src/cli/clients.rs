@@ -251,11 +251,14 @@ fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
         .map_err(|error| Error(error.to_string()))?;
     #[cfg(unix)]
     {
+        use crate::chat::tui::console::Cooked;
         use tokio::signal::unix::{SignalKind, signal};
         let listen = |kind| signal(kind).map_err(|error| Error(error.to_string()));
         let mut resized = listen(SignalKind::window_change())?;
         let mut terminate = listen(SignalKind::terminate())?;
         let mut hangup = listen(SignalKind::hangup())?;
+        let mut interrupt = listen(SignalKind::interrupt())?;
+        let cooked = Cooked::capture().map_err(|error| Error(error.to_string()))?;
         tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
@@ -265,6 +268,8 @@ fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
                     }
                     _ = terminate.recv() => HostEvent::Terminate,
                     _ = hangup.recv() => HostEvent::Terminate,
+                    // Ctrl-C arrives as a key, so this one comes from another process.
+                    _ = interrupt.recv() => cooked.end_by(SignalKind::interrupt()),
                 };
                 if events.send(event).await.is_err() {
                     return;
@@ -332,14 +337,25 @@ fn terminal_signals()
     let raised = sender.clone();
     #[cfg(unix)]
     {
+        use crate::chat::tui::console::Cooked;
         use tokio::signal::unix::{SignalKind, signal};
         let listen = |kind| signal(kind).map_err(|error| Error(error.to_string()));
         let mut interrupt = listen(SignalKind::interrupt())?;
         let mut terminate = listen(SignalKind::terminate())?;
+        // A terminal is read in raw mode, so its Ctrl-C arrives as a key and this signal comes
+        // from another process.
+        let cooked = std::io::stdin()
+            .is_terminal()
+            .then(Cooked::capture)
+            .transpose()
+            .map_err(|error| Error(error.to_string()))?;
         tokio::spawn(async move {
             loop {
                 let found = tokio::select! {
-                    _ = interrupt.recv() => TerminalSignal::Interrupt,
+                    _ = interrupt.recv() => match &cooked {
+                        Some(cooked) => cooked.end_by(SignalKind::interrupt()),
+                        None => TerminalSignal::Interrupt,
+                    },
                     _ = terminate.recv() => TerminalSignal::Terminate,
                 };
                 if sender.send(found).await.is_err() {
