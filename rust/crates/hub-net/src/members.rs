@@ -2,14 +2,23 @@
 
 use std::sync::Arc;
 
-use crate::{MemberRecord, NetFuture, SendGate};
+use hub_contracts::interhub::InterhubPeerIdentity;
+
+use crate::{NetFuture, SendGate};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberRecord {
+    pub identity: InterhubPeerIdentity,
+    pub removed: bool,
+}
 
 /// Membership and permissions of the inter-hub channels.
 ///
 /// `hub-net` keeps no answer. It asks `is_member` for every announcement, request, page,
-/// replicated event and offer, and again before each chunk of a gated frame leaves the queue;
-/// `member` for the origin of every replicated event; `channel_creator` for every project offer
-/// received.
+/// replicated event and offer, `member` for the origin of every replicated event and
+/// `channel_creator` for every project offer received. A frame sent behind `member_gate` asks
+/// again before each of its chunks leaves the queue: project offers and join acceptances come
+/// with their gate, and the caller of the sync engine puts one on each `ih_page`.
 ///
 /// It does not ask about what it checks itself: the identity of the peer (a `hello` signed over
 /// the transport key), the shape and signature of a replicated event, and that an accepted

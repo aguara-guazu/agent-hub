@@ -2,6 +2,7 @@
 //! either log, reconnections and a hub that comes back with an older copy of its log.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -10,9 +11,10 @@ use hub_js::JsValue;
 use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, CommitEvent, CommitResult, ExchangePort,
     Identity, JoinAccepted, JoinCoordinator, JoinLeader, JoinPeer, JoinResult, ManagedNetwork,
-    MemberRecord, ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic, OutgoingJoin,
-    PeerSession, PeeroxideFactory, PositionRow, StoredEvent, SyncEngine, SyncStore, TopicGroups,
-    authenticate_connection, channel_topic, code_key, identity, rendezvous_topic, sign,
+    MemberPort, MemberRecord, ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic,
+    OutgoingJoin, PeerSession, PeeroxideFactory, PositionRow, StoredEvent, SyncEngine, SyncStore,
+    TopicGroups, authenticate_connection, channel_topic, code_key, identity, member_gate,
+    rendezvous_topic, sign,
 };
 
 #[macro_use]
@@ -81,7 +83,7 @@ impl Log {
     }
 }
 
-impl SyncStore for Log {
+impl MemberPort for Log {
     fn local_hub_id(&self) -> NetFuture<'_, String> {
         Box::pin(async { Ok(self.local.clone()) })
     }
@@ -112,6 +114,12 @@ impl SyncStore for Log {
         })
     }
 
+    fn channel_creator<'a>(&'a self, _channel_id: &'a str) -> NetFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+impl SyncStore for Log {
     fn last_sequence<'a>(&'a self, _channel_id: &'a str) -> NetFuture<'a, u64> {
         Box::pin(async { Ok(lock(&self.rows)?.last().map_or(0, |row| row.seq)) })
     }
@@ -164,21 +172,26 @@ impl SyncStore for Log {
     }
 }
 
-/// Records what a `positions_request` asked for.
-#[derive(Default)]
-struct Asked(Mutex<Vec<&'static str>>);
+/// What the Rust hub tells a peer that asks for it again; it replicates no shared projects.
+struct Exchange<'a> {
+    session: &'a PeerSession,
+    engine: &'a SyncEngine<Log>,
+    connection: u64,
+    asked: &'a AtomicUsize,
+}
 
-impl ExchangePort for Asked {
+impl ExchangePort for Exchange<'_> {
     fn offer_again(&self) -> NetFuture<'_, ()> {
-        Box::pin(async {
-            lock(&self.0)?.push("offer_again");
-            Ok(())
-        })
+        Box::pin(async { Ok(()) })
     }
 
     fn exchange(&self) -> NetFuture<'_, ()> {
         Box::pin(async {
-            lock(&self.0)?.push("exchange");
+            let peer = self.session.sync_peer();
+            for frame in self.engine.exchange(self.connection, &peer).await? {
+                self.session.send(&frame).await?;
+            }
+            self.asked.fetch_add(1, Ordering::AcqRel);
             Ok(())
         })
     }
@@ -312,47 +325,95 @@ async fn node_forget(node: &mut JsonProcess, ids: &[String]) -> TestResult {
     Ok(())
 }
 
-/// Carries the frames of both hubs until their logs hold the same events.
-async fn converge(
-    node: &mut JsonProcess,
-    session: &mut PeerSession,
-    engine: &SyncEngine<Log>,
-    log: &Log,
+const QUIET: Duration = Duration::from_millis(300);
+
+/// The Rust end of the connection, with the `positions_request` answered on it.
+struct Replica<'a> {
+    engine: &'a SyncEngine<Log>,
+    log: &'a Arc<Log>,
     connection: u64,
-) -> TestResult<BTreeSet<String>> {
-    let peer = session.sync_peer();
-    let started = tokio::time::Instant::now();
-    while started.elapsed() < WAIT {
-        node.command(node_command("tick", Vec::new())).await?;
-        for frame in engine.tick(connection, &peer).await? {
-            session.send(&frame).await?;
-        }
-        while let Ok(frame) =
-            tokio::time::timeout(Duration::from_millis(300), session.next_frame()).await
-        {
-            let frame = frame?.ok_or_else(|| std::io::Error::other("peer closed"))?;
-            let kind = text_field(&frame.value, "type").unwrap_or_default();
-            if !["ih_have", "ih_pull", "ih_page"].contains(&kind.as_str()) {
-                continue;
-            }
-            let outcome = engine.handle(connection, &peer, (*frame).clone()).await?;
-            assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
-            assert!(outcome.interrupted.is_none(), "{:?}", outcome.interrupted);
-            for reply in outcome.replies {
-                session.send(&reply).await?;
-            }
-        }
-        let held = log.ids()?;
-        if held == node_ids(node, &log.channel).await? {
-            return Ok(held);
+    asked: AtomicUsize,
+}
+
+impl<'a> Replica<'a> {
+    fn new(engine: &'a SyncEngine<Log>, log: &'a Arc<Log>, connection: u64) -> Self {
+        Self {
+            engine,
+            log,
+            connection,
+            asked: AtomicUsize::new(0),
         }
     }
-    Err(std::io::Error::other(format!(
-        "logs differ: rust {:?}, node {:?}",
-        log.ids()?,
-        node_ids(node, &log.channel).await?
-    ))
-    .into())
+
+    /// Handles the frames that arrive until the connection stays quiet for `quiet`.
+    async fn receive(&self, session: &mut PeerSession, quiet: Duration) -> TestResult {
+        let peer = session.sync_peer();
+        while let Ok(frame) = tokio::time::timeout(quiet, session.next_frame()).await {
+            let frame = frame?.ok_or_else(|| std::io::Error::other("peer closed"))?;
+            match text_field(&frame.value, "type").as_deref() {
+                Some("positions_request") => {
+                    let port = Exchange {
+                        session,
+                        engine: self.engine,
+                        connection: self.connection,
+                        asked: &self.asked,
+                    };
+                    session
+                        .answer_positions_request(&frame.value, &port)
+                        .await?;
+                }
+                Some("ih_have" | "ih_pull" | "ih_page") => {
+                    let outcome = self
+                        .engine
+                        .handle(self.connection, &peer, (*frame).clone())
+                        .await?;
+                    assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
+                    assert!(outcome.interrupted.is_none(), "{:?}", outcome.interrupted);
+                    for reply in outcome.replies {
+                        if text_field(&reply, "type").as_deref() == Some("ih_page") {
+                            let gate = member_gate(
+                                Arc::clone(self.log),
+                                &self.log.channel,
+                                &peer.identity.id,
+                            );
+                            session.send_gated(&reply, gate).await?;
+                        } else {
+                            session.send(&reply).await?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Carries the frames of both hubs until their logs hold the same events.
+    async fn converge(
+        &self,
+        node: &mut JsonProcess,
+        session: &mut PeerSession,
+    ) -> TestResult<BTreeSet<String>> {
+        let peer = session.sync_peer();
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < WAIT {
+            node.command(node_command("tick", Vec::new())).await?;
+            for frame in self.engine.tick(self.connection, &peer).await? {
+                session.send(&frame).await?;
+            }
+            self.receive(session, QUIET).await?;
+            let held = self.log.ids()?;
+            if held == node_ids(node, &self.log.channel).await? {
+                return Ok(held);
+            }
+        }
+        Err(std::io::Error::other(format!(
+            "logs differ: rust {:?}, node {:?}",
+            self.log.ids()?,
+            node_ids(node, &self.log.channel).await?
+        ))
+        .into())
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -442,7 +503,9 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
 
     // Both logs complete.
     publish(&log, &who, 5)?;
-    let all = converge(&mut node, &mut session, &engine, &log, 1).await?;
+    let all = Replica::new(&engine, &log, 1)
+        .converge(&mut node, &mut session)
+        .await?;
     assert_eq!(log.of_signer(&rust_hub)?.len(), 5);
     assert!(!log.of_signer(&node_hub)?.is_empty());
 
@@ -454,7 +517,9 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
         };
         managed.apply(state, &groups(topic)).await?;
         publish(&log, &who, 1)?;
-        converge(&mut node, &mut session, &engine, &log, 1).await?;
+        Replica::new(&engine, &log, 1)
+            .converge(&mut node, &mut session)
+            .await?;
     }
 
     // A hole in the middle of the 1.0.2 log: its head does not move, and it keeps its cursor.
@@ -465,7 +530,9 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
     assert!(!node_ids(&mut node, &channel).await?.contains(&holes[0]));
     node.command(toggle(true)).await?;
     let mut session = connect(&mut managed, topic, &who).await?;
-    let repaired = converge(&mut node, &mut session, &engine, &log, 2).await?;
+    let repaired = Replica::new(&engine, &log, 2)
+        .converge(&mut node, &mut session)
+        .await?;
     assert!(repaired.is_superset(&all));
 
     // A hole in the Rust log, below its head, while the engine keeps its cursor.
@@ -476,7 +543,9 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
     disconnect(&mut managed, session, &engine, 2).await?;
     log.forget(&holes)?;
     let mut session = connect(&mut managed, topic, &who).await?;
-    let repaired = converge(&mut node, &mut session, &engine, &log, 3).await?;
+    let repaired = Replica::new(&engine, &log, 3)
+        .converge(&mut node, &mut session)
+        .await?;
     assert!(holes.iter().all(|id| repaired.contains(id)));
 
     // The Rust hub starts again from an older copy and writes more than it had lost, so that its
@@ -489,7 +558,9 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
     publish(&log, &who, lost.len() + 3)?;
     let written: Vec<String> = log.ids()?.difference(&before).cloned().collect();
     let mut session = connect(&mut managed, topic, &who).await?;
-    let repaired = converge(&mut node, &mut session, &engine, &log, 1).await?;
+    let repaired = Replica::new(&engine, &log, 1)
+        .converge(&mut node, &mut session)
+        .await?;
     assert!(lost.iter().chain(&written).all(|id| repaired.contains(id)));
 
     // The 1.0.2 hub comes back with an older copy of its log and takes its restore steps.
@@ -502,30 +573,34 @@ async fn gaps_and_older_copies_are_repaired_with_a_real_1_0_2_hub() -> TestResul
         .await?;
     node.command(toggle(true)).await?;
     let mut session = connect(&mut managed, topic, &who).await?;
-    let repaired = converge(&mut node, &mut session, &engine, &log, 4).await?;
+    let repaired = Replica::new(&engine, &log, 4)
+        .converge(&mut node, &mut session)
+        .await?;
     assert!(lost.iter().all(|id| repaired.contains(id)));
 
-    // Its `positions_request` is answered before its own deadline, so it keeps the connection.
-    let asked = Asked::default();
+    // A hole on a live connection: 1.0.2 only compares positions again after asking with
+    // `positions_request`, and the answer has its own deadline there.
+    let holes = vec![log.of_signer(&rust_hub)?[0].clone()];
+    let replica = Replica::new(&engine, &log, 4);
+    // 1.0.2 does not look for holes again if a page it asked for before arrives during the
+    // exchange, so nothing may be in course here.
+    replica
+        .receive(&mut session, Duration::from_secs(2))
+        .await?;
+    node_forget(&mut node, &holes).await?;
     let pending = node.send(node_command("reconcile", Vec::new())).await?;
-    let request = tokio::time::timeout(WAIT, async {
-        loop {
-            let frame = session
-                .next_frame()
-                .await?
-                .ok_or_else(|| std::io::Error::other("peer closed before asking"))?;
-            if text_field(&frame.value, "type").as_deref() == Some("positions_request") {
-                return TestResult::Ok(frame.value.clone());
-            }
-        }
-    })
-    .await??;
     let started = tokio::time::Instant::now();
-    session.answer_positions_request(&request, &asked).await?;
+    while replica.asked.load(Ordering::Acquire) == 0 {
+        assert!(started.elapsed() < WAIT, "1.0.2 did not ask");
+        replica.receive(&mut session, QUIET).await?;
+    }
     let reply = node.reply(pending).await?;
-    assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(number_field(&reply, "online"), Some(1.0));
-    assert_eq!(*lock(&asked.0)?, ["offer_again", "exchange"]);
+    // Neither hub runs a cycle here: the hole closes with what `exchange` sends.
+    while !node_ids(&mut node, &channel).await?.contains(&holes[0]) {
+        assert!(started.elapsed() < WAIT, "the hole is still there");
+        replica.receive(&mut session, QUIET).await?;
+    }
     let reply = node.command(node_command("peers", Vec::new())).await?;
     assert_eq!(number_field(&reply, "count"), Some(1.0));
     assert!(!session.closed());
