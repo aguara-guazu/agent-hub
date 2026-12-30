@@ -2,18 +2,51 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hub_contracts::Secret;
 use hub_js::JsValue;
 use hub_net::{
-    HubNetwork, NetworkConfig, NetworkTopic, PeerSession, authenticate_connection, identity,
+    AdmissionAttempt, AdmissionGrant, AdmissionPort, HubNetwork, JoinAccepted, JoinCoordinator,
+    JoinLeader, JoinPeer, JoinResult, NetError, NetFuture, NetworkConfig, NetworkTopic,
+    PeerSession, authenticate_connection, code_key, identity,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const LARGE_BYTES: usize = 1_100_000;
+
+struct Admission {
+    key: Secret,
+    completed: Mutex<usize>,
+}
+
+impl AdmissionPort for Admission {
+    fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>> {
+        Box::pin(async move {
+            if !attempt.proof_valid(&self.key)? {
+                return Ok(None);
+            }
+            Ok(Some(AdmissionGrant {
+                key: self.key.clone(),
+                roster: command(vec![("version", JsValue::Number(1.0))]),
+                project: (attempt.protocol == 2).then(|| command(vec![("status", text("none"))])),
+            }))
+        })
+    }
+
+    fn complete(&self, _accepted: JoinAccepted) -> NetFuture<'_, ()> {
+        Box::pin(async move {
+            *self
+                .completed
+                .lock()
+                .map_err(|_| NetError::new(500, "test_lock", "lock poisoned"))? += 1;
+            Ok(())
+        })
+    }
+}
 
 struct JsonProcess {
     child: Child,
@@ -253,15 +286,28 @@ async fn rust_network(
     Ok(network)
 }
 
+fn rust_identity() -> Result<hub_net::Identity, NetError> {
+    identity(
+        Some(Secret::new("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk")),
+        "Rust product",
+    )
+}
+
 async fn session(network: &mut HubNetwork) -> TestResult<PeerSession> {
     let connection = tokio::time::timeout(Duration::from_secs(60), network.next_connection())
         .await?
         .ok_or_else(|| std::io::Error::other("network stopped before connection"))?;
-    let identity = identity(
-        Some(Secret::new("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk")),
-        "Rust product",
-    )?;
+    let identity = rust_identity()?;
     Ok(authenticate_connection(connection, &identity, network.public_key(), &[]).await?)
+}
+
+fn join_peer(session: &PeerSession) -> Result<JoinPeer, NetError> {
+    Ok(JoinPeer {
+        identity: session.identity.clone(),
+        local_hub_id: rust_identity()?.public().id.clone(),
+        local_noise: session.local_noise.clone(),
+        remote_noise: session.remote_noise.clone(),
+    })
 }
 
 async fn expect_probe(session: &mut PeerSession) -> TestResult {
@@ -323,6 +369,24 @@ fn send_deep(depth: u32) -> JsValue {
     command(vec![
         ("cmd", text("send_deep")),
         ("depth", JsValue::Number(f64::from(depth))),
+    ])
+}
+
+fn set_join_code(code: &Secret) -> JsValue {
+    command(vec![
+        ("cmd", text("set_join_code")),
+        ("code", text(code.expose())),
+    ])
+}
+
+fn start_join(topic: [u8; 32], code: &Secret, request: &str, nonce: &str, protocol: u8) -> JsValue {
+    command(vec![
+        ("cmd", text("start_join")),
+        ("topic", text(&hex::encode(topic))),
+        ("code", text(code.expose())),
+        ("request", text(request)),
+        ("nonce", text(nonce)),
+        ("protocol", JsValue::Number(f64::from(protocol))),
     ])
 }
 
@@ -439,10 +503,39 @@ async fn run() -> TestResult {
         ])
         .await?;
     wait_topic(&mut first, node_server_join).await?;
-    first
-        .send_join(&node_server_join, &join("rust-client-live"))
+    let node_code = Secret::new("node-owner-code-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    node_server.command(set_join_code(&node_code)).await?;
+    let completion = Arc::new(Admission {
+        key: code_key(&node_code),
+        completed: Mutex::new(0),
+    });
+    let rust_joiner = JoinCoordinator::new(Arc::clone(&completion));
+    let request = rust_joiner.begin(
+        &join_peer(&first)?,
+        &completion.key,
+        JoinLeader {
+            id: "rust-leader".to_owned(),
+            label: "Rust leader".to_owned(),
+        },
+        "018f47f2-a667-7ba4-a43f-f4ac61844f4f",
+        "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        1_000,
+    )?;
+    first.send_join(&node_server_join, &request).await?;
+    let response = tokio::time::timeout(Duration::from_secs(60), first.next_frame())
+        .await??
+        .ok_or_else(|| std::io::Error::other("Node creator sent no join result"))?;
+    let joined = rust_joiner
+        .handle_result(&join_peer(&first)?, &response.value, response.bytes, 1_001)
         .await?;
-    node_server.frame("rust-client-live").await?;
+    assert_eq!(joined, JoinResult::Accepted { legacy: false });
+    assert_eq!(
+        *completion
+            .completed
+            .lock()
+            .map_err(|_| std::io::Error::other("join completion lock poisoned"))?,
+        1
+    );
     rust_client
         .reconcile_topics(&[NetworkTopic {
             topic: node_server_topic,
@@ -521,6 +614,36 @@ async fn run() -> TestResult {
         .await?;
     node_try_join(&mut node_client_one, node_client_join, "node-client-live").await?;
     expect_join(&mut third, "node-client-live").await?;
+    let rust_code = Secret::new("rust-owner-code-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let admission = Arc::new(Admission {
+        key: code_key(&rust_code),
+        completed: Mutex::new(0),
+    });
+    let rust_creator = JoinCoordinator::new(Arc::clone(&admission));
+    let v2_request = "018f47f2-a668-7ba4-a43f-f4ac61844f4f";
+    let sent = node_client_one
+        .command(start_join(
+            node_client_join,
+            &rust_code,
+            v2_request,
+            "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH",
+            2,
+        ))
+        .await?;
+    assert!(matches!(sent.get("sent"), Some(JsValue::Bool(true))));
+    let join_frame = tokio::time::timeout(Duration::from_secs(60), third.next_frame())
+        .await??
+        .ok_or_else(|| std::io::Error::other("Node sent no V2 join"))?;
+    let join_response = rust_creator
+        .handle_request(
+            &join_peer(&third)?,
+            &join_frame.value,
+            join_frame.bytes,
+            2_000,
+        )
+        .await?;
+    third.send(&join_response).await?;
+    node_client_one.event("join_complete").await?;
     node_client_one.kill().await;
     let closed = tokio::time::timeout(Duration::from_secs(30), third.next_frame()).await?;
     if !matches!(closed, Ok(None) | Err(_)) {
@@ -554,6 +677,31 @@ async fn run() -> TestResult {
     )
     .await?;
     expect_join(&mut fourth, "node-client-reconnected").await?;
+    let v1_request = "018f47f2-a669-7ba4-a43f-f4ac61844f4f";
+    let sent = node_client_two
+        .command(start_join(
+            node_client_join,
+            &rust_code,
+            v1_request,
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+            1,
+        ))
+        .await?;
+    assert!(matches!(sent.get("sent"), Some(JsValue::Bool(true))));
+    let join_frame = tokio::time::timeout(Duration::from_secs(60), fourth.next_frame())
+        .await??
+        .ok_or_else(|| std::io::Error::other("Node sent no V1 join"))?;
+    let join_response = rust_creator
+        .handle_request(
+            &join_peer(&fourth)?,
+            &join_frame.value,
+            join_frame.bytes,
+            3_000,
+        )
+        .await?;
+    assert!(join_response.get("version").is_none());
+    fourth.send(&join_response).await?;
+    node_client_two.event("join_complete").await?;
     fourth.send(&probe("rust-server-2")).await?;
     node_client_two.frame("rust-server-2").await?;
 

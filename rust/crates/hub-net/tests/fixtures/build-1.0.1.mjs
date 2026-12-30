@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { cp, mkdir, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -36,6 +36,14 @@ const options = {
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/network.ts')], outfile: path.join(output, 'real-network.mjs') })
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/crypto.ts')], outfile: path.join(output, 'real-crypto.mjs') })
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/invitation-code.ts')], outfile: path.join(output, 'real-invitation.mjs') })
+const interhubEntry = path.join(output, 'interhub-entry.ts')
+const interhubSource = await readFile(path.join(source, 'packages/memory/src/interhub/network.ts'), 'utf8')
+const proofStart = interhubSource.indexOf('/** DHT rendezvous')
+const proofEnd = interhubSource.indexOf('/** Role a join code')
+if (proofStart < 0 || proofEnd <= proofStart) throw new Error('no se encontró el bloque de proofs de 1.0.1')
+const cryptoSource = path.join(source, 'packages/memory/src/sharing/crypto.ts')
+await writeFile(interhubEntry, `import { createHmac, timingSafeEqual } from 'node:crypto'\nimport { canonical, digest } from ${JSON.stringify(cryptoSource)}\n${interhubSource.slice(proofStart, proofEnd)}\n`)
+await esbuild.build({ ...options, entryPoints: [interhubEntry], outfile: path.join(output, 'real-interhub.mjs') })
 await symlink(path.join(repository, 'node_modules'), path.join(output, 'node_modules'), 'dir')
 await mkdir(path.join(output, 'node'), { recursive: true })
 await cp(new URL('./node/bootstrap.mjs', import.meta.url), path.join(output, 'node/bootstrap.mjs'))

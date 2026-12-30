@@ -4,6 +4,7 @@ mod crypto;
 mod error;
 mod invitation;
 mod join;
+mod join_protocol;
 mod network;
 mod protocol;
 mod schema;
@@ -22,6 +23,10 @@ pub use invitation::{
 pub use join::{
     JoinTranscript, channel_topic, code_key, join_proof_v1, join_proof_v2, rendezvous_topic,
     same_proof,
+};
+pub use join_protocol::{
+    AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, JoinAccepted,
+    JoinCoordinator, JoinLeader, JoinPeer, JoinResult,
 };
 pub use network::{
     HubNetwork, ManagedNetwork, ModuleState, NetFuture, NetworkConfig, NetworkDriver,

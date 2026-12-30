@@ -1,0 +1,269 @@
+use std::error::Error;
+use std::sync::{Arc, Mutex};
+
+use hub_contracts::Secret;
+use hub_contracts::interhub::InterhubPeerIdentity;
+use hub_js::JsValue;
+use hub_net::{
+    AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, JoinCoordinator,
+    JoinLeader, JoinPeer, JoinResult, NetError, NetFuture,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+const NOW: i64 = 1_000_000;
+
+struct Port {
+    key: Secret,
+    admitted: Mutex<usize>,
+    completed: Mutex<usize>,
+}
+
+impl AdmissionPort for Port {
+    fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>> {
+        Box::pin(async move {
+            *self.admitted.lock().map_err(|_| lock_error())? += 1;
+            if attempt.proof_valid(&self.key)? {
+                Ok(Some(AdmissionGrant {
+                    key: self.key.clone(),
+                    roster: object(vec![("version", JsValue::Number(1.0))]),
+                    project: (attempt.protocol == 2)
+                        .then(|| object(vec![("status", text("none"))])),
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    fn complete(&self, _accepted: hub_net::JoinAccepted) -> NetFuture<'_, ()> {
+        Box::pin(async move {
+            *self.completed.lock().map_err(|_| lock_error())? += 1;
+            Ok(())
+        })
+    }
+}
+
+fn lock_error() -> NetError {
+    NetError::new(500, "test_lock", "lock poisoned")
+}
+
+fn text(value: &str) -> JsValue {
+    JsValue::String(value.into())
+}
+
+fn object(entries: Vec<(&str, JsValue)>) -> JsValue {
+    JsValue::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect(),
+    )
+}
+
+fn identity(id: char) -> InterhubPeerIdentity {
+    InterhubPeerIdentity {
+        id: id.to_string().repeat(64),
+        signing: format!("signing-{id}"),
+        encryption: format!("encryption-{id}"),
+        name: format!("Hub {id}"),
+    }
+}
+
+fn peers() -> (JoinPeer, JoinPeer) {
+    (
+        JoinPeer {
+            identity: identity('a'),
+            local_hub_id: "b".repeat(64),
+            local_noise: "1".repeat(64),
+            remote_noise: "2".repeat(64),
+        },
+        JoinPeer {
+            identity: identity('b'),
+            local_hub_id: "a".repeat(64),
+            local_noise: "2".repeat(64),
+            remote_noise: "1".repeat(64),
+        },
+    )
+}
+
+#[tokio::test]
+async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> TestResult {
+    let port = Arc::new(Port {
+        key: Secret::new("11".repeat(32)),
+        admitted: Mutex::new(0),
+        completed: Mutex::new(0),
+    });
+    let joiner = JoinCoordinator::new(Arc::clone(&port));
+    let creator = JoinCoordinator::new(Arc::clone(&port));
+    let (joiner_peer, creator_peer) = peers();
+    let leader = JoinLeader {
+        id: "leader".to_owned(),
+        label: "Líder".to_owned(),
+    };
+
+    let request = joiner.begin(
+        &joiner_peer,
+        &port.key,
+        leader,
+        "018f47f2-a661-7b7d-a847-327e7928e912",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        NOW,
+    )?;
+    let response = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW)
+        .await?;
+    let result = joiner
+        .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
+        .await?;
+    assert!(matches!(result, JoinResult::Accepted { legacy: false }));
+    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
+
+    assert!(
+        joiner
+            .handle_result(&joiner_peer, &response, 1_024, NOW + 2)
+            .await
+            .is_err()
+    );
+    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
+
+    let second = joiner.begin(
+        &joiner_peer,
+        &port.key,
+        JoinLeader {
+            id: "leader".to_owned(),
+            label: "Líder".to_owned(),
+        },
+        "018f47f2-a662-7ba4-a43f-f4ac61844f4f",
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        NOW,
+    )?;
+    let second_response = creator
+        .handle_request(&creator_peer, &second, 4_096, NOW)
+        .await?;
+    let wrong_peer = JoinPeer {
+        identity: identity('c'),
+        ..joiner_peer.clone()
+    };
+    assert!(
+        joiner
+            .handle_result(&wrong_peer, &second_response, 1_024, NOW + 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        joiner
+            .handle_result(&joiner_peer, &second_response, 1_024, NOW + 20_001)
+            .await
+            .is_err()
+    );
+    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn false_and_cross_channel_proofs_return_only_generic_refusal() -> TestResult {
+    let port = Arc::new(Port {
+        key: Secret::new("22".repeat(32)),
+        admitted: Mutex::new(0),
+        completed: Mutex::new(0),
+    });
+    let joiner = JoinCoordinator::new(Arc::clone(&port));
+    let creator = JoinCoordinator::new(Arc::clone(&port));
+    let (joiner_peer, creator_peer) = peers();
+    let wrong = Secret::new("33".repeat(32));
+    let request = joiner.begin(
+        &joiner_peer,
+        &wrong,
+        JoinLeader {
+            id: "leader".to_owned(),
+            label: "Líder".to_owned(),
+        },
+        "018f47f2-a663-7ba4-a43f-f4ac61844f4f",
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        NOW,
+    )?;
+    let response = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW)
+        .await?;
+    let repeated = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW + 1)
+        .await?;
+    assert_eq!(repeated, response);
+    assert_eq!(*port.admitted.lock().map_err(|_| lock_error())?, 2);
+    assert_eq!(response.get("ok"), Some(&JsValue::Bool(false)));
+    assert!(INVALID_JOIN_MESSAGE.contains("Código inválido o revocado"));
+    assert!(response.get("roster").is_none());
+    assert!(response.get("project").is_none());
+    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
+    let port = Arc::new(Port {
+        key: Secret::new("44".repeat(32)),
+        admitted: Mutex::new(0),
+        completed: Mutex::new(0),
+    });
+    let joiner = JoinCoordinator::new(Arc::clone(&port));
+    let creator = JoinCoordinator::new(Arc::clone(&port));
+    let (joiner_peer, creator_peer) = peers();
+    for (index, request) in [
+        "018f47f2-a664-7ba4-a43f-f4ac61844f4f",
+        "018f47f2-a665-7ba4-a43f-f4ac61844f4f",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        joiner.begin(
+            &joiner_peer,
+            &port.key,
+            JoinLeader {
+                id: "leader".to_owned(),
+                label: "Líder".to_owned(),
+            },
+            request,
+            if index == 0 {
+                "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+            } else {
+                "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+            },
+            NOW,
+        )?;
+        let refusal = object(vec![
+            ("type", text("ih_join_result")),
+            ("request", text(request)),
+            ("ok", JsValue::Bool(false)),
+        ]);
+        let result = joiner
+            .handle_result(&joiner_peer, &refusal, 128, NOW + 1)
+            .await?;
+        assert_eq!(
+            result,
+            JoinResult::Refused {
+                retry_legacy: index == 1
+            }
+        );
+    }
+
+    let request = joiner.begin(
+        &joiner_peer,
+        &port.key,
+        JoinLeader {
+            id: "leader".to_owned(),
+            label: "Líder".to_owned(),
+        },
+        "018f47f2-a666-7ba4-a43f-f4ac61844f4f",
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        NOW,
+    )?;
+    let response = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW)
+        .await?;
+    assert!(response.get("version").is_none());
+    let result = joiner
+        .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
+        .await?;
+    assert_eq!(result, JoinResult::Accepted { legacy: true });
+    Ok(())
+}
