@@ -3,6 +3,7 @@
 pub mod activation;
 pub mod admin;
 pub mod archive;
+pub mod artifacts;
 pub mod automation;
 mod automation_routes;
 pub mod contract;
