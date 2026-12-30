@@ -12,7 +12,7 @@
  * carpetas también viven las skills personales y no se tocan.
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { renderSkillMd, SKILL_FILENAME, type SnapshotSkill } from '@agenthub/shared'
@@ -160,6 +160,12 @@ export function planSkills(
   return [changes, drift]
 }
 
+/** Entradas de una carpeta del store que el hub no escribe. */
+function foreignEntries(dir: string): string[] {
+  if (!existsSync(dir) || lstatSync(dir).isSymbolicLink()) return []
+  return readdirSync(dir).filter((name) => name !== SKILL_FILENAME).sort()
+}
+
 /** Da de baja solo lo que el manifiesto dice que puso el hub. */
 function planRemovals(
   home: string,
@@ -177,7 +183,7 @@ function planRemovals(
   for (const root of [...roots, ...legacyRoots, store]) {
     for (const slug of manifest.skillsFor(root).sort()) {
       if (slug in wanted && !legacyRoots.includes(root)) continue
-      const path = join(root, slug)
+      let path = join(root, slug)
       if (root === store) {
         // Another client's link is a live reference, even if this client's snapshot is OFF.
         if (Object.entries(manifest.skills).some(([otherRoot, slugs]) =>
@@ -196,6 +202,18 @@ function planRemovals(
             ),
           )
           continue
+        }
+        // El manifiesto sólo registra SKILL.md: con otras entradas en la carpeta se borra ese archivo y no el árbol.
+        const foreign = foreignEntries(path)
+        if (foreign.length > 0) {
+          drift.push(
+            driftItem(
+              path,
+              regionLabel(TREE_REGION),
+              `salió del snapshot, pero la carpeta tiene contenido que no puso el hub (${foreign.join(', ')}); se borra sólo ${SKILL_FILENAME}`,
+            ),
+          )
+          path = storeFile(home, slug)
         }
       }
       const [change, items] = planDelete({
