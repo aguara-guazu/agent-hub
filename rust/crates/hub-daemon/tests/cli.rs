@@ -253,6 +253,23 @@ fn the_commands_of_the_person_as_in_1_0_x() {
             step(&["why", "a__b"]),
             step(&["why", "nada"]),
             step(&["gateway"]),
+            Step {
+                input: concat!(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                    "\n",
+                ),
+                ..step(&[
+                    "gateway",
+                    "--agent",
+                    "id-claude_code",
+                    "--state-dir",
+                    "state",
+                ])
+            },
             step(&["chat"]),
             step(&["chat-protocol"]),
             step(&["chat-bridge"]),
@@ -277,6 +294,11 @@ fn the_commands_of_the_person_as_in_1_0_x() {
     );
     assert!(outcomes[6].out.contains("Máquina enrolada: equipo (m)"));
     assert!(outcomes[8].out.contains("+ "));
+    assert!(
+        outcomes
+            .iter()
+            .any(|found| found.out.contains("serverInfo"))
+    );
     stage.close();
 }
 
