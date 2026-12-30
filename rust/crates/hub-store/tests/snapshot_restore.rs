@@ -120,8 +120,11 @@ fn applied() {
     assert!(!store.recovery_pending().unwrap());
     let receipt = store.create(CreateOptions::default()).unwrap();
     change(&root);
+    // An archive from outside the profile is staged as a copy that the finished restore removes.
+    let outside = root.join("outside.snapshot");
+    fs::copy(&receipt.path, &outside).unwrap();
     store
-        .prepare_restore(&receipt.path, PrepareOptions::default())
+        .prepare_restore(&outside, PrepareOptions::default())
         .unwrap();
     assert!(store.recovery_pending().unwrap());
 
@@ -142,6 +145,7 @@ fn applied() {
     // Files added after the backup stay.
     assert!(originals.join("later.txt").exists());
     assert_eq!(leftovers(&root), Vec::<String>::new());
+    assert!(outside.exists() && receipt.path.exists());
     drop(Database::open(&memory_file(&root), DatabaseOptions::default()).unwrap());
     assert_eq!(
         store.recover_at_startup().unwrap().action,

@@ -106,7 +106,7 @@ pub(crate) fn clip(millis: i64) -> Option<i64> {
 }
 
 /// Days since 1970-01-01 in the proleptic Gregorian calendar; `day` may exceed the month.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

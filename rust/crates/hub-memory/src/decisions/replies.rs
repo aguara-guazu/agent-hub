@@ -22,7 +22,8 @@ const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 static ADDRESS: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::with_flags(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", "i").ok());
+    // Spelled with both cases: the `i` flag of `regress` also folds `\u{212a}` and `\u{17f}` into ASCII.
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").ok());
 
 #[derive(Clone, Debug, Default)]
 pub struct ReplyPoll {

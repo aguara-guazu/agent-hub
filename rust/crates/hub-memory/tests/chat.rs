@@ -218,6 +218,11 @@ impl Side {
         })
     }
 
+    async fn does(&self, agent: &str, operation: &str, input: Value) -> Value {
+        let asked = [json!(agent), json!(operation), input];
+        self.run("call", &asked).await.unwrap().to_serde()
+    }
+
     async fn run(&self, name: &str, args: &[Value]) -> Result<JsValue, Error> {
         let text = |at: usize| args.get(at).and_then(Value::as_str).map(str::to_owned);
         let input = args.first().cloned().unwrap_or(Value::Null);
@@ -344,7 +349,7 @@ fn arguments(name: &str) -> usize {
     }
 }
 
-async fn ours(memory: &Path, agents: &Value, steps: &[Value]) -> Vec<String> {
+fn opened(memory: &Path, agents: &Value) -> Side {
     let toggles = Arc::new(Toggles::default());
     let context = context(memory, toggles.clone(), Arc::new(Quiet));
     let unmeasured = toggles.unmeasured.clone();
@@ -367,14 +372,18 @@ async fn ours(memory: &Path, agents: &Value, steps: &[Value]) -> Vec<String> {
                 .is_some_and(|refused| refused.contains(&json!(agent)))
         }),
     };
-    let mut side = Side {
+    Side {
         runtime: Runtime::new(chat.clone(), reach),
         chat,
         world,
         toggles,
         agents: agents.clone(),
         kept: HashMap::new(),
-    };
+    }
+}
+
+async fn ours(memory: &Path, agents: &Value, steps: &[Value]) -> Vec<String> {
+    let mut side = opened(memory, agents);
     let mut answers = Vec::new();
     for step in steps {
         let step = step.as_array().unwrap();
@@ -619,8 +628,11 @@ fn opening(folder: &Path) -> Vec<Value> {
         ])
     };
     let inside = |name: &str| folder.join(name).to_string_lossy().replace('\\', "\\\\");
+    let mut own = vec![inside("uno")];
+    // There 1.0.3 does not see that a worktree is of the repository of a project.
+    own.extend(cfg!(windows).then(|| inside("uno-rama")));
     let mut steps = vec![
-        project(1, "Uno", json!([inside("uno")])),
+        project(1, "Uno", json!(own)),
         project(2, "Dos", json!([inside("dos"), "/synthetic/nowhere"])),
         project(3, "Tres", json!([])),
         json!([
@@ -1393,4 +1405,67 @@ fn the_same_answers_as_1_0_3() {
     for seed in seeds.split(',') {
         compare(&format!("seed {seed}"), seed.parse().unwrap(), count);
     }
+}
+
+/// The hook of a program may leave at any moment, also while it takes what there is for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_that_leaves_loses_no_message() {
+    let folder = Folder::new("leaves");
+    let memory = folder.0.join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    migrate_file(
+        &memory.join("memory-v1.sqlite"),
+        MigrationOptions::default(),
+    )
+    .unwrap();
+    let mut side = opened(&memory, &agents(&folder.0));
+    for (agent, nick) in [("ana", "Ana"), ("beto", "Beto")] {
+        let joined = side.does(agent, "chat_join", json!({})).await;
+        side.kept.insert(agent.to_owned(), joined.clone());
+        let name = json!({ "session_key": joined["session_key"], "nickname": nick });
+        side.does(agent, "chat_set_nick", name).await;
+    }
+    let ana = side.kept["ana"]["session_key"].clone();
+    let beto = side.kept["beto"]["session"]["id"].clone();
+    let channel = json!({ "session_key": ana, "task_key": "t", "name": "Canal" });
+    let made = side.does("ana", "chat_create_channel", channel).await;
+    let channel = made["channel"]["id"].clone();
+    let together = format!(
+        "UPDATE chat_sessions SET channel_id='{}',capability='hook',state='idle',team_seen=1",
+        channel.as_str().unwrap()
+    );
+    side.sql(together).await.unwrap();
+    let mut told = 0;
+    for turn in 0..150_u64 {
+        let message = json!({
+            "session_key": ana,
+            "channel_id": channel,
+            "title": "Tema",
+            "text": "Hola",
+            "request_id": format!("r{turn}"),
+            "mentions": [beto],
+        });
+        side.does("ana", "chat_send", message).await;
+        let (handle, client) = Cancel::pair();
+        let leaves = async {
+            tokio::time::sleep(Duration::from_micros(turn * 20)).await;
+            handle.cancel();
+        };
+        let waiting = side.runtime.wait(beto.as_str().unwrap(), None, &client);
+        let answer = tokio::join!(waiting, leaves).0.unwrap().to_serde();
+        let last = "SELECT message_id,notified_at FROM chat_deliveries ORDER BY rowid DESC LIMIT 1";
+        // What the hook had begun may still be on its way to the database.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let last = side.sql(last.to_owned()).await.unwrap()[0].to_serde();
+        let heard = answer["messages"].as_array().unwrap();
+        let heard = heard.contains(&last["message_id"]);
+        assert_eq!(
+            heard,
+            last["notified_at"].is_string(),
+            "turn {turn}: {last}"
+        );
+        told += usize::from(heard);
+    }
+    assert!(told > 0);
+    side.chat.store.context.db.close();
 }

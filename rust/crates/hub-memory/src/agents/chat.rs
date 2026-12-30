@@ -317,6 +317,11 @@ impl Chat {
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
+    /// Whether the program of `agent` may ask how much quota it has left.
+    pub(super) fn may_ask(&self, agent: &str) -> bool {
+        (self.quotas)(agent)
+    }
+
     fn setting(&self) -> Setting {
         let context = &self.store.context;
         Setting {

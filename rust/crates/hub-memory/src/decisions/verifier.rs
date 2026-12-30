@@ -47,8 +47,39 @@ patterns! {
     FORWARDED = r"^begin forwarded message";
 }
 
+/// The `i` flag of `regress` folds two letters into ASCII ones, which JavaScript does not: they are
+/// matched as symbols of the same length, so that the groups keep their place in `text`.
+fn unfolded(text: &str) -> String {
+    text.replace('\u{17f}', "\u{a4}")
+        .replace('\u{212a}', "\u{2022}")
+}
+
 fn found<'a>(pattern: &LazyLock<Option<Regex>>, text: &'a str) -> Option<(&'a str, Match)> {
-    Some((text, pattern.as_ref()?.find(text)?))
+    Some((text, pattern.as_ref()?.find(&unfolded(text))?))
+}
+
+/// Whether a line quotes another message. Its bounded repetitions count UTF-16 units, as in
+/// JavaScript, so a character beyond the basic plane is matched as two.
+fn quotes(pattern: &LazyLock<Option<Regex>>, line: &str) -> bool {
+    let wide: String = line
+        .chars()
+        .flat_map(|char| {
+            let shown = if char.len_utf16() == 2 {
+                '\u{e000}'
+            } else {
+                char
+            };
+            std::iter::repeat_n(shown, char.len_utf16())
+        })
+        .collect();
+    matches(pattern, &wide)
+}
+
+/// The ordinal and the text of a `Seguimiento N:` line. The text is bounded in UTF-16 units.
+fn follow_up(line: &str) -> Option<(&str, &str)> {
+    let follow = found(&FOLLOW_UP, line)?;
+    let (ordinal, text) = (group(&follow, 1)?, group(&follow, 2)?);
+    (text.encode_utf16().count() <= MAX_FOLLOW_UP_CHARS).then_some((ordinal, text))
 }
 
 fn matches(pattern: &LazyLock<Option<Regex>>, text: &str) -> bool {
@@ -115,17 +146,16 @@ pub fn parse_reply(text: &str) -> ParsedReply {
         return ambiguous();
     };
     for line in rest {
-        let Some(follow) = found(&FOLLOW_UP, line) else {
+        let Some((ordinal, text)) = follow_up(line) else {
             return ambiguous();
         };
-        let ordinal = group(&follow, 1).and_then(|number| number.parse::<i64>().ok());
-        let ordinal = ordinal.unwrap_or(0);
+        let ordinal = ordinal.parse::<i64>().unwrap_or(0);
         if ordinal < 1 || follow_ups.iter().any(|one| one.ordinal == ordinal) {
             return ambiguous();
         }
         follow_ups.push(FollowUpText {
             ordinal,
-            text: trimmed(group(&follow, 2).unwrap_or_default()).to_owned(),
+            text: trimmed(text).to_owned(),
         });
     }
     parsed
@@ -209,10 +239,10 @@ pub fn extract_new_text(raw: &str) -> Option<String> {
     ];
     let head = lines(raw)
         .map(trimmed)
-        .take_while(|line| !quote.iter().any(|pattern| matches(pattern, line)))
+        .take_while(|line| !quote.iter().any(|pattern| quotes(pattern, line)))
         .take_while(|line| !matches(&SIGNATURE, line));
     let body: Vec<&str> = head.filter(|line| !line.is_empty()).collect();
-    let follows = body.iter().skip(1).all(|line| matches(&FOLLOW_UP, line));
+    let follows = body.iter().skip(1).all(|line| follow_up(line).is_some());
     (!body.is_empty() && follows).then(|| body.join("\n"))
 }
 

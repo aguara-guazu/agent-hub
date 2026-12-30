@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hub_daemon::chat::protocol::{ChatProtocol, Format, Handlers, Launch, McpServer};
+use hub_daemon::chat::protocol::{
+    ChatProtocol, Format, Handlers, Launch, McpServer, chat_executable, missing_runtime,
+};
 use serde_json::{Value, json};
 
 fn scenarios() -> Vec<Value> {
@@ -369,4 +371,26 @@ async fn a_grandchild_with_the_output_does_not_delay_the_end() {
     let protocol = ChatProtocol::spawn(Format::Acp, &launch).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(5), protocol.closed()).await;
     assert!(ended.is_ok(), "the end waits for the grandchild");
+}
+
+#[test]
+fn an_npm_install_without_node_says_so() {
+    let directory = std::env::temp_dir().join(format!("hub-runtime-{}", std::process::id()));
+    let package = directory.join("node_modules/@openai/codex");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"bin":{"codex":"codex.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("codex.js"), "").unwrap();
+    let search = directory.to_string_lossy().into_owned();
+    let executable = chat_executable("codex", &search, Path::new("node"), true);
+    let reason = missing_runtime(&executable, &search, true).unwrap();
+    assert!(reason.starts_with("Falta Node.js"), "{reason}");
+    std::fs::write(directory.join("node.exe"), "").unwrap();
+    assert_eq!(missing_runtime(&executable, &search, true), None);
+    let native = chat_executable("claude", &search, Path::new("node"), true);
+    assert_eq!(missing_runtime(&native, &search, true), None);
+    std::fs::remove_dir_all(directory).unwrap();
 }

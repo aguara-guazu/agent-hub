@@ -2,7 +2,7 @@
 //!
 //! The operating system only names the current zone; its rules are never read.
 
-use crate::date::{MS_PER_DAY, civil_from_days, clip};
+use crate::date::{MS_PER_DAY, civil_from_days, clip, days_from_civil};
 use chrono::{DateTime, Offset, TimeZone};
 
 pub use chrono_tz::Tz;
@@ -64,6 +64,11 @@ pub fn local_to_utc(zone: Tz, wall: i64) -> Option<i64> {
         None => wall - offset_millis(zone, wall - MS_PER_DAY)?,
     };
     clip(utc)
+}
+
+/// Midnight UTC of a day; `day` may exceed the month.
+pub fn midnight(year: i64, month: u32, day: i64) -> i64 {
+    days_from_civil(year, i64::from(month), day) * MS_PER_DAY
 }
 
 /// Wall-clock fields of an instant in a zone.

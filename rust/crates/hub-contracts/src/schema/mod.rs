@@ -184,8 +184,8 @@ impl Schema {
     }
 
     /// Length in UTF-16 units for strings, item count for arrays, lower bound for numbers.
-    pub fn min(self, bound: u32) -> Self {
-        self.with(Check::Min(f64::from(bound)))
+    pub fn min(self, bound: impl Into<f64>) -> Self {
+        self.with(Check::Min(bound.into()))
     }
 
     pub fn max(self, bound: u32) -> Self {
