@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod app;
 pub mod chat;
+pub mod cli;
 pub mod config;
 pub mod consumption;
 pub mod detection;
@@ -14,6 +15,9 @@ pub mod quota;
 pub mod state;
 pub mod sync;
 pub mod unmanaged;
+
+/// Runs the scripts of the npm installs of Codex and Gemini on Windows.
+const SCRIPT_RUNTIME: &str = "node";
 
 /// A failure with the text the person sees.
 #[derive(Clone, Debug, PartialEq, Eq)]

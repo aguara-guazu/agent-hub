@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use hub_daemon::app::{DaemonApp, Pass, Surroundings, SyncReport};
 use hub_daemon::config::{LoadOptions, System, load_config};
+use hub_gateway::memory_outbox::{MemoryDelivery, MemoryOutbox, Operation, integration_directory};
 use serde_json::{Value, json};
 
 fn write(path: PathBuf, content: &str) {
@@ -435,5 +436,46 @@ async fn a_pass_probes_the_account_quota() {
     tokio::time::timeout(std::time::Duration::from_secs(20), observed)
         .await
         .unwrap();
+    stage.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_delivers_the_memory_left_pending() {
+    let stage = Stage::new("pending");
+    populate(&stage.root);
+    let app = stage.app();
+    app.enroll_local("synthetic-bootstrap", "equipo")
+        .await
+        .unwrap();
+    app.sync_once(true, 0).await.unwrap();
+    let outbox = MemoryOutbox::new(integration_directory(&stage.state, "id-claude_code"));
+    let id = outbox
+        .enqueue(MemoryDelivery {
+            operation: Operation::FinishNotes,
+            args: hub_js::parse("{}").unwrap(),
+            meta: hub_js::parse("{}").unwrap(),
+            site_lookup: None,
+            reread: None,
+        })
+        .unwrap();
+    let record = outbox.directory().join(format!("{id}.json"));
+    let untouched = std::fs::read_to_string(&record).unwrap();
+
+    app.sync_once(false, 0).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), untouched);
+
+    // The snapshot of the synthetic hub reaches no memory server: the delivery is left blocked
+    // under the policy that was tried.
+    app.sync_once(true, 0).await.unwrap();
+    let mut left = untouched;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        left = std::fs::read_to_string(&record).unwrap_or_default();
+        if left.contains("h-claude_code") {
+            break;
+        }
+    }
+    assert!(left.contains("h-claude_code"), "{left}");
     stage.close();
 }

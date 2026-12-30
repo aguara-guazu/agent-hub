@@ -8,16 +8,16 @@ import { pathToFileURL } from "node:url"
 const dist = (file) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/daemon/dist/${file}`).href)
 
 async function serve() {
-  let agents, log, down, modules, usage, roster
-  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false; roster = null }
+  let agents, log, down, modules, usage, roster, identified, refusing, long
+  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false; roster = null; identified = false; refusing = false; long = false }
   reset()
   const snapshot = (agent) => ({
-    agent_instance_id: agent.id, cli_kind: agent.cli_kind, snapshot_hash: `h-${agent.cli_kind}`,
+    agent_instance_id: agent.id, cli_kind: agent.cli_kind, snapshot_hash: `h-${agent.cli_kind}${long ? "-0123456789abcdef" : ""}`,
     // Only Antigravity gets usage_status: 1.0.x would read the quotas of the others by running
     // their executables.
     servers: [{ slug: "s", tools: ["finish_notes", ...(agent.cli_kind === "antigravity" ? ["chat_join", "usage_status"] : []), ...(usage && agent.cli_kind === "claude_code" ? ["usage_status"] : [])].map((name) => ({ name, exposed_name: `s_${name}` })) }],
     skills: [{ slug: "alpha", display_name: "Alpha", description: "d", body: "b" }],
-    denied: [{ resource_type: "mcp_tool", slug: "a/b" }],
+    denied: [{ resource_type: "mcp_tool", slug: "a/b" }, ...(long ? [{ resource_type: "mcp_tool", slug: "c/d" }] : [])],
   })
   const server = createServer(async (request, response) => {
     let body = ""
@@ -31,16 +31,23 @@ async function serve() {
       return send({})
     }
     if (url.pathname === "/__usage") { usage = true; return send({}) }
+    // The bootstrap names the user, as an enrollment by token needs.
+    if (url.pathname === "/__identify") { identified = true; return send({}) }
     if (url.pathname === "/__agents_off") { modules = { agents: false }; return send({}) }
     // A bootstrap whose `agents` cannot be read: no list, or items without `id` or `cli_kind`.
     if (url.pathname === "/__roster") { roster = url.searchParams.get("as"); return send({}) }
     if (url.pathname === "/__down") { down = true; return send({}) }
+    // Registrations fail, and snapshots carry a long hash and a second tool turned off.
+    if (url.pathname === "/__refuse") { refusing = true; return send({}) }
+    if (url.pathname === "/__long") { long = true; return send({}) }
     if (url.pathname === "/__log") { const taken = log; log = []; return send(taken) }
     log.push({ method: request.method, url: request.url, authorization: request.headers.authorization ?? "", body: body ? JSON.parse(body) : null })
     if (down) return send({ detail: "down" }, 503)
     if (route === "/auth/desktop-session") return send({ access_token: "local", user: { email: "synthetic@example.invalid" } })
+    if (route === "/auth/login") return send({ access_token: "local" })
     if (route === "/machines/enroll") return send({ machine: { id: "m" }, token: "machine-token" })
     if (route === "/machines/m/agents") {
+      if (refusing) return send({ detail: "refused" }, 500)
       agents.push(...JSON.parse(body).agents.map((item) => ({ ...item, id: `id-${item.cli_kind}`, enabled: true })))
       return send(agents)
     }
@@ -53,7 +60,7 @@ async function serve() {
         kindless: { agents: agents.map(({ cli_kind, ...rest }) => rest) },
       }
       const listed = broken[roster ?? "list"] ?? { agents }
-      return send({ machine_id: "m", ...listed, modules })
+      return send({ machine_id: "m", ...(identified ? { user_email: "synthetic@example.invalid" } : {}), ...listed, modules })
     }
     if (route === "/sync/external-skills") return send({ created: ["x"], updated: [], removed: [], skipped: [] })
     if (route === "/sync/report") return send({})

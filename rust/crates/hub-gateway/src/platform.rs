@@ -273,6 +273,15 @@ pub fn user_name() -> String {
         .unwrap_or_default()
 }
 
+/// PID of the process that launched this one.
+pub fn parent_id() -> io::Result<u32> {
+    #[cfg(unix)]
+    let parent = Ok(std::os::unix::process::parent_id());
+    #[cfg(windows)]
+    let parent = win::parent_of(std::process::id());
+    parent
+}
+
 /// Name, version and architecture of the system, as Node writes them: `darwin 25.6.0 (arm64)`.
 pub fn system() -> String {
     #[cfg(unix)]

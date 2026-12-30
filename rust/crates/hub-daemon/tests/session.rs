@@ -883,7 +883,9 @@ fn pty_size() -> PtySize {
     }
 }
 
-fn reference_tui(directory: &Path, bin: &Path, keys: &[Key]) -> i32 {
+/// Runs `run_chat_tui` in a terminal of its own: with the 1.0.x harness, or with `ported`, the
+/// binary of the daemon.
+fn terminal_tui(directory: &Path, bin: &Path, keys: &[Key], ported: bool) -> i32 {
     let pair = native_pty_system().openpty(pty_size()).unwrap();
     let mut command = CommandBuilder::new("node");
     command.arg(manifest().join("tests/fixtures/session-reference.mjs"));
@@ -901,6 +903,13 @@ fn reference_tui(directory: &Path, bin: &Path, keys: &[Key]) -> i32 {
         .unwrap();
     // The harness is found on the narrowed PATH by its full name.
     command.get_argv_mut()[0] = String::from_utf8(found.stdout).unwrap().trim().into();
+    if ported {
+        let argv = command.get_argv_mut();
+        argv.clear();
+        argv.push(env!("CARGO_BIN_EXE_agenthub-daemon").into());
+        argv.extend(["chat", "--agent", "agent-1", "--state-dir"].map(Into::into));
+        argv.push(directory.into());
+    }
     let output = collect(pair.master.try_clone_reader().unwrap());
     let mut writer = pair.master.take_writer().unwrap();
     let mut child = pair.slave.spawn_command(command).unwrap();
@@ -1017,7 +1026,8 @@ async fn native_interfaces_match_the_reference() {
         let bin = fake_claude(&reference);
         state(&reference, &broker, "claude_code");
         broker.script(&hostile_delivery()).await;
-        let wanted_code = tokio::task::block_in_place(|| reference_tui(&reference, &bin, &keys()));
+        let wanted_code =
+            tokio::task::block_in_place(|| terminal_tui(&reference, &bin, &keys(), false));
         let wanted = reported(broker.log().await, &reference);
         let wanted_input = received(&reference);
 
@@ -1035,6 +1045,16 @@ async fn native_interfaces_match_the_reference() {
         };
         assert_eq!(received(&ported), wanted_input);
         assert_eq!(names(&found), names(&wanted));
+        assert_eq!(found, wanted);
+        assert_eq!(code, wanted_code);
+
+        let binary = base.join(format!("{scenario}-binary"));
+        let bin = fake_claude(&binary);
+        state(&binary, &broker, "claude_code");
+        broker.script(&hostile_delivery()).await;
+        let code = tokio::task::block_in_place(|| terminal_tui(&binary, &bin, &keys(), true));
+        let found = reported(broker.log().await, &binary);
+        assert_eq!(received(&binary), wanted_input);
         assert_eq!(found, wanted);
         assert_eq!(code, wanted_code);
     }
@@ -1111,4 +1131,79 @@ async fn pasted_lines_keep_their_order() {
         assert_eq!(prompted(&directory), typed, "run {run}");
     }
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// One typed line and the end of the input, through `chat-protocol` of each command line.
+fn protocol_command(directory: &Path, bin: &Path, ported: bool) -> Observed {
+    let mut command = if ported {
+        Command::new(env!("CARGO_BIN_EXE_agenthub-daemon"))
+    } else {
+        let executable = Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        let mut command = Command::new(String::from_utf8(executable.stdout).unwrap().trim());
+        command.arg(manifest().join("../../../packages/daemon/dist/cli.js"));
+        command
+    };
+    command
+        .args(["chat-protocol", "--agent", "agent-1", "--state-dir"])
+        .arg(directory)
+        .current_dir(directory)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", directory.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let output = collect(child.stdout.take().unwrap());
+    let errors = collect(child.stderr.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
+    wait_for(&output, "> ", 1);
+    input.write_all(b"hola\n").unwrap();
+    wait_for(&output, "> ", 2);
+    drop(input);
+    let code = child.wait().unwrap().code().unwrap_or(-1);
+    std::thread::sleep(Duration::from_millis(100));
+    let output = output.lock().unwrap().clone();
+    let errors = errors.lock().unwrap().clone();
+    Observed {
+        output,
+        errors,
+        code,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connected_terminal_of_the_binary_matches_the_reference() {
+    let base = std::env::temp_dir().join(format!("hub-protocol-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let broker = Broker::start();
+    let mut results = Vec::new();
+    for ported in [false, true] {
+        let directory = base.join(format!("{ported}"));
+        std::fs::create_dir_all(directory.join("home")).unwrap();
+        let bin = fake_bin(&directory);
+        state(&directory, &broker, "gemini_cli");
+        broker.script(&json!({})).await;
+        let observed = tokio::task::block_in_place(|| protocol_command(&directory, &bin, ported));
+        let (events, _) = split(broker.log().await);
+        let names: Vec<Value> = events
+            .iter()
+            .map(|event| event["body"]["event"].clone())
+            .collect();
+        let mut record = json!({
+            "events": names,
+            "output": observed.output,
+            "errors": observed.errors,
+            "code": observed.code,
+        });
+        normalize(&mut record, directory.to_str().unwrap());
+        results.push(record);
+    }
+    assert_eq!(results[1], results[0]);
+    let _ = std::fs::remove_dir_all(base);
 }
