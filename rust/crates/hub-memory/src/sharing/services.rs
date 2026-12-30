@@ -65,10 +65,12 @@ impl Services {
 
     pub async fn pause(&self) {
         if self.network.enabled() {
-            // Its own task: who asks has a deadline, and the stop ends even past it.
+            // Marked before the wait: who asks has a deadline, and the resume that follows it has
+            // to start the network again.
+            self.paused.store(true, Ordering::Release);
+            // Its own task, so that the stop ends even past that deadline.
             let network = self.network.clone();
             let _ = tokio::spawn(async move { network.stop().await }).await;
-            self.paused.store(true, Ordering::Release);
         }
     }
 
