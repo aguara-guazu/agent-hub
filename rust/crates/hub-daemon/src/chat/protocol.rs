@@ -112,6 +112,24 @@ async fn write(
     pipe.flush().await.map_err(|_| closed())
 }
 
+/// SIGTERM, then a kill when the process has not exited after `grace`. Windows has no SIGTERM:
+/// both end it at once.
+pub(crate) async fn terminate(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+    #[cfg(windows)]
+    let _ = child.start_kill();
+    if tokio::time::timeout(grace, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+}
+
 pub struct ChatProtocol {
     format: Format,
     child: Child,
@@ -266,23 +284,7 @@ impl ChatProtocol {
     /// Ends the input, then terminates and finally kills a process that does not exit.
     pub async fn close(&mut self) {
         self.input.lock().await.take();
-        #[cfg(unix)]
-        if let Some(pid) = self
-            .child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        }
-        #[cfg(windows)]
-        let _ = self.child.start_kill();
-        if tokio::time::timeout(CLOSE_GRACE, self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
-        }
+        terminate(&mut self.child, CLOSE_GRACE).await;
     }
 }
 

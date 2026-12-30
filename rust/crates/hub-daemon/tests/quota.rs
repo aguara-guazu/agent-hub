@@ -695,6 +695,31 @@ async fn the_hook_probe_as_in_1_0_x() {
     std::fs::remove_dir_all(&stage.root).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_is_told_to_stop_before_it_is_killed() {
+    let root = scratch("claude");
+    let told = root.join("told");
+    // It ignores the end of its input and records the signal.
+    let script = executable(
+        root.join("claude"),
+        &format!(
+            "#!/bin/sh\ntrap 'echo term > {}; exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+            told.display()
+        ),
+    );
+    let claude = hub_daemon::chat::protocol::Executable {
+        command: script.to_string_lossy().into_owned(),
+        prefix: Vec::new(),
+    };
+    // Long enough for the first run of a new script to set its trap.
+    let limit = std::time::Duration::from_secs(3);
+    let env = [("PATH".to_owned(), "/bin".to_owned())];
+    let answer = hub_daemon::quota::claude::read_claude_usage(&claude, &root, &env, limit).await;
+    assert_eq!(answer.unwrap_err().0, "native_usage_timeout");
+    assert_eq!(std::fs::read_to_string(told).unwrap().trim(), "term");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn a_lease_runs_one_probe_and_backs_off() {
     let root = scratch("lease");
