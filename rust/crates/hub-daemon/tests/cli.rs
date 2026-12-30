@@ -233,7 +233,10 @@ fn the_commands_of_the_person_as_in_1_0_x() {
     let outcomes = compare(
         &stage,
         &[
-            step(&[]),
+            Step {
+                hub: Some("/__long"),
+                ..step(&[])
+            },
             step(&["unknown"]),
             step(&["status"]),
             step(&["why"]),
@@ -265,11 +268,6 @@ fn the_commands_of_the_person_as_in_1_0_x() {
                 env: vec![("AGENTHUBD_URL", "http://127.0.0.1:1")],
                 ..step(&["sync"])
             },
-            Step {
-                hub: Some("/__long"),
-                ..step(&["sync"])
-            },
-            step(&["status"]),
             Step {
                 hub: Some("/__down"),
                 ..step(&["sync"])
