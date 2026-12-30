@@ -21,6 +21,7 @@ use hub_js::JsValue;
 use hub_store::locks::admission_for_lock;
 use hub_store::paths::{MEMORY_FILE, PREVIOUS_MEMORY_FILE, database_lock_path};
 use hub_store::snapshot::{RecoveryAction, SnapshotOptions, SnapshotStore};
+use hub_store::upgrade::publication_pending;
 use hub_store::vault::{McpCredential, Vault};
 use hub_store::{Database, DatabaseOptions, Transaction, sequences};
 use tokio::task::JoinHandle;
@@ -184,6 +185,10 @@ fn check_files(directory: &Path, vault: &Vault) -> Result<()> {
             return refuse(message, "legacy_import_conflict");
         }
         if file.len() > 0 {
+            if publication_pending(directory)? {
+                let message = "La actualización de tus datos está pendiente";
+                return refuse(message, OLDER_DATA);
+            }
             return Ok(());
         }
     }
@@ -624,7 +629,8 @@ impl Open {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let setup = tokio::spawn(self.setup.clone().keep());
-        background.extend([tidy, check, setup]);
+        let retire = tokio::spawn(self.backups.clone().retire(self.stopping.clone()));
+        background.extend([tidy, check, setup, retire]);
     }
 
     fn counts(sql: &Transaction<'_>) -> Result<Data> {

@@ -21,6 +21,7 @@ use crate::assembly::{self, Outside};
 use crate::hub::{Config, Hub};
 use crate::server::Options;
 use crate::server::running::Running;
+use crate::upgrade;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Without a parent nobody else ends a stop that does not end.
@@ -151,8 +152,24 @@ fn keep_logs(folder: &Path) {
     hub_store::set_event_sink(event);
 }
 
+async fn listen(host: &str, port: u16) -> Result<TcpListener, String> {
+    let listener = TcpListener::bind((host, port)).await;
+    listener.map_err(|error| {
+        let why = match error.kind() {
+            // Without anyone there it is a port that Windows keeps for Hyper-V, WSL or Docker.
+            ErrorKind::PermissionDenied => {
+                "(EACCES). En Windows, revise «netsh interface ipv4 show excludedportrange \
+                 protocol=tcp»."
+            }
+            ErrorKind::AddrInUse => "(EADDRINUSE). Otro proceso usa ese puerto.",
+            _ => &format!("({error})."),
+        };
+        format!("no se pudo escuchar en {host}:{port} {why}")
+    })
+}
+
 /// Opens everything and attends. A restore that was left in the middle goes first, before anything
-/// opens a database.
+/// opens a database, and the data of an earlier version come next.
 pub async fn start(
     settings: Settings,
     engines: Arc<dyn Engines>,
@@ -160,6 +177,17 @@ pub async fn start(
 ) -> Result<Running, String> {
     let (memory, logs) = (settings.memory.clone(), settings.logs.clone());
     let snapshots = settings.snapshots();
+    let mut listener = None;
+    if upgrade::is_needed(&memory) {
+        let attending = listener.insert(listen(&settings.host, settings.port).await?);
+        let data = upgrade::Data {
+            memory: memory.clone(),
+            logs: logs.clone(),
+            snapshots: snapshots.clone(),
+        };
+        let told = |line: &str| note("[core] ", line);
+        upgrade::attend(data, settings.bootstrap_token.clone(), attending, told).await;
+    }
     recover_restore(&memory, &logs, &snapshots)
         .map_err(|error| format!("no se pudo completar la recuperación de respaldos: {error}"))?;
     let base = url::Url::parse(&settings.oauth_redirect_url);
@@ -198,20 +226,10 @@ pub async fn start(
     let hub = hub.map_err(|error| error.to_string())?;
     hub.stock(settings.starter)
         .map_err(|error| error.to_string())?;
-    let (host, port) = (settings.host, settings.port);
-    let listener = TcpListener::bind((host.as_str(), port)).await;
-    let listener = listener.map_err(|error| {
-        let why = match error.kind() {
-            // Without anyone there it is a port that Windows keeps for Hyper-V, WSL or Docker.
-            ErrorKind::PermissionDenied => {
-                "(EACCES). En Windows, revise «netsh interface ipv4 show excludedportrange \
-                 protocol=tcp»."
-            }
-            ErrorKind::AddrInUse => "(EADDRINUSE). Otro proceso usa ese puerto.",
-            _ => &format!("({error})."),
-        };
-        format!("no se pudo escuchar en {host}:{port} {why}")
-    })?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => listen(&settings.host, settings.port).await?,
+    };
     let options = Options {
         console: settings.console.filter(|console| console.is_dir()),
         origins: settings.origins,

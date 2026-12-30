@@ -20,6 +20,7 @@ pub mod session;
 pub mod start;
 pub mod store;
 mod unmanaged;
+pub mod upgrade;
 mod views;
 pub mod web;
 mod zip;

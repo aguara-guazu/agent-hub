@@ -1595,6 +1595,83 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
     compare("old-copies", worlds, alike).await;
 }
 
+/// What stays of 0.15 after its data were brought to this version.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_data_of_an_earlier_version_are_told_and_removed_as_in_1_0_3() {
+    const ATTEMPT: &str = "11111111-1111-4111-8111-111111111111";
+    let brought = |folder: &Folder| {
+        let file = folder.0.join("memory.sqlite");
+        let engine = hub_store::Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT);
+        let engine = engine.unwrap();
+        let last = i64::try_from(hub_store::migrations::migration_count()).unwrap();
+        let skipped: Vec<i64> = (49..=last).collect();
+        let versions = "PRAGMA mmap_size=0;
+            CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP);
+            BEGIN IMMEDIATE";
+        engine.exec(versions).unwrap();
+        hub_store::migrations::apply(&engine, &skipped, &mut || Ok(())).unwrap();
+        engine.exec("COMMIT").unwrap();
+        drop(engine);
+        let options = SnapshotOptions {
+            hub_database: Some(folder.0.join("hub.db")),
+            ..SnapshotOptions::default()
+        };
+        let report = Arc::new(|_: &str, _: u8, _: Option<&Path>| {});
+        hub_store::upgrade::upgrade_memory(&folder.0, &folder.0, &options, report).unwrap();
+        // The same one in both, for the same requests to name it.
+        let file = folder.0.join(".upgrade-v1.json");
+        let mut receipt: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        receipt["attempt"] = ATTEMPT.into();
+        std::fs::write(file, receipt.to_string()).unwrap();
+    };
+    let ask = |kind: &str, body: Value| post(&format!("/api/memory/backups/previous/{kind}"), body);
+    let status = || get("/api/memory/backups/previous");
+    let other = "22222222-2222-4222-8222-222222222222";
+    let hash = "a".repeat(64);
+    let requests = || {
+        vec![
+            status(),
+            json!({ "method": "GET", "url": "/api/memory/backups/previous", "nobody": true }),
+            ask("notice", json!({ "attempt": ATTEMPT })),
+            ask("notice", json!({ "attempt": other })),
+            ask("notice", json!({ "attempt": "x" })),
+            ask("notice", json!({})),
+            ask("retire", json!({ "attempt": ATTEMPT, "confirmation": "x" })),
+            ask("retire", json!({ "attempt": ATTEMPT, "more": 1 })),
+            ask("retire", json!({ "attempt": other })),
+            ask(
+                "retire",
+                json!({ "attempt": ATTEMPT, "confirmation": hash }),
+            ),
+            status(),
+            ask("retire", json!({ "attempt": ATTEMPT })),
+            status(),
+            ask("retire", json!({ "attempt": ATTEMPT })),
+            get("/api/memory/backups"),
+        ]
+    };
+    let worlds = vec![
+        (world("previous-none", requests(), |_: &Folder| {}), vec![]),
+        (world("previous", requests(), brought), vec![]),
+    ];
+    let told = AtomicUsize::new(0);
+    let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
+        for answer in [ours, theirs] {
+            let Some(state) = answer[1].get_mut("backup") else {
+                continue;
+            };
+            if state.is_object() {
+                assert!(state["bytes"].take().as_u64().unwrap() > 0);
+                assert!(state["delete_at"].take().is_string());
+                told.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    };
+    compare("previous", worlds, alike).await;
+    // Before it is removed, twice in each one.
+    assert_eq!(told.into_inner(), 4);
+}
+
 /// 1.0.3 draws the page itself, so only what goes around it is known here.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_of_a_pdf_goes_as_an_image() {
