@@ -16,6 +16,7 @@ toml_edit = { version = "=0.25.22", default-features = false, features = ["parse
 hub-contracts = { path = "crates/hub-contracts" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }
+hub-net = { path = "crates/hub-net" }
 hub-store = { path = "crates/hub-store" }
 libudx = { path = "vendor/peeroxide/libudx" }
 peeroxide = { path = "vendor/peeroxide/peeroxide" }

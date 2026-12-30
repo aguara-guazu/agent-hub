@@ -1,5 +1,8 @@
 //! The projects shared with other people.
 
+pub(crate) mod policy;
+pub mod projects;
+
 use crate::ai::AiConfig;
 use crate::caller::AgentContext;
 use crate::module::Reply;

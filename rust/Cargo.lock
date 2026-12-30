@@ -1002,6 +1002,7 @@ dependencies = [
  "base64 0.22.1",
  "hub-contracts",
  "hub-js",
+ "hub-net",
  "hub-store",
  "icu_normalizer",
  "libc",
