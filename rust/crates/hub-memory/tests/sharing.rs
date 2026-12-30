@@ -387,6 +387,8 @@ async fn invitations_written_here_are_accepted_by_1_0_3() {
     assert_eq!(answers[0][5]["ok"], 24);
     assert_eq!(answers[1][3]["ok"], "reader");
     assert_eq!(answers[2][1]["ok"], "owner");
+    // Windows does not remove the files of a memory that is still open.
+    context.db.close();
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -798,5 +800,7 @@ async fn contributions_written_here_are_read_by_1_0_3() {
     let claim = &answers[answers.len() - 1]["ok"];
     assert_eq!(claim["claimed"], false);
     assert_eq!(claim["owner"], people[0].id);
+    // Windows does not remove the files of a memory that is still open.
+    context.db.close();
     fs::remove_dir_all(directory).unwrap();
 }
