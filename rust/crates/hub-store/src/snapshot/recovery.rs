@@ -560,7 +560,7 @@ impl<'a> Engine<'a> {
     }
 
     fn save(&self, journal: &JsValue) -> Result<()> {
-        write_journal(self.directory(), journal)
+        Ok(write_journal(self.directory(), journal)?)
     }
 
     /// Records that only a person can decide, and returns the refusal.
@@ -2368,7 +2368,9 @@ impl<'a> Engine<'a> {
             if pending.get("restore_final_hashes").is_none()
                 || pending.get("final_staging").is_none()
             {
-                return Err(refused());
+                return Err(rejected(
+                    "snapshot_recovery_pending:snapshot_restore_pending",
+                ));
             }
             self.publish(&mut active)
                 .and_then(|()| self.complete(&active))
