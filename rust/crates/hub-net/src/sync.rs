@@ -11,7 +11,7 @@ use hub_js::{JsString, JsValue, KeyOrder, canonical, stringify};
 use crate::limits::{HAVE_LIMIT, PAGE_LIMIT, PULL_LIMIT};
 use crate::positions::{PositionRow, missing, positions, positions_schema, positions_value};
 use crate::{
-    DecodedFrame, MemberPort, NetError, NetFuture, PeerSession, SendGate, VerifiedEnvelope,
+    DecodedFrame, MemberPort, NetError, NetFuture, PeerSender, SendGate, VerifiedEnvelope,
     authenticate_envelope, inspect_envelope, member_gate,
 };
 
@@ -60,7 +60,7 @@ impl SyncReply {
         Self { frame, gate: None }
     }
 
-    pub async fn send(&self, session: &PeerSession) -> Result<(), NetError> {
+    pub async fn send(&self, session: &PeerSender) -> Result<(), NetError> {
         match &self.gate {
             Some(gate) => session.send_gated(&self.frame, Arc::clone(gate)).await,
             None => session.send(&self.frame).await,

@@ -11,7 +11,7 @@ pub(crate) fn is_uuid(value: &str) -> bool {
     schema::string().uuid().parse(Some(&value)).is_ok()
 }
 
-fn public_identity_schema() -> Schema {
+pub fn public_identity_schema() -> Schema {
     schema::object(vec![
         ("id", schema::string().regex(HEX_64)),
         ("signing", schema::string().max(200)),
@@ -21,7 +21,7 @@ fn public_identity_schema() -> Schema {
     .strict()
 }
 
-pub(crate) fn envelope_schema() -> Schema {
+pub fn envelope_schema() -> Schema {
     schema::object(vec![
         ("enc", schema::string().max(200)),
         ("ciphertext", schema::string().max(200_000)),
@@ -71,7 +71,7 @@ fn genesis_schema() -> Schema {
     .strict()
 }
 
-fn invitation_schema() -> Schema {
+pub fn invitation_schema() -> Schema {
     schema::object(vec![
         ("format", schema::one_of(&["agenthub-invitation-v1"])),
         ("genesis", genesis_schema()),
@@ -178,7 +178,7 @@ pub fn validate_policy(value: &JsValue) -> Result<(), NetError> {
         })
 }
 
-fn box_schema() -> Schema {
+pub fn box_schema() -> Schema {
     schema::object(vec![
         ("nonce", schema::string().max(30)),
         ("ciphertext", schema::string().max(180_000_000)),
@@ -187,7 +187,7 @@ fn box_schema() -> Schema {
     .strict()
 }
 
-pub(crate) fn event_schema() -> Schema {
+pub fn event_schema() -> Schema {
     schema::object(vec![
         ("origin_seq", schema::number().int().min(1).optional()),
         ("id", schema::string().regex(HEX_64)),

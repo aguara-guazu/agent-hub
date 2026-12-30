@@ -481,6 +481,66 @@ async fn contributed_back(directory: &Path, written: &Value) -> Value {
     serde_json::from_slice(&answer).unwrap()
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_that_fails_halfway_stays_pending_until_it_is_applied() {
+    let directory = scratch();
+    let written = reference(&directory);
+    let cases = written["cases"].as_array().unwrap();
+    let index = cases
+        .iter()
+        .position(|case| case["name"] == "materializes a source")
+        .unwrap();
+    let memory = directory.join("retried");
+    copy_tree(
+        &directory.join(format!("case-{index}")).join("memory"),
+        &memory,
+    );
+    let world = open(&memory, 0, "owner", &text(&written, "project"));
+    let steps = cases[index]["steps"].as_array().unwrap();
+    for step in steps.iter().take_while(|step| step.get("apply").is_none()) {
+        world.answer(step, &[]).await.unwrap();
+    }
+    let counts = "SELECT (SELECT count(*) FROM shared_events WHERE applied=0) AS pending,\
+                  (SELECT count(*) FROM sources) AS sources,\
+                  (SELECT count(*) FROM entities) AS entities,\
+                  (SELECT count(*) FROM shared_items) AS items";
+    let before = world.query(counts.to_owned()).await.unwrap();
+    assert_eq!(before[0]["pending"], 1);
+    // The links are the last rows a source writes.
+    let broken = "CREATE TRIGGER broken BEFORE INSERT ON links BEGIN SELECT RAISE(ABORT,'broken'); \
+                  END";
+    world.query(broken.to_owned()).await.unwrap();
+    apply_pending(&world.store).await.unwrap_err();
+    assert_eq!(world.query(counts.to_owned()).await.unwrap(), before);
+    world.query("DROP TRIGGER broken".to_owned()).await.unwrap();
+    assert_eq!(apply_pending(&world.store).await.unwrap(), 1);
+    let after = world.query(counts.to_owned()).await.unwrap();
+    assert_eq!(after[0]["pending"], 0);
+    assert_eq!(
+        after[0]["items"].as_i64().unwrap(),
+        before[0]["items"].as_i64().unwrap() + 1
+    );
+    assert!(after[0]["sources"].as_i64() > before[0]["sources"].as_i64());
+    assert_eq!(apply_pending(&world.store).await.unwrap(), 0);
+    assert_eq!(world.query(counts.to_owned()).await.unwrap(), after);
+    // Windows does not remove the files of a memory that is still open.
+    world.store.context.db.close();
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shared_items_of_a_project_end_as_in_1_0_3() {
     let directory = scratch();

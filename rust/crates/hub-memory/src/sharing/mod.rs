@@ -1,11 +1,16 @@
 //! The projects shared with other people.
 
+pub mod archive;
 pub mod events;
+pub mod network;
 pub mod operations;
 pub(crate) mod policy;
 mod processing;
 pub mod projects;
 pub mod publications;
+mod routes;
+mod services;
+pub mod update_hint;
 
 use crate::ai::AiConfig;
 use crate::caller::AgentContext;
