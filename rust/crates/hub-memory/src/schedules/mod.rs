@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod automation;
 mod automation_routes;
 pub mod contract;
+pub mod daily;
 pub mod git;
 pub mod operations;
 pub mod ports;

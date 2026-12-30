@@ -69,7 +69,7 @@ fn wall(utc: i64, zone: &str) -> Option<i64> {
 }
 
 /// Days since 1970 of the local date at `utc`.
-fn local_day(utc: i64, zone: &str) -> Option<i64> {
+pub(super) fn local_day(utc: i64, zone: &str) -> Option<i64> {
     Some(wall(utc, zone)?.div_euclid(DAY))
 }
 
