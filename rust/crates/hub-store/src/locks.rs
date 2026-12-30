@@ -5,15 +5,15 @@
 //! the process dies. Every acquisition blocks the calling thread.
 
 use crate::durable;
-use crate::paths::{FileIdentity, database_lock_path, resolve};
-use crate::platform::{stat_file, stat_path};
+use crate::paths::{FileIdentity, database_lock_path, resolve, sort_as_text};
+use crate::platform::stat_path;
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
 use hub_js::JsValue;
 use hub_js::path::realpath_sync;
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,12 @@ enum State {
     },
     /// Held or being acquired by one caller of this process.
     Exclusive,
+    /// Reserved while a probe holds a connection to the lock database.
+    Probing,
 }
+
+/// Wait between looks at a key that a probe has reserved.
+const PROBE_WAIT: Duration = Duration::from_millis(1);
 
 /// Lock state of this process, keyed by lock database path.
 static STATES: LazyLock<Mutex<HashMap<PathBuf, State>>> = LazyLock::new(Mutex::default);
@@ -73,7 +78,7 @@ fn states() -> std::sync::MutexGuard<'static, HashMap<PathBuf, State>> {
     crate::functions::locked(&STATES)
 }
 
-fn lock_database_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn lock_database_path(path: &Path) -> Result<PathBuf> {
     let absolute = resolve(path)?;
     let parent = absolute.parent().unwrap_or(&absolute);
     let directory = realpath_sync(parent).unwrap_or_else(|_| parent.to_path_buf());
@@ -179,6 +184,11 @@ pub fn acquire_shared_lock(path: &Path, options: LockOptions) -> Result<SharedLo
         {
             let mut states = states();
             match states.get_mut(&lock) {
+                Some(State::Probing) => {
+                    drop(states);
+                    thread::sleep(PROBE_WAIT);
+                    continue;
+                }
                 Some(State::Shared { holders, .. }) => {
                     *holders += 1;
                     return Ok(SharedLock { path: lock });
@@ -313,6 +323,11 @@ pub fn acquire_file_lock_reporting(
         {
             let mut states = states();
             match states.get(&lock) {
+                Some(State::Probing) => {
+                    drop(states);
+                    thread::sleep(PROBE_WAIT);
+                    continue;
+                }
                 Some(State::Exclusive) => {
                     return Err(Error::rejected("snapshot_lock_reentrant"));
                 }
@@ -370,20 +385,20 @@ pub fn acquire_file_lock(path: &Path, options: LockOptions) -> Result<ExclusiveL
     acquire_file_lock_reporting(path, options, &mut |_| {})
 }
 
-/// Data lock paths of several databases, unique and in acquisition order.
-pub fn data_lock_paths(files: &[PathBuf]) -> Result<BTreeMap<PathBuf, PathBuf>> {
-    let mut paths = BTreeMap::new();
-    for file in files {
-        paths
-            .entry(resolve(&database_lock_path(file)?)?)
-            .or_insert_with(|| file.clone());
-    }
+/// Data lock paths of several databases, unique and in the order every process takes them.
+pub fn data_lock_paths(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut paths = files
+        .iter()
+        .map(|file| resolve(&database_lock_path(file)?))
+        .collect::<Result<Vec<_>>>()?;
+    sort_as_text(&mut paths);
+    paths.dedup();
     Ok(paths)
 }
 
 pub fn acquire_shared_locks(files: &[PathBuf], options: LockOptions) -> Result<Vec<SharedLock>> {
     data_lock_paths(files)?
-        .keys()
+        .iter()
         .map(|path| acquire_shared_lock(path, options))
         .collect()
 }
@@ -515,7 +530,7 @@ impl Drop for Suspension {
 
 /// Suspends every local handle of these databases without taking their exclusive locks.
 pub fn suspend_data_handles(files: &[PathBuf]) -> Result<Suspension> {
-    let lock_paths: Vec<PathBuf> = data_lock_paths(files)?.into_keys().collect();
+    let lock_paths: Vec<PathBuf> = data_lock_paths(files)?;
     let affected: Vec<Arc<dyn DataHandleProvider>> = {
         let providers = crate::functions::locked(&PROVIDERS);
         lock_paths
@@ -562,7 +577,7 @@ impl FileLocks {
 pub fn acquire_file_locks(files: &[PathBuf], options: LockOptions) -> Result<FileLocks> {
     let suspension = suspend_data_handles(files)?;
     let mut locks = Vec::new();
-    for path in data_lock_paths(files)?.keys() {
+    for path in &data_lock_paths(files)? {
         locks.push(acquire_file_lock(path, options)?);
     }
     Ok(FileLocks { locks, suspension })
@@ -578,8 +593,9 @@ pub enum LockProbe {
 /// Tries the exclusive lock of an existing lock database, without creating files.
 fn probe_existing(path: &Path) -> LockProbe {
     let attempt = || -> Result<LockProbe> {
-        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let before = stat_file(&file)?;
+        // No descriptor of its own: on POSIX, closing any descriptor of a file drops every
+        // lock the process holds on it.
+        let before = stat_path(path)?;
         let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         database.busy_timeout(Duration::ZERO)?;
         let after = stat_path(path)?;
@@ -604,10 +620,22 @@ fn probe_existing(path: &Path) -> LockProbe {
 /// With `read_owner`, a live owner file answers before the lock database is touched.
 pub fn probe_lock_state(path: &Path, read_owner: bool) -> Result<LockProbe> {
     let lock = lock_database_path(path)?;
-    if states().contains_key(&lock) {
-        return Ok(LockProbe::Held);
-    }
-    if read_owner && let Some(owner) = lock_owner(&resolve(path)?) {
+    let owner_path = resolve(path)?;
+    let _reservation = loop {
+        let mut states = states();
+        match states.get(&lock) {
+            Some(State::Probing) => {
+                drop(states);
+                thread::sleep(PROBE_WAIT);
+            }
+            Some(_) => return Ok(LockProbe::Held),
+            None => {
+                states.insert(lock.clone(), State::Probing);
+                break Reservation(&lock);
+            }
+        }
+    };
+    if read_owner && let Some(owner) = lock_owner(&owner_path) {
         match owner_alive(&owner) {
             Some(true) => return Ok(LockProbe::Held),
             None => return Ok(LockProbe::Unknown),
@@ -615,6 +643,14 @@ pub fn probe_lock_state(path: &Path, read_owner: bool) -> Result<LockProbe> {
         }
     }
     Ok(probe_existing(&lock))
+}
+
+struct Reservation<'a>(&'a Path);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        states().remove(self.0);
+    }
 }
 
 pub fn lock_file_identity(path: &Path) -> Result<Option<FileIdentity>> {

@@ -1,0 +1,51 @@
+/* global AbortSignal, Buffer */
+import { createHash } from "node:crypto"
+import { inflateRawSync } from "node:zlib"
+
+const END_OF_DIRECTORY = 0x06054b50
+const FIRST_EVENT_MS = 3_000
+
+export const digest = data => createHash("sha256").update(data).digest("hex")
+
+/** Text stays text so that identifiers inside it are aliased; anything else is compared by digest. */
+export function content(data) {
+  const text = data.toString("utf8")
+  return Buffer.from(text).equals(data) && !text.includes("\0") ? text : { sha256: digest(data), binary_bytes: data.length }
+}
+
+/** Names, modes and contents of the entries of a ZIP, read from its central directory. */
+export function zipEntries(bytes) {
+  let end = bytes.length - 22
+  while (end >= 0 && bytes.readUInt32LE(end) !== END_OF_DIRECTORY) end -= 1
+  if (end < 0) return { invalid_zip: digest(bytes) }
+  let at = bytes.readUInt32LE(end + 16)
+  return Array.from({ length: bytes.readUInt16LE(end + 10) }, () => {
+    const method = bytes.readUInt16LE(at + 10)
+    const size = bytes.readUInt32LE(at + 20)
+    const nameLength = bytes.readUInt16LE(at + 28)
+    const local = bytes.readUInt32LE(at + 42)
+    const name = bytes.toString("utf8", at + 46, at + 46 + nameLength)
+    const mode = (bytes.readUInt32LE(at + 38) >>> 16).toString(8)
+    const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28)
+    const stored = bytes.subarray(start, start + size)
+    at += 46 + nameLength + bytes.readUInt16LE(at + 30) + bytes.readUInt16LE(at + 32)
+    return { name, mode, content: content(method === 8 ? inflateRawSync(stored) : stored) }
+  })
+}
+
+/** First event of a server-sent stream, or null when none arrives while the stream is open. */
+export async function firstEvent(body) {
+  const reader = body.getReader()
+  const signal = AbortSignal.timeout(FIRST_EVENT_MS)
+  const expired = new Promise(done => signal.addEventListener("abort", () => done({ done: true }), { once: true }))
+  let received = ""
+  try {
+    while (!/\r?\n\r?\n/.test(received)) {
+      const chunk = await Promise.race([reader.read(), expired])
+      if (chunk.done) break
+      received += Buffer.from(chunk.value).toString("utf8")
+    }
+  } finally { await reader.cancel().catch(() => {}) }
+  const event = received.split(/\r?\n\r?\n/)[0]
+  return event ? event.split(/\r?\n/) : null
+}

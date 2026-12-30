@@ -88,3 +88,51 @@ fn unsupported() -> io::Error {
         "file identity is not implemented on this platform",
     )
 }
+
+/// Bytes a caller without privileges can still write on the volume of `directory`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
+pub(crate) fn available_space(directory: &Path) -> io::Result<u128> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
+    // SAFETY: the structure is plain data for which all zeroes is a valid value.
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL terminated and `info` is a valid destination.
+    if unsafe { libc::statfs(path.as_ptr(), &raw mut info) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The field types differ between the supported systems.
+    #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+    Ok(info.f_bavail as u128 * info.f_bsize as u128)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn available_space(directory: &Path) -> io::Result<u128> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    let none = std::ptr::null_mut();
+    // SAFETY: `path` is NUL terminated; the outputs not asked for are null.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &raw mut available, none, none) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u128::from(available))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(crate) fn available_space(_directory: &Path) -> io::Result<u128> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "free space is not implemented on this platform",
+    ))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn owned_by_caller(info: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `getuid` takes no arguments and cannot fail.
+    info.uid() == unsafe { libc::getuid() }
+}

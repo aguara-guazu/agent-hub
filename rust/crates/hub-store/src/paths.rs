@@ -117,3 +117,8 @@ pub fn verify_database_identity(identity: &FileIdentity) -> Result<()> {
     }
     Ok(())
 }
+
+/// Paths in the order `.sort()` gives their text; `Path` compares component by component.
+pub(crate) fn sort_as_text(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| hub_js::sort_compare(&a.to_string_lossy(), &b.to_string_lossy()));
+}

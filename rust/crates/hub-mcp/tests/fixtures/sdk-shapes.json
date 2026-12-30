@@ -1,0 +1,1234 @@
+[
+ {
+  "schema": "CallToolResult",
+  "name": "order and unknown members",
+  "input": {
+   "zz": 1,
+   "isError": false,
+   "structuredContent": {
+    "b": 1,
+    "a": 2
+   },
+   "content": [],
+   "_meta": {
+    "z": 1,
+    "progressToken": 2
+   }
+  },
+  "output": {
+   "_meta": {
+    "progressToken": 2,
+    "z": 1
+   },
+   "content": [],
+   "structuredContent": {
+    "b": 1,
+    "a": 2
+   },
+   "isError": false,
+   "zz": 1
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "default content",
+  "input": {},
+  "output": {
+   "content": []
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "null isError",
+  "input": {
+   "content": [],
+   "isError": null
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "string isError",
+  "input": {
+   "content": [],
+   "isError": "x"
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "array structuredContent",
+  "input": {
+   "structuredContent": []
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "content not array",
+  "input": {
+   "content": {}
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "meta not object",
+  "input": {
+   "_meta": 1
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "bad progress token",
+  "input": {
+   "_meta": {
+    "progressToken": {}
+   }
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "text",
+  "input": {
+   "content": [
+    {
+     "extra": 1,
+     "_meta": {
+      "q": 1
+     },
+     "annotations": {
+      "priority": 1,
+      "extra": 1,
+      "audience": [
+       "user",
+       "assistant"
+      ],
+      "lastModified": "2025-01-01T00:00:00Z"
+     },
+     "text": "t",
+     "type": "text"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "audience": [
+       "user",
+       "assistant"
+      ],
+      "priority": 1,
+      "lastModified": "2025-01-01T00:00:00Z"
+     },
+     "_meta": {
+      "q": 1
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "text without text",
+  "input": {
+   "content": [
+    {
+     "type": "text"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "image",
+  "input": {
+   "content": [
+    {
+     "mimeType": "image/png",
+     "data": "YWJj",
+     "type": "image",
+     "x": 1
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YWJj",
+     "mimeType": "image/png"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "audio",
+  "input": {
+   "content": [
+    {
+     "data": "YWJj",
+     "mimeType": "audio/wav",
+     "type": "audio"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "audio",
+     "data": "YWJj",
+     "mimeType": "audio/wav"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "image",
+     "data": "",
+     "mimeType": "a/b"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YQ\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YQ",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YQ",
+     "mimeType": "a/b"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YQ==\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YQ==",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YQ==",
+     "mimeType": "a/b"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YWI=\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YWI=",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YWI=",
+     "mimeType": "a/b"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"Y\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "Y",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YWJjZ\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YWJjZ",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YW Jj\\n\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YW Jj\n",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YW Jj\n",
+     "mimeType": "a/b"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"***\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "***",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YQ=\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YQ=",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"Y===\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "Y===",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"YWJj==\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "YWJj==",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "base64 \"-_8=\"",
+  "input": {
+   "content": [
+    {
+     "type": "image",
+     "data": "-_8=",
+     "mimeType": "a/b"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "link",
+  "input": {
+   "content": [
+    {
+     "type": "resource_link",
+     "uri": "x:y",
+     "name": "n",
+     "title": "T",
+     "description": "d",
+     "mimeType": "a/b",
+     "size": 3,
+     "icons": [
+      {
+       "theme": "dark",
+       "src": "s",
+       "mimeType": "a/b",
+       "sizes": [
+        "1x1"
+       ],
+       "z": 1
+      }
+     ],
+     "annotations": {
+      "priority": 1,
+      "extra": 1,
+      "audience": [
+       "user",
+       "assistant"
+      ],
+      "lastModified": "2025-01-01T00:00:00Z"
+     },
+     "_meta": {
+      "a": 1
+     },
+     "z": 1
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "name": "n",
+     "title": "T",
+     "icons": [
+      {
+       "src": "s",
+       "mimeType": "a/b",
+       "sizes": [
+        "1x1"
+       ],
+       "theme": "dark"
+      }
+     ],
+     "uri": "x:y",
+     "description": "d",
+     "mimeType": "a/b",
+     "size": 3,
+     "annotations": {
+      "audience": [
+       "user",
+       "assistant"
+      ],
+      "priority": 1,
+      "lastModified": "2025-01-01T00:00:00Z"
+     },
+     "_meta": {
+      "a": 1
+     },
+     "type": "resource_link"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "link without name",
+  "input": {
+   "content": [
+    {
+     "type": "resource_link",
+     "uri": "x:y"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "link bad theme",
+  "input": {
+   "content": [
+    {
+     "type": "resource_link",
+     "uri": "x:y",
+     "name": "n",
+     "icons": [
+      {
+       "src": "s",
+       "theme": "blue"
+      }
+     ]
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "text resource",
+  "input": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "z": 1,
+      "text": "h",
+      "mimeType": "a/b",
+      "uri": "x:y",
+      "_meta": {}
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "uri": "x:y",
+      "mimeType": "a/b",
+      "_meta": {},
+      "text": "h"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "blob resource",
+  "input": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "blob": "YWJj",
+      "uri": "x:y"
+     },
+     "z": 1
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "uri": "x:y",
+      "blob": "YWJj"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "both resources",
+  "input": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "blob": "YWJj",
+      "text": "t",
+      "uri": "x:y"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "uri": "x:y",
+      "text": "t"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "bad blob with text",
+  "input": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "blob": "*",
+      "text": "t",
+      "uri": "x:y"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "uri": "x:y",
+      "text": "t"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "empty resource",
+  "input": {
+   "content": [
+    {
+     "type": "resource",
+     "resource": {
+      "uri": "x:y"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "unknown type",
+  "input": {
+   "content": [
+    {
+     "type": "video"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "priority out of range",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "priority": 2
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "unknown audience",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "audience": [
+       "system"
+      ]
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00Z"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00Z"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00Z"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00.123456789+03:00",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00.123456789+03:00"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00.123456789+03:00"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00-23:59",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00-23:59"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00-23:59"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-02-29T00:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-02-29T00:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2024-02-29T00:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2024-02-29T00:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2024-02-29T00:00:00Z"
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-04-31T00:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-04-31T00:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T24:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T24:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00+0300",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00+0300"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00+03",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00+03"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01t00:00:00z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01t00:00:00z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01T00:00:00.Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01T00:00:00.Z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-01-01 00:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-01-01 00:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "CallToolResult",
+  "name": "datetime 2025-13-01T00:00:00Z",
+  "input": {
+   "content": [
+    {
+     "type": "text",
+     "text": "t",
+     "annotations": {
+      "lastModified": "2025-13-01T00:00:00Z"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "order and strip",
+  "input": {
+   "tools": [
+    {
+     "zz": 1,
+     "_meta": {
+      "a": 1
+     },
+     "execution": {
+      "taskSupport": "optional",
+      "z": 1
+     },
+     "annotations": {
+      "readOnlyHint": true,
+      "z": 1,
+      "title": "a"
+     },
+     "outputSchema": {
+      "additionalProperties": false,
+      "type": "object"
+     },
+     "inputSchema": {
+      "additionalProperties": false,
+      "required": [
+       "a"
+      ],
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     },
+     "description": "d",
+     "title": "t",
+     "name": "n"
+    }
+   ]
+  },
+  "output": {
+   "tools": [
+    {
+     "name": "n",
+     "title": "t",
+     "description": "d",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "a"
+      ],
+      "additionalProperties": false
+     },
+     "outputSchema": {
+      "type": "object",
+      "additionalProperties": false
+     },
+     "annotations": {
+      "title": "a",
+      "readOnlyHint": true
+     },
+     "execution": {
+      "taskSupport": "optional"
+     },
+     "_meta": {
+      "a": 1
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "no input schema",
+  "input": {
+   "tools": [
+    {
+     "name": "n"
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "input schema without type",
+  "input": {
+   "tools": [
+    {
+     "name": "n",
+     "inputSchema": {}
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "property not object",
+  "input": {
+   "tools": [
+    {
+     "name": "n",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "a": 1
+      }
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "property array",
+  "input": {
+   "tools": [
+    {
+     "name": "n",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "a": []
+      }
+     }
+    }
+   ]
+  },
+  "output": {
+   "tools": [
+    {
+     "name": "n",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "a": []
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "required not strings",
+  "input": {
+   "tools": [
+    {
+     "name": "n",
+     "inputSchema": {
+      "type": "object",
+      "required": [
+       1
+      ]
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "null description",
+  "input": {
+   "tools": [
+    {
+     "name": "n",
+     "description": null,
+     "inputSchema": {
+      "type": "object"
+     }
+    }
+   ]
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "cursor and extra",
+  "input": {
+   "extra": 1,
+   "tools": [],
+   "nextCursor": "c"
+  },
+  "output": {
+   "nextCursor": "c",
+   "tools": [],
+   "extra": 1
+  }
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "numeric cursor",
+  "input": {
+   "tools": [],
+   "nextCursor": 1
+  },
+  "output": null
+ },
+ {
+  "schema": "ListToolsResult",
+  "name": "no tools",
+  "input": {},
+  "output": null
+ },
+ {
+  "schema": "ListRootsResult",
+  "name": "roots",
+  "input": {
+   "roots": [
+    {
+     "z": 1,
+     "name": "n",
+     "uri": "file:///a"
+    }
+   ]
+  },
+  "output": {
+   "roots": [
+    {
+     "uri": "file:///a",
+     "name": "n"
+    }
+   ]
+  }
+ },
+ {
+  "schema": "ListRootsResult",
+  "name": "root not a file",
+  "input": {
+   "roots": [
+    {
+     "uri": "http://a"
+    }
+   ]
+  },
+  "output": null
+ }
+]

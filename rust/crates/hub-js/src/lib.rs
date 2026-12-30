@@ -14,7 +14,7 @@ pub mod zone;
 
 pub use date::{iso_string, normalize_timestamp, parse_date, parse_date_in};
 pub use error::Error;
-pub use parse::{MAX_DEPTH, parse};
+pub use parse::{JSON_THREAD_STACK, MAX_DEPTH, parse};
 pub use stringify::{KeyOrder, canonical, format_number, stringify};
-pub use text::{locale_compare, lower, upper, utf16_len};
+pub use text::{locale_compare, lower, sort_compare, upper, utf16_len};
 pub use value::{JsString, JsValue};

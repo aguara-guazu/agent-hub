@@ -67,15 +67,28 @@ impl JsValue {
         }
     }
 
-    /// Conversion to `serde_json`; lone surrogates become U+FFFD and non-finite numbers `null`.
+    /// Conversion to `serde_json`. It differs from the source value in this:
+    ///
+    /// - A lone surrogate becomes U+FFFD; keys that then collide keep the first position and the
+    ///   last value.
+    /// - `-0` becomes `0`.
+    /// - NaN, which `parse` never produces, becomes `null`.
+    ///
+    /// An infinity stays a number (`1e400`, `-1e400`) so that validators reject it as such.
+    /// Writing the result with `serde_json` keeps that literal; `JSON.stringify` output comes from
+    /// [`crate::stringify`].
     pub fn to_serde(&self) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Bool(flag) => Value::Bool(*flag),
-            Self::Number(x) if x.is_finite() => crate::format_number(*x)
-                .parse::<Number>()
-                .map_or(Value::Null, Value::Number),
-            Self::Number(_) => Value::Null,
+            Self::Number(x) => {
+                let literal = if x.is_infinite() {
+                    String::from(if *x > 0.0 { "1e400" } else { "-1e400" })
+                } else {
+                    crate::format_number(*x)
+                };
+                literal.parse::<Number>().map_or(Value::Null, Value::Number)
+            }
             Self::String(text) => Value::String(text.to_string_lossy()),
             Self::Array(items) => Value::Array(items.iter().map(Self::to_serde).collect()),
             Self::Object(entries) => Value::Object(
