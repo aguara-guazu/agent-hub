@@ -5,13 +5,14 @@
  * los encabezados configurados a los dos. Además, al seguir una redirección a otro origen
  * `fetch` sólo quita `Authorization`, `Cookie` y `Proxy-Authorization`.
  *
- *   destino                                     configurados   credenciales   sesión MCP
- *   mismo origen que el server                  viajan         viajan         viaja
- *   redirección de http a https, mismo host     viajan         se quitan      viaja
- *   otro host, otro puerto o de https a http    se quitan      se quitan      se quita
+ *   destino                                     configurados   credenciales
+ *   mismo origen que el server                  viajan         viajan
+ *   redirección de http a https, mismo host     viajan         se quitan
+ *   otro host, otro puerto o de https a http    se quitan      se quitan
  *
  * En la primera petición a otro origen sólo se quitan los configurados: ahí `Authorization`
  * puede ser la autenticación del cliente OAuth. Lo quitado no vuelve en el resto de la cadena.
+ * `mcp-session-id` viaja siempre: con un server que redirige, la sesión la emite el destino.
  */
 
 import type { FetchLike } from "./resilient-fetch.js"
@@ -19,7 +20,6 @@ import type { FetchLike } from "./resilient-fetch.js"
 const MAX_REDIRECTS = 20
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308])
 const CREDENTIAL_HEADERS = ["authorization", "cookie", "proxy-authorization"]
-const SESSION_HEADER = "mcp-session-id"
 const BODY_HEADERS = ["content-type", "content-length", "content-encoding", "content-language", "content-location"]
 
 type Hop = "same" | "upgrade" | "foreign"
@@ -42,6 +42,11 @@ function dropConfigured(headers: Headers, configured: Headers): void {
   })
 }
 
+/** `Headers` entrega los bytes de `Location` como latin1; `fetch` los lee como UTF-8 al redirigir. */
+function decodeLocation(location: string): string {
+  return /[^\x00-\x7f]/.test(location) ? Buffer.from(location, "latin1").toString("utf8") : location
+}
+
 export function createServerBoundFetch(server: URL, configuredHeaders: Record<string, string>): FetchLike {
   const configured = new Headers(configuredHeaders)
   return async (input, init = {}) => {
@@ -58,7 +63,7 @@ export function createServerBoundFetch(server: URL, configuredHeaders: Record<st
       if (location === null) return response
       await response.body?.cancel()
       if (redirects === MAX_REDIRECTS) throw new TypeError("upstream-fetch: demasiadas redirecciones")
-      const next = new URL(location, url)
+      const next = new URL(decodeLocation(location), url)
       if (next.protocol !== "http:" && next.protocol !== "https:") throw new TypeError("upstream-fetch: redirección a un esquema no admitido")
 
       if (((response.status === 301 || response.status === 302) && method === "POST") || (response.status === 303 && method !== "GET" && method !== "HEAD")) {
@@ -68,10 +73,7 @@ export function createServerBoundFetch(server: URL, configuredHeaders: Record<st
       }
       const hop = hopBetween(url, next)
       if (hop !== "same") for (const name of CREDENTIAL_HEADERS) headers.delete(name)
-      if (hop === "foreign") {
-        dropConfigured(headers, configured)
-        headers.delete(SESSION_HEADER)
-      }
+      if (hop === "foreign") dropConfigured(headers, configured)
       url = next
     }
   }
