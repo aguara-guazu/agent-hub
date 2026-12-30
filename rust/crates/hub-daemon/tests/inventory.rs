@@ -89,6 +89,11 @@ fn populate(home: &Path) {
     )
     .unwrap();
     write(home, ".codex/skills", "not a folder");
+    // A copy the hub made where it could not link.
+    write(home, ".claude/skills/copied/SKILL.md", "x");
+    let roots = json!({ home.join(".claude/skills").to_string_lossy(): ["copied"] });
+    let manifest = json!({ "files": {}, "skills": roots });
+    write(home, ".agenthub/managed.json", &manifest.to_string());
 }
 
 #[test]
