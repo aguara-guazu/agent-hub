@@ -7,14 +7,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use hub_js::{JsString, JsValue, KeyOrder};
+use hub_js::{JsString, KeyOrder};
 
 use super::apply::{Applied, delete, is_stale};
 use super::base::CLI_KINDS;
 use super::clients::{config_path, same_path, skills_roots};
 use super::document::Document;
 use super::files::{self, History};
-use super::hooks::hook_paths;
+use super::hooks::{hook_paths, written_by_hub};
 use super::manifest::Manifest;
 use super::plan::{Action, DriftItem, Edit, FileChange};
 use super::region::{
@@ -135,10 +135,6 @@ fn marked(system: &System<'_>, home: &Path, windows: bool) -> Vec<(PathBuf, Regi
         }
     }
     found
-}
-
-fn value_of(document: &Document) -> JsValue {
-    hub_js::parse(&document.to_text()).unwrap_or(JsValue::Null)
 }
 
 fn at<'a>(document: Option<&'a Document>, keys: &[JsString]) -> Option<&'a Document> {
@@ -346,6 +342,26 @@ fn clean_tree(
     let found = region_digest(path, &region)?;
     let expected = manifest.expected(path, &region, found.as_deref());
     let folder = std::fs::symlink_metadata(path).is_ok_and(|info| info.is_dir());
+    // A whole file of the hub found by its mark, with no record to compare it with.
+    if found.is_some()
+        && expected.is_none()
+        && !folder
+        && path
+            .file_stem()
+            .is_some_and(|stem| stem == ANTIGRAVITY_HOOKS)
+    {
+        if !std::fs::read_to_string(path).is_ok_and(|content| written_by_hub(path, &content)) {
+            applied.drift.push(DriftItem::new(
+                path,
+                region.label(),
+                "no está registrado y no es lo que escribe el hub; se deja como está",
+            ));
+            return Ok(false);
+        }
+        files::remove_path(path).map_err(io_error)?;
+        applied.removed.push(path.to_string_lossy().into_owned());
+        return Ok(true);
+    }
     if found.is_some() && (folder || expected == found) {
         let change = FileChange {
             home: home.to_path_buf(),

@@ -447,3 +447,31 @@ fn a_cut_disconnection_does_not_rewrite_a_restored_file() {
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(kept).unwrap();
 }
+
+#[test]
+fn files_of_the_hub_without_record_go_only_as_the_hub_writes_them() {
+    let files_of = [
+        ("kiro", ".kiro/hooks/agenthub-memory.json"),
+        ("opencode", ".config/opencode/plugins/agenthub-memory.js"),
+    ];
+    for (index, edited) in [false, true].into_iter().enumerate() {
+        let home = fresh(&format!("unrecorded-{index}"));
+        for (kind, file) in files_of {
+            assert!(sync(&home, kind, &[]).is_empty());
+            let path = home.join(file);
+            if edited {
+                let content = std::fs::read_to_string(&path).unwrap();
+                // Still a file of the hub by its mark, no longer what the hub writes.
+                std::fs::write(&path, format!("{content}\n \n")).unwrap();
+            }
+        }
+        std::fs::remove_file(home.join(".agenthub/managed.json")).unwrap();
+        let drift = remove_all(&home, &[]);
+        for (_, file) in files_of {
+            assert_eq!(home.join(file).exists(), edited, "{file}");
+            let told = drift.iter().any(|item| item.contains(file));
+            assert_eq!(told, edited, "{file}: {drift:?}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

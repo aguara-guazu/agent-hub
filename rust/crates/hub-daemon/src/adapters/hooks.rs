@@ -111,6 +111,98 @@ pub fn hook_command(
     ))
 }
 
+/// The hooks file of Kiro, a whole file of the hub.
+fn kiro_file(command: &str) -> String {
+    let hook = |name: &str, trigger: &str| {
+        object([
+            ("name", text(name)),
+            ("trigger", text(trigger)),
+            (
+                "action",
+                object([("type", text("command")), ("command", text(command))]),
+            ),
+        ])
+    };
+    let file = object([
+        ("version", text("v1")),
+        (
+            "hooks",
+            JsValue::Array(vec![
+                hook("agenthub-memory-session-start", "SessionStart"),
+                hook("agenthub-memory-post-compact", "PostCompact"),
+            ]),
+        ),
+    ]);
+    hub_js::pretty(&file) + "\n"
+}
+
+/// Whether `source` is the plugin of OpenCode with some values in its markers.
+fn is_open_code_plugin(source: &str) -> bool {
+    let markers = [
+        "\"__COMMAND__\"",
+        "\"__ARGS__\"",
+        "\"__ENABLED__\"",
+        "\"__CHAT__\"",
+    ];
+    let mut places: Vec<(usize, &str)> = markers
+        .iter()
+        .flat_map(|marker| {
+            PLUGIN
+                .match_indices(marker)
+                .map(move |(at, _)| (at, *marker))
+        })
+        .collect();
+    places.sort_unstable();
+    let (mut rest, mut from) = (source, 0);
+    for (index, (at, marker)) in places.iter().enumerate() {
+        let Some(after) = rest.strip_prefix(&PLUGIN[from..*at]) else {
+            return false;
+        };
+        from = at + marker.len();
+        let next = places.get(index + 1).map_or(PLUGIN.len(), |(at, _)| *at);
+        let following = &PLUGIN[from..next];
+        // The value ends where the text of the template goes on with something it can read as one.
+        let value_end = after
+            .match_indices(following)
+            .map(|(end, _)| end)
+            .find(|end| {
+                let value = after
+                    .get(..*end)
+                    .and_then(|value| hub_js::parse(value).ok());
+                value.is_some_and(|value| match *marker {
+                    "\"__COMMAND__\"" => matches!(value, JsValue::String(_)),
+                    "\"__ARGS__\"" => matches!(&value, JsValue::Array(items)
+                    if items.iter().all(|item| matches!(item, JsValue::String(_)))),
+                    _ => matches!(value, JsValue::Bool(_)),
+                })
+            });
+        let Some(end) = value_end else {
+            return false;
+        };
+        rest = &after[end..];
+    }
+    rest == &PLUGIN[from..]
+}
+
+/// Whether a hooks file or plugin is exactly one the hub writes, for any gateway.
+pub(crate) fn written_by_hub(path: &Path, content: &str) -> bool {
+    if path.extension().is_some_and(|extension| extension == "js") {
+        return is_open_code_plugin(content);
+    }
+    let command = hub_js::parse(content).ok().and_then(|file| {
+        let JsValue::Array(hooks) = file.get("hooks")? else {
+            return None;
+        };
+        let command = hooks
+            .first()?
+            .get("action")?
+            .get("command")?
+            .as_str_units()?;
+        Some(command.to_string_lossy())
+    });
+    command.is_some_and(|command| kiro_file(&command) == content)
+}
+
 /// Source of the plugin OpenCode loads; it has no dependencies, the broker lives in the hub.
 fn open_code_plugin(command: &str, args: &[String], enabled: bool, chat: bool) -> String {
     let command = hub_js::stringify(&text(command));
@@ -274,27 +366,7 @@ impl Hooks<'_> {
             Ok(command) => command,
             Err(reason) => return blocked(&path, "hooks", reason),
         };
-        let hook = |name: &str, trigger: &str| {
-            object([
-                ("name", text(name)),
-                ("trigger", text(trigger)),
-                (
-                    "action",
-                    object([("type", text("command")), ("command", text(&command))]),
-                ),
-            ])
-        };
-        let file = object([
-            ("version", text("v1")),
-            (
-                "hooks",
-                JsValue::Array(vec![
-                    hook("agenthub-memory-session-start", "SessionStart"),
-                    hook("agenthub-memory-post-compact", "PostCompact"),
-                ]),
-            ),
-        ]);
-        let content = hub_js::pretty(&file) + "\n";
+        let content = kiro_file(&command);
         self.planner.file_write(&path, content, 0o600, summary)
     }
 
