@@ -117,6 +117,14 @@ fn antigravity_config_paths(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every configuration file of a client.
+pub fn config_paths(system: &System<'_>, cli_kind: &str, home: &Path) -> Vec<PathBuf> {
+    match cli_kind {
+        "antigravity" => antigravity_config_paths(home),
+        _ => vec![config_path(system, cli_kind, home)],
+    }
+}
+
 pub fn skills_roots(system: &System<'_>, cli_kind: &str, home: &Path) -> Vec<PathBuf> {
     match cli_kind {
         "claude_desktop" => Vec::new(),

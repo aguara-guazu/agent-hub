@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::jobs::enqueue;
 use crate::module::{JobFailure, JobRun, Scope};
 use crate::projects::entities::{
-    Entity, audit, check_evidence, find, require_entity, require_writable,
+    Entity, audit, check_evidence, distinct, find, require_entity, require_writable,
 };
 use crate::projects::sources::{FRAGMENT_UNITS, ingest, prepare_parts};
 use crate::sql::{count, json, jsons, one, text, write, write_blocking};
@@ -202,7 +202,7 @@ fn save(
     let imported = ingest(sql, directory, &prepared, author, false)?;
     let entity = imported.entity_id.as_str();
     sql.query("DELETE FROM evidence WHERE entity_id=$1", &[entity.into()])?;
-    for fragment in &evidence {
+    for fragment in distinct(&evidence) {
         let query = "INSERT INTO evidence(entity_id,fragment_id) VALUES($1,$2)";
         sql.query(query, &[entity.into(), fragment.as_str().into()])?;
     }

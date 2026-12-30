@@ -73,6 +73,11 @@ impl Admission {
         closed.map(|(token, _)| token.clone())
     }
 
+    /// Takes away what a hub that did not get to open it again left written.
+    pub async fn forget_previous(&self) -> Result<()> {
+        self.publish().await
+    }
+
     /// Nothing starts once this is called. It fails when it is already closed, or when the job
     /// queue could not be told, and then it stays open.
     pub async fn close(&self) -> Result<String> {

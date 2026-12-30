@@ -1,6 +1,6 @@
 // Asks the service of 1.0.3 for the requests of the JSON of argv[2], each world on its own memory folder. Prints the answers.
 import { createRequire } from "node:module"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { release } from "node:os"
 import { pathToFileURL } from "node:url"
 
@@ -76,6 +76,16 @@ const steps = {
   asked: (_, { machine }) => machine.asked.splice(0),
   tick: (_, { service }) => service.defaults.tick().then(() => null, (error) => error.message),
   sql: async (query, { service }) => (await service.get()).db.query(query),
+  dump: async (_, { service }) => {
+    const { db } = await service.get()
+    const dump = {}
+    for (const { name } of await db.query("SELECT name FROM sqlite_schema WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT GLOB '*_fts*' AND name NOT GLOB '*_substrings*' AND name NOT IN ('legacy_import_commits','sqlite_sequence','settings','schema_versions','vector_versions') ORDER BY name")) {
+      const columns = (await db.query(`SELECT name,type FROM pragma_table_info('${name}')`)).map(({ name, type }) => (type === "BLOB" ? `hex("${name}") AS "${name}"` : `"${name}"`))
+      dump[name] = await db.query(`SELECT ${columns} FROM "${name}" ORDER BY ${columns.map((_, index) => index + 1)}`)
+    }
+    return dump
+  },
+  folder: (name, { directory }) => existsSync(`${directory}/${name}`) ? Object.fromEntries(readdirSync(`${directory}/${name}`).sort().map((file) => [file, readFileSync(`${directory}/${name}/${file}`, "utf8")])) : {},
   file: (name, { directory }) => existsSync(`${directory}/${name}`) ? readFileSync(`${directory}/${name}`, "utf8") : null,
 }
 for (const { directory, requests, off } of JSON.parse(readFileSync(process.argv[2], "utf8"))) {

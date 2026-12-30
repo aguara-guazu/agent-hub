@@ -16,12 +16,14 @@ toml_edit = { version = "=0.25.22", default-features = false, features = ["parse
 hub-contracts = { path = "crates/hub-contracts" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }
+hub-net = { path = "crates/hub-net" }
 hub-store = { path = "crates/hub-store" }
 libudx = { path = "vendor/peeroxide/libudx" }
 peeroxide = { path = "vendor/peeroxide/peeroxide" }
 peeroxide-dht = { path = "vendor/peeroxide/peeroxide-dht" }
 
 aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
+argon2 = "=0.5.3"
 base64 = "=0.22.1"
 bip39 = { version = "=2.2.0", features = ["zeroize"] }
 brotli = "=9.1.6"
@@ -52,6 +54,7 @@ ryu-js = "=1.0.4"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["preserve_order", "arbitrary_precision", "unbounded_depth"] }
 sha2 = "=0.10.9"
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "process"] }
 tokio = { version = "=1.55.1", default-features = false }
 ts-rs = { version = "=12.0.1", features = ["no-serde-warnings"] }
 url = "=2.5.9"
@@ -75,3 +78,10 @@ print_stdout = "deny"
 [profile.release]
 debug = false
 strip = "symbols"
+
+# Slow on purpose: without optimization each password of a test takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

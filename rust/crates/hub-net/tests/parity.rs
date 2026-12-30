@@ -7,7 +7,7 @@ use hub_js::{JsValue, stringify};
 use hub_net::{
     BoxValue, Envelope, FrameDecoder, JoinTranscript, MAX_FRAME, channel_topic, code_key, decrypt,
     encrypt, identity, join_proof_v1, join_proof_v2, rendezvous_topic, same_proof, sign, unseal,
-    verify,
+    validate_identity, verify,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -49,6 +49,19 @@ fn identity_and_signature_match_agent_hub_1_0_1() -> TestResult {
     let signature = sign(body, &identity)?;
     assert_eq!(signature, text(field(&fixture, "signature")?)?);
     assert!(verify(body, &signature, &expected));
+    Ok(())
+}
+
+#[test]
+fn an_altered_identity_is_refused_as_in_agent_hub_1_0_3() -> TestResult {
+    let fixture = fixture()?;
+    let mut altered = public_identity(field(&fixture, "identity")?)?;
+    altered.id = "0".repeat(64);
+    let refused = validate_identity(&altered).err();
+    assert_eq!(
+        refused.map(|error| (error.status, error.message)),
+        Some((422, "Identidad alterada".to_owned())),
+    );
     Ok(())
 }
 

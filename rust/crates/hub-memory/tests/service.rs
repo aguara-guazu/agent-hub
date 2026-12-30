@@ -17,11 +17,11 @@ use base64::engine::general_purpose::STANDARD;
 use common::{AllOn, Nobody, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
-use hub_js::JsValue;
+use hub_js::{JsString, JsValue, stringify};
 use hub_memory::projects::operations::Projects;
 use hub_memory::service::admission::{Admission, Work};
 use hub_memory::service::revisions::Revisions;
-use hub_memory::service::{Config, Memory, ROUTES, Wiring};
+use hub_memory::service::{Config, Memory, Open, ROUTES, Wiring};
 use hub_memory::skills::Skills;
 use hub_memory::{
     Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
@@ -390,18 +390,19 @@ fn backups() -> Vec<World> {
         folder.sql(&["INSERT INTO entities(id,kind,title) VALUES\
              ('00000000-0000-4000-8000-0000000000a1','project','A')"]);
     };
-    let mut worlds = vec![world("backups", all, filled)];
-    if cfg!(unix) {
+    let worlds = vec![world("backups", all, filled)];
+    #[cfg(unix)]
+    let worlds = {
+        use std::os::unix::fs::PermissionsExt;
         let closed = vec![copy(), from("DIRECTORY/cerrado.ahb"), from("LAST_PATH")];
-        worlds.push(world("closed", closed, |folder| {
+        let closed = world("closed", closed, |folder| {
             let file = folder.0.join("cerrado.ahb");
             std::fs::write(&file, "AHUBSNAP1\n").unwrap();
-            let mut access = std::fs::metadata(&file).unwrap().permissions();
-            #[cfg(unix)]
-            std::os::unix::fs::PermissionsExt::set_mode(&mut access, 0);
-            std::fs::set_permissions(&file, access).unwrap();
-        }));
-    }
+            let nobody = std::fs::Permissions::from_mode(0);
+            std::fs::set_permissions(&file, nobody).unwrap();
+        });
+        worlds.into_iter().chain([closed]).collect()
+    };
     worlds
 }
 
@@ -819,6 +820,30 @@ fn engines() -> Vec<(World, Vec<&'static str>)> {
     add("other", ran().into(), vec![], &[old, other]);
     add("other-only", ran().into(), vec![], &[other]);
 
+    // The model of the search is asked for on its own while another one comes, and waits for the
+    // person when it was stopped.
+    let now = |state: &str| {
+        let query = format!(
+            "UPDATE settings SET value=json_set(value,'$.embedding_state','{state}') WHERE \
+             key='ai_defaults'"
+        );
+        json!({ "sql": query })
+    };
+    let mut requests = vec![says(json!({ "ocr": { "state": "downloading" } }))];
+    requests.extend(ran());
+    requests.push(says(json!({ "ocr": { "state": "missing" } })));
+    for state in ["paused", "error", "ready", "pending"] {
+        requests.push(now(state));
+        requests.extend(ran());
+    }
+    requests.push(says(json!({ "embeddings": { "state": "missing" } })));
+    requests.extend([
+        now("pending"),
+        post("/api/memory/defaults/provider", json!({})),
+    ]);
+    requests.extend([asked(), settings()]);
+    add("waiting", requests, vec![], &[]);
+
     // Who decides about the models of files.
     let media = |value: &str| format!("INSERT INTO settings(key,value) VALUES('media','{value}')");
     let ready_first = || {
@@ -1097,13 +1122,84 @@ fn undated(value: &mut Value) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_engines_are_set_up_as_in_1_0_3() {
-    let worlds = engines();
+/// Everything the memory holds, with the bytes as text.
+async fn dump(memory: &Memory) -> Value {
+    let db = memory.open().await.unwrap().store.context.db.clone();
+    let rows = async |query: String| db.query(query, vec![]).await.unwrap();
+    let text = |row: &hub_store::Row, name: &str| row.text(name).unwrap().to_owned();
+    let names = "SELECT name FROM sqlite_schema WHERE type='table' AND sql NOT LIKE \
+                 'CREATE VIRTUAL%' AND name NOT GLOB '*_fts*' AND name NOT GLOB '*_substrings*' AND name NOT IN \
+                 ('legacy_import_commits','sqlite_sequence','settings','schema_versions','vector_versions') ORDER BY name";
+    let mut dump = json!({});
+    for table in rows(names.to_owned()).await {
+        let table = text(&table, "name");
+        let columns = format!("SELECT name,type FROM pragma_table_info('{table}')");
+        let columns = rows(columns).await;
+        let columns = columns.iter().map(|column| {
+            let name = text(column, "name");
+            match text(column, "type").as_str() {
+                "BLOB" => format!("hex(\"{name}\") AS \"{name}\""),
+                _ => format!("\"{name}\""),
+            }
+        });
+        let columns: Vec<String> = columns.collect();
+        let order: Vec<String> = (1..=columns.len()).map(|at| at.to_string()).collect();
+        let (columns, order) = (columns.join(","), order.join(","));
+        let query = format!("SELECT {columns} FROM \"{table}\" ORDER BY {order}");
+        dump[table] = hub_memory::sql::jsons(&rows(query).await)
+            .unwrap()
+            .to_serde();
+    }
+    dump
+}
+
+fn texts_of(folder: &Path) -> Value {
+    let files = std::fs::read_dir(folder).into_iter().flatten();
+    let files = files.map(|file| {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        (name, json!(std::fs::read_to_string(path).unwrap()))
+    });
+    Value::Object(files.collect())
+}
+
+/// What is not a request.
+async fn step(world: &World, memory: &Memory, machine: &Machine, step: &Value) -> Option<Value> {
+    Some(if let Some(says) = step.get("engines") {
+        machine.says(says);
+        Value::Null
+    } else if step.get("asked").is_some() {
+        json!(std::mem::take(&mut *machine.asked.lock().unwrap()))
+    } else if step.get("tick").is_some() {
+        let done = memory.open().await.unwrap().setup.tick().await;
+        json!(done.err().map(|error| error.to_string()))
+    } else if step.get("pause").is_some() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Value::Null
+    } else if let Some(query) = step["sql"].as_str() {
+        let db = memory.open().await.unwrap().store.context.db.clone();
+        let rows = db.query(query.to_owned(), vec![]).await.unwrap();
+        hub_memory::sql::jsons(&rows).unwrap().to_serde()
+    } else if step.get("dump").is_some() {
+        dump(memory).await
+    } else if let Some(name) = step["folder"].as_str() {
+        texts_of(&world.ours.0.join(name))
+    } else {
+        let name = step["file"].as_str()?;
+        json!(std::fs::read_to_string(world.ours.0.join(name)).ok())
+    })
+}
+
+/// The steps of each world in both programs; `alike` leaves out what may differ.
+async fn compare(
+    name: &str,
+    worlds: Vec<(World, Vec<&'static str>)>,
+    alike: impl Fn(&Value, &mut Value, &mut Value),
+) {
     let case = worlds.iter().map(|(world, off)| {
         json!({ "directory": world.theirs.0, "requests": world.requests, "off": off })
     });
-    let expected = reference("engines", &case.collect::<Vec<_>>());
+    let expected = reference(name, &case.collect::<Vec<_>>());
     let expected = expected["answers"].as_array().unwrap();
     let mut different = Vec::new();
     for ((world, off), theirs) in worlds.iter().zip(expected) {
@@ -1115,43 +1211,360 @@ async fn the_engines_are_set_up_as_in_1_0_3() {
         let switches = Arc::new(Without(off.clone()));
         let config = config_with(&world.ours.0, switches, machine.clone());
         let memory = Memory::new(config, modules);
-        for (step, theirs) in world.requests.iter().zip(theirs.as_array().unwrap()) {
-            let mut ours = if let Some(says) = step.get("engines") {
-                machine.says(says);
-                json!([200, null])
-            } else if step.get("asked").is_some() {
-                json!([200, std::mem::take(&mut *machine.asked.lock().unwrap())])
-            } else if step.get("tick").is_some() {
-                let done = memory.open().await.unwrap().setup.tick().await;
-                json!([200, done.err().map(|error| error.to_string())])
-            } else if step.get("pause").is_some() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                json!([200, null])
-            } else if let Some(query) = step["sql"].as_str() {
-                let db = memory.open().await.unwrap().store.context.db.clone();
-                let rows = db.query(query.to_owned(), vec![]).await.unwrap();
-                json!([200, hub_memory::sql::jsons(&rows).unwrap().to_serde()])
-            } else if let Some(name) = step["file"].as_str() {
-                json!([200, std::fs::read_to_string(world.ours.0.join(name)).ok()])
-            } else {
-                seen(&memory, step).await
+        for (asked, theirs) in world.requests.iter().zip(theirs.as_array().unwrap()) {
+            let mut ours = match step(world, &memory, &machine, asked).await {
+                Some(done) => json!([200, done]),
+                None => seen(&memory, asked).await,
             };
             let mut theirs = theirs.clone();
-            let url = step["url"].as_str().unwrap_or_default();
-            if url.ends_with("/status") {
-                assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-                assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
-            }
-            undated(&mut ours);
-            undated(&mut theirs);
+            alike(asked, &mut ours, &mut theirs);
             let differ = apart(&ours, &theirs);
             if !differ.is_empty() {
-                different.push(format!("{:?} {step}: {differ:#?}", world.ours.0));
+                different.push(format!("{:?} {asked}: {differ:#?}", world.ours.0));
             }
         }
         memory.close().await.unwrap();
     }
     assert!(different.is_empty(), "{}", different.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engines_are_set_up_as_in_1_0_3() {
+    let alike = |asked: &Value, ours: &mut Value, theirs: &mut Value| {
+        let url = asked["url"].as_str().unwrap_or_default();
+        if url.ends_with("/status") {
+            assert_eq!(ours[1]["worker"]["state"].take(), "starting");
+            assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
+        }
+        undated(ours);
+        undated(theirs);
+    };
+    compare("engines", engines(), alike).await;
+}
+
+/// A copy with every table and every state, as 1.0.3 writes it.
+fn old_copy(folder: &Folder) -> JsValue {
+    let output = Command::new("node")
+        .arg(fixtures().join("legacy-export.mjs"))
+        .arg(&folder.0)
+        .env("REPOSITORY", repository())
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    hub_js::parse(&std::fs::read_to_string(folder.0.join("copy.json")).unwrap()).unwrap()
+}
+
+/// The entries of the object under `path`, that goes through objects and lists.
+fn entries<'a>(value: &'a mut JsValue, path: &[&str]) -> &'a mut Vec<(JsString, JsValue)> {
+    match (value, path.split_first()) {
+        (JsValue::Object(entries), None) => entries,
+        (JsValue::Object(own), Some((key, path))) => {
+            let entry = own.iter_mut().find(|(name, _)| *name == (*key).into());
+            entries(&mut entry.unwrap().1, path)
+        }
+        (JsValue::Array(items), Some((at, path))) => {
+            entries(&mut items[at.parse::<usize>().unwrap()], path)
+        }
+        _ => panic!(),
+    }
+}
+
+fn put(value: &mut JsValue, path: &[&str], new: Value) {
+    let (key, path) = path.split_last().unwrap();
+    let entries = entries(value, path);
+    entries.retain(|(name, _)| *name != (*key).into());
+    entries.push(((*key).into(), JsValue::from(&new)));
+}
+
+fn take(value: &mut JsValue, path: &[&str]) -> JsValue {
+    let (key, path) = path.split_last().unwrap();
+    let entries = entries(value, path);
+    let at = entries.iter().position(|(name, _)| *name == (*key).into());
+    entries.remove(at.unwrap()).1
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_copy_comes_in_as_in_1_0_3() {
+    let base = Folder::new("old-copy");
+    let copy = old_copy(&base);
+    let files = AtomicUsize::new(0);
+    let written = |text: String| {
+        let file = files.fetch_add(1, Ordering::Relaxed);
+        let file = base.0.join(format!("copy-{file}.json"));
+        std::fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_owned()
+    };
+    let import = |path: &str| post("/api/memory/restore/legacy", json!({ "path": path }));
+    let changed = |change: &dyn Fn(&mut JsValue)| {
+        let mut copy = copy.clone();
+        change(&mut copy);
+        import(&written(stringify(&copy)))
+    };
+    let set = |path: &[&str], new: Value| changed(&|copy| put(copy, path, new.clone()));
+    let without = |path: &[&str]| changed(&|copy| drop(take(copy, path)));
+    let text = stringify(&copy);
+    let same = || import(&written(text.clone()));
+    let found = |index: &str, text: &str| {
+        let query = format!("SELECT count(*) AS n FROM {index} WHERE {index} MATCH '\"{text}\"'");
+        json!({ "sql": query })
+    };
+    let everything = || {
+        [
+            json!({ "dump": true }),
+            json!({ "folder": "originals" }),
+            found("fragments_fts", "uno"),
+            found("fragments_substrings", "uatr"),
+            found("entities_fts", "title"),
+            found("entities_substrings", "itle"),
+        ]
+    };
+    let mut worlds = Vec::new();
+    let mut add = |name: &str, requests: Vec<Value>, before: &dyn Fn(&Folder)| {
+        worlds.push((world(name, requests, before), vec![]));
+    };
+
+    // The ones that do not come in leave nothing.
+    let mut originals = copy.clone();
+    let originals = entries(&mut originals, &["originals"]);
+    let original = originals[0].0.to_string_lossy();
+    let first = originals[0].1.as_str_units().unwrap().to_string_lossy();
+    let one = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+    let fresh = "00000000-0000-4000-8000-000000000001";
+    let outside = |text: &str, with: &str| import(&written(text.replacen(with, "", 1)));
+    let refused = vec![
+        set(&["format"], "otro".into()),
+        set(&["schema_version"], 0.into()),
+        set(&["schema_version"], 32.into()),
+        set(&["schema_version"], 1.5.into()),
+        set(&["schema_version"], "uno".into()),
+        without(&["schema_version"]),
+        without(&["exported_at"]),
+        without(&["format"]),
+        without(&["tables"]),
+        without(&["originals"]),
+        without(&["tables", "changes"]),
+        set(&["otra"], 1.into()),
+        set(&["tables", "settings"], json!([])),
+        set(&["tables", "rules"], json!([[1]])),
+        set(&["tables", "rules"], json!([null])),
+        set(&["tables", "rules"], json!({})),
+        set(&["tables", "entities", "0", "otra"], 1.into()),
+        set(&["tables", "entities", "0", "rid"], 1.into()),
+        set(&["tables", "entities", "0", "kind"], "otro".into()),
+        set(&["tables", "fragments", "0", "version_id"], fresh.into()),
+        set(
+            &["tables", "embeddings", "0", "embedding"],
+            "[1,2,3]".into(),
+        ),
+        set(
+            &["tables", "versions", "0", "original_path"],
+            "../a.json".into(),
+        ),
+        set(&["tables", "versions", "0", "content_hash"], one.into()),
+        set(&["originals", &original], "{}".into()),
+        set(&["originals", &original], 1.into()),
+        set(&["originals", &original], "{".into()),
+        set(&["originals", &format!("{one}.json")], "1".into()),
+        set(&["originals", "a.json"], "1".into()),
+        without(&["originals", &original]),
+        import(&written(text.replacen(
+            "\"originals\":{",
+            &format!("\"originals\":{{\"{original}\":{},", json!(first)),
+            1,
+        ))),
+        import(&written(text[..text.len() / 2].to_owned())),
+        import(&written(format!("{text} 1"))),
+        import(&written(format!("{},}}", &text[..text.len() - 1]))),
+        outside(&text, ":"),
+        outside(&text, ","),
+        import(&written(String::new())),
+        import(&written("{}".to_owned())),
+        import(&written("[]".to_owned())),
+        import(base.0.join("no-esta.json").to_str().unwrap()),
+        import(base.0.to_str().unwrap()),
+        import("copy.json"),
+        import(""),
+        post(
+            "/api/memory/restore/legacy",
+            json!({ "path": "/a", "otra": 1 }),
+        ),
+        json!({ "method": "POST", "url": "/api/memory/restore/legacy" }),
+        json!({ "method": "POST", "url": "/api/memory/restore/legacy", "nobody": true,
+            "body": { "path": "/a" } }),
+    ];
+    let mut requests = Vec::new();
+    for request in refused {
+        requests.push(request);
+        requests.push(json!({ "folder": "originals" }));
+    }
+    requests.extend(everything());
+    requests.push(same());
+    requests.extend(everything());
+    requests.extend([
+        same(),
+        get("/api/memory/revision"),
+        get("/api/memory/status"),
+    ]);
+    add("refused", requests, &|_| {});
+
+    let came_in = |request: Value| {
+        let mut requests = vec![request];
+        requests.extend(everything());
+        requests
+    };
+    // The states that the triggers of 1.0.3 did not let into its copy.
+    let alive = changed(&|copy| {
+        for at in ["1", "2", "3"] {
+            put(
+                copy,
+                &["tables", "assistant_cases", at, "state"],
+                "open".into(),
+            );
+            put(
+                copy,
+                &["tables", "assistant_work", at, "state"],
+                "running".into(),
+            );
+        }
+        put(
+            copy,
+            &["tables", "assistant_cases", "1", "send_id"],
+            Value::Null,
+        );
+        put(
+            copy,
+            &["tables", "chat_channels", "1", "closed_at"],
+            Value::Null,
+        );
+        put(
+            copy,
+            &["tables", "chat_channels", "2", "closed_at"],
+            Value::Null,
+        );
+    });
+    add("alive", came_in(alive), &|_| {});
+    for version in [6, 7, 28, 29] {
+        let request = set(&["schema_version"], version.into());
+        add(&format!("version-{version}"), came_in(request), &|_| {});
+        // As an object keeps its order, the version is now after the tables.
+        let request = changed(&|copy| {
+            take(copy, &["schema_version"]);
+            entries(copy, &[]).insert(
+                0,
+                ("schema_version".into(), JsValue::Number(version.into())),
+            );
+        });
+        add(
+            &format!("version-{version}-first"),
+            came_in(request),
+            &|_| {},
+        );
+    }
+    // The first version had only the tables that are always asked for.
+    let least = changed(&|copy| {
+        let required = [
+            "entities",
+            "connectors",
+            "sources",
+            "versions",
+            "identities",
+            "fragments",
+            "fragment_projects",
+            "links",
+            "evidence",
+            "link_evidence",
+            "embeddings",
+            "collection_records",
+            "record_evidence",
+            "rules",
+            "rule_runs",
+            "changes",
+        ];
+        entries(copy, &["tables"]).retain(|(name, _)| required.contains(&&*name.to_string_lossy()));
+        put(copy, &["schema_version"], 2.into());
+    });
+    add("least", came_in(least), &|_| {});
+    // Other ways to write the same.
+    let spaced = changed(&|_| {});
+    let path = spaced["body"]["path"].as_str().unwrap();
+    let pretty = format!("\u{feff}{}\n", hub_js::pretty(&copy));
+    std::fs::write(path, pretty).unwrap();
+    add("spaced", came_in(spaced), &|_| {});
+    let backwards = changed(&|copy| entries(copy, &[]).reverse());
+    add("backwards", came_in(backwards), &|_| {});
+    let rewritten = changed(&|copy| {
+        for (_, content) in entries(copy, &["originals"]) {
+            let own = hub_js::parse(&content.as_str_units().unwrap().to_string_lossy()).unwrap();
+            *content = JsValue::String(hub_js::pretty(&own).as_str().into());
+        }
+    });
+    add("rewritten", came_in(rewritten), &|_| {});
+    // Values as other programs could write them.
+    let odd = changed(&|copy| {
+        put(copy, &["tables", "rules", "0", "enabled"], "sí".into());
+        put(copy, &["tables", "rules", "1", "enabled"], 0.into());
+        put(copy, &["tables", "rules", "0", "revision"], " 7 ".into());
+        put(copy, &["tables", "rules", "1", "revision"], true.into());
+        put(copy, &["tables", "rules", "0", "name"], 12.into());
+        put(
+            copy,
+            &["tables", "entities", "0", "search_text"],
+            "x".into(),
+        );
+        put(copy, &["tables", "entities", "0", "data"], "texto".into());
+        put(
+            copy,
+            &["tables", "embeddings", "0", "embedding"],
+            json!([5, "12"]),
+        );
+        take(copy, &["tables", "connectors", "0", "enabled"]);
+    });
+    add("odd", came_in(odd), &|_| {});
+    // A file with the name of an original gives way to it.
+    let over = |folder: &Folder| {
+        std::fs::create_dir_all(folder.0.join("originals")).unwrap();
+        std::fs::write(folder.0.join("originals").join(&original), "roto").unwrap();
+        std::fs::write(folder.0.join("originals/otro.txt"), "ajeno").unwrap();
+    };
+    let mut requests = vec![set(&["format"], "otro".into())];
+    requests.extend(everything());
+    requests.extend(came_in(same()));
+    add("over", requests, &over);
+
+    let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
+        // Dates of the opening and of the build, that no copy brings.
+        for answer in [&mut *ours, &mut *theirs] {
+            for (table, date) in [
+                ("entity_index_dirty", "changed_at"),
+                ("index_models", "created_at"),
+                ("p2p_sequence_state", "updated_at"),
+            ] {
+                let rows = answer[1].get_mut(table).and_then(Value::as_array_mut);
+                for row in rows.into_iter().flatten() {
+                    row[date].take();
+                }
+            }
+        }
+        if ours[1]["imported"] == true {
+            ours[1]["duration_ms"].take();
+            theirs[1]["duration_ms"].take();
+        }
+        // 1.0.3 keeps a damaged original that was already there.
+        if theirs[1][&original] == "roto" && ours[1][&original] == first {
+            theirs[1][&original] = first.clone().into();
+        }
+        // A file that is not a copy, that 1.0.3 takes for a failure of its own.
+        if theirs[0] == 500 && ours[0] == 422 {
+            ours.take();
+            theirs.take();
+        }
+        if ours[1].get("worker").is_some() {
+            assert_eq!(ours[1]["worker"]["state"].take(), "starting");
+            assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
+        }
+    };
+    compare("old-copies", worlds, alike).await;
 }
 
 /// 1.0.3 draws the page itself, so only what goes around it is known here.
@@ -1234,6 +1647,25 @@ async fn it_opens_once_and_again_after_a_failure() {
     memory.close().await.unwrap();
     assert_eq!(memory.open().await.err().unwrap().status, 503);
     memory.close().await.unwrap();
+}
+
+/// One that stopped with the gate closed left the job queue closed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_previous_hub_closed_is_open_again() {
+    let folder = Folder::new("left-closed");
+    let before = memory(&folder);
+    let open = before.open().await.unwrap();
+    open.admission.close().await.unwrap();
+    let query = "SELECT count(*) AS n FROM settings WHERE key='update_admission'";
+    let left = async |open: &Open| {
+        let rows = open.store.context.db.query(query, vec![]).await.unwrap();
+        rows[0].number("n")
+    };
+    assert_eq!(left(&open).await, Some(1.0));
+    before.close().await.unwrap();
+    let after = memory(&folder);
+    assert_eq!(left(&after.open().await.unwrap()).await, Some(0.0));
+    after.close().await.unwrap();
 }
 
 struct AllOff;
@@ -1514,7 +1946,9 @@ async fn a_damaged_file_is_told_and_not_read_forever() {
     let failed = async || {
         let memory = memory(&folder);
         memory.open().await.unwrap().start();
-        for _ in 0..200 {
+        // The clock of the test runs ahead of the thread that reads the file.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let status = memory.status().await.unwrap().to_serde();
             if status.get("code").is_some() {

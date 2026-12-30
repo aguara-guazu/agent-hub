@@ -28,7 +28,7 @@ pub struct PathProject {
     pub folder: String,
 }
 
-fn same_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_path(a: &str, b: &str) -> bool {
     match cfg!(target_os = "linux") {
         true => a == b,
         false => lower(a) == lower(b),
