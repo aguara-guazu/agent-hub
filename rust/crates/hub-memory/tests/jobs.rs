@@ -2,6 +2,8 @@
 //! and jobs that one starts and the other finishes. Needs `node` and the compiled packages.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -9,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::{context, fixtures, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::{MODULES, ModuleId};
 use hub_js::JsValue;
@@ -22,8 +25,7 @@ use hub_memory::{
     Call, Cancel, CancelHandle, Clock, Context, Error, Job, JobEnd, JobFailure, JobRun, Module,
     Registry, Reply, Signals, Switches, SystemClock,
 };
-use hub_store::vault::Vault;
-use hub_store::{Database, DatabaseOptions};
+use hub_store::Database;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -222,18 +224,6 @@ struct World {
     runner: Arc<Runner>,
 }
 
-fn context(memory: &Path, switches: Arc<Toggles>, notices: Arc<Notices>) -> Context {
-    let file = memory.join("memory-v1.sqlite");
-    Context {
-        db: Database::open(&file, DatabaseOptions::default()).unwrap(),
-        directory: memory.to_owned(),
-        vault: Arc::new(Vault::new(memory)),
-        clock: Arc::new(SystemClock),
-        signals: notices,
-        switches,
-    }
-}
-
 fn registry(context: &Context, modules: Vec<Arc<dyn Module>>) -> Arc<Registry> {
     let records = Arc::new(Store::new(context.clone()));
     Arc::new(Registry::new(modules, records, context.switches.clone(), || {}).unwrap())
@@ -241,7 +231,7 @@ fn registry(context: &Context, modules: Vec<Arc<dyn Module>>) -> Arc<Registry> {
 
 fn open(memory: &Path) -> World {
     let toggles = Arc::new(Toggles::default());
-    let context = context(memory, toggles.clone(), Arc::default());
+    let context = context(memory, toggles.clone(), Arc::new(Notices::default()));
     let engine = Arc::new(Engine {
         db: context.db.clone(),
         toggles: toggles.clone(),
@@ -325,15 +315,11 @@ async fn step(world: &World, name: &str, args: &[Value]) -> Value {
     }
 }
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
 fn reference(memory: &Path, steps: &Path) -> Child {
     Command::new("node")
         .arg(fixtures().join("jobs-reference.mjs"))
         .args([memory, steps])
-        .env("REPOSITORY", fixtures().join("../../../../.."))
+        .env("REPOSITORY", repository())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

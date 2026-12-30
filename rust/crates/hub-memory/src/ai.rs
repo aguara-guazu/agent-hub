@@ -4,7 +4,7 @@ use hub_js::JsValue;
 use hub_store::Transaction;
 
 use crate::cancel::Cancel;
-use crate::data::{string, truthy};
+use crate::data::{js, object, string, truthy};
 use crate::error::Result;
 use crate::module::{JobFailure, Reply};
 use crate::sql::one;
@@ -49,6 +49,26 @@ impl AiConfig {
         let row = one(sql, "SELECT value FROM settings WHERE key='ai'", &[])?;
         let stored = row.as_ref().map_or(Ok(None), |row| row.json("value"))?;
         Ok(stored.map_or_else(Self::default, Self::over_defaults))
+    }
+
+    pub fn json(&self) -> JsValue {
+        object([
+            ("extraction", js(self.extraction.as_str())),
+            ("extraction_model", js(self.extraction_model.as_str())),
+            (
+                "extraction_reasoning_effort",
+                js(self.extraction_reasoning_effort.as_str()),
+            ),
+            ("embeddings_enabled", js(self.embeddings_enabled)),
+            ("embedding_model", js(self.embedding_model.as_str())),
+            ("ollama_url", js(self.ollama_url.as_str())),
+            (
+                "remote_processing_enabled",
+                js(self.remote_processing_enabled),
+            ),
+            ("identity_auto_merge", js(self.identity_auto_merge)),
+            ("project_auto_assign", js(self.project_auto_assign)),
+        ])
     }
 
     fn over_defaults(stored: &JsValue) -> Self {

@@ -8,6 +8,8 @@ use hub_contracts::modules::ModuleId;
 use hub_store::Database;
 use hub_store::vault::Vault;
 
+use crate::log::Log;
+
 /// The preferences of the person, read again on every request.
 pub trait Switches: Send + Sync {
     fn enabled(&self, module: ModuleId) -> bool;
@@ -43,6 +45,16 @@ impl Clock for SystemClock {
     }
 }
 
+/// The machine and the program, as a report names them.
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub version: String,
+    /// Name, version and architecture of the system: `darwin 25.6.0 (arm64)`.
+    pub system: String,
+    /// The folder of the person.
+    pub home: PathBuf,
+}
+
 /// A module that needs another one declares a trait in the module that offers it, and receives the
 /// implementation apart from this.
 #[derive(Clone)]
@@ -53,4 +65,7 @@ pub struct Context {
     pub clock: Arc<dyn Clock>,
     pub signals: Arc<dyn Signals>,
     pub switches: Arc<dyn Switches>,
+    pub host: Arc<Host>,
+    /// `hub.log`. The other logs are in the same folder.
+    pub log: Arc<Log>,
 }

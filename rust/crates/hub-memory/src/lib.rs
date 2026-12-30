@@ -3,15 +3,21 @@
 pub mod ai;
 pub mod caller;
 pub mod cancel;
+pub mod clis;
 pub mod connectors;
 pub mod context;
 pub mod data;
 pub mod error;
 pub mod jobs;
+pub mod log;
 pub mod module;
 pub mod presence;
 pub mod projects;
+pub mod redact;
 pub mod registry;
+pub mod report;
+pub mod service;
+pub mod skills;
 pub mod sql;
 pub mod store;
 pub mod system;
@@ -19,10 +25,10 @@ pub mod transcriptions;
 
 pub use caller::{AgentContext, Caller};
 pub use cancel::{Cancel, CancelHandle};
-pub use context::{Clock, Context, Signals, Switches, SystemClock};
+pub use context::{Clock, Context, Host, Signals, Switches, SystemClock};
 pub use error::Error;
 pub use module::{
-    Access, Body, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request,
+    Access, Body, Busy, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request,
     Response, Route, Scope,
 };
 pub use registry::{Doors, Records, Registry, RouteId};

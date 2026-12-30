@@ -1,0 +1,188 @@
+//! Removal of credentials from a text before it is stored, sent to a model or published.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regress::{Match, Regex};
+
+pub const REDACTED: &str = "[secreto omitido]";
+const OMITTED: &str = "[credencial omitida]";
+
+struct Patterns {
+    /// Tokens of providers with a fixed prefix; each match is replaced whole.
+    tokens: Vec<Regex>,
+    /// `user:password@host` in a URL or a connection string.
+    url_password: Regex,
+    labelled: Regex,
+    authorization: Regex,
+    /// JSON, headers and short tokens, which prose does not have.
+    assigned: Regex,
+    email: Regex,
+    secret_file: Regex,
+}
+
+/// Without its patterns a text is replaced whole.
+static PATTERNS: LazyLock<Option<Patterns>> = LazyLock::new(|| patterns().ok());
+
+fn patterns() -> Result<Patterns, regress::Error> {
+    let exact = Regex::new;
+    let any_case = |pattern: &str| Regex::with_flags(pattern, "i");
+    let tokens = [
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[0-9A-Z]{16}\b",
+        r"\bgh[pousr]_[A-Za-z0-9]{36,255}\b",
+        r"\bgithub_pat_[A-Za-z0-9_]{22,255}\b",
+        r"\bglpat-[A-Za-z0-9_-]{20,}\b",
+        r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b",
+        r"\bAIza[0-9A-Za-z_-]{35}\b",
+        r"\bya29\.[0-9A-Za-z_-]{20,}\b",
+        r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b",
+        r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b",
+        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    ];
+    Ok(Patterns {
+        tokens: tokens.into_iter().map(exact).collect::<Result<_, _>>()?,
+        url_password: any_case(
+            r"\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{1,200}:)([^\s@/]{1,200})(@)",
+        )?,
+        labelled: any_case(
+            r#"\b(password|passwd|pwd|contraseña|contrasena|clave|passphrase|secret|client[_ -]?secret|aws_secret_access_key|secret_access_key|api[_ -]?key|access[_ -]?token|token)(?![A-Za-z0-9_])(\s*[:=]\s*["']?)([^\s"']{6,200})"#,
+        )?,
+        authorization: any_case(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")?,
+        assigned: any_case(
+            r#"(["']?\b(?:password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|authorization|cookie|set-cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"#,
+        )?,
+        email: exact(
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+        )?,
+        secret_file: any_case(
+            r"\.(pem|key|p12|pfx|ppk|jks|keystore|kdbx|ovpn|gpg|asc|env|tfvars|tfstate)$|^\.env(\..+)?$|^id_(rsa|dsa|ecdsa|ed25519)$",
+        )?,
+    })
+}
+
+/// `with` leaves a match as it is by answering `None`.
+pub(crate) fn replace(
+    text: &str,
+    pattern: &Regex,
+    mut with: impl FnMut(&Match) -> Option<String>,
+) -> String {
+    let mut replaced = String::with_capacity(text.len());
+    let mut from = 0;
+    for found in pattern.find_iter(text) {
+        let Some(value) = with(&found) else { continue };
+        replaced += &text[from..found.start()];
+        replaced += &value;
+        from = found.end();
+    }
+    replaced + &text[from..]
+}
+
+fn group<'t>(text: &'t str, found: &Match, index: usize) -> &'t str {
+    found.group(index).map_or("", |range| &text[range])
+}
+
+/// The value of a label has a digit, a symbol or both cases; «Clave: definir alcance» is prose.
+fn looks_like_credential(value: &str) -> bool {
+    let plain = |char: char| char.is_ascii_alphanumeric() || "áéíóúñÁÉÍÓÚÑ".contains(char);
+    let has = |test: fn(&char) -> bool| value.chars().any(|char| test(&char));
+    has(char::is_ascii_digit)
+        || !value.chars().all(plain)
+        || (has(char::is_ascii_lowercase) && has(char::is_ascii_uppercase))
+}
+
+/// The text without credentials, and how many were replaced.
+pub fn secrets(text: &str) -> (String, usize) {
+    let Some(patterns) = PATTERNS.as_ref() else {
+        return (REDACTED.to_owned(), 1);
+    };
+    let mut count = 0;
+    let mut result = text.to_owned();
+    for token in &patterns.tokens {
+        result = replace(&result, token, |_| {
+            count += 1;
+            Some(REDACTED.to_owned())
+        });
+    }
+    result = replace(&result, &patterns.url_password, |found| {
+        count += 1;
+        Some(format!("{}{REDACTED}@", group(&result, found, 1)))
+    });
+    result = replace(&result, &patterns.labelled, |found| {
+        let value = group(&result, found, 3);
+        if REDACTED.starts_with(value) || !looks_like_credential(value) {
+            return None;
+        }
+        count += 1;
+        let (label, separator) = (group(&result, found, 1), group(&result, found, 2));
+        Some(format!("{label}{separator}{REDACTED}"))
+    });
+    (result, count)
+}
+
+/// [`secrets`] for logs, where a credential can also be short or be in JSON or in a header.
+pub fn diagnostics(text: &str) -> String {
+    let Some(patterns) = PATTERNS.as_ref() else {
+        return OMITTED.to_owned();
+    };
+    let text = secrets(text).0;
+    let text = replace(&text, &patterns.authorization, |_| Some(OMITTED.to_owned()));
+    replace(&text, &patterns.assigned, |found| {
+        Some(format!("{}{OMITTED}", group(&text, found, 1)))
+    })
+}
+
+/// `encodeURI`.
+fn encode_uri(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b";,/?:@&=+$-_.!~*'()#".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded += &format!("%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// [`diagnostics`] for a public text: it also loses the addresses and the folder of the person.
+pub fn report(text: &str, home: Option<&Path>) -> String {
+    let Some(patterns) = PATTERNS.as_ref() else {
+        return OMITTED.to_owned();
+    };
+    let text = diagnostics(text);
+    let text = replace(&text, &patterns.email, |_| Some("[email]".to_owned()));
+    let home = home.map(Path::to_string_lossy).unwrap_or_default();
+    if home.encode_utf16().count() <= 3 {
+        return text;
+    }
+    // As it is, in a file URL and escaped in JSON.
+    let forward = home.replace('\\', "/");
+    let spellings = [
+        home.to_string(),
+        encode_uri(&forward),
+        forward,
+        home.replace('/', "\\"),
+        home.replace('\\', "\\\\"),
+    ];
+    spellings.iter().fold(text, |text, spelling| {
+        let mut literal = String::new();
+        for char in spelling.chars() {
+            if r".*+?^${}()|[]\".contains(char) {
+                literal.push('\\');
+            }
+            literal.push(char);
+        }
+        // Windows and macOS compare paths without case.
+        match Regex::with_flags(&literal, "i") {
+            Ok(pattern) => replace(&text, &pattern, |_| Some("~".to_owned())),
+            Err(_) => text.replace(spelling, "~"),
+        }
+    })
+}
+
+/// Attachments that carry keys or secrets of an environment are never downloaded.
+pub fn is_secret_file(name: &str) -> bool {
+    let patterns = PATTERNS.as_ref();
+    patterns.is_none_or(|patterns| patterns.secret_file.find(name).is_some())
+}

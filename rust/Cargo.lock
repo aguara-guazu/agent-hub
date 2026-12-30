@@ -1003,6 +1003,7 @@ dependencies = [
  "hub-js",
  "hub-store",
  "icu_normalizer",
+ "libc",
  "regress",
  "serde",
  "serde_json",

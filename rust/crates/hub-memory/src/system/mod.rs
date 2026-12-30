@@ -1,6 +1,8 @@
-//! The jobs of the memory, as a person or an agent follows them.
+//! The jobs of the memory as a person or an agent follows them, and the reports of problems.
 
-use std::sync::LazyLock;
+mod diagnostics;
+
+use std::sync::{Arc, LazyLock};
 
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
@@ -10,11 +12,13 @@ use hub_js::JsValue;
 use hub_store::{Param, Transaction};
 use serde_json::Value;
 
+use crate::AgentContext;
 use crate::data::{Data, list, object as value};
 use crate::error::Result;
 use crate::module::{Call, Module, Operation, Reply};
 use crate::sql::{count, json, jsons, one, text, write};
 use crate::store::Store;
+use diagnostics::Drafts;
 
 static NOTHING: LazyLock<Schema> = LazyLock::new(|| object(vec![]).strict());
 static ONLY_ID: LazyLock<Schema> = LazyLock::new(|| object(vec![("id", id())]).strict());
@@ -37,15 +41,35 @@ static LIST_JOBS: LazyLock<Schema> = LazyLock::new(|| {
     .strict()
 });
 
+static HUB_STOP_CONFIRM: LazyLock<Schema> = LazyLock::new(|| {
+    let key = string().min(32).max(200);
+    object(vec![("session_key", key), ("stop_id", id())]).strict()
+});
+
 const OPERATIONS: &[Operation] = &[
+    Operation::write("hub_stop_confirm").input(&HUB_STOP_CONFIRM),
+    Operation::read("diagnostic_report").input(&diagnostics::INPUT),
     Operation::read("list_jobs").input(&LIST_JOBS),
     Operation::read("processing_status").input(&NOTHING),
     Operation::write("retry_job").input(&ONLY_ID).wakes_jobs(),
     Operation::write("cancel_job").input(&ONLY_ID).wakes_jobs(),
 ];
 
+/// Whoever stops the hub once the coordinators say that their agents stopped.
+pub trait StopConfirmation: Send + Sync {
+    fn confirm<'a>(
+        &'a self,
+        agent: &'a AgentContext,
+        session_key: &'a str,
+        stop: &'a str,
+    ) -> Reply<'a, JsValue>;
+}
+
 pub struct System {
     store: Store,
+    /// Absent where the service runs outside the hub.
+    stop: Option<Arc<dyn StopConfirmation>>,
+    drafts: Arc<Drafts>,
 }
 
 fn jobs(sql: &Transaction<'_>, input: &Value) -> Result<JsValue> {
@@ -138,12 +162,42 @@ fn cancel(sql: &Transaction<'_>, job: &str) -> Result<JsValue> {
 }
 
 impl System {
-    pub fn new(store: Store) -> Self {
-        Self { store }
+    pub fn new(store: Store, stop: Option<Arc<dyn StopConfirmation>>) -> Self {
+        let drafts = Arc::new(Drafts::new(&store.context.directory));
+        Self {
+            store,
+            stop,
+            drafts,
+        }
+    }
+
+    fn sweep_drafts(&self) {
+        let drafts = Arc::clone(&self.drafts);
+        tokio::spawn(async move { drafts.watch().await });
+    }
+
+    async fn confirm_stop(&self, call: &Call) -> Result<JsValue> {
+        let (Some(agent), Some(stop)) = (&call.caller.agent, &self.stop) else {
+            let message =
+                "La parada coordinada requiere una sesión de agente registrada en el core.";
+            return Err(ContractError::new(403, message).into());
+        };
+        let text = |key: &str| call.input[key].as_str().unwrap_or_default();
+        Ok(stop
+            .confirm(agent, text("session_key"), text("stop_id"))
+            .await?)
     }
 
     async fn run(&self, call: Call) -> Result<JsValue> {
+        if call.operation == "hub_stop_confirm" {
+            return self.confirm_stop(&call).await;
+        }
         let input = call.input;
+        if call.operation == "diagnostic_report" {
+            let report = diagnostics::report(&self.store.context, &self.drafts, &input).await;
+            self.sweep_drafts();
+            return report;
+        }
         let job = input["id"].as_str().unwrap_or_default().to_owned();
         let db = &self.store.context.db;
         match call.operation.as_str() {
@@ -163,5 +217,13 @@ impl Module for System {
 
     fn call(&self, call: Call) -> Reply<'_, JsValue> {
         Box::pin(async { Ok(self.run(call).await?) })
+    }
+
+    /// The drafts a closed hub left.
+    fn tidy(&self) -> Reply<'_, ()> {
+        Box::pin(async {
+            self.sweep_drafts();
+            Ok(())
+        })
     }
 }

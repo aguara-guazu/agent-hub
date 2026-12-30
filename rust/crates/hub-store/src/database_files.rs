@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,33 @@ pub fn copy(file: &Path, target: &Path) -> Result<()> {
         let _ = fs::remove_file(target);
     }
     copied
+}
+
+/// `PRAGMA quick_check` on a connection of its own, which `cancelled` interrupts. An intact file
+/// answers a single `ok`.
+pub fn quick_check(file: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Vec<String>> {
+    let options = GateOptions {
+        read_only: true,
+        busy_timeout: crate::DEFAULT_BUSY_TIMEOUT,
+    };
+    let database = GatedDatabase::open(file, options)?;
+    let connection = database.connection()?;
+    let interrupt = connection.get_interrupt_handle();
+    let (finished, waiting) = channel::<()>();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let every = Duration::from_millis(100);
+            while waiting.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                if cancelled() {
+                    interrupt.interrupt();
+                }
+            }
+        });
+        let _finished = finished;
+        let mut statement = connection.prepare("PRAGMA quick_check")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })
 }
 
 fn backup_into(source: &GatedDatabase, target: &Path) -> Result<()> {

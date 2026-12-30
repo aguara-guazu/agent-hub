@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::caller::{AgentContext, MCP_ACTOR};
 use crate::context::Switches;
 use crate::data::truthy;
-use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::module::{Access, Busy, Call, Module, Operation, Reply, Request, Response, Route};
 
 /// Name, description and input schema of every tool, in the order of 1.0.3.
 static TOOLS: LazyLock<Vec<JsValue>> = LazyLock::new(|| match parse(include_str!("tools.json")) {
@@ -294,15 +294,63 @@ impl Registry {
 
     /// Closes every module, and then returns the first failure.
     pub async fn close(&self) -> Result<(), ContractError> {
+        self.every(|module| module.close()).await
+    }
+
+    pub async fn tidy(&self) -> Result<(), ContractError> {
+        self.every(|module| module.tidy()).await
+    }
+
+    pub async fn resume(&self) -> Result<(), ContractError> {
+        self.every(|module| module.resume()).await
+    }
+
+    /// The first failure, with every module called.
+    async fn every<'a>(
+        &'a self,
+        step: impl Fn(&'a dyn Module) -> Reply<'a, ()>,
+    ) -> Result<(), ContractError> {
         let mut first = Ok(());
         for module in &self.modules {
-            let closed = module.close().await;
+            let done = step(module.as_ref()).await;
             if first.is_ok() {
-                first = closed;
+                first = done;
             }
         }
         first
     }
+
+    pub async fn prepare(&self) -> Result<(), ContractError> {
+        for module in &self.modules {
+            module.prepare().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn pause(&self) -> Result<(), ContractError> {
+        for module in &self.modules {
+            module.pause().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn busy(&self) -> Result<Busy, ContractError> {
+        let mut total = Busy::default();
+        for module in &self.modules {
+            let busy = module.busy().await?;
+            total.fleet += busy.fleet;
+            total.work += busy.work;
+        }
+        Ok(total)
+    }
+}
+
+/// Name and description of every tool, whether or not its module is on.
+pub(crate) fn described_tools() -> impl Iterator<Item = (String, String)> {
+    let text = |tool: &JsValue, key: &str| tool.get(key)?.as_str_units()?.to_utf8();
+    TOOLS
+        .iter()
+        .filter_map(move |tool| Some((text(tool, "name")?, text(tool, "description")?)))
 }
 
 fn name_of(tool: &JsValue) -> Option<String> {

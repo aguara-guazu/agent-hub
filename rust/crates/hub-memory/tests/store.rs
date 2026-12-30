@@ -2,29 +2,30 @@
 //! then each one over the memory the other left. Needs `node` and the compiled packages.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{AllOn, context, fixtures, repository};
 use hub_contracts::ContractError;
-use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, stringify};
 use hub_memory::ai::{AiConfig, Embeddings, Infer};
 use hub_memory::data::{canonical, hash};
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::Projects;
 use hub_memory::projects::{entities, listing, people, records, sources};
+use hub_memory::skills::Skills;
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::{
-    AgentContext, Call, Caller, Cancel, Context, Error, JobFailure, Module, Registry, Reply, Scope,
-    Signals, Switches, SystemClock,
+    AgentContext, Call, Caller, Cancel, Error, JobFailure, Module, Registry, Reply, Scope, Signals,
 };
-use hub_store::vault::Vault;
-use hub_store::{Database, DatabaseOptions};
+use hub_store::Database;
 use regress::Regex;
 use serde_json::{Value, json};
 
@@ -61,26 +62,11 @@ impl Signals for Notices {
     fn sharing_dirty(&self) {}
 }
 
-struct AllOn;
-
-impl Switches for AllOn {
-    fn enabled(&self, _: ModuleId) -> bool {
-        true
-    }
-    fn collaboration(&self) -> bool {
-        true
-    }
-}
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
 fn reference(memory: &Path, steps: &Path) -> Value {
     let output = Command::new("node")
         .arg(fixtures().join("store-reference.mjs"))
         .args([memory, steps])
-        .env("REPOSITORY", fixtures().join("../../../../.."))
+        .env("REPOSITORY", repository())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -119,24 +105,16 @@ struct World {
 }
 
 fn open(memory: &Path) -> World {
-    let file = memory.join("memory-v1.sqlite");
     let notices = Arc::new(Notices::default());
-    let context = Context {
-        db: Database::open(&file, DatabaseOptions::default()).unwrap(),
-        directory: memory.to_owned(),
-        vault: Arc::new(Vault::new(memory)),
-        clock: Arc::new(SystemClock),
-        signals: notices.clone(),
-        switches: Arc::new(AllOn),
-    };
-    let store = Store::new(context);
+    let store = Store::new(context(memory, Arc::new(AllOn), notices.clone()));
     let modules: Vec<Arc<dyn Module>> = vec![
         Arc::new(Projects::new(
             store.clone(),
             Arc::new(Nobody),
             Arc::new(Nobody),
         )),
-        Arc::new(System::new(store.clone())),
+        Arc::new(System::new(store.clone(), None)),
+        Arc::new(Skills),
     ];
     let records = Arc::new(store.clone());
     World {

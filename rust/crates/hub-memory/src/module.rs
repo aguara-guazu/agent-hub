@@ -63,6 +63,31 @@ pub trait Module: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Before the first call: puts in order what a cut left halfway. A failure keeps the memory
+    /// closed.
+    fn prepare(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Half a minute after the start: the cleaning nobody waits for.
+    fn tidy(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// What a stop of the hub would lose or repeat, besides the jobs of the queue.
+    fn busy(&self) -> Reply<'_, Busy> {
+        Box::pin(async { Ok(Busy::default()) })
+    }
+
+    /// Stops what writes on its own, until [`Module::resume`]. Both can be called twice.
+    fn pause(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// After a switch moved: starts or stops what runs in the background.
     fn modules_changed(&self, _changed: ModuleId) -> Reply<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -71,6 +96,13 @@ pub trait Module: Send + Sync {
     fn close(&self) -> Reply<'_, ()> {
         Box::pin(async { Ok(()) })
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Busy {
+    /// Agents of the fleet that are alive.
+    pub fleet: usize,
+    pub work: usize,
 }
 
 /// Description and input schema of a tool are in `tools.json`, as 1.0.3 lists them.
