@@ -1,6 +1,8 @@
 //! Raw detail of failures that leave the crate as a code.
 
 use crate::Error;
+use hub_js::JsValue;
+use std::path::Path;
 use std::sync::OnceLock;
 
 static SINK: OnceLock<fn(&str)> = OnceLock::new();
@@ -8,6 +10,24 @@ static SINK: OnceLock<fn(&str)> = OnceLock::new();
 /// Where the detail goes; the first call wins. Without one it is discarded.
 pub fn set_log_sink(sink: fn(&str)) {
     let _ = SINK.set(sink);
+}
+
+/// Writes one `hubLog` event: the data directory that selects the log file, the component, the
+/// event name and its fields. Values are not redacted here.
+pub type EventSink = fn(&Path, &str, &str, &[(&str, JsValue)]);
+
+static EVENTS: OnceLock<EventSink> = OnceLock::new();
+
+/// Where the events go; the first call wins. Without one they are discarded.
+pub fn set_event_sink(sink: EventSink) {
+    let _ = EVENTS.set(sink);
+}
+
+/// An event of the `backup` component.
+pub(crate) fn backup_event(directory: &Path, event: &str, fields: &[(&str, JsValue)]) {
+    if let Some(sink) = EVENTS.get() {
+        sink(directory, "backup", event, fields);
+    }
 }
 
 /// Engine messages name schema objects; system errors are reduced to their kind so that no path

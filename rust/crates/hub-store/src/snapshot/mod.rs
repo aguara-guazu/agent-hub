@@ -9,6 +9,7 @@ mod format;
 mod journal;
 mod plan;
 mod prepare;
+mod progress;
 mod reconcile;
 mod recovery;
 mod sequences;
@@ -28,6 +29,7 @@ pub use format::{
 };
 pub use journal::{Journal, JournalError, journal_file, read_journals, write_journal};
 pub use prepare::{PrepareOptions, Prepared};
+pub use progress::{Progress, SnapshotProgress, Transfer};
 pub use recovery::{Recovery, RecoveryAction};
 pub use store::{
     Barrier, CreateOptions, DEFAULT_CAP, Listed, Receipt, Resume, Retention, SnapshotOptions,

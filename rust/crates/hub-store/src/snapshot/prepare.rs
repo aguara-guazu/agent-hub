@@ -1,6 +1,6 @@
 //! Verification and staging of a restore. The destinations are replaced at the next start.
 
-use super::archive::{stage_entry, verify};
+use super::archive::{stage_entry_observed, verify_observed};
 use super::capture::{self, inspect_database, list_files, verify_version_references};
 use super::format::{
     EntryKind, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES, Manifest, read_header, safe_entry_name,
@@ -305,7 +305,7 @@ impl SnapshotStore {
     fn authenticate(&self, path: &Path, options: &PrepareOptions<'_>) -> Result<(Manifest, bool)> {
         let vault = self.vault();
         let changed = || rejected("snapshot_identity_changed");
-        match verify(&vault, path, true) {
+        match verify_observed(&vault, path, true, self.progress()) {
             Ok(manifest) => match options.expected_id {
                 Some(id) if manifest.id != id => Err(changed()),
                 _ => Ok((manifest, true)),
@@ -317,7 +317,7 @@ impl SnapshotStore {
                 {
                     return Err(error);
                 }
-                let manifest = verify(&vault, path, false)?;
+                let manifest = verify_observed(&vault, path, false, self.progress())?;
                 if !options.allow_unauthenticated {
                     return Err(rejected("snapshot_auth_confirmation_required"));
                 }
@@ -425,7 +425,7 @@ impl SnapshotStore {
             if total > MAX_TOTAL_BYTES {
                 return Err(rejected("snapshot_too_large"));
             }
-            stage_entry(&mut archive, manifest, entry, staging)?;
+            stage_entry_observed(&mut archive, manifest, entry, staging, self.progress())?;
         }
         verify_staged(staging, manifest)
     }

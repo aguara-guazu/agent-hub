@@ -1,6 +1,8 @@
 //! `SnapshotStore`: creation, listing, verification and retention of the backups of a profile.
 
-use super::archive::{extract_entry, verify, write_archive, write_entry};
+use super::archive::{
+    extract_entry_observed, verify_observed, write_archive_observed, write_entry_observed,
+};
 use super::capture::{
     self, Deadline, Targets, inspect_database, is_recording_id, list_files, private_directory,
     sanitize_database, verify_version_references,
@@ -9,8 +11,9 @@ use super::format::{
     Compression, Entry, EntryKind, FORMAT, Manifest, is_snapshot_id, read_header, sign,
 };
 use super::journal::{Journal, journal_file, read_journals, write_journal};
+use super::progress::{CopyMeter, Progress, SnapshotProgress};
 use super::space::require_backup_space;
-use super::upgrade::{UpgradeOrigin, file_sha256};
+use super::upgrade::{UpgradeOrigin, file_sha256_observed};
 use crate::backup_key::backup_auth_key;
 use crate::gate::{GateOptions, GatedDatabase};
 use crate::locks::{
@@ -64,6 +67,7 @@ pub struct SnapshotOptions {
     pub backup_timeout: Option<Duration>,
     /// Set while the version upgrade takes its backup.
     pub upgrade: Option<UpgradeOrigin>,
+    pub progress: Progress,
 }
 
 #[derive(Default)]
@@ -345,6 +349,14 @@ impl SnapshotStore {
         &self.targets
     }
 
+    pub(super) fn progress(&self) -> &Progress {
+        &self.options.progress
+    }
+
+    pub(super) fn space_entry(&self) {
+        self.progress().emit(SnapshotProgress::SpaceEntry);
+    }
+
     pub(super) fn backups(&self) -> PathBuf {
         self.directory.join("backups")
     }
@@ -401,7 +413,8 @@ impl SnapshotStore {
             self.targets.recordings.clone(),
         ];
         roots.extend(self.targets.desktop_recordings.clone());
-        require_backup_space(&backups, &self.targets.databases(), &roots, 0)?;
+        let databases = self.targets.databases();
+        require_backup_space(&backups, &databases, &roots, 0, &|| self.space_entry())?;
         let id = uuid::Uuid::new_v4().to_string();
         let generation = uuid::Uuid::new_v4().to_string();
         let created_at = capture::now();
@@ -428,14 +441,16 @@ impl SnapshotStore {
             write_journal(&root, &journal)?;
             let captured = self.capture(&temp, &id, &generation, &created_at, options)?;
             let partial = temp.join(format!("{id}.ahb.tmp"));
-            write_archive(&temp.join("payload.bin"), &partial, &captured.manifest)?;
+            let payload = temp.join("payload.bin");
+            write_archive_observed(&payload, &partial, &captured.manifest, self.progress())?;
             if upgrading {
+                self.progress().emit(SnapshotProgress::VerifyArchive);
                 self.verify_good(&partial)?;
                 // The verified generation and its signed origin are recorded before the rename.
                 put(&mut journal, "manifest", captured.manifest.clone());
                 write_journal(&root, &journal)?;
             } else {
-                verify(&self.vault(), &partial, true)?;
+                verify_observed(&self.vault(), &partial, true, self.progress())?;
             }
             durable::rename(&partial, &target)?;
             durable::sync_directory(&backups)?;
@@ -679,8 +694,9 @@ impl SnapshotStore {
             self.options.cut_timeout.unwrap_or(CUT_TIMEOUT),
             "snapshot_cut_timeout",
         );
+        let meter = CopyMeter::new(self.progress());
         let take = || {
-            let cut = capture::cut(&self.targets, temp, &pause.finalized, cut_deadline);
+            let cut = capture::cut(&self.targets, temp, &pause.finalized, cut_deadline, &meter);
             cut.map_err(|error| {
                 // A writer that outlasts the busy timeout has outlasted the cut.
                 if error.is_busy() {
@@ -696,8 +712,15 @@ impl SnapshotStore {
         };
         drop(resume);
         drop(pause);
-        let copies = cut.backup(temp, whole)?;
+        let copies = cut.backup(temp, whole, &meter)?;
+        meter.finish();
         let mut entries: Vec<Entry> = Vec::new();
+        let mut archived = 0;
+        let mut read = |bytes| {
+            archived += bytes;
+            self.progress()
+                .emit(SnapshotProgress::ArchiveProgress(archived));
+        };
         let mut databases = Vec::new();
         let mut offset = 0;
         let mut memory = None;
@@ -706,12 +729,19 @@ impl SnapshotStore {
             whole.check()?;
             // Hashed before sanitizing, which may change bytes of an identical source.
             if self.options.upgrade.is_some() && copy.name != "memory.sqlite" {
-                auxiliary.push((copy.name, text(&file_sha256(&copy.path)?)));
+                let hash = file_sha256_observed(&copy.path, self.progress())?;
+                auxiliary.push((copy.name, text(&hash)));
             }
             sanitize_database(&copy.path)?;
+            if copy.name == "memory.sqlite" {
+                let inspected = SnapshotProgress::InspectCopy(&copy.path);
+                self.progress().emit(inspected);
+            }
             let info = inspect_database(&copy.path)?;
             let name = format!("databases/{}", copy.name);
-            let entry = write_entry(&mut payload, &name, EntryKind::Database, offset, &copy.path)?;
+            let kind = EntryKind::Database;
+            let entry =
+                write_entry_observed(&mut payload, &name, kind, offset, &copy.path, &mut read)?;
             offset += entry.length;
             let mut record = vec![
                 ("name", text(copy.name)),
@@ -743,7 +773,8 @@ impl SnapshotStore {
                     .map(|part| part.as_os_str().to_string_lossy())
                     .collect();
                 let name = format!("{}/{}", clone.prefix, parts.join("/"));
-                let entry = write_entry(&mut payload, &name, kind, offset, &file)?;
+                let entry =
+                    write_entry_observed(&mut payload, &name, kind, offset, &file, &mut read)?;
                 offset += entry.length;
                 entries.push(entry);
             }
@@ -826,7 +857,13 @@ impl SnapshotStore {
 
     /// Signature and hashes, then an extraction and integrity check of every database.
     pub fn verify_good(&self, path: &Path) -> Result<Manifest> {
-        let manifest = verify(&self.vault(), path, true)?;
+        self.verify_good_checked(path, false)
+    }
+
+    /// `verify_good` that, with `check_space`, also requires room for each extracted database and
+    /// reports its inspection.
+    pub(super) fn verify_good_checked(&self, path: &Path, check_space: bool) -> Result<Manifest> {
+        let manifest = verify_observed(&self.vault(), path, true, self.progress())?;
         let originals: Vec<&str> = manifest
             .entries
             .iter()
@@ -852,7 +889,14 @@ impl SnapshotStore {
                 marker.sync_all()?;
                 durable::sync_directory(&work)?;
                 let copy = work.join("database");
-                extract_entry(&mut archive, &manifest, entry, &copy)?;
+                if check_space {
+                    let reserve = u128::from(entry.raw_bytes);
+                    require_backup_space(&self.directory, &[], &[], reserve, &|| {})?;
+                }
+                extract_entry_observed(&mut archive, &manifest, entry, &copy, self.progress())?;
+                if check_space {
+                    self.progress().emit(SnapshotProgress::InspectCopy(&copy));
+                }
                 let info = inspect_database(&copy)?;
                 let expected = database.record.get("counts").unwrap_or(&JsValue::Null);
                 if info.quick_check != "ok"
