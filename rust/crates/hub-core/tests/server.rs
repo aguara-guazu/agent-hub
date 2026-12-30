@@ -977,8 +977,10 @@ fn both_servers_reach_the_programs_of_the_agents() {
             hooked(&work.0, "code", "SessionStart", process),
             nick("code"),
             hooked(&work.0, "code", "Stop", stopped),
+            // Only one text goes: without this, which one depends on the moment.
             json!([
-                "SQL UPDATE chat_sessions SET channel_id='{{channel}}' WHERE nickname='Nick code'",
+                "SQL UPDATE chat_sessions SET channel_id='{{channel}}',bootstrap_attempts=5 WHERE \
+                 nickname='Nick code'",
                 null
             ]),
             called(&work.0, "clau", "chat_send", mention, json!({})),
