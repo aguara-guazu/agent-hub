@@ -6,7 +6,44 @@ mod system {
 
     use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 
+    use rustix::termios::LocalModes;
+
     pub struct RawMode(Termios);
+
+    /// Columns and rows of the terminal on standard output.
+    pub fn size() -> Option<(u16, u16)> {
+        let size = rustix::termios::tcgetwinsize(io::stdout()).ok()?;
+        Some((size.ws_col, size.ws_row))
+    }
+
+    /// The terminal processes escape sequences without a mode to enable.
+    pub struct VirtualOutput;
+
+    impl VirtualOutput {
+        pub fn enter() -> io::Result<Self> {
+            Ok(Self)
+        }
+    }
+
+    /// Echo of the standard input turned off until the value is dropped.
+    pub struct HiddenInput(Termios);
+
+    impl HiddenInput {
+        pub fn enter() -> io::Result<Self> {
+            let stdin = io::stdin();
+            let original = tcgetattr(&stdin)?;
+            let mut hidden = original.clone();
+            hidden.local_modes.remove(LocalModes::ECHO);
+            tcsetattr(&stdin, OptionalActions::Now, &hidden)?;
+            Ok(Self(original))
+        }
+    }
+
+    impl Drop for HiddenInput {
+        fn drop(&mut self) {
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
+        }
+    }
 
     impl RawMode {
         /// Puts the standard input in raw mode until the value is dropped.
@@ -33,42 +70,103 @@ mod system {
     use std::io;
 
     use windows_sys::Win32::System::Console::{
-        CONSOLE_MODE, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-        SetConsoleMode,
+        CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleScreenBufferInfo,
+        GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
     };
 
     pub struct RawMode(CONSOLE_MODE);
 
-    fn set(mode: CONSOLE_MODE) -> io::Result<()> {
+    fn set(stream: STD_HANDLE, mode: CONSOLE_MODE) -> io::Result<()> {
         // SAFETY: the handle is of this process and the call reads only its value arguments.
-        let done = unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode) };
+        let done = unsafe { SetConsoleMode(GetStdHandle(stream), mode) };
         if done == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
+    fn get(stream: STD_HANDLE) -> io::Result<CONSOLE_MODE> {
+        let mut mode = 0;
+        // SAFETY: `mode` is a valid place for the value the call writes.
+        let read = unsafe { GetConsoleMode(GetStdHandle(stream), &mut mode) };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(mode)
+    }
+
+    /// Columns and rows of the visible window of the console.
+    pub fn size() -> Option<(u16, u16)> {
+        // SAFETY: the structure holds integers only, valid as zeros.
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid place for the structure the call writes.
+        let read =
+            unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) };
+        let window = info.srWindow;
+        (read != 0).then(|| {
+            let span = |first: i16, last: i16| u16::try_from(last - first + 1).unwrap_or(0);
+            (
+                span(window.Left, window.Right),
+                span(window.Top, window.Bottom),
+            )
+        })
+    }
+
+    /// Escape sequence processing of the console output, off by default in conhost.
+    pub struct VirtualOutput(CONSOLE_MODE);
+
+    impl VirtualOutput {
+        pub fn enter() -> io::Result<Self> {
+            let original = get(STD_OUTPUT_HANDLE)?;
+            let wanted = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            set(STD_OUTPUT_HANDLE, original | wanted)?;
+            Ok(Self(original))
+        }
+    }
+
+    impl Drop for VirtualOutput {
+        fn drop(&mut self) {
+            let _ = set(STD_OUTPUT_HANDLE, self.0);
+        }
+    }
+
+    /// Echo of the console input turned off until the value is dropped.
+    pub struct HiddenInput(CONSOLE_MODE);
+
+    impl HiddenInput {
+        pub fn enter() -> io::Result<Self> {
+            let original = get(STD_INPUT_HANDLE)?;
+            set(STD_INPUT_HANDLE, original & !ENABLE_ECHO_INPUT)?;
+            Ok(Self(original))
+        }
+    }
+
+    impl Drop for HiddenInput {
+        fn drop(&mut self) {
+            let _ = set(STD_INPUT_HANDLE, self.0);
+        }
+    }
+
     impl RawMode {
         /// Puts the console input in raw mode until the value is dropped.
         pub fn enter() -> io::Result<Self> {
-            let mut original = 0;
-            // SAFETY: `original` is a valid place for the mode the call writes.
-            let read = unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut original) };
-            if read == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            let original = get(STD_INPUT_HANDLE)?;
             let cooked = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
-            set(original & !cooked | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
+            set(
+                STD_INPUT_HANDLE,
+                original & !cooked | ENABLE_VIRTUAL_TERMINAL_INPUT,
+            )?;
             Ok(Self(original))
         }
     }
 
     impl Drop for RawMode {
         fn drop(&mut self) {
-            let _ = set(self.0);
+            let _ = set(STD_INPUT_HANDLE, self.0);
         }
     }
 }
 
-pub use system::RawMode;
+pub use system::{HiddenInput, RawMode, VirtualOutput, size};

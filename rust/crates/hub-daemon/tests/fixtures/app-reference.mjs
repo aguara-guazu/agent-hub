@@ -8,8 +8,8 @@ import { pathToFileURL } from "node:url"
 const dist = (file) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/daemon/dist/${file}`).href)
 
 async function serve() {
-  let agents, log, down, modules, usage, roster
-  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false; roster = null }
+  let agents, log, down, modules, usage, roster, identified
+  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false; roster = null; identified = false }
   reset()
   const snapshot = (agent) => ({
     agent_instance_id: agent.id, cli_kind: agent.cli_kind, snapshot_hash: `h-${agent.cli_kind}`,
@@ -31,6 +31,8 @@ async function serve() {
       return send({})
     }
     if (url.pathname === "/__usage") { usage = true; return send({}) }
+    // The bootstrap names the user, as an enrollment by token needs.
+    if (url.pathname === "/__identify") { identified = true; return send({}) }
     if (url.pathname === "/__agents_off") { modules = { agents: false }; return send({}) }
     // A bootstrap whose `agents` cannot be read: no list, or items without `id` or `cli_kind`.
     if (url.pathname === "/__roster") { roster = url.searchParams.get("as"); return send({}) }
@@ -39,6 +41,7 @@ async function serve() {
     log.push({ method: request.method, url: request.url, authorization: request.headers.authorization ?? "", body: body ? JSON.parse(body) : null })
     if (down) return send({ detail: "down" }, 503)
     if (route === "/auth/desktop-session") return send({ access_token: "local", user: { email: "synthetic@example.invalid" } })
+    if (route === "/auth/login") return send({ access_token: "local" })
     if (route === "/machines/enroll") return send({ machine: { id: "m" }, token: "machine-token" })
     if (route === "/machines/m/agents") {
       agents.push(...JSON.parse(body).agents.map((item) => ({ ...item, id: `id-${item.cli_kind}`, enabled: true })))
@@ -53,7 +56,7 @@ async function serve() {
         kindless: { agents: agents.map(({ cli_kind, ...rest }) => rest) },
       }
       const listed = broken[roster ?? "list"] ?? { agents }
-      return send({ machine_id: "m", ...listed, modules })
+      return send({ machine_id: "m", ...(identified ? { user_email: "synthetic@example.invalid" } : {}), ...listed, modules })
     }
     if (route === "/sync/external-skills") return send({ created: ["x"], updated: [], removed: [], skipped: [] })
     if (route === "/sync/report") return send({})

@@ -12,6 +12,7 @@ use hub_gateway::headless::{HeadlessOptions, build_headless_gateway};
 use hub_js::JsValue;
 
 use crate::Error;
+use crate::SCRIPT_RUNTIME;
 use crate::adapters::{
     Action, Applied, DriftItem, Endpoint, FileChange, account_cache_stamp, apply_changes,
     belongs_to, cleanup, plan, plan_memory_hooks, plan_usage_statusline, read_account_skills,
@@ -605,8 +606,17 @@ impl DaemonApp {
     }
 
     /// Keeps the next read of the library up to date with its changes, until `stop` is true.
-    pub async fn watch_library(&self, stop: &tokio::sync::watch::Receiver<bool>) {
-        watch_external_skills(&self.config.home, stop, || self.external_skills_changed()).await;
+    /// `on_change` is called once per change seen.
+    pub async fn watch_library(
+        &self,
+        stop: &tokio::sync::watch::Receiver<bool>,
+        on_change: impl Fn(),
+    ) {
+        watch_external_skills(&self.config.home, stop, || {
+            self.external_skills_changed();
+            on_change();
+        })
+        .await;
     }
 
     /// State of the skills of the snapshot in the account of Claude Desktop.
@@ -665,7 +675,7 @@ impl DaemonApp {
         let agent_id = agent_id.to_owned();
         let env = self.surroundings.env.clone();
         let home = self.config.home.clone();
-        let runtime = self.surroundings.executable.clone();
+        let runtime = PathBuf::from(SCRIPT_RUNTIME);
         let origins = self.quota_origins.clone();
         tokio::spawn(async move {
             let probe = Probe {
@@ -767,6 +777,11 @@ impl DaemonApp {
         let home = &self.config.home;
         self.with_system(|system| cleanup(system, home, &connected, cfg!(windows)))
             .map_err(io)
+    }
+
+    /// Removes what the hub wrote for every client, as on an uninstall.
+    pub fn clean_all(&self) -> Result<Applied, Error> {
+        self.clean(&[])
     }
 
     /// The pass of a disabled agent: no adapter runs, and what the cleanup did to the files of its
