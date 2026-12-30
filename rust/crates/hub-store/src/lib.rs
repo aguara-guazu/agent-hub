@@ -22,6 +22,8 @@ pub mod snapshot;
 mod value;
 pub mod vault;
 pub mod vector;
+#[cfg(windows)]
+mod wincred;
 
 pub use database::{Database, DatabaseOptions, Transaction};
 pub use engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
