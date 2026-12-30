@@ -537,7 +537,8 @@ async fn a_publication_that_fails_halfway_stays_pending_until_it_is_applied() {
     assert_eq!(apply_pending(&world.store).await.unwrap(), 0);
     assert_eq!(world.query(counts.to_owned()).await.unwrap(), after);
     // Windows does not remove the files of a memory that is still open.
-    let _ = fs::remove_dir_all(directory);
+    world.store.context.db.close();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +639,5 @@ async fn the_shared_items_of_a_project_end_as_in_1_0_3() {
         cases.len(),
         refusals.len()
     );
-    // Windows does not remove the files of a memory that is still open.
-    let _ = fs::remove_dir_all(directory);
+    fs::remove_dir_all(directory).unwrap();
 }

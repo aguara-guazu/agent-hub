@@ -416,5 +416,6 @@ async fn a_project_is_replicated_with_a_1_0_3_hub_in_both_directions() {
     again.close().await.unwrap();
     assert_eq!(ours.status().await["connected_peers"], 0);
     // Windows does not remove the files of a memory that is still open.
-    let _ = fs::remove_dir_all(directory);
+    ours.context.db.close();
+    fs::remove_dir_all(directory).unwrap();
 }

@@ -74,6 +74,12 @@ fn open(directory: &Path, who: u8) -> World {
 }
 
 impl World {
+    /// Windows does not remove the files of a memory that is still open.
+    async fn close(&self) {
+        self.sharing.close().await.unwrap();
+        self.context.db.close();
+    }
+
     async fn request(&self, path: &str, method: &str, query: Value, body: Option<Value>) -> Value {
         let mut routes = self.sharing.routes().iter();
         let route = routes
@@ -279,7 +285,7 @@ async fn restored_there(directory: &Path, written: &Value) {
         assert_eq!(found["messages"], json!(["for everyone"]), "{found}");
         assert_eq!(found["sources"], json!(["Plan"]), "{found}");
     }
-    world.sharing.close().await.unwrap();
+    world.close().await;
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -364,7 +370,7 @@ async fn the_console_and_the_update_hints_answer_as_in_1_0_3() {
                 }
             }
         }
-        world.sharing.close().await.unwrap();
+        world.close().await;
     }
     differences.truncate(20);
     assert!(differences.is_empty(), "{}", differences.join("\n"));
@@ -374,6 +380,5 @@ async fn the_console_and_the_update_hints_answer_as_in_1_0_3() {
         written["cases"].as_array().unwrap().len(),
         refusals.len()
     );
-    // Windows does not remove the files of a memory that is still open.
-    let _ = fs::remove_dir_all(directory);
+    fs::remove_dir_all(directory).unwrap();
 }
