@@ -40,6 +40,8 @@ const sequences = {
   "cursor advances without events": [have(3), page([at(1)], 3, 3)],
   "restored peer with a lower head": [have(5), page([at(1), at(2), at(3)], 3, 5), page([], 3, 2), have(2)],
   "exchange while downloading": [have(2), "exchange", have(2), page([at(1), at(2)], 2, 2), "tick"],
+  "exchange before the first of several pages": [have(6), "exchange", page([at(1), at(2)], 2, 6), page([at(3), at(4)], 4, 6), page([at(5), at(6)], 6, 6)],
+  "restore before the first of several pages": [have(4), "reset", "exchange", page([at(1), at(2)], 2, 4), page([at(1), at(2)], 2, 4), page([at(3), at(4)], 4, 4)],
   "exchange forgets what the peer said": [have(3), page([at(1)], 1, 3), "exchange", "tick", page([at(2), at(3)], 3, 3)],
   "cursors emptied after a restore": [have(2), page([at(1), at(2)], 2, 2), "exchange", have(2), "reset", "exchange", have(2), page([at(1), at(2)], 2, 2)],
   "exchange announces the same head again": ["announce", "announce", "exchange", "announce"],
@@ -76,19 +78,19 @@ for (let index = 0; index < 400; index++) {
   cases.push({ name: `random ${index}`, positions: random(2) === 0, local, voided: [1 + random(6)], steps: Array.from({ length: 4 + random(10) }, operation) })
 }
 
-// The one accepted difference from 1.0.2: the page of a request made before an `exchange` or a
-// restore is applied, but moves no cursor and does not mark the channel as known.
+// The accepted differences from 1.0.x: the page of a request made before `resetCursors` is applied
+// and moves no cursor, and a page after an `exchange` does not spare the next `ih_have` the
+// comparison of positions.
 async function stalePage(T, peer, step) {
-  const channel = step.channel_id, state = T.state(peer), key = `${peer.identity.id}:${channel}`
-  const cursor = T.cursors.get(key), remote = state.remote.get(channel)
-  const restore = (map, at, value) => (value === undefined ? map.delete(at) : map.set(at, value))
+  const channel = step.channel_id, key = `${peer.identity.id}:${channel}`
+  const cursor = T.cursors.get(key)
   T.pull = async () => {}
   try {
     await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
   } finally {
     delete T.pull
-    restore(T.cursors, key, cursor)
-    restore(state.remote, channel, remote)
+    if (cursor === undefined) T.cursors.delete(key)
+    else T.cursors.set(key, cursor)
   }
   await T.pull(peer, channel)
 }
@@ -123,21 +125,27 @@ async function reference({ positions, local, voided, steps }, corrected) {
   Object.assign(T, { localId: L.id, states: new Map(), cursors: new Map(), touched: new Map([[B.id, Date.now()]]), store: { db }, network: N, retryPending: async () => {}, announceSoon() {} })
   const connect = () => ({ identity: pub(B), positions, send: async (frame) => { sent.push(frame) }, closed: () => false })
   let peer = connect()
-  const stale = new Set()
+  const stale = new Set(), uncompared = new Set()
   const markStale = () => { for (const channel of T.state(peer).pulling) stale.add(channel) }
   const answers = []
   for (const step of steps) {
     sent = []
     try {
-      if (step === "reconnect") { peer = connect(); stale.clear() }
+      if (step === "reconnect") { peer = connect(); stale.clear(); uncompared.clear() }
       else if (step === "announce") await T.announce(peer)
-      else if (step === "exchange") { markStale(); await T.exchange(peer) }
+      else if (step === "exchange") { uncompared.clear(); await T.exchange(peer) }
       else if (step === "reset") { markStale(); T.resetCursors() }
       else if (step === "tick") {
         await T.announce(peer)
         for (const channel of T.state(peer).remote.keys()) await T.pull(peer, channel)
-      } else if (corrected && step.type === "ih_page" && T.state(peer).pulling.has(step.channel_id) && stale.delete(step.channel_id)) {
-        await stalePage(T, peer, step)
+      } else if (corrected && step.type === "ih_page" && T.state(peer).pulling.has(step.channel_id)) {
+        const { remote } = T.state(peer), known = remote.has(step.channel_id)
+        if (stale.delete(step.channel_id)) await stalePage(T, peer, step)
+        else await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
+        if (!known && remote.has(step.channel_id)) uncompared.add(step.channel_id)
+      } else if (corrected && step.type === "ih_have" && uncompared.delete(step.channel_id)) {
+        T.state(peer).remote.delete(step.channel_id)
+        await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
       } else await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
       answers.push(JSON.parse(JSON.stringify(sent)))
     } catch {

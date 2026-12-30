@@ -1,7 +1,7 @@
 //! Replication of channel logs between hubs, as `InterhubTransport` of 1.0.x does it. Cursors are
 //! kept in memory: after a restart each log is read again and known events are discarded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hub_contracts::interhub::InterhubPeerIdentity;
@@ -114,8 +114,7 @@ pub trait SyncStore: MemberPort {
 #[derive(Clone, Copy, Default)]
 struct Request {
     applying: bool,
-    /// Asked before an `exchange` or a restore: its page is applied, and says nothing about how
-    /// far the channel has been read.
+    /// Asked before `reset_cursors`: its page is applied and moves no cursor.
     stale: bool,
 }
 
@@ -125,6 +124,9 @@ struct Connection {
     announced: HashMap<String, u64>,
     /// Head of each channel as the peer announced it, in order of arrival.
     remote: Vec<(String, u64)>,
+    /// Channels whose positions were already looked at since the connection or the last
+    /// `exchange`. A page tells the head of a channel, and only `ih_have` puts it here.
+    compared: HashSet<String>,
 }
 
 impl Connection {
@@ -188,9 +190,8 @@ impl<S: SyncStore> SyncEngine<S> {
     }
 
     /// Forgets what was announced on this connection and what the peer announced, and announces
-    /// again. Requests in course are kept, but their pages move no cursor and do not tell that the
-    /// channel is known, so the next `ih_have` compares positions again. 1.0.2 lets such a page do
-    /// both, and then does not look for holes on this connection.
+    /// again. Requests in course go on with the following pages, and the next `ih_have` compares
+    /// positions again. In 1.0.x a page that arrives in between prevents that comparison.
     pub async fn exchange(
         &self,
         connection: ConnectionId,
@@ -199,9 +200,7 @@ impl<S: SyncStore> SyncEngine<S> {
         if let Some(found) = self.state().connections.get_mut(&connection) {
             found.announced.clear();
             found.remote.clear();
-            for request in found.requests.values_mut() {
-                request.stale = true;
-            }
+            found.compared.clear();
         }
         self.announce(connection, peer).await
     }
@@ -381,11 +380,11 @@ impl<S: SyncStore> SyncEngine<S> {
         let first = {
             let mut state = self.state();
             let found = state.connections.entry(connection).or_default();
-            let first = found.remote(&channel_id).is_none();
-            if first && found.remote.len() >= REMOTE_CHANNELS_PER_PEER {
+            if found.remote(&channel_id).is_none() && found.remote.len() >= REMOTE_CHANNELS_PER_PEER
+            {
                 return Ok(SyncOutcome::default());
             }
-            first
+            !found.compared.contains(&channel_id)
         };
         if peer.positions
             && first
@@ -401,11 +400,12 @@ impl<S: SyncStore> SyncEngine<S> {
                 self.state().cursors.remove(&key);
             }
         }
-        self.state()
-            .connections
-            .entry(connection)
-            .or_default()
-            .set_remote(&channel_id, last);
+        {
+            let mut state = self.state();
+            let found = state.connections.entry(connection).or_default();
+            found.set_remote(&channel_id, last);
+            found.compared.insert(channel_id.clone());
+        }
         Ok(SyncOutcome {
             replies: self
                 .pull(connection, peer, &channel_id)
@@ -512,10 +512,10 @@ impl<S: SyncStore> SyncEngine<S> {
             let mut state = self.state();
             if !finished(&mut state) {
                 state.cursors.insert(key, cursor);
-                if let Some(found) = state.connections.get_mut(&connection) {
-                    let last = found.remote(&channel_id).unwrap_or_default().max(page.last);
-                    found.set_remote(&channel_id, last);
-                }
+            }
+            if let Some(found) = state.connections.get_mut(&connection) {
+                let last = found.remote(&channel_id).unwrap_or_default().max(page.last);
+                found.set_remote(&channel_id, last);
             }
         }
         if outcome.interrupted.is_none() {
