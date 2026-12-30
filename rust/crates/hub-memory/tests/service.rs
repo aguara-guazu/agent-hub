@@ -398,7 +398,7 @@ fn backups() -> Vec<World> {
         let closed = world("closed", closed, |folder| {
             let file = folder.0.join("cerrado.ahb");
             std::fs::write(&file, "AHUBSNAP1\n").unwrap();
-            let nobody = std::fs::Permissions::from_mode(0);
+            let nobody = std::fs::Permissions::from_mode(0o000);
             std::fs::set_permissions(&file, nobody).unwrap();
         });
         worlds.into_iter().chain([closed]).collect()
