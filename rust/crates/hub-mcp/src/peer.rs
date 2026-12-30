@@ -258,11 +258,10 @@ fn receive(state: &Arc<State>, handler: &dyn Handler, message: Message) {
             }
         }
         Message::Request { id, method, params } => {
-            let work: Option<HandlerFuture> = if method == "ping" {
-                Some(Box::pin(async { Ok(object([])) }))
-            } else {
-                handler.request(&method, params)
-            };
+            // A handler may refuse a ping; unanswered ones get the empty result.
+            let work: Option<HandlerFuture> = handler.request(&method, params).or_else(|| {
+                (method == "ping").then(|| -> HandlerFuture { Box::pin(async { Ok(object([])) }) })
+            });
             let key = request_key(&id);
             lock(&state.active).insert(key.clone());
             let state = Arc::clone(state);
