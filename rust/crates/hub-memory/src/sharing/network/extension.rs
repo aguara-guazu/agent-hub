@@ -75,4 +75,7 @@ pub trait Extension: Send + Sync {
     /// Before a restored hub goes back to the network: follows the projects, failing if it cannot,
     /// and forgets how far each peer had been read.
     fn restore(&self) -> Reply<'_, ()>;
+
+    /// The service is closing: what the extension keeps of the network is let go.
+    fn close(&self) {}
 }

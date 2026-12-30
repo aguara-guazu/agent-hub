@@ -51,6 +51,7 @@ const RECONCILE_PENDING: &str = "p2p-reconcile-pending";
 const TOPIC_PROTOCOL: &str = "agenthub-sharing-v1";
 const UNSYNCED: &str = "No se pudo sincronizar";
 const UNAVAILABLE: &str = "La red P2P no está disponible; se reintentará";
+const UNRECONCILED: &str = "No se pudo asociar un canal entre hubs; se reintentará";
 const UNREFRESHED: &str = "No se pudo renovar el descubrimiento P2P; se reintentará";
 
 fn ipv4(value: &Value) -> Result<bool, &'static str> {
@@ -655,6 +656,23 @@ impl SharedNetwork {
             }
         }
         failure.map_or(Ok(count), Err)
+    }
+
+    /// To be called after a shared project was imported or its members changed: the extension may
+    /// now tell which project a channel belongs to.
+    pub(crate) async fn memberships_changed(&self) {
+        if let Some(extension) = &self.inner.extension
+            && extension.reconcile_projects().await.is_err()
+        {
+            self.inner.set_error(Some(UNRECONCILED.to_owned()));
+        }
+    }
+
+    /// Lets the extension drop what it keeps of this network, once it is not used again.
+    pub(crate) fn close_extension(&self) {
+        if let Some(extension) = &self.inner.extension {
+            extension.close();
+        }
     }
 
     /// Authenticated peers connected now.

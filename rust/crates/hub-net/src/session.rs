@@ -329,8 +329,9 @@ impl Drop for PeerSession {
     }
 }
 
-fn stream_error(error: impl std::fmt::Display) -> NetError {
-    NetError::new(503, "peer_disconnected", error.to_string())
+/// The transport names its failures in English, and the message reaches the network status.
+fn stream_error<E>(_: E) -> NetError {
+    NetError::new(503, "peer_disconnected", "El peer se desconectó")
 }
 
 /// Hands a decoded block to the consumer without ever waiting for it: the bounds in `Pending`

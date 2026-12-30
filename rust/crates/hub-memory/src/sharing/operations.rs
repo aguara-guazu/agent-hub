@@ -328,7 +328,11 @@ impl Sharing {
         let folder = Some(input(&call, "folder"));
         let invitation = call.raw.as_ref().and_then(|raw| raw.get("invitation"));
         let invitation = invitation.cloned().unwrap_or(JsValue::Null);
-        accept(&self.store, invitation, folder, None, author).await
+        let answer = accept(&self.store, invitation, folder, None, author).await?;
+        if let Some(network) = self.network() {
+            network.memberships_changed().await;
+        }
+        Ok(answer)
     }
 
     /// What is added to the result of a read operation of an agent about a shared project with
