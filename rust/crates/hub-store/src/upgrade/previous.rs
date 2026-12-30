@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hub_js::{JsValue, iso_string, parse_date, stringify};
 use sha2::{Digest, Sha256};
 
-use super::files::{AUXILIARIES, fail, is_there, look, origin, stamp};
+use super::files::{AUXILIARIES, At, fail, is_there, look, origin, stamp};
 use super::offline::is_importing;
 use super::receipt::{Receipt, object, text};
 use super::{LOCK, needs_origin_check, note, previous_file, require_offline};
@@ -282,7 +282,7 @@ pub fn previous_data(directory: &Path, action: &Action) -> Result<Option<JsValue
                 return Err(fail("upgrade_cleanup_changed"));
             }
             durable::crash_point();
-            fs::remove_file(&file.path)?;
+            fs::remove_file(&file.path).at(&file.path)?;
         }
         if is_there(&directory.join("backups"))? {
             durable::sync_directory(&directory.join("backups"))?;

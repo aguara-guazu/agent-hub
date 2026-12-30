@@ -5,7 +5,7 @@ use std::path::Path;
 
 use hub_js::{JsValue, parse, stringify};
 
-use super::files::{COMPONENTS, fail, look, stamp};
+use super::files::{At, COMPONENTS, fail, look, stamp};
 use crate::paths::{MEMORY_FILE, sibling};
 use crate::snapshot::{ProvisionalBackup, is_snapshot_id, now};
 use crate::{Result, durable};
@@ -145,7 +145,7 @@ impl Receipt {
         if !entry.is_single_file() || entry.size() > LARGEST {
             return Err(invalid());
         }
-        let content = fs::read(&file)?;
+        let content = fs::read(&file).at(&file)?;
         let value = std::str::from_utf8(&content).ok();
         let receipt = value
             .and_then(|value| parse(value).ok())
@@ -190,15 +190,15 @@ impl Receipt {
     pub fn persist(&self, directory: &Path, expected: Option<&Self>) -> Result<()> {
         use std::io::Write;
         let temporary = directory.join(format!("{TEMPORARY}{}", uuid::Uuid::new_v4()));
-        let mut file = durable::create_new(&temporary)?;
+        let mut file = durable::create_new(&temporary).at(&temporary)?;
         let written = file
             .write_all(stringify(&self.0).as_bytes())
             .and_then(|()| file.sync_all())
-            .map_err(crate::Error::from);
+            .at(&temporary);
         drop(file);
         let replaced = written
             .and_then(|()| Self::check(directory, expected))
-            .and_then(|()| durable::rename(&temporary, &directory.join(NAME)));
+            .and_then(|()| durable::rename(&temporary, &directory.join(NAME)).at(&temporary));
         if replaced.is_err() {
             let _ = fs::remove_file(&temporary);
         }

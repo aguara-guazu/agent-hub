@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::files::{fail, look, sibling};
+use super::files::{At, fail, look, sibling};
 use crate::Result;
 
 const HEADER: usize = 32;
@@ -145,12 +145,13 @@ fn committed(
 
 /// The hash of what the database holds: the same before and after its log is written to it.
 pub(super) fn logical_digest(file: &Path, progress: &mut dyn FnMut(u64)) -> Result<String> {
-    let mut database = File::open(file)?;
+    let mut database = File::open(file).at(file)?;
     let base = database.metadata()?.len();
-    let mut log = match File::open(sibling(file, "-wal")) {
+    let log = sibling(file, "-wal");
+    let mut log = match File::open(&log) {
         Ok(log) => Some(log),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error).at(&log),
     };
     let mut scanned = 0;
     let image = match &mut log {
@@ -204,7 +205,7 @@ pub(super) fn files_digest(file: &Path, progress: &mut dyn FnMut(u64)) -> Result
         if size == 0 {
             continue;
         }
-        let mut file = File::open(&path)?;
+        let mut file = File::open(&path).at(&path)?;
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
@@ -221,7 +222,7 @@ pub(super) fn files_digest(file: &Path, progress: &mut dyn FnMut(u64)) -> Result
 /// Copies a file to a name that is free, sharing its blocks where the file system can.
 #[cfg(unix)]
 pub(super) fn copy(from: &Path, to: &Path, _: &mut dyn FnMut(u64)) -> Result<()> {
-    std::fs::copy(from, to)?;
+    std::fs::copy(from, to).at(to)?;
     Ok(())
 }
 
@@ -229,7 +230,10 @@ pub(super) fn copy(from: &Path, to: &Path, _: &mut dyn FnMut(u64)) -> Result<()>
 #[cfg(not(unix))]
 pub(super) fn copy(from: &Path, to: &Path, progress: &mut dyn FnMut(u64)) -> Result<()> {
     use std::io::Write;
-    let (mut from, mut to) = (File::open(from)?, crate::durable::create_new(to)?);
+    let (mut from, mut to) = (
+        File::open(from).at(from)?,
+        crate::durable::create_new(to).at(to)?,
+    );
     let mut buffer = vec![0; 1024 * 1024];
     let mut bytes = 0;
     loop {

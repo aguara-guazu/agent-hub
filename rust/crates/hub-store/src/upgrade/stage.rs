@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use hub_js::{JsValue, parse, stringify};
 
-use super::files::{fail, look, origin, stage_identity, stamp};
+use super::files::{At, fail, look, origin, stage_identity, stamp};
 use super::receipt::{Receipt, TEMPORARY, object, text};
 use super::{Meter, Upgrade, image, previous_file, stage_folder};
 use crate::engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
@@ -51,7 +51,7 @@ type Counts = HashMap<&'static str, f64>;
 /// or that an unfinished publication names, is never disposable by its name.
 pub(super) fn sweep(directory: &Path, finished: Option<&str>) -> Result<()> {
     let receipt = Receipt::read(directory)?;
-    for entry in fs::read_dir(directory)? {
+    for entry in fs::read_dir(directory).at(directory)? {
         let name = entry?.file_name();
         // Written only by the holder of the lock, that is this one now.
         let is_receipt = name
@@ -85,7 +85,7 @@ fn remove(work: &Path, id: &str, is_finished: bool) -> Result<Option<()>> {
     if !look(&marker)?.is_some_and(|entry| entry.is_single_file() && entry.size() <= 1024) {
         return Ok(None);
     }
-    let owner = parse(&fs::read_to_string(&marker)?)?;
+    let owner = parse(&fs::read_to_string(&marker).at(&marker)?)?;
     let is = |name, expected: &str| owner.get(name) == Some(&text(expected));
     if !is("attempt", id) || !is("identity", &identity) {
         return Ok(None);
@@ -108,7 +108,7 @@ fn remove(work: &Path, id: &str, is_finished: bool) -> Result<Option<()>> {
         return Ok(None);
     }
     if stage_identity(work)?.as_ref() == Some(&identity) {
-        fs::remove_dir_all(work)?;
+        fs::remove_dir_all(work).at(work)?;
     }
     Ok(Some(()))
 }
@@ -226,7 +226,7 @@ impl Upgrade<'_> {
             ("pid", JsValue::Number(f64::from(std::process::id()))),
             ("identity", identity.as_deref().map_or(JsValue::Null, text)),
         ]);
-        let mut marker = durable::create_new(&work.join(OWNER))?;
+        let mut marker = durable::create_new(&work.join(OWNER)).at(&work)?;
         marker.write_all(stringify(&owner).as_bytes())?;
         marker.sync_all()?;
         drop(marker);

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use hub_js::JsValue;
 
-use super::files::{AUXILIARIES, COMPONENTS, fail, is_there, look, origin, stamp};
+use super::files::{AUXILIARIES, At, COMPONENTS, fail, is_there, look, origin, stamp};
 use super::receipt::{Archive, Receipt};
 use super::{Meter, Upgrade, previous_file, require_offline, stage_folder};
 use crate::durable::{self, crash_point, sync_directory};
@@ -23,14 +23,14 @@ const EXCLUSIVE: Duration = Duration::from_secs(60);
 
 fn link(from: &Path, to: &Path) -> Result<()> {
     crash_point();
-    fs::hard_link(from, to)?;
+    fs::hard_link(from, to).at(to)?;
     crash_point();
     Ok(())
 }
 
 fn unlink(path: &Path) -> Result<()> {
     crash_point();
-    fs::remove_file(path)?;
+    fs::remove_file(path).at(path)?;
     crash_point();
     Ok(())
 }
@@ -286,11 +286,11 @@ impl Upgrade<'_> {
             {
                 return Err(archive_changed());
             }
-            durable::rename(&from, &to)?;
+            durable::rename(&from, &to).at(&to)?;
             sync_directory(directory)?;
         }
         if !is_done {
-            durable::rename(&stage, &target)?;
+            durable::rename(&stage, &target).at(&target)?;
         }
         sync_directory(directory)?;
         sync_directory(&work)?;
@@ -325,7 +325,7 @@ impl Upgrade<'_> {
                 if is_there(&to)? || stamp(&from)? != *expected {
                     return Err(archive_changed());
                 }
-                durable::rename(&from, &to)?;
+                durable::rename(&from, &to).at(&to)?;
                 sync_directory(directory)?;
             }
             unlink(&kept)?;

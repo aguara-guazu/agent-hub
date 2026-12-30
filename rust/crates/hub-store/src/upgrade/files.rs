@@ -69,10 +69,25 @@ impl Entry {
     }
 }
 
+/// Names in the log the file that failed: the person only gets the reason.
+pub(super) trait At<T> {
+    fn at(self, path: &Path) -> Result<T>;
+}
+
+impl<T, E: Into<Error>> At<T> for Result<T, E> {
+    fn at(self, path: &Path) -> Result<T> {
+        self.map_err(|cause| {
+            let cause = cause.into();
+            crate::log::report(&format!("upgrade, {}", path.display()), &cause);
+            cause
+        })
+    }
+}
+
 pub(super) fn look(path: &Path) -> Result<Option<Entry>> {
     let absent = |error: std::io::Error| match error.kind() {
         ErrorKind::NotFound => Ok(None),
-        _ => Err(error.into()),
+        _ => Err(error).at(path),
     };
     let info = match fs::symlink_metadata(path) {
         Ok(info) => info,
