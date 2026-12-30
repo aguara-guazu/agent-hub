@@ -60,9 +60,14 @@ impl Extra {
             }
         };
         let (certificates, failed) = certificates(&pem);
+        let known = certificates.iter().cloned();
+        let (_, unreadable) = RootCertStore::empty().add_parsable_certificates(known);
         let unused = match failed {
             Some(error) => unused(&error),
             None if certificates.is_empty() => unused(&"no certificates"),
+            None if unreadable > 0 => {
+                unused(&format!("{unreadable} of its certificates cannot be read"))
+            }
             None => None,
         };
         Self {
@@ -95,8 +100,67 @@ pub fn unused_certificates() -> Option<&'static str> {
     EXTRA.unused.as_deref()
 }
 
+/// The next element of a DER sequence: its tag, what it holds and what comes after it.
+fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, der) = der.split_first()?;
+    let (&first, der) = der.split_first()?;
+    let (length, der) = match first {
+        0..=0x7f => (usize::from(first), der),
+        0x81 => der.split_first().map(|(&size, der)| (size.into(), der))?,
+        0x82 => {
+            let (size, der) = der.split_first_chunk::<2>()?;
+            (u16::from_be_bytes(*size).into(), der)
+        }
+        _ => return None,
+    };
+    let (content, rest) = der.split_at_checked(length)?;
+    Some((tag, content, rest))
+}
+
+/// The common names of the subject of a certificate.
+fn common_names(mut subject: &[u8]) -> Vec<&str> {
+    const COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
+    let mut names = Vec::new();
+    while let Some((_, mut set, rest)) = element(subject) {
+        subject = rest;
+        while let Some((_, attribute, rest)) = element(set) {
+            set = rest;
+            if let Some((_, kind, value)) = element(attribute)
+                && kind == COMMON_NAME
+                && let Some((_, name, _)) = element(value)
+            {
+                names.extend(std::str::from_utf8(name));
+            }
+        }
+    }
+    names
+}
+
+/// Whether the common name of a certificate without other names is that of the host, as Node
+/// takes it. An address is never one.
+fn has_common_name(server: &CertificateDer<'_>, name: &ServerName<'_>) -> bool {
+    let ServerName::DnsName(host) = name else {
+        return false;
+    };
+    let host = host.as_ref().trim_end_matches('.');
+    let Ok(certificate) = webpki::EndEntityCert::try_from(server) else {
+        return false;
+    };
+    certificate.valid_dns_names().next().is_none()
+        && common_names(certificate.subject()).iter().any(|common| {
+            let common = common.trim_end_matches('.');
+            common.eq_ignore_ascii_case(host)
+                || common.strip_prefix("*.").is_some_and(|domain| {
+                    let of_host = host.split_once('.').map(|(_, domain)| domain);
+                    domain.contains('.')
+                        && of_host.is_some_and(|it| it.eq_ignore_ascii_case(domain))
+                })
+        })
+}
+
 /// Also takes a server that presents exactly a certificate that the person added: the ones that
-/// `openssl req -x509` makes are of an authority, and webpki refuses those for a server.
+/// `openssl req -x509` makes are of an authority and may only have a common name, and webpki
+/// refuses both for a server.
 #[derive(Debug)]
 struct Verifier {
     usual: Arc<WebPkiServerVerifier>,
@@ -119,15 +183,21 @@ impl ServerCertVerifier for Verifier {
             return verified;
         };
         // Its dates were good: webpki looks at them first.
-        let is_authority = matches!(
-            &refusal,
-            rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(cause)))
-                if cause.downcast_ref() == Some(&webpki::Error::CaUsedAsEndEntity)
-        );
-        if !is_authority || !self.added.iter().any(|added| added == server) {
+        let may_be_taken = match &refusal {
+            rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(cause))) => {
+                cause.downcast_ref() == Some(&webpki::Error::CaUsedAsEndEntity)
+            }
+            rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            ) => true,
+            _ => false,
+        };
+        if !may_be_taken || !self.added.iter().any(|added| added == server) {
             return Err(refusal);
         }
-        verify_server_name(&ParsedCertificate::try_from(server)?, name)?;
+        if !has_common_name(server, name) {
+            verify_server_name(&ParsedCertificate::try_from(server)?, name)?;
+        }
         Ok(ServerCertVerified::assertion())
     }
 
