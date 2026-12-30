@@ -262,7 +262,13 @@ fn clean_file(
             "{shown} es de solo lectura; el hub no lo escribe"
         )));
     }
-    if history.created() && same_data(path, toml_file, &next, "") {
+    // A comment is of the person; a JSON file cannot hold one.
+    let nothing_left = if toml_file {
+        next.trim().is_empty()
+    } else {
+        same_data(path, toml_file, &next, "")
+    };
+    if history.created() && nothing_left {
         files::remove_path(path).map_err(io_error)?;
         applied.removed.push(shown);
         history.close().map_err(io_error)?;

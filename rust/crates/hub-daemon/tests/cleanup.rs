@@ -346,3 +346,23 @@ fn a_hook_of_the_person_inside_a_group_of_the_hub_stays() {
         std::fs::remove_dir_all(home).unwrap();
     }
 }
+
+#[test]
+fn a_comment_keeps_a_file_the_hub_created() {
+    for (index, above) in [true, false].into_iter().enumerate() {
+        let home = fresh(&format!("comment-{index}"));
+        let config = home.join(".codex/config.toml");
+        assert!(sync(&home, "codex_cli", &[]).is_empty());
+        let written = std::fs::read_to_string(&config).unwrap();
+        let edited = if above {
+            format!("# mi nota\n{written}")
+        } else {
+            format!("{written}# mi nota\n")
+        };
+        std::fs::write(&config, edited).unwrap();
+        assert!(remove_all(&home, &[]).is_empty());
+        let left = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(left.trim(), "# mi nota", "above: {above}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

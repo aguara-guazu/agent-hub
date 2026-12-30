@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use hub_js::{JsString, JsValue};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
 use super::region::Unreadable;
 
@@ -38,28 +38,45 @@ pub(crate) fn remove(
     keys: &[String],
     keep: &dyn Fn(&[String]) -> bool,
 ) {
+    /// The comments above the header of a table that is going away.
+    fn comments(item: Option<Item>, found: &mut String) {
+        if let Some(Item::Table(table)) = item
+            && let Some(above) = table.decor().prefix().and_then(RawString::as_str)
+            && above.contains('#')
+        {
+            found.push_str(above);
+        }
+    }
+
     fn walk(
         table: &mut dyn TableLike,
         keys: &[String],
         depth: usize,
         keep: &dyn Fn(&[String]) -> bool,
+        found: &mut String,
     ) {
         let Some(key) = keys.get(depth) else {
             return;
         };
         if depth + 1 == keys.len() {
-            table.remove(key);
+            comments(table.remove(key), found);
             return;
         }
         let Some(child) = table.get_mut(key).and_then(Item::as_table_like_mut) else {
             return;
         };
-        walk(child, keys, depth + 1, keep);
+        walk(child, keys, depth + 1, keep, found);
         if child.is_empty() && !keys.get(..=depth).is_some_and(keep) {
-            table.remove(key);
+            comments(table.remove(key), found);
         }
     }
-    walk(document.as_table_mut(), keys, 0, keep);
+    let mut found = String::new();
+    walk(document.as_table_mut(), keys, 0, keep, &mut found);
+    if !found.is_empty() {
+        let after = document.trailing().as_str().unwrap_or_default();
+        let trailing = format!("{found}{after}");
+        document.set_trailing(trailing);
+    }
 }
 
 /// The object `@iarna/toml` gives for a value, as far as `JSON.stringify` tells them apart.
