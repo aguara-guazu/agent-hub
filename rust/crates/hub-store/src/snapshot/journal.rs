@@ -175,10 +175,22 @@ fn rename_into_place(
     Ok(backups)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fails the directory sync of the next journal of this thread, after its rename.
+    pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Publishes a journal durably under its generation.
 pub fn write_journal(directory: &Path, value: &JsValue) -> std::result::Result<(), JournalError> {
     let backups = rename_into_place(directory, value).map_err(|failure| failure.0)?;
-    durable::sync_directory(&backups).map_err(|error| JournalError {
+    let synced = durable::sync_directory(&backups);
+    #[cfg(test)]
+    let synced = synced.and_then(|()| match FAIL_SYNC.take() {
+        true => Err(Error::from(std::io::Error::other("injected sync failure"))),
+        false => Ok(()),
+    });
+    synced.map_err(|error| JournalError {
         error,
         published: true,
     })
