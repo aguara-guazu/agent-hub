@@ -480,7 +480,11 @@ impl Link {
     }
 
     /// Offers and announces everything again, then asks the peer to do the same.
-    async fn exchange(&self, awaited: &mut BTreeMap<String, Awaited>, done: Awaited) {
+    async fn exchange(
+        &self,
+        awaited: &mut BTreeMap<String, Awaited>,
+        done: oneshot::Sender<Result<()>>,
+    ) {
         {
             let mut talk = locked(&self.talk);
             talk.exchanged.clear();
@@ -497,11 +501,13 @@ impl Link {
                 .await
         };
         match sent.await {
+            // The time to answer counts from the request, not from the offers before it.
             Ok(()) => {
-                awaited.insert(request, done);
+                let until = Instant::now() + ANSWER_TIMEOUT;
+                awaited.insert(request, Awaited { done, until });
             }
             Err(error) => {
-                let _ = done.done.send(Err(error));
+                let _ = done.send(Err(error));
             }
         }
     }
@@ -657,9 +663,8 @@ async fn talk(
                     }
                 }
                 Some(Command::Exchange(done)) => {
-                    let until = Instant::now() + ANSWER_TIMEOUT;
                     if link.peer.positions && !session.closed() {
-                        link.exchange(&mut awaited, Awaited { done, until }).await;
+                        link.exchange(&mut awaited, done).await;
                     } else {
                         let _ = done.send(Ok(()));
                     }
