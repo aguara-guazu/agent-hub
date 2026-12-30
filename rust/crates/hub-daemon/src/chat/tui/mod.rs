@@ -580,6 +580,8 @@ pub async fn run_chat_tui(
     let mut recheck = tokio::time::interval(RECHECK);
     let mut hosted = true;
     let mut painting = true;
+    // The listener drops its end when the hub refuses the session for good.
+    let mut listening = true;
     let code = loop {
         let timer = interface.timer;
         let paste = interface.injecting.as_ref().map(|(at, _)| *at);
@@ -605,7 +607,7 @@ pub async fn run_chat_tui(
                 }
             },
             status = &mut exit => break status.map_err(failed).and_then(|status| status.map_err(failed)),
-            request = asked.recv() => match request {
+            request = asked.recv(), if listening => match request {
                 Some(Request::Registered) => {
                     interface.reported = "";
                     interface.inspect();
@@ -617,7 +619,7 @@ pub async fn run_chat_tui(
                     interface.set_ready(ready);
                 }
                 Some(Request::Inject(text, done)) => interface.inject(&text, done),
-                None => {}
+                None => listening = false,
             },
             () = tokio::time::sleep_until(timer.unwrap_or_else(Instant::now)), if timer.is_some() => interface.inspect(),
             () = tokio::time::sleep_until(paste.unwrap_or_else(Instant::now)), if paste.is_some() => interface.submit(),
