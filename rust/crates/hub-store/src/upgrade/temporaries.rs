@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use super::files::{is_there, look, stage_identity};
+use super::files::{At, is_there, look, stage_identity};
 use super::{previous_file, require_offline};
 use crate::locks::{LockOptions, acquire_file_locks};
 use crate::paths::MEMORY_FILE;
@@ -33,7 +33,7 @@ pub fn clean_legacy_backup_temporaries(
         return Ok(0);
     };
     let mut names = Vec::new();
-    for entry in fs::read_dir(&backups)? {
+    for entry in fs::read_dir(&backups).at(&backups)? {
         let name = entry?.file_name();
         names.extend(
             name.to_str()
@@ -75,7 +75,7 @@ pub fn clean_legacy_backup_temporaries(
             if same.map(|entry| entry.identity()).transpose()? != Some(before.identity()?) {
                 return Ok(None);
             }
-            fs::remove_file(&path)?;
+            fs::remove_file(&path).at(&path)?;
             Ok(Some(before.size()))
         };
         freed += remove().ok().flatten().unwrap_or(0);

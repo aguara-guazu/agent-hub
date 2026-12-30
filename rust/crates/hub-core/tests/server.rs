@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -146,7 +147,15 @@ impl Side {
             saved: given.into(),
             person: Vec::new(),
         };
-        let credential = std::fs::read_to_string(side.credential()).unwrap();
+        // It listens before the memory is open.
+        let limit = Instant::now() + Duration::from_secs(60);
+        let credential = loop {
+            match std::fs::read_to_string(side.credential()) {
+                Ok(credential) if !credential.is_empty() => break credential,
+                read => assert!(Instant::now() < limit, "no credential: {read:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         side.saved.insert("memory".to_owned(), credential);
         side
     }
@@ -284,9 +293,18 @@ impl Drop for Program {
     }
 }
 
+/// Below the ports that the system gives to whoever connects, and never the same one twice: the
+/// tests run at once.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let turn = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 15_000 + (std::process::id() * 37 + turn) % 15_000;
+        let port = u16::try_from(port).unwrap();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn ours() -> Command {
@@ -957,6 +975,14 @@ fn both_servers_reach_the_programs_of_the_agents() {
             "mentions": ["{{code_id}}"],
         });
         let listed = json!({ "operation": "chat_channels", "input": {} });
+        let welcomed = |when: &str| {
+            let name = when.split(' ').next().unwrap();
+            let set = "UPDATE chat_sessions SET bootstrap_attempts=5 WHERE id=new.id";
+            json!([
+                format!("SQL CREATE TRIGGER welcomed_{name} AFTER {when} BEGIN {set}; END"),
+                null
+            ])
+        };
         ask(vec![
             json!(["POST /api/machines/enroll", machine, { "as": "owner", "save": given }]),
             json!(["POST /api/machines/{{machine}}/agents", { "agents": agents }, { "as": "daemon", "save": places }]),
@@ -964,6 +990,9 @@ fn both_servers_reach_the_programs_of_the_agents() {
             nick("clau"),
             called(&work.0, "clau", "chat_create_channel", channel, json!({})),
             json!(["POST /api/memory/call", listed, { "as": "owner", "save": { "channel": "/items/0/id" } }]),
+            // Only one text goes: without this, which one depends on the moment.
+            welcomed("INSERT ON chat_sessions"),
+            welcomed("UPDATE OF bootstrap_attempts ON chat_sessions WHEN new.bootstrap_attempts=0"),
             hooked(&work.0, "code", "SessionStart", process),
             nick("code"),
             hooked(&work.0, "code", "Stop", stopped),
@@ -995,7 +1024,7 @@ fn both_servers_reach_the_programs_of_the_agents() {
         }
         let last = seen.pop().unwrap();
         // How many times it was asked depends on the moment.
-        seen.truncate(12);
+        seen.truncate(14);
         seen.extend([last, told]);
         plain(seen, false)
     };
@@ -1188,6 +1217,437 @@ fn both_servers_let_the_agents_talk() {
         std::fs::write(kept, theirs.join("\n=====\n")).unwrap();
     }
     let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// What the programs of the computer tell of their quota and of what they used, who reads it, and
+/// what the person sees.
+#[test]
+fn both_servers_count_what_the_agents_use() {
+    let pages = Folder::new("usage-pages");
+    console(&pages.0);
+    let work = Folder::new("usage-work");
+    let call =
+        |agent: &str, tool: &str, input: Value| called(&work.0, agent, tool, input, json!({}));
+    let read = |operation: &str, input: Value| {
+        person(
+            "POST /api/memory/call",
+            json!({ "operation": operation, "input": input }),
+        )
+    };
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = i64::try_from(clock.as_millis()).unwrap();
+    let at = |minutes: i64| hub_js::iso_string(now + minutes * 60_000).unwrap();
+    let daemon = |what: &str, body: Value| json!([what, body, { "as": "daemon" }]);
+    const NATIVE: &str = "POST /api/memory/usage/native";
+    const INSTALLED: &str = "POST /api/memory/usage/installed";
+    const INGEST: &str = "POST /api/memory/usage/consumption/ingest";
+    let account = "a".repeat(64);
+    let whose = |agent: &str, session: bool, more: Value| {
+        let mut body = json!({ "agent_id": format!("{{{{{agent}}}}}") });
+        if session {
+            body["native_id"] = format!("native-{agent}").into();
+            body["session_key"] = agent.repeat(8).into();
+        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    };
+    let bind = |started: i64, more: Value| {
+        let mut body =
+            json!({ "action": "bind", "provider": "anthropic", "sample_started_at": at(started) });
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        body
+    };
+    let observe = |pool: &str, when: i64, used: i64, more: Value| {
+        let mut seen = json!({
+            "cli": "claude_code", "provider": "anthropic", "account_ref": account, "pool_id": pool,
+            "observed_at": at(when), "expires_at": at(when + 60),
+            "source": { "kind": "native", "adapter": "claude-control" },
+            "windows": [{ "id": "five_hour", "unit": "percent", "used": used, "resets_at": at(200) }],
+        });
+        seen.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let binding = json!({
+            "binding_id": "{{clau}}", "binding_version": 1, "cli": "claude_code",
+            "provider": "anthropic", "account_ref": account,
+        });
+        json!({ "action": "observe", "binding": binding, "observation": seen })
+    };
+    let agents = json!([
+        { "cli_kind": "claude_code" }, { "cli_kind": "claude_desktop" }, { "cli_kind": "kiro" },
+    ]);
+    let places = json!({ "clau": "/0/id", "desk": "/1/id", "kiro": "/2/id" });
+    let machine = json!({ "hostname": "mac-uno", "os": "darwin", "daemon_version": "1.0.3" });
+    let given = json!({ "daemon": "/token", "machine": "/machine/id" });
+    let mut asked = vec![
+        json!(["POST /api/machines/enroll", machine, { "as": "owner", "save": given }]),
+        json!(["POST /api/machines/{{machine}}/agents", { "agents": agents }, { "as": "daemon", "save": places }]),
+        daemon(NATIVE, whose("clau", true, bind(-60, json!({})))),
+    ];
+    for agent in ["clau", "desk", "kiro"] {
+        asked.push(hooked(
+            &work.0,
+            agent,
+            "SessionStart",
+            json!({ "source": "startup" }),
+        ));
+        asked.push(call(
+            agent,
+            "chat_set_nick",
+            json!({ "nickname": format!("Nick {agent}") }),
+        ));
+        asked.push(hooked(
+            &work.0,
+            agent,
+            "Stop",
+            json!({ "save": { (format!("{agent}_id")): "/session/id" } }),
+        ));
+    }
+    asked.extend([
+        call(
+            "clau",
+            "chat_create_channel",
+            json!({ "name": "Uno", "task_key": "uno" }),
+        ),
+        // Who may tell it, and how.
+        daemon(
+            NATIVE,
+            whose("clau", true, bind(-60, json!({ "account_ref": account }))),
+        ),
+        json!([NATIVE, whose("clau", true, bind(-60, json!({}))), { "as": "owner" }]),
+        json!([NATIVE, whose("clau", true, bind(-60, json!({})))]),
+        daemon(
+            NATIVE,
+            whose("clau", true, bind(-60, json!({ "native_id": "other" }))),
+        ),
+        daemon(
+            NATIVE,
+            whose(
+                "clau",
+                true,
+                bind(-60, json!({ "session_key": "x".repeat(32) })),
+            ),
+        ),
+        daemon(
+            NATIVE,
+            whose("clau", true, bind(-60, json!({ "agent_id": "nobody" }))),
+        ),
+        daemon(
+            NATIVE,
+            whose("clau", true, bind(-60, json!({ "provider": "openai" }))),
+        ),
+        daemon(NATIVE, whose("clau", true, bind(10, json!({})))),
+        daemon(
+            NATIVE,
+            whose("clau", true, bind(-90, json!({ "account_ref": account }))),
+        ),
+        daemon(NATIVE, whose("clau", true, json!({ "action": "other" }))),
+        daemon(NATIVE, whose("clau", true, bind(-60, json!({ "more": 1 })))),
+        daemon(NATIVE, whose("clau", false, bind(-60, json!({})))),
+        daemon(NATIVE, whose("desk", true, bind(-60, json!({})))),
+        daemon(INSTALLED, whose("clau", true, bind(-60, json!({})))),
+        daemon(
+            INSTALLED,
+            whose("clau", false, bind(-50, json!({ "account_ref": account }))),
+        ),
+        daemon(
+            INSTALLED,
+            whose(
+                "clau",
+                false,
+                bind(
+                    -50,
+                    json!({ "profile_ref": "b".repeat(64), "account_ref": account }),
+                ),
+            ),
+        ),
+        daemon(
+            INSTALLED,
+            whose("clau", false, bind(-50, json!({ "profile_ref": "B" }))),
+        ),
+        daemon(INSTALLED, whose("desk", false, bind(-50, json!({})))),
+        daemon(INSTALLED, whose("nobody", false, bind(-50, json!({})))),
+        json!([INSTALLED, whose("clau", false, bind(-50, json!({}))), { "as": "owner" }]),
+        daemon(INSTALLED, json!(40_000)),
+        // A quota that ends and comes back, which its leader gets to know.
+        daemon(
+            NATIVE,
+            whose("clau", true, observe("main", -40, 50, json!({}))),
+        ),
+        daemon(
+            NATIVE,
+            whose("clau", true, observe("main", -40, 50, json!({}))),
+        ),
+        daemon(
+            NATIVE,
+            whose("clau", true, observe("main", -40, 60, json!({}))),
+        ),
+        daemon(
+            NATIVE,
+            whose("clau", true, observe("main", -45, 60, json!({}))),
+        ),
+        daemon(
+            NATIVE,
+            whose(
+                "clau",
+                true,
+                observe("main", -30, 95, json!({ "model_ids": ["m1"] })),
+            ),
+        ),
+        daemon(
+            INSTALLED,
+            whose("clau", false, observe("main", -20, 100, json!({}))),
+        ),
+        call("clau", "usage_status", json!({})),
+        call("clau", "usage_status", json!({ "cli": "claude_code" })),
+        daemon(
+            INSTALLED,
+            whose("clau", false, observe("main", -10, 20, json!({}))),
+        ),
+        daemon(
+            INSTALLED,
+            whose(
+                "clau",
+                false,
+                observe(
+                    "other",
+                    -10,
+                    100,
+                    json!({ "model_scope": "unknown", "reason": "nadie sabe" }),
+                ),
+            ),
+        ),
+        daemon(
+            INSTALLED,
+            whose(
+                "clau",
+                false,
+                observe(
+                    "main",
+                    -5,
+                    20,
+                    json!({ "source": { "kind": "native", "adapter": "kiro-acp" } }),
+                ),
+            ),
+        ),
+        daemon(
+            INSTALLED,
+            whose(
+                "clau",
+                false,
+                observe("main", -5, 20, json!({ "provider": "openai" })),
+            ),
+        ),
+        daemon(
+            INSTALLED,
+            whose("kiro", false, observe("main", -5, 20, json!({}))),
+        ),
+        daemon(
+            INSTALLED,
+            whose("clau", false, observe("main", 5, 20, json!({}))),
+        ),
+        call(
+            "clau",
+            "usage_status",
+            json!({ "cli": "claude_code", "model": "m1" }),
+        ),
+        call("clau", "chat_inbox", json!({ "unread_only": true })),
+        call("clau", "usage_status", json!({ "cli": "nada" })),
+        call("clau", "usage_status", json!({ "more": 1 })),
+        read("usage_status", json!({})),
+        read(
+            "usage_status",
+            json!({ "cli": "kiro", "session_key": "clau".repeat(8) }),
+        ),
+        read("usage_other", json!({})),
+    ]);
+    let used = |agent: &str, key: &str, hours: i64, more: Value| {
+        let mut used = json!({
+            "dedupe_key": key, "hub_session_id": format!("{{{{{agent}_id}}}}"),
+            "native_session_id": format!("native-{agent}"), "cli_kind": "claude_code",
+            "model": "claude-opus-5-5", "occurred_at": at(-60 * hours), "unit": "tokens", "input": 1200,
+            "output": 300, "cache_write": 90, "cache_write_1h": 30, "cache_read": 5000, "credits": 0,
+            "context_tokens": 100_000, "context_window": null, "context_pct": null,
+            "compaction": false, "model_calls": 1, "breakdown": { "model": 300, "person": 100.5 },
+            "source": "file",
+        });
+        used.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        used
+    };
+    let in_credits = json!({
+        "cli_kind": "kiro", "model": null, "unit": "credits", "input": 0, "output": 0, "cache_write": 0,
+        "cache_write_1h": 0, "cache_read": 0, "credits": 1.25, "breakdown": { "unknown": 1.25 },
+        "source": "acp",
+    });
+    let batch = |agent: &str, events: Value| json!({ "agent_id": format!("{{{{{agent}}}}}"), "events": events });
+    let mut resumed = batch(
+        "clau",
+        json!([
+            used("clau", "k1", 1, json!({})),
+            used(
+                "clau",
+                "k3",
+                30,
+                json!({ "model": "nuevo", "compaction": true })
+            )
+        ]),
+    );
+    resumed["cursor"] = json!({
+        "hub_session_id": "{{clau_id}}", "native_session_id": "native-clau", "file_path": "/a/b.jsonl",
+        "file_offset": 1234, "scan_state": { "line": 3 },
+    });
+    let mut foreign = batch("clau", json!([]));
+    foreign["cursor"] = json!({ "hub_session_id": "x", "native_session_id": "y", "file_path": null, "file_offset": -1, "scan_state": null });
+    let links = "GET /api/memory/usage/consumption/links";
+    asked.extend([
+        daemon(&format!("{links}?agent_id={{{{clau}}}}"), Value::Null),
+        daemon(
+            INGEST,
+            batch(
+                "clau",
+                json!([
+                    used("clau", "k1", 1, json!({})),
+                    used("clau", "k2", 2, json!({ "context_pct": 81.5 }))
+                ]),
+            ),
+        ),
+        daemon(INGEST, resumed),
+        daemon(INGEST, foreign),
+        daemon(
+            INGEST,
+            batch("kiro", json!([used("kiro", "k4", 1, in_credits.clone())])),
+        ),
+        daemon(
+            INGEST,
+            batch("clau", json!([used("kiro", "k5", 1, in_credits)])),
+        ),
+        daemon(
+            INGEST,
+            batch("clau", json!([used("desk", "k6", 1, json!({}))])),
+        ),
+        daemon(INGEST, batch("desk", json!([]))),
+        daemon(
+            INGEST,
+            batch(
+                "clau",
+                json!([used(
+                    "clau",
+                    "k7",
+                    1,
+                    json!({ "breakdown": { "otro": 1 }, "unit": "bytes" })
+                )]),
+            ),
+        ),
+        daemon(INGEST, json!({})),
+        json!([INGEST, batch("clau", json!([])), { "as": "owner" }]),
+        daemon(&format!("{links}?agent_id={{{{clau}}}}"), Value::Null),
+        daemon(&format!("{links}?agent_id={{{{desk}}}}"), Value::Null),
+        daemon(links, Value::Null),
+        json!([format!("{links}?agent_id={{{{clau}}}}"), null]),
+    ]);
+    let looks = |asked: &mut Vec<Value>| {
+        let path = |rest: &str| format!("GET /api/memory/usage/consumption/{rest}");
+        for rest in [
+            "summary",
+            "summary?range=7d&group=cli",
+            "summary?group=origin&range=48h",
+            "summary?range=2d",
+            "summary?project_id=p",
+            "summary?more=1",
+            "series",
+            "series?range=7d&tz_offset_minutes=-180",
+            "series?range=1y&tz_offset_minutes=330",
+            "series?range=3y",
+            "series?tz_offset_minutes=900",
+            "series?tz_offset_minutes=-841",
+            "series?tz_offset_minutes=1.5",
+            "agent/{{clau_id}}",
+            "agent/{{clau_id}}?range=7d",
+            "agent/{{desk_id}}",
+            "agent/{{kiro_id}}?range=12h",
+            "agent/nadie",
+            "agent/{{clau_id}}?range=x",
+            "nada",
+        ] {
+            asked.push(person(&path(rest), Value::Null));
+        }
+        asked.push(json!([path("summary"), null]));
+        for (tool, input) in [
+            ("usage_self", json!({})),
+            (
+                "usage_self",
+                json!({ "range": "48h", "detail": "breakdown" }),
+            ),
+            ("usage_self", json!({ "range": "7d", "detail": "series" })),
+            ("usage_self", json!({ "agent": "x" })),
+            ("usage_team", json!({ "range": "48h" })),
+            (
+                "usage_team",
+                json!({ "agent": "{{clau_id}}", "detail": "breakdown" }),
+            ),
+            ("usage_team", json!({ "agent": "{{desk_id}}" })),
+            ("usage_team", json!({ "detail": "breakdown" })),
+        ] {
+            asked.push(call("clau", tool, input));
+        }
+        asked.push(call("kiro", "usage_self", json!({})));
+        asked.push(call("kiro", "usage_team", json!({})));
+        asked.push(read("usage_self", json!({})));
+        asked.push(call(
+            "clau",
+            "usage_status",
+            json!({ "cli": "claude_code" }),
+        ));
+        asked.push(daemon(
+            &format!("{links}?agent_id={{{{clau}}}}"),
+            Value::Null,
+        ));
+        asked.push(daemon(
+            INSTALLED,
+            whose("clau", false, bind(-1, json!({ "account_ref": account }))),
+        ));
+        asked.push(read("list_entities", json!({})));
+    };
+    looks(&mut asked);
+    for what in ["PUT /api/modules/agents", "PUT /api/collaboration"] {
+        for on in [false, true] {
+            asked.push(person(what, json!({ "enabled": on })));
+            looks(&mut asked);
+        }
+    }
+    let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
+    let asked = JsValue::Array(asked);
+    let programs = [
+        (ours as fn() -> Command, "usage-ours"),
+        (theirs, "usage-theirs"),
+    ];
+    let seen = programs.map(|(server, name)| {
+        let (asked, pages) = (asked.clone(), pages.0.clone());
+        std::thread::spawn(move || answers(server(), &Folder::new(name).0, &pages, &asked))
+    });
+    let [ours, theirs] = seen.map(|seen| seen.join().unwrap());
+    if let Ok(kept) = std::env::var("USAGE_TRACE") {
+        std::fs::write(kept, theirs.join("\n=====\n")).unwrap();
+    }
+    // 1.0.3 also says not to keep some refusals.
+    let kept = |answers: Vec<String>| {
+        let one = |answer: String| match answer.starts_with("200") {
+            true => answer,
+            false => answer.replace("cache-control: no-store\n", ""),
+        };
+        answers.into_iter().map(one).collect()
+    };
+    let different = compare(&asked, kept(ours), kept(theirs), false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }

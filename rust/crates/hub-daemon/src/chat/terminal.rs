@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::client::{NativeChatClient, PriorityForm, Transport};
 use super::protocol::{
     ChatProtocol, Format, Handlers, Launch, McpServer, Output, Permission, chat_executable,
+    missing_runtime,
 };
 use crate::Error;
 use crate::consumption::kiro::KiroConsumptionObserver;
@@ -349,6 +350,9 @@ where
     let reply: Reply = Arc::default();
     let search = options.search_path();
     let executable = chat_executable(invocation.command, &search, &options.runtime, cfg!(windows));
+    if let Some(reason) = missing_runtime(&executable, &search, cfg!(windows)) {
+        return Err(Error(reason.into()));
+    }
     let mut env = vec![
         ("PATH".to_owned(), search),
         ("AGENTHUB_CHAT_SESSION".to_owned(), "1".to_owned()),

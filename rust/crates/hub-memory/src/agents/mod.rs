@@ -4,6 +4,7 @@ use hub_contracts::memory::id;
 use hub_contracts::schema::{Schema, boolean, number, object, string};
 
 pub mod access;
+pub mod allowance;
 pub mod archive;
 pub mod between_hubs;
 pub mod channels;
@@ -17,13 +18,16 @@ pub mod messages;
 pub mod notices;
 pub mod operations;
 pub mod presence;
+mod prices;
 pub mod quota;
 pub mod reading;
 pub mod room;
 pub mod runtime;
 pub mod sessions;
+pub mod spending;
 pub mod threads;
 pub mod turns;
+pub mod usage;
 pub mod work;
 
 /// The Hub itself, and those of another hub, among the authors of the messages.

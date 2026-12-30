@@ -72,6 +72,26 @@ pub fn chat_executable(
     found(command.to_owned(), Vec::new())
 }
 
+/// The failure to show when `executable` is a script of an npm install and `search_path` holds no
+/// Node.js to run it.
+pub fn missing_runtime(
+    executable: &Executable,
+    search_path: &str,
+    windows: bool,
+) -> Option<&'static str> {
+    if executable.prefix.is_empty() || executable.command != crate::SCRIPT_RUNTIME {
+        return None;
+    }
+    let separator = if windows { ';' } else { ':' };
+    let suffix = if windows { ".exe" } else { "" };
+    let name = format!("{}{suffix}", crate::SCRIPT_RUNTIME);
+    let mut directories = search_path.split(separator).filter(|item| !item.is_empty());
+    let found = directories.any(|directory| Path::new(directory).join(&name).exists());
+    (!found).then_some(
+        "Falta Node.js: instalalo y dejalo en el PATH para usar esta CLI instalada con npm.",
+    )
+}
+
 fn package_bin(package: &Path, command: &str) -> Option<PathBuf> {
     let manifest = std::fs::read(package.join("package.json")).ok()?;
     let manifest = hub_js::parse(&String::from_utf8_lossy(&manifest)).ok()?;

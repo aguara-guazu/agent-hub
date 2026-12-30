@@ -8,6 +8,7 @@ use hub_memory::agents::archive::Timing;
 use hub_memory::agents::chat::Chat;
 use hub_memory::agents::operations::Agents;
 use hub_memory::agents::runtime::{Programs, Reach};
+use hub_memory::agents::usage::Usage;
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::connectors::Connections;
 use hub_memory::connectors::google_auth::GoogleAuth;
@@ -131,7 +132,8 @@ fn modules(
     redirect_url: &str,
 ) -> Vec<Arc<dyn Module>> {
     let (store, web) = (&wiring.store, &outside.web);
-    let sharing = Arc::new(Sharing::new(store.clone()));
+    let changes = wiring.sharing.clone();
+    let sharing = Arc::new(Sharing::connected(store.clone(), changes, None));
     let google = Arc::new(GoogleAuth::new(
         store.context.vault.clone(),
         web.clone(),
@@ -158,17 +160,18 @@ fn modules(
         store: upstream.switches().clone(),
         owner: upstream.owner().to_owned(),
     };
-    vec![
+    let mut modules: Vec<Arc<dyn Module>> = vec![
         Arc::new(Skills),
         Arc::new(projects),
         Arc::new(Connections::new(store.clone(), google, web.clone())),
         Arc::new(System::new(store.clone(), None)),
         sharing,
-        Arc::new(agents(store, outside, book)),
-    ]
+    ];
+    modules.extend(agents(store, outside, book));
+    modules
 }
 
-fn agents(store: &Store, outside: &Outside, book: Book) -> Agents {
+fn agents(store: &Store, outside: &Outside, book: Book) -> [Arc<dyn Module>; 2] {
     let (quotas, allowed) = (book.clone(), book.clone());
     let quotas = Arc::new(move |agent: &str| quotas.offers(agent, &["usage_status"]));
     let reach = Reach {
@@ -178,7 +181,11 @@ fn agents(store: &Store, outside: &Outside, book: Book) -> Agents {
         allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
     };
     let chat = Chat::new(store.clone(), Timing::default(), quotas);
-    Agents::new(chat, reach, Arc::new(book))
+    let book = Arc::new(book);
+    [
+        Arc::new(Usage::new(chat.clone(), book.clone())),
+        Arc::new(Agents::new(chat, reach, book)),
+    ]
 }
 
 pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>) -> Memory {

@@ -280,6 +280,12 @@ pub async fn run(
     outside: Outside,
 ) -> Result<(), String> {
     keep_logs(&settings.logs);
+    if let Some(why) = hub_mcp::network::unused_certificates() {
+        note(
+            "[core] ",
+            &format!("NODE_EXTRA_CA_CERTS no se usa completo: {why}"),
+        );
+    }
     let lifeline = settings.lifeline;
     let leave = async {
         tokio::select! {

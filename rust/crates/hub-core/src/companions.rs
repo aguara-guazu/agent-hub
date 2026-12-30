@@ -39,7 +39,13 @@ impl Book {
     }
 
     /// The agent that a request comes from.
-    fn known(&self, sql: &Sql<'_>, request: &Request, id: &str) -> Result<Agent> {
+    fn known(
+        &self,
+        sql: &Sql<'_>,
+        request: &Request,
+        id: &str,
+        stranger: &'static str,
+    ) -> Result<Agent> {
         let daemon = session::daemon(sql, request)?;
         let own = |agent: &Agent| {
             daemon.user.id == self.owner
@@ -48,25 +54,42 @@ impl Book {
         };
         match sql.agent(id)?.filter(own) {
             Some(agent) => Ok(agent),
-            None => refuse(403, "La sesión no pertenece a este daemon local"),
+            None => refuse(403, stranger),
         }
+    }
+
+    /// The program of the agent that a request comes from, if it has this tool of the memory.
+    fn program(
+        &self,
+        request: &Request,
+        id: &str,
+        tool: &str,
+        stranger: &'static str,
+        off: &'static str,
+    ) -> Result<String, ContractError> {
+        let program = self.store.work(|sql| {
+            let agent = self.known(sql, request, id, stranger)?;
+            let cli = agent.cli_kind.clone();
+            match has_memory_tools(sql, agent, &[tool])? {
+                true => Ok(cli),
+                false => refuse(403, off),
+            }
+        });
+        program.map_err(ContractError::from)
     }
 }
 
 impl Clients for Book {
     fn enter<'a>(&'a self, request: &'a Request, agent: &'a str) -> Reply<'a, String> {
-        Box::pin(async move {
-            let entered = self.store.work(|sql| {
-                let agent = self.known(sql, request, agent)?;
-                let cli = agent.cli_kind.clone();
-                if !has_memory_tools(sql, agent, &["chat_join"])? {
-                    let message = "La colaboración local está deshabilitada para este agente";
-                    return refuse(403, message);
-                }
-                Ok(cli)
-            });
-            entered.map_err(ContractError::from)
-        })
+        let stranger = "La sesión no pertenece a este daemon local";
+        let off = "La colaboración local está deshabilitada para este agente";
+        Box::pin(async move { self.program(request, agent, "chat_join", stranger, off) })
+    }
+
+    fn report<'a>(&'a self, request: &'a Request, agent: &'a str) -> Reply<'a, String> {
+        let stranger = "El cliente no pertenece a este daemon local";
+        let off = "La consulta de cuotas está deshabilitada para este cliente";
+        Box::pin(async move { self.program(request, agent, "usage_status", stranger, off) })
     }
 }
 

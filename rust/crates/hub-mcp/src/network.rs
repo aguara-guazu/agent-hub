@@ -6,6 +6,8 @@
 //!
 //! Redirects are followed here: the headers each hop may carry depend on where it leads.
 
+use std::fmt::Display;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -14,10 +16,16 @@ use reqwest::header::{
     CONTENT_LOCATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
 };
 use reqwest::{Client, ClientBuilder, Method, Response, StatusCode, Url, redirect};
-use rustls::client::Resumption;
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{Resumption, WebPkiServerVerifier, verify_server_name};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore,
+    SignatureScheme,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest silence while waiting for headers or between body chunks.
@@ -25,24 +33,151 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_REDIRECTS: usize = 20;
 pub(crate) const SESSION_HEADER: &str = "mcp-session-id";
 
-fn roots() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    // Node warns and goes on when the extra file cannot be used.
-    if let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS")
-        && let Ok(pem) = std::fs::read(path)
-        && let Ok(extra) = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>()
-    {
-        roots.add_parsable_certificates(extra);
-    }
-    roots
+/// What the person adds with `NODE_EXTRA_CA_CERTS`.
+#[derive(Default)]
+struct Extra {
+    certificates: Vec<CertificateDer<'static>>,
+    /// Why the file, or its end, is not used.
+    unused: Option<String>,
 }
 
-fn configuration() -> Result<ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = ClientConfig::builder_with_provider(provider)
+static EXTRA: LazyLock<Extra> = LazyLock::new(|| {
+    let path = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|path| !path.is_empty());
+    path.map(|path| Extra::read(Path::new(&path)))
+        .unwrap_or_default()
+});
+
+impl Extra {
+    fn read(path: &Path) -> Self {
+        let unused = |why: &dyn Display| Some(format!("{}: {why}", path.display()));
+        let pem = match std::fs::read(path) {
+            Ok(pem) => pem,
+            Err(error) => {
+                return Self {
+                    unused: unused(&error),
+                    ..Self::default()
+                };
+            }
+        };
+        let (certificates, failed) = certificates(&pem);
+        let unused = match failed {
+            Some(error) => unused(&error),
+            None if certificates.is_empty() => unused(&"no certificates"),
+            None => None,
+        };
+        Self {
+            certificates,
+            unused,
+        }
+    }
+}
+
+/// The ones before the first that is damaged, as Node takes them.
+fn certificates(pem: &[u8]) -> (Vec<CertificateDer<'static>>, Option<pem::Error>) {
+    // The older label of OpenSSL.
+    let pem = String::from_utf8_lossy(pem).replace("X509 CERTIFICATE-----", "CERTIFICATE-----");
+    let (mut read, mut failed) = (Vec::new(), None);
+    for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        match certificate {
+            Ok(certificate) => read.push(certificate),
+            // It would give the same one forever.
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    (read, failed)
+}
+
+/// Why the extra certificates of the person, or some of them, are not used.
+pub fn unused_certificates() -> Option<&'static str> {
+    EXTRA.unused.as_deref()
+}
+
+/// Also takes a server that presents exactly a certificate that the person added: the ones that
+/// `openssl req -x509` makes are of an authority, and webpki refuses those for a server.
+#[derive(Debug)]
+struct Verifier {
+    usual: Arc<WebPkiServerVerifier>,
+    added: Vec<CertificateDer<'static>>,
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        server: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verified = self
+            .usual
+            .verify_server_cert(server, intermediates, name, ocsp, now);
+        let Err(refusal) = verified else {
+            return verified;
+        };
+        // Its dates were good: webpki looks at them first.
+        let is_authority = matches!(
+            &refusal,
+            rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(cause)))
+                if cause.downcast_ref() == Some(&webpki::Error::CaUsedAsEndEntity)
+        );
+        if !is_authority || !self.added.iter().any(|added| added == server) {
+            return Err(refusal);
+        }
+        verify_server_name(&ParsedCertificate::try_from(server)?, name)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.usual.supported_verify_schemes()
+    }
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn verifier(extra: &Extra) -> Result<Verifier, rustls::Error> {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    roots.add_parsable_certificates(extra.certificates.iter().cloned());
+    let usual = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider());
+    Ok(Verifier {
+        usual: usual
+            .build()
+            .map_err(|error| rustls::Error::General(error.to_string()))?,
+        added: extra.certificates.clone(),
+    })
+}
+
+fn configuration(extra: &Extra) -> Result<ClientConfig, rustls::Error> {
+    let mut tls = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots())
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier(extra)?))
         .with_no_client_auth();
     // Some CDN edges accept a resumed session and reset the connection right after: AWS Knowledge
     // lost 7 of 160 requests that way, and none with a whole handshake each time.
@@ -52,7 +187,8 @@ fn configuration() -> Result<ClientConfig, rustls::Error> {
 }
 
 fn base() -> ClientBuilder {
-    static TLS: LazyLock<Result<ClientConfig, rustls::Error>> = LazyLock::new(configuration);
+    static TLS: LazyLock<Result<ClientConfig, rustls::Error>> =
+        LazyLock::new(|| configuration(&EXTRA));
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("*"));
     headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));

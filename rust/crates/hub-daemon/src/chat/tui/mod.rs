@@ -20,7 +20,7 @@ use self::detect::{
 };
 use self::screen::Screen;
 use super::client::{ChatError, NativeChatClient, Transport, stopped};
-use super::protocol::{Executable, chat_executable};
+use super::protocol::{Executable, chat_executable, missing_runtime};
 use crate::Error;
 use crate::js::field;
 use crate::quota::now_millis;
@@ -31,6 +31,8 @@ use crate::state::DaemonState;
 const TYPING_MS: i64 = 750;
 const PAINTING_MS: i64 = 150;
 const PASTE_PAUSE: Duration = Duration::from_millis(100);
+/// Bounds the last output of a process whose descendants keep writing.
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(2);
 
@@ -392,6 +394,9 @@ fn prepare(state: &DaemonState, options: &TuiOptions) -> Result<Prepared, Error>
     let (command, args) = tui_invocation(&kind, &options.args)?;
     let search = options.search_path();
     let executable = chat_executable(command, &search, &options.runtime, cfg!(windows));
+    if let Some(reason) = missing_runtime(&executable, &search, cfg!(windows)) {
+        return Err(failed(reason));
+    }
     Ok(Prepared {
         kind,
         executable,
@@ -627,9 +632,12 @@ pub async fn run_chat_tui(
         }
     };
     // What the process wrote before ending.
-    while let Ok(Some(data)) = tokio::time::timeout(PASTE_PAUSE, paint.recv()).await {
-        (host.output)(&data);
-    }
+    let drained = async {
+        while let Ok(Some(data)) = tokio::time::timeout(PASTE_PAUSE, paint.recv()).await {
+            (host.output)(&data);
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_LIMIT, drained).await;
 
     let _ = finish.send(true);
     drop(interface);
