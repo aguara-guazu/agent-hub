@@ -21,7 +21,7 @@ use hub_js::{JsString, JsValue, stringify};
 use hub_memory::projects::operations::Projects;
 use hub_memory::service::admission::{Admission, Work};
 use hub_memory::service::revisions::Revisions;
-use hub_memory::service::{Config, Memory, ROUTES, Wiring};
+use hub_memory::service::{Config, Memory, Open, ROUTES, Wiring};
 use hub_memory::skills::Skills;
 use hub_memory::{
     Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
@@ -1646,6 +1646,25 @@ async fn it_opens_once_and_again_after_a_failure() {
     memory.close().await.unwrap();
     assert_eq!(memory.open().await.err().unwrap().status, 503);
     memory.close().await.unwrap();
+}
+
+/// One that stopped with the gate closed left the job queue closed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_previous_hub_closed_is_open_again() {
+    let folder = Folder::new("left-closed");
+    let before = memory(&folder);
+    let open = before.open().await.unwrap();
+    open.admission.close().await.unwrap();
+    let query = "SELECT count(*) AS n FROM settings WHERE key='update_admission'";
+    let left = async |open: &Open| {
+        let rows = open.store.context.db.query(query, vec![]).await.unwrap();
+        rows[0].number("n")
+    };
+    assert_eq!(left(&open).await, Some(1.0));
+    before.close().await.unwrap();
+    let after = memory(&folder);
+    assert_eq!(left(&after.open().await.unwrap()).await, Some(0.0));
+    after.close().await.unwrap();
 }
 
 struct AllOff;

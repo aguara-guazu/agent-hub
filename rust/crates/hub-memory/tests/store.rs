@@ -1005,3 +1005,53 @@ async fn one_hub_takes_the_facts_of_a_shared_source_and_publishes_them() {
     world.store.context.db.close();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// 1.0.3 answers an internal error to each of these.
+#[tokio::test]
+async fn a_repeated_quote_and_an_issue_without_its_site_are_saved() {
+    let id = std::process::id();
+    let directory = std::env::temp_dir().join(format!("hub-memory-refused-{id}"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let world = open(&directory);
+    let call = async |operation: &str, input: Value| {
+        let args = vec![json!(operation), input, json!("user")];
+        run(&world, "call", args).await.unwrap().to_serde()
+    };
+    let rows = async |query: &str| {
+        let rows = run(&world, "rows", vec![json!(query)]).await.unwrap();
+        rows.to_serde()
+    };
+
+    let source = json!({ "kind": "note", "external_id": "a", "title": "A", "text": "Hola" });
+    call("import_source", source).await;
+    let quoted = rows("SELECT id FROM fragments").await[0]["id"].clone();
+    let memory = json!({
+        "key": "k", "title": "K", "text": "Dicho", "evidence_ids": [quoted, quoted],
+    });
+    let saved = call("remember", memory).await;
+    let kept = rows("SELECT entity_id,fragment_id FROM evidence").await;
+    let evidence = json!([{ "entity_id": saved["entity_id"], "fragment_id": quoted }]);
+    assert_eq!(kept, evidence);
+
+    let project = json!({ "kind": "project", "title": "P", "data": { "jira_project_key": "P" } });
+    call("create_entity", project).await;
+    let issue = |summary: &str, site: bool| {
+        let mut issue = json!({ "key": "P-1", "summary": summary, "status": "To Do" });
+        if site {
+            issue["url"] = json!("https://a.atlassian.net/browse/P-1");
+        }
+        json!({ "issues": [issue] })
+    };
+    let mirrored = "SELECT title,external_site FROM tasks ORDER BY external_site";
+    call("sync_tasks", issue("Con sitio", true)).await;
+    call("sync_tasks", issue("Sin sitio", false)).await;
+    let both = call("sync_tasks", issue("Con sitio, después", true)).await;
+    assert_eq!(both["updated"], 1);
+    let expected = json!([
+        { "title": "Sin sitio", "external_site": "" },
+        { "title": "Con sitio, después", "external_site": "https://a.atlassian.net" },
+    ]);
+    assert_eq!(rows(mirrored).await, expected);
+    world.store.context.db.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
