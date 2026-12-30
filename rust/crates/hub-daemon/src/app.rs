@@ -23,6 +23,8 @@ use crate::external_skills::{
 };
 use crate::js::{field, object, text};
 use crate::naming::final_name_for;
+use crate::quota::http::Origins;
+use crate::quota::installed::Probe;
 use crate::state::{Credentials, DaemonState, ManagedFiles, port_is_free};
 use crate::sync::{
     ControlPlaneError, ExternalSkillsOutcome, Report, SnapshotSync, Source, SyncClient,
@@ -148,6 +150,8 @@ pub struct DaemonApp {
     accounts: Mutex<HashMap<String, (String, Option<JsValue>)>>,
     /// Agents whose pending memory is being delivered.
     deliveries: Arc<Mutex<HashSet<String>>>,
+    /// Where the quota probes of the clients that publish it over HTTP go.
+    pub quota_origins: Origins,
 }
 
 fn running(deliveries: &Mutex<HashSet<String>>) -> MutexGuard<'_, HashSet<String>> {
@@ -233,6 +237,7 @@ impl DaemonApp {
             external: Mutex::default(),
             accounts: Mutex::default(),
             deliveries: Arc::default(),
+            quota_origins: Origins::default(),
         }
     }
 
@@ -637,6 +642,25 @@ impl DaemonApp {
         });
     }
 
+    /// Refreshes the account quota of the client without holding the pass.
+    fn collect_quota(&self, agent_id: &str) {
+        let state = self.state.clone();
+        let agent_id = agent_id.to_owned();
+        let env = self.surroundings.env.clone();
+        let home = self.config.home.clone();
+        let runtime = self.surroundings.executable.clone();
+        let origins = self.quota_origins.clone();
+        tokio::spawn(async move {
+            let probe = Probe {
+                home: &home,
+                env: &*env,
+                runtime: &runtime,
+                origins: &origins,
+            };
+            let _ = probe.collect(&state, &agent_id).await;
+        });
+    }
+
     async fn process(
         &self,
         agent: Agent,
@@ -704,6 +728,7 @@ impl DaemonApp {
             pass.changes.extend(planned.changes);
             pass.drift.extend(planned.drift);
         }
+        self.collect_quota(&pass.agent.id);
         self.deliver_memory(&pass.agent.id);
         self.record(&pass.agent.id, &kind, &applied, &pass.drift)?;
         if let Some(client) = client {

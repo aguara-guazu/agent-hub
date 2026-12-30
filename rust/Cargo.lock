@@ -941,6 +941,7 @@ dependencies = [
  "hub-mcp",
  "junction",
  "reqwest",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "tokio",

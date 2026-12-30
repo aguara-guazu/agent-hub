@@ -186,8 +186,18 @@ impl Stage {
     }
 
     fn app(&self) -> DaemonApp {
+        self.app_searching("")
+    }
+
+    /// `path` is the only `PATH` the daemon sees.
+    fn app_searching(&self, path: &str) -> DaemonApp {
+        let path = path.to_owned();
         let stable = self.launcher.to_string_lossy().into_owned();
-        let env = move |name: &str| (name == "AGENTHUB_GATEWAY_RUNTIME").then(|| stable.clone());
+        let env = move |name: &str| match name {
+            "AGENTHUB_GATEWAY_RUNTIME" => Some(stable.clone()),
+            "PATH" if !path.is_empty() => Some(path.clone()),
+            _ => None,
+        };
         let mut config = load_config(
             LoadOptions {
                 control_plane_url: Some(self.origin.clone()),
@@ -373,5 +383,36 @@ async fn a_disconnected_client_gets_its_files_back() {
     let report = app.sync_once(true, 0).await.unwrap();
     assert!(!report.bootstrap_error.is_empty() && report.cleanup.is_none());
     assert!(originals.iter().all(|name| connected(name)));
+    stage.close();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_probes_the_account_quota() {
+    use std::os::unix::fs::PermissionsExt;
+    let stage = Stage::new("quota");
+    populate(&stage.root);
+    // It comes first in PATH, so no client of this machine is run.
+    let claude = stage.root.join("bin/claude");
+    let answer = r#"read -r line; echo '{"type":"control_response","response":{"request_id":"init","subtype":"success"}}'; read -r line; echo '{"type":"control_response","response":{"request_id":"usage","subtype":"success","response":{}}}'"#;
+    write(claude.clone(), &format!("#!/bin/sh\n{answer}\n"));
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let app = stage.app_searching(&claude.parent().unwrap().to_string_lossy());
+    app.enroll_local("bootstrap", "host").await.unwrap();
+    hub(&stage.origin, "/__usage");
+    app.sync_once(true, 0).await.unwrap();
+    let observed = async {
+        loop {
+            let url = format!("{}/__log", stage.origin);
+            let log = reqwest::get(url).await.unwrap().text().await.unwrap();
+            if log.contains("subscription_limits_unavailable") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), observed)
+        .await
+        .unwrap();
     stage.close();
 }
