@@ -52,15 +52,23 @@ pub use offers::{
     offer_retry_at_ms,
 };
 pub use payload::validate_payload;
-pub use positions::{POSITIONS_V1, Position, PositionRow, missing, positions};
+pub use peeroxide::SwarmConnection;
+/// Nodes a hub without its own list enters the DHT through; [`HubNetwork`] adds none by itself.
+pub use peeroxide_dht::hyperdht::DEFAULT_BOOTSTRAP;
+pub use positions::{
+    POSITIONS_V1, Position, PositionRow, missing, positions, positions_schema, positions_value,
+};
 pub use protocol::{
     AuthenticatedHello, EnvelopeShape, VerifiedEnvelope, authenticate_envelope, hello_at,
     hello_now, inspect_envelope, inspect_envelope_at, verify_envelope, verify_envelope_at,
     verify_hello, verify_hello_at,
 };
 pub use restore::ExchangePort;
-pub use schema::{validate_invitation, validate_policy};
-pub use session::{PeerSession, ReceivedFrame, SendGate, authenticate_connection};
+pub use schema::{
+    box_schema, envelope_schema, event_schema, invitation_schema, public_identity_schema,
+    validate_invitation, validate_policy,
+};
+pub use session::{PeerSender, PeerSession, ReceivedFrame, SendGate, authenticate_connection};
 pub use sync::{
     CommitEvent, CommitResult, ConnectionId, StoredEvent, SyncEngine, SyncOutcome, SyncPeer,
     SyncReply, SyncStore,
