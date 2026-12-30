@@ -5,13 +5,13 @@ use std::sync::Arc;
 use hub_contracts::core::{ServerAuth, Transport};
 use hub_contracts::memory::trimmed;
 use hub_js::JsValue;
-use hub_mcp::oauth::AUTHORIZATION_REQUIRED_MESSAGE;
-use hub_memory::data::{Data, js, object};
+use hub_memory::data::Data;
 use hub_memory::error::Result;
 use hub_memory::{Request, Response};
 
 use super::{Answer, Endpoint, as_user, done, id, ok, quick, slow};
 use crate::catalog::reconcile::TOOL_MISSING;
+use crate::catalog::retry;
 use crate::events::Scope;
 use crate::hub::Hub;
 use crate::input::{
@@ -27,17 +27,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
     quick("DELETE", "/api/catalog/servers/:id", remove),
     quick("POST", "/api/catalog/servers/:id/restore", restore),
     quick("POST", "/api/catalog/servers/:id/approve", approve),
-    quick("GET", "/api/oauth/settings", oauth_settings),
-    slow(
-        "POST",
-        "/api/catalog/servers/:id/oauth/client",
-        oauth_client,
-    ),
-    slow(
-        "POST",
-        "/api/catalog/servers/:id/oauth/logout",
-        oauth_logout,
-    ),
+    slow("POST", "/api/catalog/servers/:id/probe", probe),
 ];
 
 const FIELDS: [&str; 18] = [
@@ -78,7 +68,7 @@ pub(super) fn find(sql: &Sql<'_>, user: &User, id: &str) -> Result<Server> {
     }
 }
 
-fn view(hub: &Hub, sql: &Sql<'_>, user: &User, id: &str) -> Result<JsValue> {
+pub(super) fn view(hub: &Hub, sql: &Sql<'_>, user: &User, id: &str) -> Result<JsValue> {
     views::server(sql, &hub.oauth, &find(sql, user, id)?)
 }
 
@@ -231,7 +221,7 @@ fn change(hub: Arc<Hub>, request: Request) -> Answer {
     })
 }
 
-async fn forget_account(hub: &Hub, server: &str) -> Result<()> {
+pub(super) async fn forget_account(hub: &Hub, server: &str) -> Result<()> {
     match hub.oauth.delete(server).await {
         Ok(()) => Ok(()),
         Err(error) => Err(hub.broken("oauth", &error)),
@@ -293,60 +283,15 @@ fn approve(hub: &Hub, request: &Request) -> Result<Response> {
     })
 }
 
-/// What has to be registered at the provider when the client is created by hand.
-fn oauth_settings(hub: &Hub, request: &Request) -> Result<Response> {
-    as_user(hub, request, |_, _| {
-        let url = hub.config.oauth_redirect_url.as_str();
-        ok(object([("redirect_url", js(url))]))
-    })
-}
-
-fn needs_authorization(hub: &Hub, user: &User, server: &Server) -> Result<Response> {
-    hub.store.work(|sql| {
-        if server.auth == ServerAuth::Oauth {
-            let error = AUTHORIZATION_REQUIRED_MESSAGE.to_owned();
-            sql.update_server(&server.id, vec![("last_probe_error", error.into())])?;
-        }
-        sql.policy_changed(Scope::User, &user.id)?;
-        ok(view(hub, sql, user, &server.id)?)
-    })
-}
-
-fn oauth_client(hub: Arc<Hub>, request: Request) -> Answer {
-    Box::pin(async move {
-        let (user, server, client, secret) = hub.store.work(|sql| {
-            let user = session::user(sql, &hub.signer, &request)?;
-            let server = find(sql, &user, id(&request))?;
-            if server.auth != ServerAuth::Oauth {
-                return invalid("este server no usa OAuth");
-            }
-            let data = body(&request)?;
-            only(&data, &["client_id", "client_secret"])?;
-            let client = trimmed(&required(&data, "client_id")?).to_owned();
-            if client.is_empty() {
-                return invalid("client_id no puede ser vacio");
-            }
-            let secret = trimmed(&optional(&data, "client_secret")?).to_owned();
-            Ok((user, server, client, secret))
-        })?;
-        // To the file of the server, that only its person reads. Never to the database.
-        let secret = Some(secret.as_str()).filter(|secret| !secret.is_empty());
-        hub.oauth
-            .save_client_credentials(&server.id, &server.url, &client, secret)
-            .await
-            .map_err(|error| hub.broken("oauth", &error))?;
-        needs_authorization(&hub, &user, &server)
-    })
-}
-
-fn oauth_logout(hub: Arc<Hub>, request: Request) -> Answer {
+fn probe(hub: Arc<Hub>, request: Request) -> Answer {
     Box::pin(async move {
         let (user, server) = hub.store.work(|sql| {
             let user = session::user(sql, &hub.signer, &request)?;
             let server = find(sql, &user, id(&request))?;
             Ok((user, server))
         })?;
-        forget_account(&hub, &server.id).await?;
-        needs_authorization(&hub, &user, &server)
+        let _ = retry::check(&hub, &server).await?;
+        hub.store
+            .work(|sql| ok(view(&hub, sql, &user, &server.id)?))
     })
 }
