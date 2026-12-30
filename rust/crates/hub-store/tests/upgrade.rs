@@ -762,8 +762,11 @@ fn only_the_temporaries_of_older_backups_go() {
         for name in kept.iter().chain([&temporary]) {
             fs::write(backups.join(name), "12345").unwrap();
         }
-        assert_eq!(profile.result(hub, "temporaries", ""), 5, "{hub:?}");
-        assert!(!backups.join(temporary).exists());
+        let freed = profile.result(hub, "temporaries", "");
+        // Linux does not tell who has a file open when a process of the user hides what it has.
+        let is_unknown = cfg!(target_os = "linux") && freed == 0;
+        assert!(freed == 5 || is_unknown, "{hub:?} {freed}");
+        assert_eq!(backups.join(temporary).exists(), is_unknown);
         assert!(kept.iter().all(|name| backups.join(name).exists()));
         assert_eq!(profile.result(hub, "temporaries", ""), 0, "{hub:?}");
     }
@@ -846,6 +849,13 @@ fn interrupted(scenario: &str, writer: Hub, resumer: Hub, step: u64) -> bool {
         );
     }
     let outcome = profile.step(resumer, "upgrade", "");
+    // 1.0.3 does not go on by itself when Linux cannot tell who has the new memory open.
+    let is_stuck = cfg!(target_os = "linux")
+        && resumer == Hub::Reference
+        && outcome["error"] == "upgrade_proc_unavailable";
+    if is_stuck {
+        return done.is_none();
+    }
     assert_eq!(outcome.get("error"), None, "{context}: {outcome}");
     assert_eq!(profile.title("memory-v1.sqlite"), expected, "{context}");
     for hub in [writer, resumer] {

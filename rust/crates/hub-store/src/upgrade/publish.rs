@@ -162,7 +162,11 @@ impl Upgrade<'_> {
             let files = [target.clone()];
             let held = acquire_file_locks(&files, LockOptions::with_timeout(EXCLUSIVE))?;
             Receipt::check(directory, Some(previous.unwrap_or(&receipt)))?;
-            require_offline(directory, &target)?;
+            // Opening the memory changes the copy. One that is still as it was sealed has not been
+            // opened, and only this process may do it now. Linux cannot tell that by itself.
+            if previous.is_some() || !self.sealed_is(&target, &receipt)? {
+                require_offline(directory, &target)?;
+            }
             if restore_state_block(&target)?.is_some()
                 || !look(&work)?.is_some_and(|entry| entry.info.is_dir())
             {
