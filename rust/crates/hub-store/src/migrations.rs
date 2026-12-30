@@ -83,7 +83,9 @@ fn sibling(file: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn immutable_uri(file: &Path) -> String {
+/// On Windows the separators, the drive and the verbatim prefix travel escaped, so `SQLite`
+/// receives the path unchanged.
+pub(crate) fn immutable_uri(file: &Path) -> String {
     let mut uri = String::from("file:");
     for byte in file.to_string_lossy().bytes() {
         match byte {

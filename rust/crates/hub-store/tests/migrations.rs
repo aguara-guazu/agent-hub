@@ -223,5 +223,6 @@ fn the_deadline_interrupts_the_statement_in_progress() {
     std::fs::write(&damaged, vec![7u8; 8192]).unwrap();
     let error = migrate_file(&damaged, MigrationOptions::default()).unwrap_err();
     assert_eq!(error.to_string(), "memory_migration_failed");
+    drop(setup);
     std::fs::remove_dir_all(scratch).unwrap();
 }

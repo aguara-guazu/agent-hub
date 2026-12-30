@@ -10,6 +10,7 @@ use crate::locks::{
     LockOptions, SharedLock, acquire_shared_lock, is_reserved_recordings_lock_name,
     lock_database_path,
 };
+use crate::migrations::immutable_uri;
 use crate::paths::{
     FileIdentity, database_file_identity, database_lock_path, verify_database_identity,
 };
@@ -88,20 +89,8 @@ pub(super) fn open_plain(path: &Path, flags: OpenFlags) -> Result<Connection> {
 
 /// Opens the checkpointed image alone, without creating `-wal` or `-shm` beside it.
 fn open_immutable(path: &Path) -> Result<Connection> {
-    let mut uri = String::from("file:");
-    let text = path.to_string_lossy();
-    #[cfg(windows)]
-    let text = format!("/{}", text.replace('\\', "/"));
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri.push_str("?immutable=1");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-    open_plain(Path::new(&uri), flags)
+    open_plain(Path::new(&immutable_uri(path)), flags)
 }
 
 fn column(connection: &Connection, sql: &str) -> Result<Vec<String>> {

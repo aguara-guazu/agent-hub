@@ -489,7 +489,7 @@ async fn openid_discovery_and_client_secrets_match_the_sdk() {
 
 #[tokio::test]
 async fn a_failing_authorization_server_never_costs_the_credentials() {
-    let world = world("failing").await;
+    let mut world = world("failing").await;
     authorized(&world).await;
     let saved = world.text();
     let impatient = || {
@@ -515,17 +515,7 @@ async fn a_failing_authorization_server_never_costs_the_credentials() {
         assert_eq!(world.text(), saved, "{config}");
     }
     let provider = world.options(false);
-    let World {
-        _server: server, ..
-    } = &world;
-    let pid = server.id().unwrap();
-    assert!(
-        std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .status()
-            .unwrap()
-            .success()
-    );
+    world._server.kill().await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let outcome = Provider::new(provider)
         .unwrap()

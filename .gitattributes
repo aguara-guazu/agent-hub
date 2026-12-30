@@ -2,3 +2,4 @@
 design-system export-ignore
 
 rust/** text=auto eol=lf
+frontend/src/generated/** text=auto eol=lf

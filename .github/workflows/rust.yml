@@ -24,8 +24,13 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
+      # The recorded cases read dates without offset in this zone.
+      TZ: America/Argentina/Buenos_Aires
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The differential tests assemble the reference version from its commit.
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
@@ -43,19 +48,21 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
         working-directory: rust
       - run: cargo test --workspace --all-features --locked --no-fail-fast
+        if: ${{ !cancelled() }}
         working-directory: rust
       # The vendored peer-to-peer stack is its own workspace.
-      - run: cargo test -p peeroxide --locked
+      - run: cargo test -p peeroxide --locked --no-fail-fast
+        if: ${{ !cancelled() }}
         working-directory: rust/vendor/peeroxide
       # Kill points and backups of the upgrade, against the TypeScript build.
       - run: cargo test -p hub-store --features crash-points --locked --test restore_crash -- --ignored
-        if: runner.os != 'Windows'
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         working-directory: rust
         env:
           HUB_REF_RUNNER: node
           REPO: ${{ github.workspace }}
       - run: cargo test -p hub-store --features crash-points --locked --test upgrade_backups --test snapshot_progress --test recovery_codes
-        if: runner.os != 'Windows'
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
         working-directory: rust
         env:
           HUB_REF_RUNNER: node

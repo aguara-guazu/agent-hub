@@ -47,7 +47,7 @@ fn break_now(fault: Fault, root: &Path, archive: &Path) {
         }
         Fault::Space => {
             let file = fs::File::create(root.join("memory/originals/huge")).unwrap();
-            file.set_len(1 << 50).unwrap();
+            file.set_len(1 << 43).unwrap();
         }
     }
 }
