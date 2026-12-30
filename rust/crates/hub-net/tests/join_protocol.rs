@@ -1,12 +1,13 @@
 use std::error::Error;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use hub_contracts::Secret;
 use hub_js::JsValue;
 use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, Identity,
-    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, NetError, NetFuture, OutgoingJoin, identity,
-    join_proof_v2,
+    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, MemberPort, MemberRecord, NetError,
+    NetFuture, OutgoingJoin, identity, join_proof_v2,
 };
 
 mod support;
@@ -24,12 +25,41 @@ struct Port {
     completed: Mutex<usize>,
 }
 
+/// Set once the admitted hub is removed from the channel.
+static REMOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl MemberPort for Port {
+    fn local_hub_id(&self) -> NetFuture<'_, String> {
+        Box::pin(async { Ok(hub('a')?.public().id.clone()) })
+    }
+
+    fn is_member<'a>(&'a self, channel_id: &'a str, hub_id: &'a str) -> NetFuture<'a, bool> {
+        Box::pin(async move {
+            let removed = REMOVED.load(Ordering::Acquire) && hub_id == hub('b')?.public().id;
+            Ok(channel_id == CHANNEL && !removed)
+        })
+    }
+
+    fn member_channels(&self) -> NetFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn member<'a>(&'a self, _: &'a str, _: &'a str) -> NetFuture<'a, Option<MemberRecord>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn channel_creator<'a>(&'a self, _: &'a str) -> NetFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 impl AdmissionPort for Port {
     fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>> {
         Box::pin(async move {
             *self.admitted.lock().map_err(|_| lock_error())? += 1;
             if attempt.proof_valid(&self.key)? {
                 Ok(Some(AdmissionGrant {
+                    channel_id: CHANNEL.to_owned(),
                     key: self.key.clone(),
                     roster: signed_roster(&hub('a')?, CHANNEL, &attempt.peer, &attempt.leader)?,
                     project: (attempt.protocol == 2)
@@ -122,9 +152,15 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         NOW,
     )?;
-    let response = creator
+    let reply = creator
         .handle_request(&creator_peer, &request, 4_096, NOW)
         .await?;
+    let gate = reply.gate.ok_or("an acceptance has no gate")?;
+    assert!(gate().await?);
+    REMOVED.store(true, Ordering::Release);
+    assert!(!gate().await?);
+    REMOVED.store(false, Ordering::Release);
+    let response = reply.frame;
     let result = joiner
         .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
         .await?;
@@ -152,7 +188,8 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
     )?;
     let second_response = creator
         .handle_request(&creator_peer, &second, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     let wrong_peer = JoinPeer {
         identity: identity(Some(Secret::new("BAQE".repeat(10) + "CQk")), "Hub c")?
             .public()
@@ -209,7 +246,8 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
     )?;
     let third_response = creator
         .handle_request(&creator_peer, &third, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     assert_eq!(
         joiner
             .handle_result(&joiner_peer, &third_response, 1_024, NOW + 20_001)
@@ -245,10 +283,12 @@ async fn false_and_cross_channel_proofs_return_only_generic_refusal() -> TestRes
     )?;
     let response = creator
         .handle_request(&creator_peer, &request, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     let repeated = creator
         .handle_request(&creator_peer, &request, 4_096, NOW + 1)
-        .await?;
+        .await?
+        .frame;
     assert_eq!(repeated, response);
     assert_eq!(*port.admitted.lock().map_err(|_| lock_error())?, 4);
     assert_eq!(response.get("ok"), Some(&JsValue::Bool(false)));
@@ -322,7 +362,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
     )?;
     let response = creator
         .handle_request(&creator_peer, &request, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     assert!(response.get("version").is_none());
     let result = joiner
         .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
@@ -352,7 +393,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
         )?;
         let response = creator
             .handle_request(&creator_peer, &request, 4_096, NOW)
-            .await?;
+            .await?
+            .frame;
         assert_eq!(response.get("version"), Some(&JsValue::Number(2.0)));
     }
 
@@ -370,7 +412,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
     )?;
     let response = creator
         .handle_request(&creator_peer, &request, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     drop(abandoned);
     let completed = *port.completed.lock().map_err(|_| lock_error())?;
     assert_eq!(
@@ -413,7 +456,8 @@ async fn a_leader_label_with_a_lone_surrogate_is_admitted_unchanged() -> TestRes
     assert_eq!(sent, Some(&label));
     let response = creator
         .handle_request(&creator_peer, &request, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     assert_eq!(response.get("ok"), Some(&JsValue::Bool(true)));
     Ok(())
 }
@@ -442,7 +486,8 @@ async fn a_join_this_hub_cannot_complete_ends_with_the_port_error() -> TestResul
     )?;
     let response = creator
         .handle_request(&creator_peer, &request, 4_096, NOW)
-        .await?;
+        .await?
+        .frame;
     let result = joiner
         .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
         .await?;

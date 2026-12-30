@@ -10,17 +10,20 @@ use hub_js::JsValue;
 use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, HubNetwork, Identity, JoinAccepted,
     JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep, ManagedNetwork,
-    ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic, OfferAnswer, OfferCoordinator,
-    OfferOutcome, OfferPort, OfferStatus, OfferTarget, OutgoingJoin, PeerSession, PeeroxideFactory,
-    ProjectOffer, TopicGroups, authenticate_connection, channel_topic, check_frame, digest,
-    frame_limit, identity, offer_answered_retry_at_ms, offer_retry_at_ms, rendezvous_topic,
+    MemberPort, MemberRecord, ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic,
+    OfferAnswer, OfferCoordinator, OfferOutcome, OfferPort, OfferStatus, OfferTarget, OutgoingJoin,
+    PeerSession, PeeroxideFactory, ProjectOffer, TopicGroups, authenticate_connection,
+    channel_topic, check_frame, digest, frame_limit, identity, offer_answered_retry_at_ms,
+    offer_retry_at_ms, rendezvous_topic,
 };
 
+#[macro_use]
 mod support;
 
 use support::*;
 
 const WAIT: Duration = Duration::from_secs(90);
+const CHANNEL: &str = "018f47f2-a600-7ba4-a43f-f4ac61844f4f";
 const REJECTED: &str = "La oferta de proyecto no corresponde a este canal.";
 
 #[derive(Default)]
@@ -34,6 +37,8 @@ struct Roster {
     identity: Identity,
     channel_id: String,
 }
+
+every_hub_is_a_member!(Admission);
 
 impl AdmissionPort for Admission {
     fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>> {
@@ -55,6 +60,7 @@ impl AdmissionPort for Admission {
                 None => command(vec![("version", JsValue::Number(1.0))]),
             };
             Ok(Some(AdmissionGrant {
+                channel_id: CHANNEL.to_owned(),
                 key,
                 roster,
                 project: (attempt.protocol == 2).then(|| command(vec![("status", text("none"))])),
@@ -94,7 +100,7 @@ impl Offers {
     }
 }
 
-impl OfferPort for Offers {
+impl MemberPort for Offers {
     fn local_hub_id(&self) -> NetFuture<'_, String> {
         Box::pin(async move { Ok(self.local.clone()) })
     }
@@ -109,6 +115,16 @@ impl OfferPort for Offers {
         Box::pin(async move { Ok(lock(&self.creator)?.clone()) })
     }
 
+    fn member_channels(&self) -> NetFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn member<'a>(&'a self, _: &'a str, _: &'a str) -> NetFuture<'a, Option<MemberRecord>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+impl OfferPort for Offers {
     fn pending_offers(&self, _now_ms: i64) -> NetFuture<'_, Vec<OfferTarget>> {
         Box::pin(async move {
             Ok(lock(&self.queued)?
@@ -714,7 +730,10 @@ async fn a_real_1_0_1_member_answers_offers_of_a_rust_creator() -> TestResult {
     let answer = creator
         .handle_request(&join_peer(&connected.session, &who), &request, bytes, now())
         .await?;
-    connected.session.send(&answer).await?;
+    let gate = answer
+        .gate
+        .ok_or_else(|| std::io::Error::other("no gate"))?;
+    connected.session.send_gated(&answer.frame, gate).await?;
     let joined = node.reply(joining).await?;
     assert_eq!(
         text_field(&joined, "channel_id").as_deref(),
@@ -905,7 +924,7 @@ async fn bounds_and_clocks_match_the_1_0_1_constants() -> TestResult {
     let from = peer(&other, &who);
     let admitted = async |at: i64| -> Result<bool, NetError> {
         let answer = creator.handle_request(&from, &request, 512, at).await?;
-        Ok(matches!(answer.get("ok"), Some(JsValue::Bool(true))))
+        Ok(matches!(answer.frame.get("ok"), Some(JsValue::Bool(true))))
     };
     for index in 0..per_minute {
         assert!(admitted(index as i64).await?);

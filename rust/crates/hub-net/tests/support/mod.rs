@@ -1,5 +1,5 @@
 //! Line-delimited JSON processes running the real 1.0.1 hub, shared by the interop tests.
-#![allow(dead_code)]
+#![allow(dead_code, unused_macros)]
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -333,4 +333,35 @@ pub fn signed_roster(
         entries.push(("signature".into(), text(&signature)));
     }
     Ok(roster)
+}
+
+/// `MemberPort` for a join port of a test that keeps no channels: every hub is a member.
+macro_rules! every_hub_is_a_member {
+    ($port:ty) => {
+        impl hub_net::MemberPort for $port {
+            fn local_hub_id(&self) -> hub_net::NetFuture<'_, String> {
+                Box::pin(async { Ok(String::new()) })
+            }
+
+            fn is_member<'a>(&'a self, _: &'a str, _: &'a str) -> hub_net::NetFuture<'a, bool> {
+                Box::pin(async { Ok(true) })
+            }
+
+            fn member_channels(&self) -> hub_net::NetFuture<'_, Vec<String>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn member<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> hub_net::NetFuture<'a, Option<hub_net::MemberRecord>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn channel_creator<'a>(&'a self, _: &'a str) -> hub_net::NetFuture<'a, Option<String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+    };
 }

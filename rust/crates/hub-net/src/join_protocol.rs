@@ -9,8 +9,8 @@ use crate::limits::{JOIN_LIMIT, frame_limit};
 use crate::roster::verify_roster;
 use crate::schema::{is_uuid, validate_roster, validate_transfer};
 use crate::{
-    JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, JoinTranscript, NetError, NetFuture,
-    join_proof_v1, join_proof_v2, same_proof,
+    JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, JoinTranscript, MemberPort, NetError,
+    NetFuture, SendGate, join_proof_v1, join_proof_v2, member_gate, same_proof,
 };
 
 pub const INVALID_JOIN_MESSAGE: &str = "Código inválido o revocado, o el hub que creó el canal no respondió a tiempo. Verificá el código y que ese hub esté abierto, y reintentá.";
@@ -110,9 +110,20 @@ impl AdmissionAttempt {
 
 #[derive(Clone, Debug)]
 pub struct AdmissionGrant {
+    /// The channel the hub was admitted to.
+    pub channel_id: String,
     pub key: Secret,
     pub roster: JsValue,
+    /// Read only for a version 2 request; `None` offers no project.
     pub project: Option<JsValue>,
+}
+
+/// The `ih_join_result` of a request.
+pub struct JoinReply {
+    pub frame: JsValue,
+    /// For an acceptance: the frame carries the channel and is dropped if the hub is removed
+    /// before it leaves the queue.
+    pub gate: Option<SendGate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,7 +153,7 @@ pub enum JoinResult {
     Failed(NetError),
 }
 
-pub trait AdmissionPort: Send + Sync + 'static {
+pub trait AdmissionPort: MemberPort {
     fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>>;
     fn complete(&self, accepted: JoinAccepted) -> NetFuture<'_, ()>;
 }
@@ -337,7 +348,7 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         frame: &JsValue,
         bytes: usize,
         now_ms: i64,
-    ) -> Result<JsValue, NetError> {
+    ) -> Result<JoinReply, NetError> {
         if bytes > JOIN_LIMIT {
             return Err(NetError::new(
                 413,
@@ -375,7 +386,10 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         };
         validate_leader(&leader)?;
         if self.over_limit(&peer.identity.id, now_ms)? {
-            return Ok(refusal(&request));
+            return Ok(JoinReply {
+                frame: refusal(&request),
+                gate: None,
+            });
         }
         let transcript = JoinTranscript {
             request: request.clone(),
@@ -411,9 +425,17 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
                 .await
                 .unwrap_or(None);
         }
+        let mut gate = None;
         let response = if let Some(grant) = grant {
+            gate = Some(member_gate(
+                Arc::clone(&self.port),
+                &grant.channel_id,
+                &peer.identity.id,
+            ));
             if protocol == 2 {
-                let project = grant.project.unwrap_or(JsValue::Null);
+                let project = grant
+                    .project
+                    .unwrap_or_else(|| object(vec![("status", text("none"))]));
                 let proof = join_proof_v2(
                     &grant.key,
                     "accept2",
@@ -443,7 +465,10 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         } else {
             refusal(&request)
         };
-        Ok(response)
+        Ok(JoinReply {
+            frame: response,
+            gate,
+        })
     }
 
     pub async fn handle_result(

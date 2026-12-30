@@ -15,6 +15,7 @@ use hub_net::{
     authenticate_connection, channel_topic, code_key, identity, rendezvous_topic, sign,
 };
 
+#[macro_use]
 mod support;
 
 use support::*;
@@ -29,6 +30,8 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, NetError> {
 
 /// Keeps nothing: the channel and its members are already known to the test.
 struct Joiner;
+
+every_hub_is_a_member!(Joiner);
 
 impl AdmissionPort for Joiner {
     fn admit(&self, _attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>> {
