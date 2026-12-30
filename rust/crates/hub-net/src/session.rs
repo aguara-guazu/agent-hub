@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hub_contracts::interhub::InterhubPeerIdentity;
@@ -12,14 +12,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::{
-    DecodedFrame, FrameDecoder, Identity, MAX_FRAME, NetError, NetFuture, encode_frame, hello_now,
-    verify_hello,
+    DecodedFrame, FrameDecoder, Identity, MAX_PENDING_FRAMES, MAX_QUEUED_BYTES, NetError,
+    NetFuture, encode_frame, hello_now, verify_hello,
 };
 
 const WRITE_CHUNK: usize = 1_048_576;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_PENDING_FRAMES: usize = 32;
-const MAX_QUEUED_BYTES: usize = MAX_FRAME * 2;
 
 /// Asked before every chunk of a queued frame; `false` or an error drops the frame.
 pub type SendGate = Arc<dyn Fn() -> NetFuture<'static, bool> + Send + Sync>;
@@ -81,18 +79,42 @@ async fn write_frames<W: FrameSink>(mut outgoing: mpsc::Receiver<Outbound>, mut 
     }
 }
 
-pub struct ReceivedFrame {
-    frame: DecodedFrame,
-    queued_bytes: Arc<AtomicUsize>,
+/// Frames decoded and not yet released by the consumer.
+#[derive(Default)]
+struct Pending {
+    frames: AtomicUsize,
+    bytes: AtomicUsize,
+    /// Set when the peer crossed a bound; queued frames are then discarded.
+    overflowed: AtomicBool,
 }
 
-impl ReceivedFrame {
-    fn new(frame: DecodedFrame, queued_bytes: Arc<AtomicUsize>) -> Self {
-        Self {
-            frame,
-            queued_bytes,
+impl Pending {
+    fn decode(
+        &self,
+        decoder: &mut FrameDecoder,
+        block: &[u8],
+    ) -> Result<Vec<DecodedFrame>, NetError> {
+        let frames = MAX_PENDING_FRAMES.saturating_sub(self.frames.load(Ordering::Acquire));
+        let bytes = MAX_QUEUED_BYTES.saturating_sub(self.bytes.load(Ordering::Acquire));
+        let decoded = decoder.push_within(block, frames, bytes);
+        if decoded
+            .as_ref()
+            .is_err_and(|error| error.code == "frame_queue_full")
+        {
+            self.overflowed.store(true, Ordering::Release);
         }
+        decoded
     }
+
+    fn add(&self, bytes: usize) {
+        self.frames.fetch_add(1, Ordering::AcqRel);
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+}
+
+pub struct ReceivedFrame {
+    frame: DecodedFrame,
+    pending: Arc<Pending>,
 }
 
 impl std::ops::Deref for ReceivedFrame {
@@ -105,7 +127,9 @@ impl std::ops::Deref for ReceivedFrame {
 
 impl Drop for ReceivedFrame {
     fn drop(&mut self) {
-        self.queued_bytes
+        self.pending.frames.fetch_sub(1, Ordering::AcqRel);
+        self.pending
+            .bytes
             .fetch_sub(self.frame.bytes, Ordering::AcqRel);
     }
 }
@@ -150,7 +174,7 @@ pub struct PeerSession {
     topic_updates: tokio::sync::watch::Receiver<u64>,
     outbound: mpsc::Sender<Outbound>,
     inbound: mpsc::Receiver<Result<DecodedFrame, NetError>>,
-    queued_bytes: Arc<AtomicUsize>,
+    pending: Arc<Pending>,
     stream: UdxStreamHandle,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -220,13 +244,21 @@ impl PeerSession {
     }
 
     pub async fn next_frame(&mut self) -> Result<Option<ReceivedFrame>, NetError> {
-        match self.inbound.recv().await {
-            Some(Ok(frame)) => Ok(Some(ReceivedFrame::new(
-                frame,
-                Arc::clone(&self.queued_bytes),
-            ))),
-            Some(Err(error)) => Err(error),
-            None => Ok(None),
+        loop {
+            return match self.inbound.recv().await {
+                Some(Ok(frame)) => {
+                    let frame = ReceivedFrame {
+                        frame,
+                        pending: Arc::clone(&self.pending),
+                    };
+                    if self.pending.overflowed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    Ok(Some(frame))
+                }
+                Some(Err(error)) => Err(error),
+                None => Ok(None),
+            };
         }
     }
 
@@ -263,30 +295,20 @@ fn stream_error(error: impl std::fmt::Display) -> NetError {
     NetError::new(503, "peer_disconnected", error.to_string())
 }
 
-async fn queue_frame(
+/// Hands a decoded block to the consumer without ever waiting for it: the bounds in `Pending`
+/// keep the channel from filling. `false` when the consumer is gone.
+fn deliver(
     sender: &mpsc::Sender<Result<DecodedFrame, NetError>>,
-    queued: &AtomicUsize,
-    frame: DecodedFrame,
-) -> Result<(), NetError> {
-    let previous = queued.fetch_add(frame.bytes, Ordering::AcqRel);
-    if previous.saturating_add(frame.bytes) > MAX_QUEUED_BYTES {
-        queued.fetch_sub(frame.bytes, Ordering::AcqRel);
-        return Err(NetError::new(
-            413,
-            "frame_queue_full",
-            "El peer acumuló demasiados datos sin procesar",
-        ));
+    pending: &Pending,
+    frames: Vec<DecodedFrame>,
+) -> bool {
+    for frame in frames {
+        pending.add(frame.bytes);
+        if sender.try_send(Ok(frame)).is_err() {
+            return false;
+        }
     }
-    let bytes = frame.bytes;
-    if sender.send(Ok(frame)).await.is_err() {
-        queued.fetch_sub(bytes, Ordering::AcqRel);
-        return Err(NetError::new(
-            503,
-            "peer_disconnected",
-            "El receptor de frames se cerró",
-        ));
-    }
-    Ok(())
+    true
 }
 
 pub async fn authenticate_connection(
@@ -303,32 +325,36 @@ pub async fn authenticate_connection(
 
     let hello = hello_now(identity, &local_noise, projects)?;
     let hello_bytes = encode_frame(&hello)?;
-    for chunk in hello_bytes.chunks(WRITE_CHUNK) {
-        stream.write(chunk).await.map_err(stream_error)?;
-    }
-
     let mut decoder = FrameDecoder::default();
-    let (authenticated, pending) = tokio::time::timeout(HELLO_TIMEOUT, async {
+    let greeting = tokio::time::timeout(HELLO_TIMEOUT, async {
+        for chunk in hello_bytes.chunks(WRITE_CHUNK) {
+            stream.write(chunk).await.map_err(stream_error)?;
+        }
         loop {
             let bytes = stream.read().await.map_err(stream_error)?.ok_or_else(|| {
                 NetError::new(503, "peer_disconnected", "El peer se desconectó sin hello")
             })?;
-            let mut frames = decoder.push_sized(&bytes)?;
-            if frames.is_empty() {
-                continue;
+            if let Some(hello) = decoder.push_hello(&bytes)? {
+                return verify_hello(&hello.value, &remote_noise);
             }
-            let hello = frames.remove(0);
-            let authenticated = verify_hello(&hello.value, &remote_noise)?;
-            return Ok::<_, NetError>((authenticated, frames));
         }
     })
     .await
-    .map_err(|_| NetError::new(408, "hello_timeout", "El peer no envió hello a tiempo"))??;
+    .map_err(|_| NetError::new(408, "hello_timeout", "El peer no envió hello a tiempo"))
+    .and_then(|result| result);
+    let authenticated = match greeting {
+        Ok(authenticated) => authenticated,
+        Err(error) => {
+            stream_handle.destroy();
+            return Err(error);
+        }
+    };
 
     let (mut reader, writer) = stream.into_split();
     let (outbound, outgoing) = mpsc::channel::<Outbound>(MAX_PENDING_FRAMES);
-    let (incoming, inbound) = mpsc::channel(MAX_PENDING_FRAMES);
-    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    // One slot beyond the frame bound for the error that ends the connection.
+    let (incoming, inbound) = mpsc::channel(MAX_PENDING_FRAMES + 1);
+    let pending = Arc::new(Pending::default());
 
     let writer_task = tokio::spawn(write_frames(
         outgoing,
@@ -339,40 +365,30 @@ pub async fn authenticate_connection(
     ));
 
     let reader_stream = stream_handle.clone();
-    let reader_queued = Arc::clone(&queued_bytes);
+    let reader_pending = Arc::clone(&pending);
     let reader_task = tokio::spawn(async move {
-        for frame in pending {
-            if let Err(error) = queue_frame(&incoming, &reader_queued, frame).await {
-                let _ = incoming.send(Err(error)).await;
-                reader_stream.destroy();
-                return;
-            }
-        }
+        // Bytes that arrived behind the `hello`.
+        let mut block = Vec::new();
         loop {
-            let bytes = match reader.read().await {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => return,
-                Err(error) => {
-                    let _ = incoming.send(Err(stream_error(error))).await;
-                    reader_stream.destroy();
-                    return;
+            let failure = match reader_pending.decode(&mut decoder, &block) {
+                Ok(frames) => {
+                    if !deliver(&incoming, &reader_pending, frames) {
+                        return;
+                    }
+                    match reader.read().await {
+                        Ok(Some(bytes)) => {
+                            block = bytes;
+                            continue;
+                        }
+                        Ok(None) => return,
+                        Err(error) => stream_error(error),
+                    }
                 }
+                Err(error) => error,
             };
-            let frames = match decoder.push_sized(&bytes) {
-                Ok(frames) => frames,
-                Err(error) => {
-                    let _ = incoming.send(Err(error)).await;
-                    reader_stream.destroy();
-                    return;
-                }
-            };
-            for frame in frames {
-                if let Err(error) = queue_frame(&incoming, &reader_queued, frame).await {
-                    let _ = incoming.send(Err(error)).await;
-                    reader_stream.destroy();
-                    return;
-                }
-            }
+            reader_stream.destroy();
+            let _ = incoming.send(Err(failure)).await;
+            return;
         }
     });
 
@@ -385,7 +401,7 @@ pub async fn authenticate_connection(
         topic_updates,
         outbound,
         inbound,
-        queued_bytes,
+        pending,
         stream: stream_handle,
         reader: Some(reader_task),
         writer: Some(writer_task),
@@ -525,16 +541,18 @@ mod tests {
 
     #[test]
     fn received_frame_releases_queue_bytes_on_drop() {
-        let queued = Arc::new(AtomicUsize::new(40));
-        let received = ReceivedFrame::new(
-            DecodedFrame {
+        let pending = Arc::new(Pending::default());
+        pending.add(40);
+        let received = ReceivedFrame {
+            frame: DecodedFrame {
                 value: JsValue::Null,
                 bytes: 40,
             },
-            Arc::clone(&queued),
-        );
-        assert_eq!(queued.load(Ordering::Acquire), 40);
+            pending: Arc::clone(&pending),
+        };
+        assert_eq!(pending.bytes.load(Ordering::Acquire), 40);
         drop(received);
-        assert_eq!(queued.load(Ordering::Acquire), 0);
+        assert_eq!(pending.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(pending.frames.load(Ordering::Acquire), 0);
     }
 }

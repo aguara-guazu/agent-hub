@@ -97,6 +97,13 @@ async function command (line) {
       print({ id: request.id, ok: true, sent: Boolean(peer) })
       return
     }
+    if (request.cmd === 'send_bulk') {
+      const peer = [...peers.values()][0]
+      const payload = 'x'.repeat(request.size)
+      if (peer) await Promise.all(Array.from({ length: request.count }, (_, index) => peer.send({ type: 'ih_bulk', marker: String(index), payload })))
+      print({ id: request.id, ok: true, sent: Boolean(peer) })
+      return
+    }
     if (request.cmd === 'set_join_code') {
       joinKey = codeKey(request.code)
       print({ id: request.id, ok: true })
