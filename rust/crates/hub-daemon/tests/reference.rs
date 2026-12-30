@@ -421,16 +421,15 @@ fn a_state_directory_passes_between_the_versions() {
 #[test]
 fn the_launch_of_the_bridge_keeps_the_command_of_1_0_2() {
     let runtime = std::env::current_exe().unwrap();
-    let script = format!(
-        "const c = await import('{}/packages/daemon/dist/config.js'); \
-         process.stdout.write(JSON.stringify(c.resolveGatewayLaunch({{ electron: true, pkg: false, \
+    let script = "const { pathToFileURL } = await import('node:url'); \
+         const c = await import(pathToFileURL(process.argv[2] + '/packages/daemon/dist/config.js').href); \
+         process.stdout.write(JSON.stringify(c.resolveGatewayLaunch({ electron: true, pkg: false, \
          execPath: '/x', appImagePath: null, packagedAppRoot: '/app', devEntry: '', cliEntry: '', \
-         gatewayRuntime: process.argv[1] }})))",
-        repository().display()
-    );
+         gatewayRuntime: process.argv[1] })))";
     let output = Command::new("node")
-        .args(["--input-type=module", "-e", &script])
+        .args(["--input-type=module", "-e", script])
         .arg(&runtime)
+        .arg(repository())
         .output()
         .unwrap();
     let expected: Value = serde_json::from_slice(&output.stdout).unwrap();

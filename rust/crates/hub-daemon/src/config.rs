@@ -2,6 +2,7 @@
 //! variables and defaults, in that order. The machine token is not held here, except
 //! `AGENTHUBD_TOKEN`, which is read into memory and never written.
 
+use crate::paths::Under;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
@@ -37,10 +38,10 @@ impl System<'_> {
 pub fn default_state_dir(system: &System<'_>) -> PathBuf {
     let home = &system.home;
     let desktop = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Agent Hub")
+        home.under("Library/Application Support/Agent Hub")
     } else if cfg!(windows) {
         system
-            .set_or("APPDATA", home.join("AppData/Roaming"))
+            .set_or("APPDATA", home.under("AppData/Roaming"))
             .join("Agent Hub")
     } else {
         system
@@ -50,15 +51,15 @@ pub fn default_state_dir(system: &System<'_>) -> PathBuf {
     if desktop.join("credentials.json").exists() {
         desktop
     } else if cfg!(target_os = "macos") {
-        home.join("Library/Application Support").join(APP_NAME)
+        home.under("Library/Application Support").join(APP_NAME)
     } else if cfg!(windows) {
         system
-            .set_or("LOCALAPPDATA", home.join("AppData/Local"))
+            .set_or("LOCALAPPDATA", home.under("AppData/Local"))
             .join(APP_NAME)
             .join(APP_NAME)
     } else {
         system
-            .set_or("XDG_STATE_HOME", home.join(".local/state"))
+            .set_or("XDG_STATE_HOME", home.under(".local/state"))
             .join(APP_NAME)
     }
 }

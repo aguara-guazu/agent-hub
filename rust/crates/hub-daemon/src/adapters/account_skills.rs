@@ -2,6 +2,7 @@
 //! keeps under `local-agent-mode-sessions/skills-plugin/<org>/<user>/`. The hub never writes
 //! there.
 
+use crate::paths::Under;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -37,7 +38,7 @@ fn directories(path: &Path) -> Vec<PathBuf> {
 fn account_dirs(system: &System<'_>, home: &Path) -> Vec<PathBuf> {
     desktop_data_dirs(system, home)
         .iter()
-        .flat_map(|data| directories(&data.join(ACCOUNT_DIR)))
+        .flat_map(|data| directories(&data.under(ACCOUNT_DIR)))
         .flat_map(|organization| directories(&organization))
         .filter(|user| user.join(ACCOUNT_MANIFEST).exists())
         .map(|user| user.join("skills"))

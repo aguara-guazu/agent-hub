@@ -1,5 +1,6 @@
 //! Carries out planned changes, and reports what on disk no longer says what the hub left.
 
+use crate::paths::Under;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -179,7 +180,7 @@ fn create_link(
     if target.is_dir() {
         fs::create_dir_all(&change.path)?;
         for (relative, source) in files_under(target)? {
-            let copy = change.path.join(relative);
+            let copy = change.path.under(&relative);
             if let Some(parent) = copy.parent() {
                 fs::create_dir_all(parent)?;
             }

@@ -5,6 +5,7 @@ pub mod chat;
 pub mod config;
 mod js;
 pub mod naming;
+mod paths;
 pub mod state;
 pub mod sync;
 

@@ -10,6 +10,7 @@
 //! - OpenCode: `~/.config/opencode/opencode.json`; `XDG_CONFIG_HOME` only for the real home.
 //! - Antigravity: `~/.gemini/config/mcp_config.json`, plus the files of older installations.
 
+use crate::paths::Under;
 use std::path::{Path, PathBuf};
 
 use hub_js::JsValue;
@@ -45,7 +46,7 @@ fn trimmed(system: &System<'_>, name: &str) -> Option<String> {
 fn opencode_dir(system: &System<'_>, home: &Path) -> PathBuf {
     match trimmed(system, "XDG_CONFIG_HOME") {
         Some(xdg) if same_path(home, &system.home) => Path::new(&xdg).join("opencode"),
-        _ => home.join(".config/opencode"),
+        _ => home.under(".config/opencode"),
     }
 }
 
@@ -62,10 +63,10 @@ fn windows_app_data(system: &System<'_>, home: &Path, scope: &str, variable: &st
 /// <https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes>.
 pub fn desktop_data_dirs(system: &System<'_>, home: &Path) -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
-        return vec![home.join("Library/Application Support/Claude")];
+        return vec![home.under("Library/Application Support/Claude")];
     }
     if !cfg!(windows) {
-        return vec![home.join(".config/Claude")];
+        return vec![home.under(".config/Claude")];
     }
     let packages = windows_app_data(system, home, "Local", "LOCALAPPDATA").join("Packages");
     let mut names: Vec<String> = std::fs::read_dir(&packages)
@@ -78,7 +79,7 @@ pub fn desktop_data_dirs(system: &System<'_>, home: &Path) -> Vec<PathBuf> {
     names.sort();
     let mut found: Vec<PathBuf> = names
         .into_iter()
-        .map(|name| packages.join(name).join("LocalCache/Roaming/Claude"))
+        .map(|name| packages.join(name).under("LocalCache/Roaming/Claude"))
         .filter(|directory| directory.exists())
         .collect();
     found.push(windows_app_data(system, home, "Roaming", "APPDATA").join("Claude"));
@@ -88,11 +89,11 @@ pub fn desktop_data_dirs(system: &System<'_>, home: &Path) -> Vec<PathBuf> {
 pub fn config_path(system: &System<'_>, cli_kind: &str, home: &Path) -> PathBuf {
     match cli_kind {
         "claude_code" => home.join(".claude.json"),
-        "codex_cli" => home.join(".codex/config.toml"),
-        "gemini_cli" => home.join(".gemini/settings.json"),
-        "kiro" => home.join(".kiro/settings/mcp.json"),
+        "codex_cli" => home.under(".codex/config.toml"),
+        "gemini_cli" => home.under(".gemini/settings.json"),
+        "kiro" => home.under(".kiro/settings/mcp.json"),
         "opencode" => opencode_dir(system, home).join("opencode.json"),
-        "antigravity" => home.join(".gemini/config/mcp_config.json"),
+        "antigravity" => home.under(".gemini/config/mcp_config.json"),
         _ => {
             let directories = desktop_data_dirs(system, home);
             let chosen = directories
@@ -111,7 +112,7 @@ fn antigravity_config_paths(home: &Path) -> Vec<PathBuf> {
         .into_iter()
         .map(|name| home.join(".gemini").join(name).join("mcp_config.json"))
         .filter(|path| path.exists());
-    std::iter::once(home.join(".gemini/config/mcp_config.json"))
+    std::iter::once(home.under(".gemini/config/mcp_config.json"))
         .chain(legacy)
         .collect()
 }
@@ -121,11 +122,12 @@ pub fn skills_roots(system: &System<'_>, cli_kind: &str, home: &Path) -> Vec<Pat
         "claude_desktop" => Vec::new(),
         "opencode" => vec![opencode_dir(system, home).join("skills")],
         "antigravity" => {
-            let legacy = home.join(".gemini/antigravity/skills");
-            let used = legacy.exists() || home.join(".gemini/antigravity/mcp_config.json").exists();
+            let legacy = home.under(".gemini/antigravity/skills");
+            let used =
+                legacy.exists() || home.under(".gemini/antigravity/mcp_config.json").exists();
             let mut roots = vec![
                 skills_root(cli_kind, home),
-                home.join(".gemini/antigravity-cli/skills"),
+                home.under(".gemini/antigravity-cli/skills"),
             ];
             roots.extend(used.then_some(legacy));
             roots
@@ -164,7 +166,7 @@ pub fn detect(system: &System<'_>, cli_kind: &str, home: &Path) -> Option<Detect
                     "AppData/Local/Programs/Antigravity",
                     "AppData/Local/agy/bin/agy.exe",
                 ]
-                .map(|path| home.join(path)),
+                .map(|path| home.under(path)),
             );
             if cfg!(target_os = "macos") && same_path(home, &system.home) {
                 found.extend(
@@ -306,7 +308,7 @@ pub fn plan(
             let summary = "puntero al gateway en ~/.claude.json";
             plan.extend(planner.json_value(&path, &keys, Some(&entry), summary));
             plan.extend(planner.json_list(
-                &home.join(".claude/settings.json"),
+                &home.under(".claude/settings.json"),
                 &["permissions", "deny"],
                 &deny_prefix(),
                 &denied_tool_names(snapshot, cli_kind),
@@ -384,7 +386,7 @@ pub fn read_drift(system: &System<'_>, cli_kind: &str, home: &Path) -> Vec<Drift
             &["permissions", "deny"],
             &deny_prefix(),
         );
-        targets.push((home.join(".claude/settings.json"), deny));
+        targets.push((home.under(".claude/settings.json"), deny));
     }
     let roots = skills_roots(system, cli_kind, home);
     targets.extend(skills_drift_targets(&manifest, home, &roots));

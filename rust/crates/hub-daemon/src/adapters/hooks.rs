@@ -1,6 +1,7 @@
 //! Session hooks, chat launchers and the OpenCode plugin (`memory-hooks.ts`, `opencode-chat.ts`,
 //! `usage-statusline.ts`). Commands receive the event as JSON on stdin.
 
+use crate::paths::Under;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -221,7 +222,7 @@ impl Hooks<'_> {
     /// Named definitions, flat `Stop` handlers and payloads without the event name, so each
     /// command carries it.
     fn antigravity(&self) -> Plan {
-        let path = self.planner.home.join(".gemini/config/hooks.json");
+        let path = self.planner.home.under(".gemini/config/hooks.json");
         let handler = |event: &str| -> Result<JsValue, String> {
             Ok(object([
                 ("type", text("command")),
@@ -264,7 +265,7 @@ impl Hooks<'_> {
     }
 
     fn kiro(&self) -> Plan {
-        let path = self.planner.home.join(".kiro/hooks/agenthub-memory.json");
+        let path = self.planner.home.under(".kiro/hooks/agenthub-memory.json");
         let summary = "Hooks de conversación de Agent Hub para Kiro";
         if !self.chat {
             return self.planner.delete(&path, summary);
@@ -401,9 +402,9 @@ impl Hooks<'_> {
             "antigravity" => return self.antigravity(),
             "kiro" => return self.kiro(),
             "opencode" => return self.open_code(),
-            "codex_cli" => home.join(".codex/hooks.json"),
-            "claude_code" => home.join(".claude/settings.json"),
-            "gemini_cli" => home.join(".gemini/settings.json"),
+            "codex_cli" => home.under(".codex/hooks.json"),
+            "claude_code" => home.under(".claude/settings.json"),
+            "gemini_cli" => home.under(".gemini/settings.json"),
             _ => return Plan::default(),
         };
         match self.events() {
@@ -421,13 +422,13 @@ pub(crate) fn hook_paths(
     windows: bool,
 ) -> Vec<PathBuf> {
     let mut paths = match cli_kind {
-        "claude_code" => vec![home.join(".claude/settings.json")],
-        "codex_cli" => vec![home.join(".codex/hooks.json")],
-        "gemini_cli" => vec![home.join(".gemini/settings.json")],
-        "kiro" => vec![home.join(".kiro/hooks/agenthub-memory.json")],
+        "claude_code" => vec![home.under(".claude/settings.json")],
+        "codex_cli" => vec![home.under(".codex/hooks.json")],
+        "gemini_cli" => vec![home.under(".gemini/settings.json")],
+        "kiro" => vec![home.under(".kiro/hooks/agenthub-memory.json")],
         "antigravity" => vec![
-            home.join(".gemini/config/hooks.json"),
-            home.join(".gemini/antigravity-cli/settings.json"),
+            home.under(".gemini/config/hooks.json"),
+            home.under(".gemini/antigravity-cli/settings.json"),
         ],
         "opencode" => vec![
             config_path(system, "opencode", home)
@@ -455,7 +456,7 @@ fn launcher_path(cli_kind: &str, home: &Path, windows: bool) -> Option<PathBuf> 
         false => (".local/bin", ""),
     };
     Some(
-        home.join(directory)
+        home.under(directory)
             .join(format!("agenthub-{name}{suffix}")),
     )
 }
@@ -511,7 +512,7 @@ pub fn plan_usage_statusline(
         return Plan::default();
     }
     let antigravity = kind == "antigravity";
-    let path = home.join(match antigravity {
+    let path = home.under(match antigravity {
         true => ".gemini/antigravity-cli/settings.json",
         false => ".claude/settings.json",
     });

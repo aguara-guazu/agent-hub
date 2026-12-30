@@ -106,7 +106,9 @@ if (process.argv[2] === "serve") {
   seen.config = []
   for (const env of environments) {
     for (const key of Object.keys(process.env)) if (key.startsWith("AGENTHUBD_")) delete process.env[key]
-    Object.assign(process.env, { HOME: home }, env)
+    // Windows takes the home from USERPROFILE and the state from the folder of the account.
+    for (const name of ["APPDATA", "LOCALAPPDATA"]) delete process.env[name]
+    Object.assign(process.env, { HOME: home, USERPROFILE: home }, env)
     seen.config.push({ env, result: await attempt(async () => config.loadConfig({ home: undefined })) })
   }
   Object.assign(process.env, saved)

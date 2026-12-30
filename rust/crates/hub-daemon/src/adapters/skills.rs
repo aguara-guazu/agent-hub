@@ -2,6 +2,7 @@
 //! link in its own root. What is removed comes from the manifest, never from listing a directory,
 //! since personal skills live in those roots too.
 
+use crate::paths::Under;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ fn root_of(cli_kind: &str) -> &'static str {
 }
 
 pub fn skills_root(cli_kind: &str, home: &Path) -> PathBuf {
-    home.join(root_of(cli_kind))
+    home.under(root_of(cli_kind))
 }
 
 pub fn store_root(home: &Path) -> PathBuf {
@@ -160,7 +161,7 @@ fn plan_removals(planner: &Planner<'_>, roots: &[PathBuf], wanted: &[&String]) -
     let store = store_root(home);
     // Links recorded by older versions in the shared root; personal skills there survive.
     let legacy: Vec<PathBuf> = match planner.cli_kind {
-        "codex_cli" | "gemini_cli" => vec![home.join(".agents/skills")],
+        "codex_cli" | "gemini_cli" => vec![home.under(".agents/skills")],
         _ => Vec::new(),
     };
     let mut plan = Plan::default();
