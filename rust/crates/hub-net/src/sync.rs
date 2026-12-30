@@ -88,6 +88,10 @@ pub trait SyncStore: Send + Sync + 'static {
     fn has_event<'a>(&'a self, id: &'a str) -> NetFuture<'a, bool>;
     /// Checks the authority of the origin for this kind, stores the event and applies it before
     /// returning, so that the next event of the page is checked against its effects.
+    ///
+    /// Once the event is stored, a failure to apply it is not an error of this call: the event is
+    /// read again as known and would never be applied, so the failure is recorded to be retried.
+    /// Events of this hub that come back are stored without being applied.
     fn commit_event(&self, command: CommitEvent) -> NetFuture<'_, CommitResult>;
 }
 
@@ -148,6 +152,26 @@ impl<S: SyncStore> SyncEngine<S> {
 
     pub fn disconnected(&self, connection: ConnectionId) {
         self.state().connections.remove(&connection);
+    }
+
+    /// To be called after a restore: a restored log may have holes under a high head, so every
+    /// peer is read again from the beginning.
+    pub fn reset_cursors(&self) {
+        self.state().cursors.clear();
+    }
+
+    /// Forgets what was announced on this connection and what the peer announced, and announces
+    /// again. Requests in course are kept.
+    pub async fn exchange(
+        &self,
+        connection: ConnectionId,
+        peer: &SyncPeer,
+    ) -> Result<Vec<JsValue>, NetError> {
+        if let Some(found) = self.state().connections.get_mut(&connection) {
+            found.announced.clear();
+            found.remote.clear();
+        }
+        self.announce(connection, peer).await
     }
 
     /// A reply or announcement that could not be written: it is sent again later.

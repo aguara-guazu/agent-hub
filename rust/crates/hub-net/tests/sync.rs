@@ -257,6 +257,11 @@ async fn replay(world: &JsValue, case: &JsValue) -> Value {
                 Ok(Vec::new())
             }
             Some(name) if name == "announce" => engine.announce(connection, &peer).await,
+            Some(name) if name == "exchange" => engine.exchange(connection, &peer).await,
+            Some(name) if name == "reset" => {
+                engine.reset_cursors();
+                Ok(Vec::new())
+            }
             Some(_) => engine.tick(connection, &peer).await,
             None => engine
                 .handle(connection, &peer, frame(step.clone()))
