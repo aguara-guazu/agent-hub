@@ -1,6 +1,7 @@
 import readline from 'node:readline'
 import { SharedNetwork } from '../real-network.mjs'
 import { identity } from '../real-crypto.mjs'
+import { codeKey, joinProof, joinProofV2, sameProof } from '../real-interhub.mjs'
 
 const [bootstrapPort, topic, serverFlag, clientFlag, name = 'real-hub'] = process.argv.slice(2)
 if (!bootstrapPort || !topic) throw new Error('usage: real-hub <bootstrap-port> <topic> <server> <client> [name]')
@@ -10,6 +11,8 @@ const who = await identity(undefined, name)
 const settings = { bootstrap: [`127.0.0.1:${bootstrapPort}`], bind_host: '127.0.0.1' }
 const wanted = [{ topic, server: serverFlag === '1', client: clientFlag === '1', refreshMs: 3_000 }]
 const peers = new Map()
+let joinKey = null
+const pendingJoins = new Map()
 const sharing = {
   identity: async () => who,
   markDirty () {},
@@ -35,7 +38,29 @@ network.attach({
     })
     await peer.send({ type: 'ih_probe', payload: 'N'.repeat(1_100_000) })
   },
-  frame: async (peer, frame, bytes) => print({ event: 'frame', remote_name: peer.identity.name, type: frame.type, marker: frame.marker, bytes }),
+  frame: async (peer, frame, bytes) => {
+    print({ event: 'frame', remote_name: peer.identity.name, type: frame.type, marker: frame.marker, bytes })
+    if (frame.type === 'ih_join' && joinKey) {
+      const transcript = { request: frame.request, nonce: frame.nonce, joiner: peer.identity.id, creator: who.id, joiner_noise: peer.remoteNoise, creator_noise: peer.localNoise }
+      const v2 = sameProof(joinProofV2(joinKey, 'join2', transcript), frame.proof)
+      const v1 = !v2 && sameProof(joinProof(joinKey, 'join', transcript), frame.proof)
+      if (!v1 && !v2) { await peer.send({ type: 'ih_join_result', request: frame.request, ok: false }); return }
+      const roster = { version: 1, test: true }, project = { status: 'none' }
+      await peer.send(v2
+        ? { type: 'ih_join_result', request: frame.request, version: 2, ok: true, proof: joinProofV2(joinKey, 'accept2', transcript, roster, project), roster, project }
+        : { type: 'ih_join_result', request: frame.request, ok: true, proof: joinProof(joinKey, 'accept', transcript, roster), roster })
+      print({ event: 'join_admitted', request: frame.request, version: v2 ? 2 : 1 })
+    }
+    if (frame.type === 'ih_join_result') {
+      const pending = pendingJoins.get(frame.request)
+      if (!pending || pending.peer !== peer || !frame.ok) return
+      pendingJoins.delete(frame.request)
+      const expected = pending.protocol === 2
+        ? joinProofV2(pending.key, 'accept2', pending.transcript, frame.roster, frame.project)
+        : joinProof(pending.key, 'accept', pending.transcript, frame.roster)
+      if (sameProof(expected, frame.proof)) print({ event: 'join_complete', request: frame.request, version: pending.protocol })
+    }
+  },
   disconnected: peer => { peers.delete(peer.identity.id); print({ event: 'disconnected', remote_name: peer.identity.name }) },
   tick: async () => {},
   unanswered: () => print({ event: 'unanswered' }),
@@ -70,6 +95,23 @@ async function command (line) {
       const peer = [...peers.values()][0]
       if (peer) await peer.send({ type: 'ih_deep', value })
       print({ id: request.id, ok: true, sent: Boolean(peer) })
+      return
+    }
+    if (request.cmd === 'set_join_code') {
+      joinKey = codeKey(request.code)
+      print({ id: request.id, ok: true })
+      return
+    }
+    if (request.cmd === 'start_join') {
+      const peer = [...peers.values()].find(candidate => candidate.topics().includes(request.topic))
+      if (!peer) { print({ id: request.id, ok: true, sent: false }); return }
+      const key = codeKey(request.code)
+      const transcript = { request: request.request, nonce: request.nonce, joiner: who.id, creator: peer.identity.id, joiner_noise: peer.localNoise, creator_noise: peer.remoteNoise }
+      const protocol = request.protocol === 1 ? 1 : 2
+      const proof = protocol === 2 ? joinProofV2(key, 'join2', transcript) : joinProof(key, 'join', transcript)
+      pendingJoins.set(request.request, { peer, key, transcript, protocol })
+      await peer.send({ type: 'ih_join', request: request.request, nonce: request.nonce, proof, leader: { id: 'node-leader', label: 'Node leader' } })
+      print({ id: request.id, ok: true, sent: true })
       return
     }
     if (request.cmd === 'try_join') {
