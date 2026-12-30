@@ -11,6 +11,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 use regress::Regex;
 use serde_json::{Map, Value, json};
 
+use super::trimmed;
 use crate::data::{Data, js, to_text};
 use crate::error::Result;
 use crate::module::Reply;
@@ -78,6 +79,7 @@ pub fn enroll(sql: &Transaction<'_>, project: Option<&str>) -> Result<()> {
 }
 
 /// The accounts the connections are signed in with.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlackAccount {
     pub team: String,
     pub owner: String,
@@ -118,7 +120,7 @@ fn github(value: &str) -> Option<String> {
             r"^(?:(?:https?:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/))?([\w-]+\/[\w.-]+?)\/?$",
             "i",
         ),
-        value.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')),
+        trimmed(value),
     )?;
     let length = found.len();
     let slug = match length
