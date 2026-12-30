@@ -74,7 +74,8 @@ enum Check {
         format: Format,
     },
     Url,
-    Refine(Test, Option<&'static str>),
+    /// The message, and the key it is about.
+    Refine(Test, Option<&'static str>, Option<&'static str>),
 }
 
 #[derive(Clone)]
@@ -232,11 +233,16 @@ impl Schema {
     }
 
     pub fn refine(self, test: Test) -> Self {
-        self.with(Check::Refine(test, None))
+        self.with(Check::Refine(test, None, None))
     }
 
     pub fn refine_with(self, test: Test, message: &'static str) -> Self {
-        self.with(Check::Refine(test, Some(message)))
+        self.with(Check::Refine(test, Some(message), None))
+    }
+
+    /// With the `path` option of the refinement.
+    pub fn refine_at(self, key: &'static str, test: Test, message: &'static str) -> Self {
+        self.with(Check::Refine(test, Some(message), Some(key)))
     }
 
     pub fn strict(mut self) -> Self {
@@ -559,11 +565,13 @@ impl Schema {
                         }
                     }
                 }
-                Check::Refine(test, message) => {
+                Check::Refine(test, message, key) => {
                     if !test(outcome.value.as_ref().unwrap_or(&Value::Null))? {
-                        outcome
-                            .issues
-                            .push(Issue::custom(message.unwrap_or("Invalid input")));
+                        let issue = Issue::custom(message.unwrap_or("Invalid input"));
+                        outcome.issues.push(match key {
+                            Some(key) => issue.under(Segment::Key((*key).to_owned())),
+                            None => issue,
+                        });
                     }
                 }
             }

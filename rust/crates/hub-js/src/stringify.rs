@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 /// Key order of the canonical serializers of 1.0.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyOrder {
-    /// `a.localeCompare(b)` under the root collation: memory hashes, snapshot signatures,
+    /// `a.localeCompare(b)` in Spanish, whatever the computer uses: memory hashes, snapshot signatures,
     /// gateway session ids and `canonicalJson` of the shared package.
     Locale,
     /// Default `Array.prototype.sort`: hub-to-hub signatures and decision digests.

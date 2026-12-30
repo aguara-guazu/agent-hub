@@ -41,7 +41,7 @@ async fn check(open: &Arc<Open>, stopping: &Cancel) -> Result<Option<Duration>> 
     if pending.get("state") == Some(&js("failed")) {
         return Ok(None);
     }
-    let idle = !open.admission.is_closed() && open.busy(None).await?.work == 0;
+    let idle = !open.admission.is_closed() && open.backups.busy(None).await?.work == 0;
     if !idle {
         return Ok(Some(WHILE_BUSY));
     }

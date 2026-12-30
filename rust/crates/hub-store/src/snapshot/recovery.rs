@@ -10,7 +10,7 @@ use super::plan::{
 };
 use super::prepare::{assert_reserved_locks_free, retire_reserved_locks, verify_staged};
 use super::reconcile::reconcile_restored_memory;
-use super::sequences::{apply_sequence_floor, checkpoint, sequence_floor};
+use super::sequences::{apply_sequence_floor, checkpoint};
 use super::store::{SnapshotStore, object, put, remove_verification, text, verification_name};
 use super::warnings::{Diagnostics, busy, field, identity, spread};
 use crate::backup_key::backup_auth_keys;
@@ -1805,7 +1805,7 @@ impl<'a> Engine<'a> {
         }
         let memory = databases.join("memory.sqlite");
         if exists(&memory) {
-            apply_sequence_floor(&memory, sequence_floor(&self.store.vault())?)?;
+            apply_sequence_floor(&memory, crate::sequences::floor(&self.store.vault())?)?;
             reconcile_restored_memory(&memory, &exported_at)?;
         }
         let mut hashes = Vec::new();

@@ -1,0 +1,592 @@
+//! The connected sources with this crate and with 1.0.3, each on a memory of its own. Needs `node`
+//! and the compiled packages. Every account, token and answer of a provider is invented.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{context, fixtures, repository};
+use hub_contracts::ContractError;
+use hub_contracts::modules::ModuleId;
+use hub_js::{JsValue, stringify};
+use hub_memory::connectors::Connections;
+use hub_memory::connectors::google_auth::{GoogleAuth, GoogleBearer};
+use hub_memory::connectors::http::{
+    Login, Pages, ProviderHttp, Web, WebAnswer, WebBody, WebRequest,
+};
+use hub_memory::sql::{jsons, write};
+use hub_memory::store::Store;
+use hub_memory::{
+    Body, Call, Caller, Cancel, Clock, Doors, Job, JobFailure, JobRun, Module, Registry, Reply,
+    Request, Scope, Signals, Switches, SystemClock,
+};
+use hub_store::Secret;
+use regress::Regex;
+use serde_json::{Map, Value, json};
+
+const REDIRECT: &str = "http://127.0.0.1:4100/api/memory/google/callback";
+const TABLES: [&str; 7] = [
+    "connectors",
+    "jobs",
+    "settings",
+    "entities",
+    "sources",
+    "fragments",
+    "tasks",
+];
+
+#[derive(Default)]
+struct Notices {
+    changed: AtomicBool,
+    woken: AtomicBool,
+}
+
+impl Notices {
+    fn take(&self) -> [bool; 2] {
+        [&self.changed, &self.woken].map(|notice| notice.swap(false, Ordering::SeqCst))
+    }
+}
+
+impl Signals for Notices {
+    fn changed(&self, _: &'static str) {
+        self.changed.store(true, Ordering::SeqCst);
+    }
+    fn wake_jobs(&self) {
+        self.woken.store(true, Ordering::SeqCst);
+    }
+    fn sharing_dirty(&self) {}
+}
+
+struct Toggle(AtomicBool);
+
+impl Switches for Toggle {
+    fn enabled(&self, module: ModuleId) -> bool {
+        module != ModuleId::Connections || self.0.load(Ordering::SeqCst)
+    }
+    fn collaboration(&self) -> bool {
+        true
+    }
+}
+
+struct Person;
+
+impl Doors for Person {
+    fn session<'a>(&'a self, _: &'a Request) -> Reply<'a, String> {
+        Box::pin(async { Ok("tester".to_owned()) })
+    }
+    fn update<'a>(&'a self, _: &'a Request) -> Reply<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The providers: they answer what the last step `outside` says and remember what they were asked.
+#[derive(Default)]
+struct Outside {
+    says: Mutex<Vec<Value>>,
+    asked: Mutex<Vec<Value>>,
+}
+
+impl Outside {
+    fn answer(&self, asked: Value) -> Result<WebAnswer, JobFailure> {
+        self.asked.lock().unwrap().push(asked);
+        let mut says = self.says.lock().unwrap();
+        if says.is_empty() {
+            return Err(JobFailure::default());
+        }
+        let next = says.remove(0);
+        Ok(WebAnswer {
+            status: u16::try_from(next["status"].as_u64().unwrap()).unwrap(),
+            headers: Vec::new(),
+            body: stringify(&JsValue::from(&next["body"])).into_bytes(),
+        })
+    }
+}
+
+impl Web for Outside {
+    fn send(&self, request: WebRequest) -> Reply<'_, WebAnswer, JobFailure> {
+        let login = request
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "Authorization");
+        let login = login.map(|(_, value)| value.clone());
+        let form = matches!(request.body, Some(WebBody::Form(_)));
+        let body = request.body.map(|body| match body {
+            WebBody::Json(body) => body.to_serde(),
+            WebBody::Form(fields) => json!(fields),
+        });
+        let asked = json!({
+            "method": request.method,
+            "url": request.url,
+            "login": login,
+            "body": body,
+        });
+        Box::pin(async move {
+            // Long enough for concurrent renewals to overlap.
+            if form {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            self.answer(asked)
+        })
+    }
+}
+
+/// A job in course that only remembers what it was told.
+struct Running {
+    cancel: Cancel,
+    progress: Mutex<Vec<Value>>,
+}
+
+impl JobRun for Running {
+    fn progress(&self, value: JsValue) -> Reply<'_, (), JobFailure> {
+        self.progress.lock().unwrap().push(value.to_serde());
+        Box::pin(async { Ok(()) })
+    }
+    fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+    fn check(&self) -> Result<(), JobFailure> {
+        Ok(())
+    }
+}
+
+struct World {
+    connections: Arc<Connections>,
+    store: Store,
+    google: Arc<GoogleAuth>,
+    outside: Arc<Outside>,
+    registry: Registry,
+    notices: Arc<Notices>,
+    switch: Arc<Toggle>,
+}
+
+fn open(memory: &Path) -> World {
+    let notices = Arc::new(Notices::default());
+    let switch = Arc::new(Toggle(AtomicBool::new(true)));
+    let store = Store::new(context(memory, switch.clone(), notices.clone()));
+    let outside = Arc::new(Outside::default());
+    let google = Arc::new(GoogleAuth::new(
+        store.context.vault.clone(),
+        outside.clone(),
+        store.context.clock.clone(),
+        REDIRECT.to_owned(),
+    ));
+    let connections = Arc::new(Connections::new(
+        store.clone(),
+        google.clone(),
+        outside.clone(),
+    ));
+    let modules: Vec<Arc<dyn Module>> = vec![connections.clone()];
+    let signals = notices.clone();
+    let wake = move || signals.wake_jobs();
+    let records = Arc::new(store.clone());
+    World {
+        registry: Registry::new(modules, records, switch.clone(), wake).unwrap(),
+        connections,
+        store,
+        google,
+        outside,
+        notices,
+        switch,
+    }
+}
+
+fn state_of(answer: &Value) -> Value {
+    let url = answer["authorization_url"]
+        .as_str()
+        .or_else(|| answer["body"]["authorization_url"].as_str())
+        .unwrap();
+    let url = url::Url::parse(url).unwrap();
+    let mut pairs = url.query_pairs();
+    let state = pairs.find(|(name, _)| name == "state").unwrap().1;
+    state.into_owned().into()
+}
+
+/// The references of the fixture, as the reference program explains them.
+fn fill(answers: &[Value], value: &Value) -> Value {
+    let reference = |text: &str| {
+        if let Some(name) = text.strip_prefix("@fixture:") {
+            return fixtures().join(name).to_str().map(Value::from).unwrap();
+        }
+        if let Some(step) = text.strip_prefix("@state:") {
+            return state_of(&answers[step.parse::<usize>().unwrap()]);
+        }
+        if let Some(ahead) = text.strip_prefix("@now+") {
+            let now = SystemClock.now_ms();
+            return Value::from(now + ahead.parse::<i64>().unwrap());
+        }
+        let mut path = text[1..].split('.');
+        let first = &answers[path.next().unwrap().parse::<usize>().unwrap()];
+        path.fold(first.clone(), |found, key| found[key].clone())
+    };
+    match value {
+        Value::String(text) if text.starts_with('@') => reference(text),
+        Value::String(text) => {
+            let mut text = text.clone();
+            while let Some(start) = text.find("{@") {
+                let end = start + text[start..].find('}').unwrap();
+                let found = reference(&text[start + 1..end]);
+                text.replace_range(start..=end, found.as_str().unwrap());
+            }
+            text.into()
+        }
+        Value::Array(items) => items.iter().map(|item| fill(answers, item)).collect(),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, item)| (key.clone(), fill(answers, item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn refused(error: ContractError) -> Value {
+    match error.status {
+        500 => json!({ "refused": [500, "error interno"] }),
+        status => json!({ "refused": [status, error.message] }),
+    }
+}
+
+fn failed(failure: JobFailure) -> Value {
+    let error = failure.error.map(|error| *error);
+    refused(error.unwrap_or_else(ContractError::internal))
+}
+
+async fn route(world: &World, args: &[Value]) -> Value {
+    let method = args[0].as_str().unwrap();
+    let url = url::Url::parse("http://hub")
+        .unwrap()
+        .join(args[1].as_str().unwrap())
+        .unwrap();
+    let parts: Vec<&str> = url.path().split('/').collect();
+    let found = world.registry.routes().find_map(|(id, route)| {
+        let template: Vec<&str> = route.path.split('/').collect();
+        let mut params = Vec::new();
+        let matched = route.method == method
+            && template.len() == parts.len()
+            && template
+                .iter()
+                .zip(&parts)
+                .all(|(name, part)| match name.strip_prefix(':') {
+                    Some(name) => {
+                        params.push((name.to_owned(), (*part).to_owned()));
+                        true
+                    }
+                    None => name == part,
+                });
+        matched.then_some((id, params))
+    });
+    let (id, params) = found.unwrap();
+    let query = url
+        .query_pairs()
+        .map(|(name, value)| (name.as_ref().into(), JsValue::String(value.as_ref().into())))
+        .collect();
+    let request = Request {
+        params,
+        query: JsValue::Object(query),
+        headers: Vec::new(),
+        body: args.get(2).map(JsValue::from),
+        actor: None,
+        cancel: Cancel::never(),
+    };
+    match world.registry.handle(id, request, &Person).await {
+        Err(error) => refused(error),
+        Ok(answer) => match answer.body {
+            Body::Bytes(html) => {
+                let header = |name: &str| {
+                    let found = answer.headers.iter().find(|(key, _)| *key == name);
+                    found.map(|(_, value)| value.clone())
+                };
+                json!({
+                    "status": answer.status,
+                    "type": header("Content-Type"),
+                    "cache": header("Cache-Control"),
+                    "html": String::from_utf8(html).unwrap(),
+                })
+            }
+            Body::Json(body) if answer.status >= 400 => {
+                json!({ "refused": [answer.status, body.to_serde()["detail"]] })
+            }
+            Body::Json(body) => json!({ "status": answer.status, "body": body.to_serde() }),
+            body => panic!("{body:?}"),
+        },
+    }
+}
+
+async fn run(world: &World, step: &str, args: &[Value]) -> Value {
+    let text = |at: usize| args.get(at).and_then(Value::as_str);
+    match step {
+        "call" => {
+            let call = Call {
+                operation: text(0).unwrap().to_owned(),
+                raw: args.get(1).map(JsValue::from),
+                input: Value::Null,
+                caller: Caller {
+                    actor: "tester".to_owned(),
+                    agent: None,
+                },
+                scope: Scope::default(),
+                cancel: Cancel::never(),
+            };
+            match world.registry.call(call).await {
+                Ok(answer) => answer.to_serde(),
+                Err(error) => refused(error),
+            }
+        }
+        "route" => route(world, args).await,
+        "token" => match world.google.token(text(0).unwrap(), text(1)).await {
+            Ok(token) => token.expose().as_str().into(),
+            Err(error) => refused(error.into()),
+        },
+        "tokens" => {
+            let id = text(0).unwrap();
+            let one = || async {
+                match world.google.token(id, None).await {
+                    Ok(token) => Value::from(token.expose().as_str()),
+                    Err(error) => refused(error.into()),
+                }
+            };
+            assert_eq!(args[1], 3);
+            let (a, b, c) = tokio::join!(one(), one(), one());
+            json!([a, b, c])
+        }
+        "pages" => {
+            let http = ProviderHttp::new(world.outside.clone(), Cancel::never());
+            let bearer = GoogleBearer {
+                google: &world.google,
+                connector: text(1).unwrap(),
+            };
+            let field = match text(2).unwrap() {
+                "items" => "items",
+                other => panic!("{other}"),
+            };
+            let mut pages = Pages::new(&http, text(0).unwrap(), Login::Bearer(&bearer), field);
+            let mut rows = Vec::new();
+            loop {
+                match pages.next().await {
+                    Ok(Some(page)) => rows.extend(page.iter().map(JsValue::to_serde)),
+                    Ok(None) => return json!({ "rows": rows }),
+                    Err(failure) => {
+                        let mut told = Map::from_iter([("rows".to_owned(), rows.into())]);
+                        told.extend(failed(failure).as_object().unwrap().clone());
+                        return told.into();
+                    }
+                }
+            }
+        }
+        "job" => {
+            let mut payload = json!({ "connector_id": args[0] });
+            if let Some(extra) = args.get(1).and_then(Value::as_object) {
+                payload.as_object_mut().unwrap().extend(extra.clone());
+            }
+            let job = Job {
+                id: "job".to_owned(),
+                kind: "sync".to_owned(),
+                payload: JsValue::from(&payload),
+                attempts: 1,
+                max_attempts: 5,
+            };
+            let running = Running {
+                cancel: Cancel::never(),
+                progress: Mutex::default(),
+            };
+            let done = world.connections.run_job(&job, &running).await;
+            let mut told = match done {
+                Ok(_) => json!({}),
+                Err(failure) => failed(failure),
+            };
+            told["progress"] = running.progress.into_inner().unwrap().into();
+            told
+        }
+        "schedule" => {
+            let next = world.connections.schedule().await.unwrap();
+            minutes_ahead(next)
+        }
+        "enabled" => {
+            world.switch.0.store(args[0] == true, Ordering::SeqCst);
+            Value::Null
+        }
+        "sql" => {
+            let query = text(0).unwrap().to_owned();
+            let work =
+                move |sql: &hub_store::Transaction<'_>| Ok(sql.query(&query, &[]).map(|_| ())?);
+            write(&world.store.context.db, work).await.unwrap();
+            Value::Null
+        }
+        "outside" => {
+            *world.outside.says.lock().unwrap() = args[0]["web"].as_array().unwrap().clone();
+            Value::Null
+        }
+        "asked" => std::mem::take(&mut *world.outside.asked.lock().unwrap()).into(),
+        "secret" => {
+            let secret = Secret::new(JsValue::from(&args[1]));
+            world
+                .store
+                .context
+                .vault
+                .save(text(0).unwrap(), &secret)
+                .unwrap();
+            Value::Null
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// The next instant of interest in minutes from now; one that already passed is zero.
+fn minutes_ahead(next: Option<i64>) -> Value {
+    let now = SystemClock.now_ms();
+    next.map_or(Value::Null, |at| {
+        ((at - now).max(0) + 30_000).div_euclid(60_000).into()
+    })
+}
+
+/// Ids, times and random values by their order of appearance. The times of the fixture are of 2025.
+struct Names {
+    ids: Regex,
+    masked: [(Regex, &'static str); 5],
+    seen: HashMap<String, usize>,
+}
+
+impl Names {
+    fn new() -> Self {
+        let regex = |pattern: &str| Regex::new(pattern).unwrap();
+        Self {
+            ids: regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"),
+            masked: [
+                (regex("20(?!25)\\d\\d-\\d\\d-\\d\\dT[\\d:.]+Z"), "<time>"),
+                (
+                    regex("(?<=(?:state|code_challenge)=)[A-Za-z0-9_-]{43}"),
+                    "<random>",
+                ),
+                (
+                    regex("(?<=\"code_verifier\",\")[A-Za-z0-9_-]{64}"),
+                    "<verifier>",
+                ),
+                // The expiry of a token counts from the clock of each run.
+                (regex("(?<=expires_at\\\\?\":)1[6-9]\\d{11}"), "<expiry>"),
+                // Seconds since the epoch of the present, as Slack takes them.
+                (
+                    regex("(?<![\\d.])1(?:79|8\\d)\\d{7}(?:\\.\\d+)?(?!\\d)"),
+                    "<seconds>",
+                ),
+            ],
+            seen: HashMap::new(),
+        }
+    }
+
+    fn replace(&mut self, value: &Value) -> String {
+        let mut text = stringify(&JsValue::from(value));
+        for (pattern, mask) in &self.masked {
+            let found: Vec<_> = pattern
+                .find_iter(&text)
+                .map(|found| found.range())
+                .collect();
+            for range in found.into_iter().rev() {
+                text.replace_range(range, mask);
+            }
+        }
+        let mut replaced = String::new();
+        let mut last = 0;
+        for found in self.ids.find_iter(&text) {
+            let next = self.seen.len();
+            let name = self
+                .seen
+                .entry(text[found.range()].to_owned())
+                .or_insert(next);
+            replaced += &text[last..found.start()];
+            replaced += &format!("<{name}>");
+            last = found.end();
+        }
+        replaced + &text[last..]
+    }
+}
+
+/// Both from a little before their first difference.
+fn apart(ours: &str, theirs: &str) -> String {
+    let both = ours.chars().zip(theirs.chars());
+    let start = both.take_while(|(a, b)| a == b).count().saturating_sub(80);
+    let part = |text: &str| text.chars().skip(start).take(400).collect::<String>();
+    format!("  here  {}\n  1.0.3 {}", part(ours), part(theirs))
+}
+
+#[tokio::test]
+async fn the_same_steps_leave_the_same_sources_as_1_0_3() {
+    let id = std::process::id();
+    let directory = std::env::temp_dir().join(format!("hub-memory-connectors-{id}"));
+    let (theirs, ours) = (directory.join("theirs"), directory.join("ours"));
+    for memory in [&theirs, &ours] {
+        std::fs::create_dir_all(memory).unwrap();
+    }
+    let file = fixtures().join("connectors-steps.json");
+    let fixture: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let output = Command::new("node")
+        .arg(fixtures().join("connectors-reference.mjs"))
+        .args([&theirs, &file])
+        .env("REPOSITORY", repository())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let world = open(&ours);
+    let (mut left, mut right) = (Names::new(), Names::new());
+    let (mut answers, mut different) = (Vec::new(), Vec::new());
+    for (at, step) in fixture.iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let step = step.as_array().unwrap();
+        let args: Vec<Value> = step[1..].iter().map(|arg| fill(&answers, arg)).collect();
+        world.notices.take();
+        let answer = run(&world, step[0].as_str().unwrap(), &args).await;
+        let (mine, reference) = (
+            left.replace(&answer),
+            right.replace(&expected["answers"][at]),
+        );
+        if mine != reference {
+            different.push(format!("{at} {step:?}\n{}", apart(&mine, &reference)));
+        }
+        answers.push(answer);
+        let (mine, reference) = (world.notices.take(), &expected["notices"][at]);
+        if (0..2).any(|notice| mine[notice] != (reference[notice] == true)) {
+            different.push(format!("{at} {step:?}\n  notices {mine:?} and {reference}"));
+        }
+    }
+    for table in TABLES {
+        let filter = if table == "settings" {
+            "key='jira'"
+        } else {
+            "1"
+        };
+        let query = format!("SELECT * FROM {table} WHERE {filter} ORDER BY rowid");
+        let rows = world.store.context.db.query(query, vec![]).await.unwrap();
+        let mine = left.replace(&jsons(&rows).unwrap().to_serde());
+        let reference = right.replace(&expected["tables"][table]);
+        if mine != reference {
+            different.push(format!("{table}\n{}", apart(&mine, &reference)));
+        }
+    }
+    let mut secrets: Vec<String> = std::fs::read_dir(ours.join("secrets"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    secrets.sort();
+    let mine = left.replace(&json!(secrets));
+    let reference = right.replace(&expected["secrets"]);
+    if mine != reference {
+        different.push(format!("secrets\n{}", apart(&mine, &reference)));
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
+    world.store.context.db.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
