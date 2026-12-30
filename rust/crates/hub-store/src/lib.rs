@@ -20,6 +20,7 @@ pub mod restore;
 mod secret;
 pub mod sequences;
 pub mod snapshot;
+pub mod upgrade;
 mod value;
 pub mod vault;
 pub mod vector;

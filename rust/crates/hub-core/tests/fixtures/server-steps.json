@@ -106,6 +106,10 @@
   ["POST /api/memory/call", {"operation": "create_entity", "input": {"kind": "project", "title": "Proyecto sintético"}}, {"as": "owner", "save": {"project": "/id"}}],
   ["POST /api/memory/call", {"operation": "get_entity", "input": {"id": "{{project}}"}}, {"as": "owner"}],
   ["POST /api/memory/call", 1048577, {"as": "owner", "headers": {"Content-Type": "application/json"}}],
+  ["POST /api/memory/call", {"operation": "remember", "input": {"key": "nota", "title": "Nota sintética", "text": "Texto sintético de la nota"}}, {"as": "owner", "only": "/nothing"}],
+  ["GET /api/memory/status", null, {"as": "owner", "only": "/worker/state", "is": "stopped"}],
+  ["GET /api/memory/status", null, {"as": "owner", "only": "/ai/extraction", "is": "disabled"}],
+  ["POST /api/memory/call", {"operation": "list_jobs", "input": {}}, {"as": "owner", "only": "/items/0/state", "is": "queued"}],
 
   ["GET /api/memory/mcp", null],
   ["GET /api/memory/mcp", null, {"as": "owner"}],

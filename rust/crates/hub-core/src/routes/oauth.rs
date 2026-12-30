@@ -296,7 +296,9 @@ fn callback(hub: Arc<Hub>, request: Request) -> Answer {
         let Some(server) = hub.store.work(|sql| sql.server(&waiting.server))? else {
             return say(404, texts.gone);
         };
-        if server.auth != ServerAuth::Oauth || !same_url(&server.url, &waiting.url) {
+        let stale =
+            |now: &Server| now.auth != ServerAuth::Oauth || !same_url(&now.url, &waiting.url);
+        if stale(&server) {
             return say(409, texts.stale);
         }
         if let Some(error) = given("error") {
@@ -316,6 +318,13 @@ fn callback(hub: Arc<Hub>, request: Request) -> Answer {
             let error = format!("no se pudo canjear la autorización: {detail}");
             unauthorized(&hub, &server, error)?;
             return say(502, [texts.unfinished, &detail]);
+        }
+        // An account that was closed, or a server that changed meanwhile, keeps nothing.
+        let Some(now) = hub.store.work(|sql| sql.server(&server.id))? else {
+            return say(404, texts.gone);
+        };
+        if stale(&now) || !hub.oauth.has_tokens(&server.id).unwrap_or(false) {
+            return say(409, texts.stale);
         }
         let (template, value) = match retry::check(&hub, &server).await? {
             Ok(1) => (texts.one, "1".to_owned()),

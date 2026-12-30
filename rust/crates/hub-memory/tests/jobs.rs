@@ -700,7 +700,7 @@ impl Service {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_module_turned_off_gives_its_job_back_and_takes_it_again() {
     let service = Service::new();
-    assert_eq!(service.worker.status().state, "starting");
+    assert_eq!(service.worker.status().state, "stopped");
     service.worker.start();
     service.add("import", "sync", "{}").await;
     service.add("text", "process", "{}").await;

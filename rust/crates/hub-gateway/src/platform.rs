@@ -295,6 +295,18 @@ pub fn system() -> String {
     format!("{name} {release} ({architecture})")
 }
 
+/// What this process has used of the processor.
+pub fn cpu_time() -> Duration {
+    #[cfg(unix)]
+    let used = {
+        let used = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        Duration::try_from(used)
+    };
+    #[cfg(windows)]
+    let used = win::cpu_time();
+    used.unwrap_or_default()
+}
+
 /// Resolves on the signals that ask the process to leave.
 pub async fn asked_to_leave() {
     #[cfg(unix)]
@@ -422,7 +434,7 @@ mod win {
 
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -432,8 +444,33 @@ mod win {
         ComputerNameDnsHostname, GetComputerNameExW, OSVERSIONINFOW,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+
+    pub fn cpu_time() -> io::Result<Duration> {
+        let empty = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut ended, mut kernel, mut user) = (empty, empty, empty, empty);
+        // SAFETY: the handle of this process needs no closing, and the four times outlive the call.
+        let read = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut created,
+                &raw mut ended,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let ticks =
+            |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+        // In units of 100 ns.
+        Ok(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+    }
 
     struct Handle(HANDLE);
 

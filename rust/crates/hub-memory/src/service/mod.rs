@@ -21,6 +21,7 @@ use hub_js::JsValue;
 use hub_store::locks::admission_for_lock;
 use hub_store::paths::{MEMORY_FILE, PREVIOUS_MEMORY_FILE, database_lock_path};
 use hub_store::snapshot::{RecoveryAction, SnapshotOptions, SnapshotStore};
+use hub_store::upgrade::publication_pending;
 use hub_store::vault::{McpCredential, Vault};
 use hub_store::{Database, DatabaseOptions, Transaction, sequences};
 use tokio::task::JoinHandle;
@@ -184,6 +185,10 @@ fn check_files(directory: &Path, vault: &Vault) -> Result<()> {
             return refuse(message, "legacy_import_conflict");
         }
         if file.len() > 0 {
+            if publication_pending(directory)? {
+                let message = "La actualización de tus datos está pendiente";
+                return refuse(message, OLDER_DATA);
+            }
             return Ok(());
         }
     }
@@ -606,9 +611,8 @@ impl Memory {
 }
 
 impl Open {
-    /// Once the server listens: the queue, and what can wait.
-    pub fn start(self: &Arc<Self>) {
-        self.worker.start();
+    /// Once the server listens: what can wait and, with `jobs`, the queue and the engines.
+    pub fn start(self: &Arc<Self>, jobs: bool) {
         let (open, stopping) = (self.clone(), self.stopping.clone());
         let tidy = tokio::spawn(async move {
             if stopping.or(tokio::time::sleep(TIDY_AFTER)).await.is_some()
@@ -623,8 +627,12 @@ impl Open {
             .background
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let setup = tokio::spawn(self.setup.clone().keep());
-        background.extend([tidy, check, setup]);
+        let retire = tokio::spawn(self.backups.clone().retire(self.stopping.clone()));
+        background.extend([tidy, check, retire]);
+        if jobs {
+            self.worker.start();
+            background.push(tokio::spawn(self.setup.clone().keep()));
+        }
     }
 
     fn counts(sql: &Transaction<'_>) -> Result<Data> {

@@ -135,7 +135,7 @@ fn strings(values: impl IntoIterator<Item = impl AsRef<str>>) -> JsValue {
     JsValue::Array(values.into_iter().map(|v| text(v.as_ref())).collect())
 }
 
-pub(super) fn put(value: &mut JsValue, key: &str, next: JsValue) {
+pub(crate) fn put(value: &mut JsValue, key: &str, next: JsValue) {
     if let JsValue::Object(fields) = value {
         let key = JsString::from(key);
         match fields.iter_mut().find(|(name, _)| *name == key) {
@@ -853,6 +853,11 @@ impl SnapshotStore {
             manifest,
             compression,
         })
+    }
+
+    /// Signature and hashes with the keys of this installation, reporting the bytes read.
+    pub(crate) fn verify(&self, path: &Path) -> Result<Manifest> {
+        verify_observed(&self.vault(), path, true, self.progress())
     }
 
     /// Signature and hashes, then an extraction and integrity check of every database.

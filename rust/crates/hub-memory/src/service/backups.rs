@@ -7,16 +7,19 @@ use std::time::Duration;
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
 use hub_contracts::memory::{id, local_path};
+use hub_contracts::modules::ModuleId;
 use hub_contracts::schema::{Schema, boolean, object, string};
 use hub_js::JsValue;
 use hub_store::snapshot::{
     Barrier, CreateOptions, Listed, PrepareOptions, Receipt, Resume, SnapshotStore,
 };
+use hub_store::upgrade::{Action, previous_data};
 use serde_json::json;
 use tokio::runtime::Handle;
 
 use super::admission::{Admission, Work};
 use super::{blocking, legacy};
+use crate::cancel::Cancel;
 use crate::data::{js, object as value};
 use crate::error::{Error, Result};
 use crate::module::{Access, Body, Busy, Call, Module, Operation, Reply, Request, Response, Route};
@@ -26,6 +29,7 @@ use crate::store::Store;
 
 /// For the writers to stop before a copy.
 const QUIET: Duration = Duration::from_secs(3);
+const RETIRE_EVERY: Duration = Duration::from_secs(60 * 60);
 const FULL: &str = "snapshot_insufficient_space";
 
 static NOTHING: LazyLock<Schema> = LazyLock::new(|| object(vec![]).strict());
@@ -38,11 +42,22 @@ static RESTORE: LazyLock<Schema> = LazyLock::new(|| {
 static LEGACY: LazyLock<Schema> =
     LazyLock::new(|| object(vec![("path", string().min(1).max(4000))]).strict());
 
+const PREVIOUS: &str = "/api/memory/backups/previous";
+const PREVIOUS_NOTICE: &str = "/api/memory/backups/previous/notice";
+const PREVIOUS_RETIRE: &str = "/api/memory/backups/previous/retire";
+static PREVIOUS_BODY: LazyLock<Schema> = LazyLock::new(|| {
+    let confirmation = string().regex("^[0-9a-f]{64}$").optional();
+    object(vec![("attempt", id()), ("confirmation", confirmation)]).strict()
+});
+
 const OPERATIONS: &[Operation] = &[Operation::write("export_backup").input(&NOTHING)];
 
 const ROUTES: &[Route] = &[
     Route::new("GET", "/api/memory/backups", Access::Session),
     Route::new("POST", "/api/memory/backups", Access::Session),
+    Route::new("GET", PREVIOUS, Access::Session),
+    Route::new("POST", PREVIOUS_NOTICE, Access::Session),
+    Route::new("POST", PREVIOUS_RETIRE, Access::Session),
     Route::new("GET", "/api/memory/backups/:id/download", Access::Session),
     Route::new("GET", "/api/memory/backups/:id", Access::Session),
     Route::new("POST", "/api/memory/restore", Access::Session),
@@ -66,6 +81,59 @@ fn is_full(error: &hub_store::Error) -> bool {
     matches!(error, hub_store::Error::Space { .. })
         || error.code().as_deref() == Some("ENOSPC")
         || told()
+}
+
+/// What the interface tells of the data of an earlier version that could not be read or removed.
+fn not_retired(error: &hub_store::Error) -> ContractError {
+    let cause = error.code().unwrap_or_else(|| error.to_string());
+    let (status, message, code) = match cause.as_str() {
+        "upgrade_legacy_busy" => (
+            409,
+            "La base de 0.15 está en uso. Cerrá la versión anterior y volvé a intentarlo.",
+            "upgrade_legacy_busy",
+        ),
+        "upgrade_attempt_changed" => (
+            409,
+            "El respaldo cambió. Volvé a revisar los datos actualizados.",
+            "upgrade_attempt_changed",
+        ),
+        "ENOSPC" | "EDQUOT" => (
+            507,
+            "Falta espacio en el disco. Liberá espacio y volvé a intentarlo.",
+            "upgrade_disk_full",
+        ),
+        "EPERM" | "EACCES" | "EROFS" => (
+            403,
+            "Revisá los permisos de la carpeta de datos.",
+            "upgrade_permission_denied",
+        ),
+        "EIO" => (
+            500,
+            "Falló el acceso al disco. Revisá la unidad y volvé a intentarlo.",
+            "upgrade_disk_io",
+        ),
+        "upgrade_retirement_blocked" => (
+            409,
+            "Hay una migración o restauración pendiente. Reiniciá Agent Hub.",
+            "upgrade_retirement_blocked",
+        ),
+        "upgrade_runtime_unconfirmed" | "upgrade_proc_unavailable" => (
+            409,
+            "No se pudo comprobar el acceso exclusivo a la base. Revisá los permisos.",
+            "upgrade_access_unknown",
+        ),
+        "upgrade_source_changed" | "upgrade_cleanup_changed" => (
+            409,
+            "Los datos cambiaron. Reiniciá Agent Hub para volver a comprobarlos.",
+            "upgrade_data_changed",
+        ),
+        _ => (
+            409,
+            "No se pudo verificar el respaldo. Revisá los archivos y volvé a intentarlo.",
+            "upgrade_backup_unavailable",
+        ),
+    };
+    ContractError::coded(status, message, code)
 }
 
 fn not_copied(error: Error) -> Error {
@@ -344,6 +412,38 @@ impl Backups {
         ]))
     }
 
+    /// The data of the version before 1.0, that stay for a while.
+    async fn previous(&self, action: Action) -> Result<JsValue> {
+        let _permit = self.admission.enter(Work::Backup)?;
+        if !self.store.context.switches.enabled(ModuleId::Memory) {
+            let message = "Módulo desactivado en Ajustes";
+            return Err(ContractError::coded(409, message, "module_disabled").into());
+        }
+        let directory = self.store.context.directory.clone();
+        let state = blocking(move || Ok(previous_data(&directory, &action)));
+        let state = state.await?.map_err(|error| not_retired(&error))?;
+        Ok(value([("backup", state.unwrap_or(JsValue::Null))]))
+    }
+
+    /// Removes the data of the version before 1.0 on their date.
+    pub(super) async fn retire(self: Arc<Self>, stopping: Cancel) {
+        loop {
+            if self.store.context.switches.enabled(ModuleId::Memory)
+                && self.previous(Action::Automatic).await.is_err()
+            {
+                let log = &self.store.context.log;
+                log.event("upgrade", "retirement_deferred", &[]);
+            }
+            if stopping
+                .or(tokio::time::sleep(RETIRE_EVERY))
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+
     async fn route(self: &Arc<Self>, route: &'static Route, request: Request) -> Result<Response> {
         let backup = || -> Result<String> {
             let backup = request.param("id").unwrap_or_default();
@@ -358,6 +458,22 @@ impl Backups {
             }
             ("POST", "/api/memory/backups") => {
                 Response::json(200, receipt(&self.create(None, true).await?))
+            }
+            ("GET", PREVIOUS) => Response::json(200, self.previous(Action::Status).await?),
+            ("POST", PREVIOUS_NOTICE | PREVIOUS_RETIRE) => {
+                let body = request.body.as_ref().map(JsValue::to_serde);
+                let body = PREVIOUS_BODY.parse(body.as_ref())?;
+                let field = |name: &str| body[name].as_str().map(str::to_owned);
+                let attempt = field("attempt").unwrap_or_default();
+                let action = if route.path == PREVIOUS_NOTICE {
+                    Action::Notice { attempt }
+                } else {
+                    Action::Retire {
+                        attempt,
+                        confirmation: field("confirmation"),
+                    }
+                };
+                Response::json(200, self.previous(action).await?)
             }
             ("GET", "/api/memory/backups/:id/download") => {
                 let backup = backup()?;

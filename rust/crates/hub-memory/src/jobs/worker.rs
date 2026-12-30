@@ -149,10 +149,8 @@ impl Worker {
 
     pub fn status(&self) -> Status {
         let running = self.shared.running.load(Ordering::SeqCst);
-        let state = if self.stopping.is_cancelled() {
+        let state = if self.stopping.is_cancelled() || locked(&self.task).is_none() {
             "stopped"
-        } else if locked(&self.task).is_none() {
-            "starting"
         } else if running > 0 {
             "running"
         } else {

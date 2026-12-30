@@ -4,6 +4,7 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Limited};
 use hub_contracts::ContractError;
@@ -16,6 +17,8 @@ use tokio::io::{AsyncRead, ReadBuf};
 /// Bytes of the body of a route that declares no limit of its own.
 const LIMIT: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
+/// For what nobody is going to read.
+const LEFTOVER: Duration = Duration::from_secs(2);
 const ARCHIVES: [&str; 3] = [
     "application/zip",
     "application/x-zip-compressed",
@@ -48,10 +51,17 @@ fn media_type(headers: &HeaderMap) -> Option<Option<String>> {
     Some(essence)
 }
 
+/// Reads what is left of a request that was answered before its end. Closing a connection with
+/// something unread resets it, and whoever is still sending would lose the answer.
+pub async fn discard(incoming: &mut Incoming) {
+    let rest = async { while let Some(Ok(_)) = incoming.frame().await {} };
+    let _ = tokio::time::timeout(LEFTOVER, rest).await;
+}
+
 /// Reads the body of a request whose method takes one. `archives` when the route takes them.
 pub async fn receive(
     headers: &HeaderMap,
-    incoming: Incoming,
+    incoming: &mut Incoming,
     limit: Option<usize>,
     archives: bool,
 ) -> Result<Received, ContractError> {
@@ -93,6 +103,10 @@ pub async fn receive(
         }
         _ => match hub_js::parse(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
             Ok(body) => body,
+            Err(hub_js::Error::Depth) => {
+                let message = "El contenido tiene demasiados niveles";
+                return Err(ContractError::coded(400, message, "json_too_deep"));
+            }
             Err(_) => {
                 let message = "Body is not valid JSON but content-type is set to \
                                'application/json'";

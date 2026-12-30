@@ -25,7 +25,7 @@ use hub_store::locks::{
 };
 use hub_store::paths::database_lock_path;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, Params, Row, params_from_iter};
+use rusqlite::{Connection, Params, Row, Transaction, TransactionBehavior, params_from_iter};
 
 use crate::events::{Bus, Scope};
 use crate::migrations::migrate;
@@ -202,13 +202,13 @@ impl Store {
         self.setting(key).as_deref() != Some("0")
     }
 
-    /// Runs `work` in one transaction and then tells whoever waits for the policy it changed.
+    /// Runs `work` in one transaction, that waits at its start for another program that writes, and
+    /// then tells whoever waits for the policy it changed.
     pub fn work<T>(&self, work: impl FnOnce(&Sql<'_>) -> Result<T>) -> Result<T> {
         let state = self.0.state()?;
-        let transaction = state
-            .database
-            .connection()?
-            .unchecked_transaction()
+        // One that reads before it writes fails at once if another program wrote in between.
+        let turn = TransactionBehavior::Immediate;
+        let transaction = Transaction::new_unchecked(state.database.connection()?, turn)
             .map_err(hub_store::Error::from)?;
         let sql = Sql {
             connection: &transaction,

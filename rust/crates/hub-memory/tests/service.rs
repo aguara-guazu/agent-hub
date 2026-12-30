@@ -27,9 +27,10 @@ use hub_memory::{
     Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
     Switches, SystemClock,
 };
+use hub_store::migrations::{MigrationOptions, migrate_file};
 use hub_store::snapshot::SnapshotOptions;
 use hub_store::vault::Vault;
-use hub_store::{Database, DatabaseOptions, Param, Secret};
+use hub_store::{DEFAULT_BUSY_TIMEOUT, Database, DatabaseOptions, Param, Role, Secret};
 use machine::Machine;
 use serde_json::{Value, json};
 
@@ -682,11 +683,6 @@ async fn it_answers_as_1_0_3() {
             }
             comparable(url, &mut ours);
             comparable(url, &mut theirs);
-            // Nobody started the queue of either.
-            if url.ends_with("/status") && ours[1]["ready"] == true {
-                assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-                assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
-            }
             let differ = apart(&ours, &theirs);
             assert!(differ.is_empty(), "{asked}: {differ:#?}");
         }
@@ -1230,12 +1226,7 @@ async fn compare(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engines_are_set_up_as_in_1_0_3() {
-    let alike = |asked: &Value, ours: &mut Value, theirs: &mut Value| {
-        let url = asked["url"].as_str().unwrap_or_default();
-        if url.ends_with("/status") {
-            assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-            assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
-        }
+    let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
         undated(ours);
         undated(theirs);
     };
@@ -1484,7 +1475,7 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
         entries(copy, &["tables"]).retain(|(name, _)| required.contains(&&*name.to_string_lossy()));
         put(copy, &["schema_version"], 2.into());
     });
-    add("least", came_in(least), &|_| {});
+    add("least", came_in(least.clone()), &|_| {});
     // Other ways to write the same.
     let spaced = changed(&|_| {});
     let path = spaced["body"]["path"].as_str().unwrap();
@@ -1532,6 +1523,33 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
     requests.extend(came_in(same()));
     add("over", requests, &over);
 
+    // What a person may have without any entity stays as it was.
+    for (name, own) in [
+        (
+            "with-chat",
+            "INSERT INTO chat_channels(id,scope_key,name,path,kind,created_at,updated_at) \
+             VALUES('00000000-0000-4000-8000-0000000000a1','mine','mine','/mine','workspace',\
+             '2026-01-01T10:00:00.000Z','2026-01-01T10:00:00.000Z')",
+        ),
+        (
+            "with-connector",
+            "INSERT INTO connectors(id,provider,name,created_at,updated_at) \
+             VALUES('00000000-0000-4000-8000-0000000000a2','slack','mine',\
+             '2026-01-01T10:00:00.000Z','2026-01-01T10:00:00.000Z')",
+        ),
+    ] {
+        let used = |folder: &Folder| {
+            let file = folder.0.join("memory-v1.sqlite");
+            migrate_file(&file, MigrationOptions::default()).unwrap();
+            let engine = hub_store::Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT);
+            let engine = engine.unwrap();
+            engine.exec(own).unwrap();
+        };
+        let mut requests = came_in(same());
+        requests.extend(came_in(least.clone()));
+        add(name, requests, &used);
+    }
+
     let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
         // Dates of the opening and of the build, that no copy brings.
         for answer in [&mut *ours, &mut *theirs] {
@@ -1559,12 +1577,85 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
             ours.take();
             theirs.take();
         }
-        if ours[1].get("worker").is_some() {
-            assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-            assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
-        }
     };
     compare("old-copies", worlds, alike).await;
+}
+
+/// What stays of 0.15 after its data were brought to this version.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_data_of_an_earlier_version_are_told_and_removed_as_in_1_0_3() {
+    const ATTEMPT: &str = "11111111-1111-4111-8111-111111111111";
+    let brought = |folder: &Folder| {
+        let file = folder.0.join("memory.sqlite");
+        let engine = hub_store::Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT);
+        let engine = engine.unwrap();
+        let last = i64::try_from(hub_store::migrations::migration_count()).unwrap();
+        let skipped: Vec<i64> = (49..=last).collect();
+        let versions = "PRAGMA mmap_size=0;
+            CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP);
+            BEGIN IMMEDIATE";
+        engine.exec(versions).unwrap();
+        hub_store::migrations::apply(&engine, &skipped, &mut || Ok(())).unwrap();
+        engine.exec("COMMIT").unwrap();
+        drop(engine);
+        let options = SnapshotOptions {
+            hub_database: Some(folder.0.join("hub.db")),
+            ..SnapshotOptions::default()
+        };
+        let report = Arc::new(|_: &str, _: u8, _: Option<&Path>| {});
+        hub_store::upgrade::upgrade_memory(&folder.0, &folder.0, &options, report).unwrap();
+        // The same one in both, for the same requests to name it.
+        let file = folder.0.join(".upgrade-v1.json");
+        let mut receipt: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        receipt["attempt"] = ATTEMPT.into();
+        std::fs::write(file, receipt.to_string()).unwrap();
+    };
+    let ask = |kind: &str, body: Value| post(&format!("/api/memory/backups/previous/{kind}"), body);
+    let status = || get("/api/memory/backups/previous");
+    let other = "22222222-2222-4222-8222-222222222222";
+    let hash = "a".repeat(64);
+    let requests = || {
+        vec![
+            status(),
+            json!({ "method": "GET", "url": "/api/memory/backups/previous", "nobody": true }),
+            ask("notice", json!({ "attempt": ATTEMPT })),
+            ask("notice", json!({ "attempt": other })),
+            ask("notice", json!({ "attempt": "x" })),
+            ask("notice", json!({})),
+            ask("retire", json!({ "attempt": ATTEMPT, "confirmation": "x" })),
+            ask("retire", json!({ "attempt": ATTEMPT, "more": 1 })),
+            ask("retire", json!({ "attempt": other })),
+            ask(
+                "retire",
+                json!({ "attempt": ATTEMPT, "confirmation": hash }),
+            ),
+            status(),
+            ask("retire", json!({ "attempt": ATTEMPT })),
+            status(),
+            ask("retire", json!({ "attempt": ATTEMPT })),
+            get("/api/memory/backups"),
+        ]
+    };
+    let worlds = vec![
+        (world("previous-none", requests(), |_: &Folder| {}), vec![]),
+        (world("previous", requests(), brought), vec![]),
+    ];
+    let told = AtomicUsize::new(0);
+    let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
+        for answer in [ours, theirs] {
+            let Some(state) = answer[1].get_mut("backup") else {
+                continue;
+            };
+            if state.is_object() {
+                assert!(state["bytes"].take().as_u64().unwrap() > 0);
+                assert!(state["delete_at"].take().is_string());
+                told.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    };
+    compare("previous", worlds, alike).await;
+    // Before it is removed, twice in each one.
+    assert_eq!(told.into_inner(), 4);
 }
 
 /// 1.0.3 draws the page itself, so only what goes around it is known here.
@@ -1925,7 +2016,7 @@ async fn after_a_migration_the_file_is_checked_once_nothing_is_going_on() {
     let (watched, memory) = watched(&folder);
     watched.busy.lock().unwrap().work = 1;
     let open = memory.open().await.unwrap();
-    open.start();
+    open.start(true);
     let stored = async || {
         let rows = open.store.context.db.query(marker, vec![]).await.unwrap();
         rows.first()
@@ -1962,7 +2053,7 @@ async fn a_damaged_file_is_told_and_not_read_forever() {
     set(json!({ "state": "claimed", "attempts": 3, "owner": 1, "until": 5 }));
     let failed = async || {
         let memory = memory(&folder);
-        memory.open().await.unwrap().start();
+        memory.open().await.unwrap().start(true);
         // The clock of the test runs ahead of the thread that reads the file.
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_secs(60) {

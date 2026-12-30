@@ -6,13 +6,18 @@
 //!
 //! Redirects are followed here: the headers each hop may carry depend on where it leads.
 
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use reqwest::header::{
     ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
     CONTENT_LOCATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, PROXY_AUTHORIZATION,
 };
-use reqwest::{Certificate, Client, ClientBuilder, Method, Response, StatusCode, Url, redirect};
+use reqwest::{Client, ClientBuilder, Method, Response, StatusCode, Url, redirect};
+use rustls::client::Resumption;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{ClientConfig, RootCertStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest silence while waiting for headers or between body chunks.
@@ -20,37 +25,53 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_REDIRECTS: usize = 20;
 pub(crate) const SESSION_HEADER: &str = "mcp-session-id";
 
-fn roots() -> Result<Vec<Certificate>, reqwest::Error> {
-    let mut roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .map(|der| Certificate::from_der(der))
-        .collect::<Result<Vec<_>, _>>()?;
+fn roots() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
     // Node warns and goes on when the extra file cannot be used.
     if let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS")
         && let Ok(pem) = std::fs::read(path)
-        && let Ok(extra) = Certificate::from_pem_bundle(&pem)
+        && let Ok(extra) = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>()
     {
-        roots.extend(extra);
+        roots.add_parsable_certificates(extra);
     }
-    Ok(roots)
+    roots
 }
 
-fn base() -> Result<ClientBuilder, reqwest::Error> {
+fn configuration() -> Result<ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots())
+        .with_no_client_auth();
+    // Some CDN edges accept a resumed session and reset the connection right after: AWS Knowledge
+    // lost 7 of 160 requests that way, and none with a whole handshake each time.
+    tls.resumption = Resumption::disabled();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+fn base() -> ClientBuilder {
+    static TLS: LazyLock<Result<ClientConfig, rustls::Error>> = LazyLock::new(configuration);
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("*"));
     headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
-    Ok(Client::builder()
+    let builder = Client::builder()
         .user_agent("node")
         .default_headers(headers)
         .http1_only()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(IDLE_TIMEOUT)
-        .tls_certs_only(roots()?))
+        .read_timeout(IDLE_TIMEOUT);
+    match &*TLS {
+        Ok(tls) => builder.tls_backend_preconfigured(tls.clone()),
+        // Refused by `build`, that gives the error.
+        Err(error) => builder.tls_backend_preconfigured(error.clone()),
+    }
 }
 
 /// The client of remote servers and authorization servers.
 pub fn remote_client() -> Result<Client, reqwest::Error> {
-    let builder = base()?.redirect(redirect::Policy::none());
+    let builder = base().redirect(redirect::Policy::none());
     let proxied = std::env::var_os("NODE_USE_ENV_PROXY").is_some_and(|value| value == "1");
     if proxied {
         builder.build()
@@ -61,10 +82,7 @@ pub fn remote_client() -> Result<Client, reqwest::Error> {
 
 /// The client of the local core: never proxied.
 pub fn loopback_client() -> Result<Client, reqwest::Error> {
-    base()?
-        .redirect(redirect::Policy::none())
-        .no_proxy()
-        .build()
+    base().redirect(redirect::Policy::none()).no_proxy().build()
 }
 
 /// A request before any redirect.

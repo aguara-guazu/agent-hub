@@ -475,7 +475,7 @@ struct Import<'a, 'b> {
     header: Data,
     /// How many rows each table brought, in the order of the file.
     counts: Data,
-    present: HashSet<String>,
+    present: Vec<String>,
     /// The hash that the versions of each original say it has.
     named: HashMap<String, String>,
     kept: HashSet<String>,
@@ -486,7 +486,9 @@ impl Import<'_, '_> {
         let known = REQUIRED.contains(&table) || LATER.contains(&table);
         let message = format!("Tabla desconocida en el respaldo: {table}");
         check(known, &message, 422)?;
-        self.present.insert(table.to_owned());
+        if !self.present.iter().any(|present| present == table) {
+            self.present.push(table.to_owned());
+        }
         let query = "SELECT name,upper(type) AS type FROM pragma_table_info($1) WHERE \
                      name<>'rid' AND name NOT IN ('values_z','values_version')";
         let columns = self.sql.query(query, &[table.into()])?;
@@ -498,7 +500,7 @@ impl Import<'_, '_> {
         let version = number(Some(&version.unwrap_or(JsValue::Number(0.0))));
         let exported_at = self.header.get("exported_at").map(to_text);
         let exported_at = exported_at.unwrap_or_default();
-        let mut rows = 0_u32;
+        let mut rows = self.brought(table);
         reader.items(|row| {
             let whole = matches!(row, JsValue::Object(_));
             check(whole, "Fila inválida en el respaldo", 422)?;
@@ -528,13 +530,21 @@ impl Import<'_, '_> {
             let (names, places) = (names.join(","), places.join(","));
             let query = format!("INSERT INTO {table}({names}) VALUES({places})");
             self.sql.query(&query, &values)?;
-            rows += 1;
+            rows += 1.0;
             Ok(())
         })?;
-        if rows > 0 {
+        if rows > 0.0 {
             self.counts.set(table, rows);
         }
         Ok(())
+    }
+
+    /// The rows of a table that have been read.
+    fn brought(&self, table: &str) -> f64 {
+        match self.counts.get(table) {
+            Some(JsValue::Number(rows)) => *rows,
+            _ => 0.0,
+        }
     }
 
     fn version(&mut self, row: &Data) -> Result<()> {
@@ -597,8 +607,19 @@ impl Import<'_, '_> {
         let dated = !exported_at.is_empty();
         check(dated, "El respaldo no tiene fecha de exportación", 422)?;
         for table in REQUIRED {
-            let present = self.present.contains(*table);
+            let present = self.present.iter().any(|present| present == table);
             check(present, &format!("Falta la tabla {table}"), 422)?;
+        }
+        // A person may use other parts of the memory without having any entity.
+        for table in &self.present {
+            let query = format!("SELECT count(*) AS n FROM {table}");
+            let (found, brought) = (
+                count(one(self.sql, &query, &[])?.as_ref(), "n"),
+                self.brought(table),
+            );
+            let message =
+                format!("Los conteos importados no coinciden: {table} ({found} != {brought})");
+            check((found - brought).abs() < 0.5, &message, 422)?;
         }
         settle(self.sql, version, &exported_at)?;
         let query = "SELECT count(*) AS n FROM chat_read_receipts";
@@ -625,7 +646,7 @@ impl Import<'_, '_> {
     }
 }
 
-/// Only over a memory without anything, so there is nothing to lose.
+/// Only over a memory without anything that the copy also has, so there is nothing to lose.
 pub async fn import(store: &Store, path: PathBuf) -> Result<JsValue> {
     let started = Instant::now();
     let imported = store.with_originals(move |store| {
@@ -652,7 +673,7 @@ pub async fn import(store: &Store, path: PathBuf) -> Result<JsValue> {
                 added,
                 header: Data::new(None),
                 counts: Data::new(None),
-                present: HashSet::new(),
+                present: Vec::new(),
                 named: HashMap::new(),
                 kept: HashSet::new(),
             };

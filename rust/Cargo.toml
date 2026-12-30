@@ -55,11 +55,13 @@ portable-pty = "=0.9.0"
 alacritty_terminal = "=0.26.0"
 rusqlite = { version = "=0.41.0", features = ["bundled", "functions", "backup", "column_decltype", "column_metadata"] }
 reqwest = { version = "=0.13.6", default-features = false, features = ["rustls", "gzip", "brotli", "deflate"] }
+# Same version and provider as the ones of reqwest.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 ryu-js = "=1.0.4"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["preserve_order", "arbitrary_precision", "unbounded_depth"] }
 sha2 = "=0.10.9"
-rustix = { version = "=1.1.7", default-features = false, features = ["std", "process", "system"] }
+rustix = { version = "=1.1.7", default-features = false, features = ["std", "process", "system", "time"] }
 tokio = { version = "=1.55.1", default-features = false }
 ts-rs = { version = "=12.0.1", features = ["no-serde-warnings"] }
 url = "=2.5.9"

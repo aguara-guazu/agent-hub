@@ -5,7 +5,7 @@
 //! the process dies. Every acquisition blocks the calling thread.
 
 use crate::durable;
-use crate::paths::{FileIdentity, database_lock_path, resolve, sort_as_text};
+use crate::paths::{FileIdentity, database_lock_path, resolve, sibling, sort_as_text};
 use crate::platform::stat_path;
 use crate::restore::{read_json, restore_published_state_block, string};
 use crate::{Error, Result};
@@ -85,12 +85,6 @@ pub(crate) fn lock_database_path(path: &Path) -> Result<PathBuf> {
     let mut name = absolute.file_name().unwrap_or_default().to_owned();
     name.push(".sqlite");
     Ok(directory.join(name))
-}
-
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 fn ensure_lock_database(path: &Path) -> Result<()> {

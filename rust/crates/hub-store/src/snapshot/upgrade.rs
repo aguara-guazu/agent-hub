@@ -9,7 +9,7 @@ use super::progress::{Progress, SnapshotProgress};
 use super::space::require_backup_space;
 use super::store::{SnapshotStore, put, text, with_snapshot_lock};
 use crate::gate::{GateOptions, GatedDatabase};
-use crate::platform::stat_path;
+use crate::platform::{nanoseconds, stat_path};
 use crate::restore::restore_pending_reason;
 use crate::{Error, Result, durable};
 use hub_js::{JsValue, locale_compare};
@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const REASON: &str = "upgrade-v1";
 
@@ -62,7 +62,7 @@ fn string(value: Option<&JsValue>) -> Option<String> {
     }
 }
 
-fn upgrade_field(manifest: &JsValue, key: &str) -> Option<String> {
+pub(crate) fn upgrade_field(manifest: &JsValue, key: &str) -> Option<String> {
     string(manifest.get("upgrade")?.get(key))
 }
 
@@ -104,14 +104,6 @@ fn image_sha256(path: &Path, writer: Option<u32>, progress: &Progress) -> Result
         hash.update(buffer.get(..read).unwrap_or_default());
         bytes += read as u64;
         progress.emit(SnapshotProgress::SourceCheck(bytes));
-    }
-}
-
-/// Nanoseconds since the epoch, negative before it, as `BigIntStats` reports times.
-fn nanoseconds(time: SystemTime) -> String {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => after.as_nanos().to_string(),
-        Err(before) => format!("-{}", before.duration().as_nanos()),
     }
 }
 

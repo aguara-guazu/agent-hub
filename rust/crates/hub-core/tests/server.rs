@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Folder, item, items, plain, saved, steps};
+use hmac::{Hmac, Mac};
+use hub_core::store::Store;
 use hub_js::{JsValue, parse, stringify};
 use hub_memory::data::{js, string};
+use sha2::Sha256;
 
 const SECRET: &str = "a secret of the tests, long enough";
 const BOOTSTRAP: &str = "bootstrap of the tests";
@@ -207,6 +210,9 @@ impl Side {
             self.saved.extend(kept);
             if let Some(only) = string(more.get("only")) {
                 text = common::at(&value, &only);
+                if let Some(promised) = string(more.get("is")) {
+                    assert_eq!(text, promised, "{what}");
+                }
             }
         }
         let mut seen = answer.status.to_string();
@@ -300,6 +306,14 @@ impl Program {
         }
         for name in ["TMPDIR", "TEMP", "TMP", "PATH"] {
             server.env(name, &temporary);
+        }
+        // 1.0.3 asks PowerShell whether somebody has a file open.
+        if let Some(root) = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
+            let shell = Path::new(&root).join("System32/WindowsPowerShell/v1.0");
+            server.env(
+                "PATH",
+                std::env::join_paths([temporary.clone(), shell]).unwrap(),
+            );
         }
         for name in ["TZ", "LC_ALL", "AGENTHUB_BACKUP_AUTH_KEY"] {
             server.envs(std::env::var_os(name).map(|value| (name, value)));
@@ -473,6 +487,217 @@ fn it_leaves_when_the_system_asks() {
         .status();
     assert!(asked.unwrap().success());
     assert!(program.0.wait().unwrap().success());
+}
+
+/// The memory of 0.15.6, with a note.
+fn older(folder: &Path) {
+    let memory = folder.join("memory");
+    std::fs::create_dir_all(memory.join("originals")).unwrap();
+    let file = memory.join("memory.sqlite");
+    let engine = hub_store::Engine::open(
+        &file,
+        hub_store::Role::Writer,
+        hub_store::DEFAULT_BUSY_TIMEOUT,
+    )
+    .unwrap();
+    let last = i64::try_from(hub_store::migrations::migration_count()).unwrap();
+    let skipped: Vec<i64> = (49..=last).collect();
+    engine
+        .exec(
+            "PRAGMA mmap_size=0;
+             CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at TIMESTAMP);
+             BEGIN IMMEDIATE",
+        )
+        .unwrap();
+    hub_store::migrations::apply(&engine, &skipped, &mut || Ok(())).unwrap();
+    engine
+        .exec(
+            "COMMIT;
+             INSERT INTO entities(id,kind,title,data) VALUES
+             ('00000000-0000-4000-8000-000000000001','note','de antes','{}')",
+        )
+        .unwrap();
+}
+
+/// What the desktop reads, checked as it does: the state of the upgrade, or none when it ended.
+fn upgrading(port: u16) -> Option<JsValue> {
+    let request =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let answer = send(port, request.as_bytes(), false);
+    assert_eq!(answer.status, 200);
+    let body = parse(&String::from_utf8(answer.body).unwrap()).unwrap();
+    assert_eq!(body.get("service"), Some(&js("agenthub-control-plane")));
+    let state = body.get("upgrade")?.clone();
+    let mut mac = Hmac::<Sha256>::new_from_slice(BOOTSTRAP.as_bytes()).unwrap();
+    mac.update(stringify(&state).as_bytes());
+    let proof = format!("{:x}", mac.finalize().into_bytes());
+    assert_eq!(body.get("proof"), Some(&js(proof)));
+    assert_eq!(body.get("status"), Some(&js("upgrading")));
+    Some(state)
+}
+
+/// The state without what depends on the moment.
+fn settled(state: &JsValue) -> String {
+    let JsValue::Object(fields) = state else {
+        panic!("{}", stringify(state))
+    };
+    let fields = fields.iter().map(|(name, value)| {
+        let name = name.to_string_lossy();
+        let moment = ["revision", "elapsed", "pid"].contains(&&*name);
+        let value = if moment { js(0.0) } else { value.clone() };
+        (name.as_str().into(), value)
+    });
+    stringify(&JsValue::Object(fields.collect()))
+}
+
+/// The person comes from 0.15: the program answers from the start, waits while another one has
+/// the data, and goes on when it is asked to.
+#[test]
+fn both_servers_bring_the_data_of_an_earlier_version() {
+    let pages = Folder::new("upgrade-pages");
+    console(&pages.0);
+    let seen = [
+        (ours as fn() -> Command, "upgrade-ours"),
+        (theirs, "upgrade-theirs"),
+    ]
+    .map(|(server, name)| {
+        std::thread::spawn({
+            let pages = pages.0.clone();
+            move || upgraded(server(), &Folder::new(name).0, &pages)
+        })
+    });
+    let [ours, theirs] = seen.map(|seen| seen.join().unwrap());
+    assert_eq!(ours, theirs);
+}
+
+fn upgraded(server: Command, folder: &Path, pages: &Path) -> Vec<String> {
+    older(folder);
+    let used = rusqlite::Connection::open(folder.join("memory/memory.sqlite")).unwrap();
+    let query = "SELECT count(*) FROM entities";
+    let rows: i64 = used.query_row(query, [], |row| row.get(0)).unwrap();
+    assert_eq!(rows, 1);
+    let port = free_port();
+    let program = Program::start(server, folder, pages, port);
+    let limit = Instant::now() + Duration::from_secs(90);
+    let mut seen = Vec::new();
+    let mut revision = 0.0;
+    let refused = loop {
+        let state = upgrading(port).unwrap();
+        let Some(JsValue::Number(next)) = state.get("revision").cloned() else {
+            panic!("{}", stringify(&state))
+        };
+        assert!(next >= revision);
+        revision = next;
+        if state.get("error") != Some(&JsValue::Null) {
+            break state;
+        }
+        assert!(Instant::now() < limit, "{}", stringify(&state));
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    seen.push(settled(&refused));
+    let ask = |line: &str, token: &str| {
+        let request = format!(
+            "{line} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let answer = send(port, request.as_bytes(), false);
+        let named = |name: &str| {
+            let found = answer.headers.iter().find(|(own, _)| own == name);
+            found.map_or("", |(_, value)| value.as_str())
+        };
+        let headers = [
+            "content-type",
+            "cache-control",
+            "connection",
+            "retry-after",
+            "x-agenthub-draining",
+            "x-agenthub-upgrading",
+        ];
+        let headers = headers.map(named).join("|");
+        let body = String::from_utf8(answer.body).unwrap();
+        format!("{line} {token} {} {headers} {body}", answer.status)
+    };
+    let retry = "POST /api/internal/upgrade-retry";
+    seen.push(ask("GET /api/servers", BOOTSTRAP));
+    seen.push(ask("POST /health", BOOTSTRAP));
+    seen.push(ask("GET /", ""));
+    seen.push(ask(retry, "other"));
+    seen.push(ask(retry, ""));
+    seen.push(ask("GET /api/internal/upgrade-retry", BOOTSTRAP));
+    assert_eq!(settled(&upgrading(port).unwrap()), seen[0]);
+    drop(used);
+    seen.push(ask(retry, BOOTSTRAP));
+    assert!(seen.last().unwrap().contains(" 202 "), "{seen:?}");
+    // 1.0.3 closes its door before it opens the other one.
+    while TcpStream::connect(("127.0.0.1", port)).is_err()
+        || std::panic::catch_unwind(|| upgrading(port)).map_or(true, |state| state.is_some())
+    {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut side = Side::new(port, folder);
+    side.enter();
+    program.leave();
+    let memory = rusqlite::Connection::open(folder.join("memory/memory-v1.sqlite")).unwrap();
+    let query = "SELECT title FROM entities WHERE kind='note'";
+    seen.push(memory.query_row(query, [], |row| row.get(0)).unwrap());
+    seen
+}
+
+/// Closing with the rest of the body unread would reset the connection.
+#[test]
+fn what_is_too_large_is_refused_with_an_answer() {
+    let (pages, folder) = (Folder::new("large-pages"), Folder::new("large"));
+    console(&pages.0);
+    let port = free_port();
+    let program = Program::start(ours(), &folder.0, &pages.0, port);
+    let body = vec![b' '; 8 * 1024 * 1024];
+    for path in ["/api/auth/login", "/api/nothing", "/api/auth/me"] {
+        for _ in 0..8 {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let answer = send(port, &[head.as_bytes(), &body].concat(), false);
+            let expected = if path.ends_with("login") { 413 } else { 404 };
+            assert_eq!(answer.status, expected, "{path}");
+        }
+    }
+    let nameless = send(port, b"GET /health HTTP/1.1\r\n\r\n", false);
+    assert_eq!((nameless.status, nameless.body.len()), (400, 0));
+    let old = send(port, b"GET /health HTTP/1.0\r\n\r\n", false);
+    assert_eq!(old.status, 200);
+    program.leave();
+}
+
+/// While the app restarts, the program that leaves and the one that arrives may write at once.
+#[test]
+fn two_programs_write_in_the_same_database() {
+    let folder = Folder::new("two-writers");
+    let file = folder.0.join("hub.db");
+    let stores = [(); 2].map(|()| Store::open(&file).unwrap());
+    let turn = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (program, store) in stores.iter().enumerate() {
+            let turn = &turn;
+            scope.spawn(move || {
+                turn.wait();
+                for number in 0..200 {
+                    let key = format!("setting-{program}-{number}");
+                    let done = store.work(|sql| {
+                        let servers = sql.all_servers()?;
+                        sql.set_setting(&key, &servers.len().to_string())
+                    });
+                    done.unwrap();
+                }
+            });
+        }
+    });
+    let count = rusqlite::Connection::open(&file).unwrap();
+    let query = "SELECT count(*) FROM app_settings WHERE key LIKE 'setting-%'";
+    let count: i64 = count.query_row(query, [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 400);
 }
 
 /// The desktop shows what the program says when it does not start.
