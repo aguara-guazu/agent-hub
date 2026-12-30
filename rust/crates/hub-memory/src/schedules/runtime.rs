@@ -707,7 +707,7 @@ impl Runtime {
         }
         // A failed close is retried while the switch stays off.
         let _ = teams
-            .close_all_derived("Automatizaciones desactivadas.")
+            .close_derived(None, "Automatizaciones desactivadas.")
             .await;
     }
 

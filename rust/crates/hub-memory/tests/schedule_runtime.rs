@@ -217,25 +217,9 @@ impl Quota for World {
         self.saw(json!(["quota", cli, model]));
         let said = self.fake("quota");
         Box::pin(async move {
-            let pools = said["pools"].as_array().cloned().unwrap_or_default();
-            let text = |value: &Value| value.as_str().map(str::to_owned);
-            let mut usability = Usability {
-                status: text(&said["status"]).unwrap_or_else(|| "available".into()),
-                adapter: pools
-                    .first()
-                    .and_then(|pool| text(&pool["observation"]["source"]["adapter"])),
-                ..Usability::default()
-            };
-            for pool in &pools {
-                usability.pool_ids.extend(text(&pool["pool_id"]));
-                let bindings = pool["binding_ids"].as_array().into_iter().flatten();
-                usability.binding_ids.extend(bindings.filter_map(text));
-                let windows = pool["observation"]["windows"]
-                    .as_array()
-                    .into_iter()
-                    .flatten();
-                let resets = windows.filter_map(|window| text(&window["resets_at"]));
-                usability.resets.extend(resets);
+            let mut usability = Usability::read(&said);
+            if said.is_null() {
+                usability.status = "available".into();
             }
             Ok(usability)
         })
@@ -263,22 +247,15 @@ impl Processes for World {
 }
 
 impl Teams for World {
-    fn close_all_derived<'a>(&'a self, reason: &'a str) -> Reply<'a, JsValue, Error> {
+    fn lead<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop_leading<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close_derived<'a>(&'a self, _: Option<&'a str>, reason: &'a str) -> Reply<'a, JsValue> {
         self.saw(json!(["close_derived", reason]));
         Box::pin(async { Ok(JsValue::Null) })
-    }
-    fn close_derived_for_project<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> Reply<'a, JsValue, Error> {
-        Box::pin(async { Ok(JsValue::Null) })
-    }
-    fn ensure_project_leader<'a>(&'a self, _: &'a str) -> Reply<'a, (), Error> {
-        Box::pin(async { Ok(()) })
-    }
-    fn retire_project_leader<'a>(&'a self, _: &'a str) -> Reply<'a, (), Error> {
-        Box::pin(async { Ok(()) })
     }
 }
 
@@ -612,6 +589,14 @@ fn steps() -> Vec<Value> {
     step(cancel(&mailed, 1));
 
     // One-offs: completed, expired by misfire, expired by date, run now.
+    // A manual run of a one-off leaves it active for its occurrence.
+    let single = step(reminder("m", once("05T04:50:00")));
+    step(
+        json!({ "tool": "schedule_run_now", "agent": &one, "args": { "schedule_id": format!("{single}.schedule.id"), "request_id": "early" } }),
+    );
+    step(tick());
+    step(at("05T04:50:05"));
+    step(tick());
     step(with(reminder("d", once("05T05:00:00")), json!({})));
     step(at("05T05:00:05"));
     step(tick());
@@ -658,7 +643,7 @@ fn steps() -> Vec<Value> {
 
     // Quota: exhausted beforehand, restored, then a limit told by the program.
     step(
-        json!({ "fake": { "quota": { "status": "exhausted", "pools": [ { "pool_id": "p1", "binding_ids": ["b1", "b1"], "observation": { "source": { "adapter": "claude" }, "windows": [ { "resets_at": "2026-09-06T18:00:00Z" }, { "resets_at": "2026-09-06T16:00:00Z" } ] } } ] } } }),
+        json!({ "fake": { "quota": { "status": "exhausted", "pools": [ { "pool_id": "p1", "binding_ids": ["b1", "b1"], "observation": { "source": { "adapter": "claude" }, "windows": [ { "resets_at": "2026-09-06T01:00:00Z" }, { "resets_at": "2026-09-06T18:00:00Z" }, { "resets_at": "2026-09-06T16:00:00Z" } ] } } ] } } }),
     );
     step(at("06T12:32:20"));
     step(tick());
@@ -775,6 +760,11 @@ fn steps() -> Vec<Value> {
         step(json!({ "run": "restart" }));
         step(tick());
     }
+    // A lost occurrence too close to the following one gives way to it.
+    step(reminder("k", every(60)));
+    step(json!({ "sql": "UPDATE schedules SET grace_policy='until_next' WHERE title='T k'" }));
+    step(at("06T23:30:00"));
+    step(tick());
     steps
 }
 

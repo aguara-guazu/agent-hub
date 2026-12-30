@@ -5,6 +5,7 @@ pub mod archive;
 pub mod contract;
 pub mod operations;
 pub mod ports;
+pub mod quota;
 pub mod runtime;
 pub mod store;
 pub mod synthesizer;
