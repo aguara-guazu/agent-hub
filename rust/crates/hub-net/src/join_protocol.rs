@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
-use hub_contracts::schema;
 use hub_js::{JsString, JsValue};
 
 use crate::limits::{JOIN_LIMIT, frame_limit};
+use crate::schema::is_uuid;
 use crate::{
     JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, JoinTranscript, NetError, NetFuture,
     join_proof_v1, join_proof_v2, same_proof,
@@ -650,8 +650,7 @@ fn strict_keys(value: &JsValue, allowed: &[&str]) -> Result<(), NetError> {
 }
 
 fn validate_request_id(value: &str) -> Result<(), NetError> {
-    let uuid = serde_json::Value::String(value.to_owned());
-    if schema::string().uuid().parse(Some(&uuid)).is_ok() {
+    if is_uuid(value) {
         Ok(())
     } else {
         Err(NetError::invalid("join_invalid", "request inválido"))

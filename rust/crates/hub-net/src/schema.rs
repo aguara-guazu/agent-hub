@@ -5,6 +5,11 @@ use crate::NetError;
 
 const HEX_64: &str = "^[a-f0-9]{64}$";
 
+pub(crate) fn is_uuid(value: &str) -> bool {
+    let value = serde_json::Value::String(value.to_owned());
+    schema::string().uuid().parse(Some(&value)).is_ok()
+}
+
 fn public_identity_schema() -> Schema {
     schema::object(vec![
         ("id", schema::string().regex(HEX_64)),

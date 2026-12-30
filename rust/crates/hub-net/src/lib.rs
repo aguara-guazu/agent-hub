@@ -12,6 +12,7 @@ mod offers;
 mod payload;
 mod positions;
 mod protocol;
+mod restore;
 mod schema;
 mod session;
 mod sync;
@@ -53,6 +54,7 @@ pub use protocol::{
     hello_now, inspect_envelope, inspect_envelope_at, verify_envelope, verify_envelope_at,
     verify_hello, verify_hello_at,
 };
+pub use restore::ExchangePort;
 pub use schema::{validate_invitation, validate_policy};
 pub use session::{PeerSession, ReceivedFrame, SendGate, authenticate_connection};
 pub use sync::{

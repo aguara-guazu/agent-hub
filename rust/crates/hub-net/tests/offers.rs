@@ -374,12 +374,6 @@ struct Member {
     next_at: Option<i64>,
 }
 
-fn node_command(name: &str, fields: Vec<(&str, JsValue)>) -> JsValue {
-    let mut all = vec![("cmd", text(name))];
-    all.extend(fields);
-    command(all)
-}
-
 fn of_member(name: &str, channel: &str, hub: &str) -> JsValue {
     node_command(
         name,
@@ -416,24 +410,6 @@ async fn member_with(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Err(std::io::Error::other(format!("member never reached {status}")).into())
-}
-
-async fn stack(fixture: &Fixture, bootstrap: u16) -> TestResult<JsonProcess> {
-    let data = fixture.path("data");
-    std::fs::create_dir_all(&data)?;
-    let mut command = tokio::process::Command::new("node");
-    command
-        .arg(fixture.path("node/stack.mjs"))
-        .arg(bootstrap.to_string())
-        .arg(&data)
-        .env("HOME", &data);
-    let mut process = JsonProcess::spawn(command).await?;
-    process.event("ready").await?;
-    Ok(process)
-}
-
-fn toggle(on: bool) -> JsValue {
-    node_command("sharing", vec![("on", JsValue::Bool(on))])
 }
 
 /// Answers the next offer as a member and returns the frame it received.
