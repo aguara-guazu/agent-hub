@@ -11,8 +11,8 @@ use hub_js::{JsString, JsValue, KeyOrder, canonical, stringify};
 use crate::limits::{HAVE_LIMIT, PAGE_LIMIT, PULL_LIMIT};
 use crate::positions::{PositionRow, missing, positions, positions_schema, positions_value};
 use crate::{
-    DecodedFrame, MemberPort, NetError, NetFuture, VerifiedEnvelope, authenticate_envelope,
-    inspect_envelope,
+    DecodedFrame, MemberPort, NetError, NetFuture, PeerSession, SendGate, VerifiedEnvelope,
+    authenticate_envelope, inspect_envelope, member_gate,
 };
 
 const PAGE_EVENTS: usize = 50;
@@ -48,9 +48,39 @@ pub struct CommitResult {
     pub local_seq: Option<u64>,
 }
 
+/// A frame of the engine with the gate it has to leave through.
+pub struct SyncReply {
+    pub frame: JsValue,
+    /// Present on the frames that carry channel data.
+    pub gate: Option<SendGate>,
+}
+
+impl SyncReply {
+    fn open(frame: JsValue) -> Self {
+        Self { frame, gate: None }
+    }
+
+    pub async fn send(&self, session: &PeerSession) -> Result<(), NetError> {
+        match &self.gate {
+            Some(gate) => session.send_gated(&self.frame, Arc::clone(gate)).await,
+            None => session.send(&self.frame).await,
+        }
+    }
+}
+
+impl std::fmt::Debug for SyncReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SyncReply")
+            .field("frame", &self.frame)
+            .field("gated", &self.gate.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SyncOutcome {
-    pub replies: Vec<JsValue>,
+    pub replies: Vec<SyncReply>,
     pub committed: Vec<CommitResult>,
     /// Events dropped for good, with the reason.
     pub rejected: Vec<NetError>,
@@ -152,7 +182,7 @@ impl<S: SyncStore> SyncEngine<S> {
         &self,
         connection: ConnectionId,
         peer: &SyncPeer,
-    ) -> Result<Vec<JsValue>, NetError> {
+    ) -> Result<Vec<SyncReply>, NetError> {
         if let Some(found) = self.state().connections.get_mut(&connection) {
             found.announced.clear();
             found.remote.clear();
@@ -181,6 +211,17 @@ impl<S: SyncStore> SyncEngine<S> {
         }
     }
 
+    fn gated(&self, frame: JsValue, channel_id: &str, peer: &SyncPeer) -> SyncReply {
+        SyncReply {
+            frame,
+            gate: Some(member_gate(
+                Arc::clone(&self.store),
+                channel_id,
+                &peer.identity.id,
+            )),
+        }
+    }
+
     async fn shares(&self, channel_id: &str, peer: &SyncPeer) -> Result<bool, NetError> {
         let local = self.store.local_hub_id().await?;
         Ok(self.store.is_member(channel_id, &local).await?
@@ -192,7 +233,7 @@ impl<S: SyncStore> SyncEngine<S> {
         &self,
         connection: ConnectionId,
         peer: &SyncPeer,
-    ) -> Result<Vec<JsValue>, NetError> {
+    ) -> Result<Vec<SyncReply>, NetError> {
         if peer.identity.id == self.store.local_hub_id().await? {
             return Ok(Vec::new());
         }
@@ -221,7 +262,7 @@ impl<S: SyncStore> SyncEngine<S> {
                 let local = positions(self.store.position_rows(&channel_id).await?);
                 frame.push(("positions".into(), positions_value(&local)));
             }
-            frames.push(JsValue::Object(frame));
+            frames.push(self.gated(JsValue::Object(frame), &channel_id, peer));
         }
         Ok(frames)
     }
@@ -231,7 +272,7 @@ impl<S: SyncStore> SyncEngine<S> {
         &self,
         connection: ConnectionId,
         peer: &SyncPeer,
-    ) -> Result<Vec<JsValue>, NetError> {
+    ) -> Result<Vec<SyncReply>, NetError> {
         let mut frames = self.announce(connection, peer).await?;
         let channels: Vec<String> = self
             .state()
@@ -251,7 +292,7 @@ impl<S: SyncStore> SyncEngine<S> {
         connection: ConnectionId,
         peer: &SyncPeer,
         channel_id: &str,
-    ) -> Result<Option<JsValue>, NetError> {
+    ) -> Result<Option<SyncReply>, NetError> {
         let idle = |state: &State| {
             state.connections.get(&connection).and_then(|found| {
                 let last = found.remote(channel_id)?;
@@ -278,7 +319,7 @@ impl<S: SyncStore> SyncEngine<S> {
         if let Some(found) = state.connections.get_mut(&connection) {
             found.requests.insert(channel_id.to_owned(), Request::Asked);
         }
-        Ok(Some(pull_value(channel_id, after)))
+        Ok(Some(SyncReply::open(pull_value(channel_id, after))))
     }
 
     /// An error means a frame that breaks the protocol: the connection is to be closed.
@@ -364,7 +405,7 @@ impl<S: SyncStore> SyncEngine<S> {
         after: u64,
     ) -> Result<SyncOutcome, NetError> {
         let reply = if !self.shares(&channel_id, peer).await? {
-            page_value(None, &channel_id, after, after, Vec::new())
+            SyncReply::open(page_value(None, &channel_id, after, after, Vec::new()))
         } else {
             let mut events = Vec::new();
             let (mut cursor, mut bytes) = (after, 0);
@@ -380,7 +421,8 @@ impl<S: SyncStore> SyncEngine<S> {
             let voided = after.saturating_add(1);
             let voided = (peer.positions && self.store.is_voided(voided).await?).then_some(voided);
             let last = self.store.last_sequence(&channel_id).await?;
-            page_value(voided, &channel_id, cursor, last, events)
+            let page = page_value(voided, &channel_id, cursor, last, events);
+            self.gated(page, &channel_id, peer)
         };
         Ok(SyncOutcome {
             replies: vec![reply],

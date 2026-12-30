@@ -17,8 +17,8 @@ pub struct MemberRecord {
 /// `hub-net` keeps no answer. It asks `is_member` for every announcement, request, page,
 /// replicated event and offer, `member` for the origin of every replicated event and
 /// `channel_creator` for every project offer received. A frame sent behind `member_gate` asks
-/// again before each of its chunks leaves the queue: project offers and join acceptances come
-/// with their gate, and the caller of the sync engine puts one on each `ih_page`.
+/// again before each of its chunks leaves the queue: project offers, join acceptances and the
+/// frames of the sync engine that carry channel data (`ih_have` and pages) come with their gate.
 ///
 /// It does not ask about what it checks itself: the identity of the peer (a `hello` signed over
 /// the transport key), the shape and signature of a replicated event, and that an accepted

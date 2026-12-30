@@ -63,7 +63,7 @@ pub use schema::{validate_invitation, validate_policy};
 pub use session::{PeerSession, ReceivedFrame, SendGate, authenticate_connection};
 pub use sync::{
     CommitEvent, CommitResult, ConnectionId, StoredEvent, SyncEngine, SyncOutcome, SyncPeer,
-    SyncStore,
+    SyncReply, SyncStore,
 };
 pub use wire::{
     DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, MAX_HELLO_BYTES, MAX_PENDING_FRAMES,

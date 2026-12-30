@@ -13,8 +13,8 @@ use hub_net::{
     Identity, JoinAccepted, JoinCoordinator, JoinLeader, JoinPeer, JoinResult, ManagedNetwork,
     MemberPort, MemberRecord, ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic,
     OutgoingJoin, PeerSession, PeeroxideFactory, PositionRow, StoredEvent, SyncEngine, SyncStore,
-    TopicGroups, authenticate_connection, channel_topic, code_key, identity, member_gate,
-    rendezvous_topic, sign,
+    TopicGroups, authenticate_connection, channel_topic, code_key, identity, rendezvous_topic,
+    sign,
 };
 
 #[macro_use]
@@ -188,8 +188,8 @@ impl ExchangePort for Exchange<'_> {
     fn exchange(&self) -> NetFuture<'_, ()> {
         Box::pin(async {
             let peer = self.session.sync_peer();
-            for frame in self.engine.exchange(self.connection, &peer).await? {
-                self.session.send(&frame).await?;
+            for reply in self.engine.exchange(self.connection, &peer).await? {
+                reply.send(self.session).await?;
             }
             self.asked.fetch_add(1, Ordering::AcqRel);
             Ok(())
@@ -370,16 +370,7 @@ impl<'a> Replica<'a> {
                     assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
                     assert!(outcome.interrupted.is_none(), "{:?}", outcome.interrupted);
                     for reply in outcome.replies {
-                        if text_field(&reply, "type").as_deref() == Some("ih_page") {
-                            let gate = member_gate(
-                                Arc::clone(self.log),
-                                &self.log.channel,
-                                &peer.identity.id,
-                            );
-                            session.send_gated(&reply, gate).await?;
-                        } else {
-                            session.send(&reply).await?;
-                        }
+                        reply.send(session).await?;
                     }
                 }
                 _ => {}
@@ -398,8 +389,8 @@ impl<'a> Replica<'a> {
         let started = tokio::time::Instant::now();
         while started.elapsed() < WAIT {
             node.command(node_command("tick", Vec::new())).await?;
-            for frame in self.engine.tick(self.connection, &peer).await? {
-                session.send(&frame).await?;
+            for reply in self.engine.tick(self.connection, &peer).await? {
+                reply.send(session).await?;
             }
             self.receive(session, QUIET).await?;
             let held = self.log.ids()?;
