@@ -928,6 +928,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-daemon"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "hex",
+ "hub-gateway",
+ "hub-js",
+ "hub-mcp",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "hub-gateway"
 version = "0.0.0"
 dependencies = [

@@ -8,6 +8,8 @@ mod json;
 mod schema;
 mod store;
 
+pub use json::pretty;
+
 pub use flow::{Callback, Outcome, Provider, ProviderOptions};
 pub use store::{OAuthStore, StoreError};
 
