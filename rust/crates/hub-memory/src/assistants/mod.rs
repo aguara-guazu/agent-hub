@@ -1,11 +1,13 @@
 //! The resident assistants of the projects.
 
 pub mod agenda;
+pub mod attention;
 pub mod cases;
 pub mod clock;
 pub mod context;
 pub mod inbox;
 pub mod jira;
+pub mod model;
 pub mod notion;
 pub mod notion_reader;
 pub mod portfolio;
@@ -19,6 +21,37 @@ use std::sync::LazyLock;
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use regress::Regex;
+
+/// Whether what a process left pending has nobody to finish it: no process, this one, or a dead one.
+fn abandoned_at_startup(pid: &hub_js::JsValue) -> bool {
+    let hub_js::JsValue::Number(pid) = pid else {
+        return true;
+    };
+    let pid = *pid as u32;
+    pid == 0 || pid == std::process::id() || !process_exists(pid)
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
+    pid.is_some_and(|pid| test_kill_process(pid) != Err(Errno::SRCH))
+}
+
+/// When the processes cannot be listed, it is taken as existing.
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt as _;
+    let listing = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .output();
+    listing.map_or(true, |output| {
+        !output.status.success()
+            || String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+    })
+}
 
 /// `String.prototype.trim`.
 fn trimmed(text: &str) -> &str {
