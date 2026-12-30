@@ -373,9 +373,9 @@ async fn a_disconnected_client_gets_its_files_back() {
         assert!(home.join(".claude/skills/alpha").exists());
     }
 
-    // An answer without the list of agents disconnects nobody.
+    // An answer without a readable list of agents disconnects nobody.
     let kept = std::fs::read_to_string(stage.state.join("agents.json")).unwrap();
-    for listed in ["absent", "null"] {
+    for listed in ["absent", "null", "hole", "empty", "kindless"] {
         hub(&origin, &format!("/__roster?as={listed}"));
         let report = app.sync_once(true, 0).await.unwrap();
         assert!(

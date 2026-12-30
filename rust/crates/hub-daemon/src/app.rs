@@ -210,10 +210,16 @@ fn list<'a>(record: &'a JsValue, key: &str) -> &'a [JsValue] {
     }
 }
 
-/// The agents of a bootstrap. An answer without the list is not one that disconnects them all.
+/// The agents of a bootstrap. An answer without the list, or with an agent that cannot be told
+/// apart, is not one that disconnects them.
 fn agents_of(boot: &JsValue) -> Result<Vec<JsValue>, Error> {
+    let identified = |agent: &JsValue| {
+        ["id", "cli_kind"]
+            .iter()
+            .all(|key| !field(agent, key).is_empty())
+    };
     match boot.get("agents") {
-        Some(JsValue::Array(items)) => Ok(items.clone()),
+        Some(JsValue::Array(items)) if items.iter().all(identified) => Ok(items.clone()),
         _ => Err(Error(
             "el control plane devolvió una respuesta sin la lista de agentes".into(),
         )),
