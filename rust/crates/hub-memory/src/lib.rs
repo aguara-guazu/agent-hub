@@ -8,6 +8,7 @@ pub mod connectors;
 pub mod context;
 pub mod data;
 pub mod decisions;
+pub mod engines;
 pub mod error;
 pub mod jobs;
 pub mod log;

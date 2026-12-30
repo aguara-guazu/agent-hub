@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "common/machine.rs"]
+mod machine;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +30,7 @@ use hub_memory::{
 use hub_store::snapshot::SnapshotOptions;
 use hub_store::vault::Vault;
 use hub_store::{Database, DatabaseOptions, Param, Secret};
+use machine::Machine;
 use serde_json::{Value, json};
 
 struct Session;
@@ -80,6 +83,10 @@ impl Drop for Folder {
 }
 
 fn config(folder: &Path, switches: Arc<dyn Switches>) -> Config {
+    config_with(folder, switches, Arc::new(Machine::default()))
+}
+
+fn config_with(folder: &Path, switches: Arc<dyn Switches>, engines: Arc<Machine>) -> Config {
     Config {
         directory: folder.to_owned(),
         logs: folder.join("logs"),
@@ -94,6 +101,7 @@ fn config(folder: &Path, switches: Arc<dyn Switches>) -> Config {
             hub_database: Some(folder.join("hub.db")),
             ..SnapshotOptions::default()
         },
+        engines,
     }
 }
 
@@ -179,8 +187,15 @@ async fn seen(memory: &Memory, asked: &Value) -> Value {
     let headers = names.map(|name| header(name).map(|(_, value)| value));
     match answer.body {
         Body::Bytes(content) => json!([answer.status, STANDARD.encode(content), headers]),
-        Body::Json(value) => json!([answer.status, value.to_serde()]),
-        _ => panic!(),
+        Body::File(path) => {
+            let content = std::fs::read(path).unwrap();
+            json!([answer.status, STANDARD.encode(content), headers])
+        }
+        Body::Json(value) => match header("Cache-Control") {
+            Some((_, kept)) => json!([answer.status, value.to_serde(), kept]),
+            None => json!([answer.status, value.to_serde()]),
+        },
+        Body::Empty => json!([answer.status, null]),
     }
 }
 
@@ -306,6 +321,107 @@ fn worlds() -> Vec<World> {
     ]
 }
 
+/// `LAST` and `LAST_PATH` are the last copy made. Two of these end with one waiting to be put back.
+fn backups() -> Vec<World> {
+    // A test that is not run by `cargo` would sign with the key of whoever runs it.
+    assert!(std::env::var_os("AGENTHUB_BACKUP_AUTH_KEY").is_some());
+    let list = || get("/api/memory/backups");
+    let copy = || post("/api/memory/backups", json!({}));
+    let one = |path: &str| get(&format!("/api/memory/backups/{path}"));
+    let export = |input| {
+        let body = json!({ "operation": "export_backup", "input": input });
+        post("/api/memory/call", body)
+    };
+    let restore = |body| post("/api/memory/restore", body);
+    let from = |path: &str| restore(json!({ "path": path }));
+    let missing = "00000000-0000-4000-8000-000000000009";
+    let nobody = |mut asked: Value| {
+        asked["nobody"] = true.into();
+        asked
+    };
+    let all = vec![
+        list(),
+        copy(),
+        list(),
+        one("LAST/download"),
+        one(&format!("{missing}/download")),
+        one("x/download"),
+        one(JOB),
+        one(missing),
+        one("LAST"),
+        one("x"),
+        export(json!({})),
+        export(json!({ "reason": "a" })),
+        export(Value::Null),
+        list(),
+        nobody(list()),
+        nobody(copy()),
+        nobody(one("LAST/download")),
+        nobody(one(JOB)),
+        nobody(from("LAST_PATH")),
+        restore(json!({})),
+        restore(json!({ "path": "" })),
+        restore(json!({ "path": 1 })),
+        restore(json!({ "path": "/".repeat(4001) })),
+        restore(json!({ "path": "/a", "allow_unauthenticated": "x", "other": 1 })),
+        json!({ "method": "POST", "url": "/api/memory/restore" }),
+        from("copia.ahb"),
+        from("DIRECTORY/nada.ahb"),
+        from("DIRECTORY/notas/nada.ahb"),
+        from("DIRECTORY/carpeta"),
+        from("DIRECTORY/notas"),
+        from("DIRECTORY/cortado.ahb"),
+        from("DIRECTORY/memory-v1.sqlite"),
+        from("LAST_PATH"),
+        from("LAST_PATH"),
+        restore(json!({ "path": "LAST_PATH", "allow_unauthenticated": true })),
+        copy(),
+        get("/api/memory/status"),
+        list(),
+    ];
+    let filled = |folder: &Folder| {
+        let backups = folder.0.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(folder.0.join("carpeta")).unwrap();
+        std::fs::write(backups.join(format!("{JOB}.json")), "{\"a\":1}").unwrap();
+        std::fs::write(backups.join("roto.ahb"), "AHUBSNAP1\nroto").unwrap();
+        std::fs::write(folder.0.join("cortado.ahb"), "AHUBSNAP1\n\0\0\0\u{1}").unwrap();
+        std::fs::write(folder.0.join("notas"), "nada").unwrap();
+        folder.sql(&["INSERT INTO entities(id,kind,title) VALUES\
+             ('00000000-0000-4000-8000-0000000000a1','project','A')"]);
+    };
+    let mut worlds = vec![world("backups", all, filled)];
+    if cfg!(unix) {
+        let closed = vec![copy(), from("DIRECTORY/cerrado.ahb"), from("LAST_PATH")];
+        worlds.push(world("closed", closed, |folder| {
+            let file = folder.0.join("cerrado.ahb");
+            std::fs::write(&file, "AHUBSNAP1\n").unwrap();
+            let mut access = std::fs::metadata(&file).unwrap().permissions();
+            #[cfg(unix)]
+            std::os::unix::fs::PermissionsExt::set_mode(&mut access, 0);
+            std::fs::set_permissions(&file, access).unwrap();
+        }));
+    }
+    worlds
+}
+
+/// Puts the last copy that `seen` tells about, and the folder of its world, in a request.
+fn filled_in(asked: &Value, folder: &Path, last: &Value) -> Value {
+    let text = |value: &str| {
+        let folder = serde_json::to_string(folder).unwrap();
+        let path = last["path"].to_string();
+        let id = last["id"].as_str().unwrap_or("LAST");
+        let inside = |text: &str| text.trim_matches('"').to_owned();
+        let value = value.replace("DIRECTORY", &inside(&folder));
+        let value = match last["path"].is_string() {
+            true => value.replace("LAST_PATH", &inside(&path)),
+            false => value,
+        };
+        value.replace("LAST", id)
+    };
+    serde_json::from_str(&text(&asked.to_string())).unwrap()
+}
+
 async fn operation(memory: &Memory, operation: &str, input: Value) -> Value {
     let asked = json!({ "operation": operation, "input": input });
     let (status, answer) = ask(memory, &post("/api/memory/call", asked)).await;
@@ -410,6 +526,70 @@ fn copied(from: &Path, to: &Path) {
     }
 }
 
+/// Where two answers differ, with what each has.
+fn apart(ours: &Value, theirs: &Value) -> Vec<String> {
+    let inside = |keys: Vec<String>, at: &dyn Fn(&Value, &str) -> Value| {
+        let differ = keys.into_iter().flat_map(|key| {
+            let below = apart(&at(ours, &key), &at(theirs, &key));
+            below.into_iter().map(move |line| format!("{key}.{line}"))
+        });
+        differ.collect()
+    };
+    match (ours, theirs) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys = a.keys().chain(b.keys().filter(|key| !a.contains_key(*key)));
+            inside(keys.cloned().collect(), &|value, key| {
+                value.get(key).cloned().unwrap_or("(nada)".into())
+            })
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            let keys = (0..a.len()).map(|at| at.to_string());
+            inside(keys.collect(), &|value, key| {
+                value[key.parse::<usize>().unwrap()].clone()
+            })
+        }
+        _ if ours == theirs => Vec::new(),
+        _ => vec![format!(" {ours} | {theirs}")],
+    }
+}
+
+/// Each program makes its own copies: only what they say has to be the same.
+fn comparable_copy(copy: &mut Value) {
+    let id = copy["id"].as_str().unwrap().to_owned();
+    let of = |value: &mut Value| {
+        let text = value.as_str().unwrap().replace(&id, "ID");
+        *value = match text.rfind("backups") {
+            Some(at) => text[at..].into(),
+            None => text.into(),
+        };
+    };
+    of(&mut copy["path"]);
+    let made = copy["created_at"].as_str().unwrap().len();
+    if copy.get("snapshot_id").is_some() {
+        assert_eq!(copy["created_at"], copy["exported_at"]);
+        assert_eq!(copy["generation"].take().as_str().unwrap().len(), 36);
+        of(&mut copy["snapshot_id"]);
+        of(&mut copy["download_url"]);
+        copy["exported_at"] = Value::Null;
+        for size in ["bytes", "excess"] {
+            copy["retention"][size] = (copy["retention"][size].as_f64().unwrap() > 0.0).into();
+        }
+        for database in copy["databases"].as_array_mut().unwrap() {
+            for sum in ["sha256", "raw_sha256"] {
+                assert_eq!(database[sum].take().as_str().unwrap().len(), 64);
+            }
+            assert!(database["bytes"].take().as_f64().unwrap() > 0.0);
+            assert!(database["sqlite_version"].take().is_string());
+        }
+    }
+    // The one that is not a copy keeps the name of its file.
+    if id.len() == 36 {
+        copy["id"] = "ID".into();
+    }
+    copy["created_at"] = made.into();
+    copy["bytes"] = (copy["bytes"].as_f64().unwrap() > 0.0).into();
+}
+
 /// What does not depend on the program that answers.
 fn comparable(url: &str, answer: &mut Value) {
     if url.ends_with("/report") && answer[0] == 200 {
@@ -429,6 +609,26 @@ fn comparable(url: &str, answer: &mut Value) {
             *at = at.is_string().into();
         }
     }
+    if url.ends_with("/download") && answer[0] == 200 {
+        let content = STANDARD.decode(answer[1].as_str().unwrap()).unwrap();
+        assert!(content.starts_with(b"AHUBSNAP1\n"));
+        answer[1] = Value::Null;
+        let name = answer[2][1].as_str().unwrap().len();
+        answer[2][1] = name.into();
+    }
+    for copy in match &mut answer[1] {
+        Value::Array(copies) => copies.iter_mut().collect(),
+        copy => vec![copy],
+    } {
+        if copy.get("header_valid").is_some() || copy.get("snapshot_id").is_some() {
+            comparable_copy(copy);
+        }
+        if copy.get("staging").is_some() {
+            let (staging, generation) = (copy["staging"].take(), copy["generation"].take());
+            let name = format!(".restore-{}", generation.as_str().unwrap());
+            assert!(staging.as_str().unwrap().ends_with(&name));
+        }
+    }
     // Every answer moves it a different number of times.
     if url.contains("/revision") && answer[0] == 200 {
         assert!(answer[1]["revision"].as_u64().unwrap() >= 1);
@@ -436,15 +636,9 @@ fn comparable(url: &str, answer: &mut Value) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn it_answers_as_1_0_3() {
-    let mut worlds = worlds();
-    worlds.push(files_and_projects().await);
-    let base = Folder::new("case");
-    let case: Vec<Value> = worlds
-        .iter()
-        .map(|world| json!({ "directory": world.theirs.0, "requests": world.requests }))
-        .collect();
+/// What 1.0.3 answers to each of the worlds, and how it names the system.
+fn reference(name: &str, case: &[Value]) -> Value {
+    let base = Folder::new(name);
     let file = base.0.join("case.json");
     std::fs::write(&file, json!(case).to_string()).unwrap();
     let output = Command::new("node")
@@ -458,16 +652,33 @@ async fn it_answers_as_1_0_3() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_answers_as_1_0_3() {
+    let mut worlds = worlds();
+    worlds.push(files_and_projects().await);
+    worlds.extend(backups());
+    let case: Vec<Value> = worlds
+        .iter()
+        .map(|world| json!({ "directory": world.theirs.0, "requests": world.requests }))
+        .collect();
+    let expected = reference("case", &case);
     let system = expected["system"].as_str().unwrap();
     for (world, theirs) in worlds.iter().zip(expected["answers"].as_array().unwrap()) {
         let memory = memory(&world.ours);
+        let mut last = Value::Null;
         for (asked, theirs) in world.requests.iter().zip(theirs.as_array().unwrap()) {
+            let asked = &filled_in(asked, &world.ours.0, &last);
             let url = asked["url"].as_str().unwrap();
             let theirs = theirs.to_string();
             let theirs = theirs.replace(system, "SYSTEM");
             let mut theirs: Value = serde_json::from_str(&theirs).unwrap();
             let mut ours = seen(&memory, asked).await;
+            if ours[1].get("snapshot_id").is_some() {
+                last = ours[1].clone();
+            }
             comparable(url, &mut ours);
             comparable(url, &mut theirs);
             // Nobody started the queue of either.
@@ -475,10 +686,472 @@ async fn it_answers_as_1_0_3() {
                 assert_eq!(ours[1]["worker"]["state"].take(), "starting");
                 assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
             }
-            assert_eq!(ours, theirs, "{:?}: {asked}", world.ours.0);
+            let differ = apart(&ours, &theirs);
+            assert!(differ.is_empty(), "{asked}: {differ:#?}");
         }
         memory.close().await.unwrap();
     }
+}
+
+/// What the settings of the engines are asked for, with the state of the engines before.
+fn engines() -> Vec<(World, Vec<&'static str>)> {
+    let says = |says: Value| json!({ "engines": says });
+    let tick = || json!({ "tick": true });
+    let asked = || json!({ "asked": true });
+    let settings = || {
+        let query = "SELECT key,value FROM settings WHERE key LIKE 'ai%' ORDER BY key";
+        json!({ "sql": query })
+    };
+    let jobs = || {
+        let query = "SELECT kind,payload,dedupe_key,state FROM jobs ORDER BY dedupe_key";
+        json!({ "sql": query })
+    };
+    let ran = || [tick(), asked(), settings()];
+    let put = |url: &str, body: Value| json!({ "method": "PUT", "url": url, "body": body });
+    let ready = || json!({ "state": "ready" });
+    let models = |ids: Value| json!({ "installed": true, "models": ids });
+    let mut worlds = Vec::new();
+    let mut add = |name: &str, requests: Vec<Value>, off: Vec<&'static str>, stored: &[&str]| {
+        worlds.push((world(name, requests, |folder| folder.sql(stored)), off));
+    };
+
+    // From nothing, and every model as it comes.
+    let mut requests = vec![says(json!({ "preferred": "claude_code",
+        "claude_code": models(json!([{ "id": "a" }, { "id": "b", "default": true }])) }))];
+    requests.push(get("/api/memory/status"));
+    requests.extend(ran());
+    requests.push(get("/api/memory/status"));
+    requests.extend(ran());
+    for model in ["embeddings", "ocr", "decoder", "vision", "audio", "speech"] {
+        requests.push(says(json!({ model: ready() })));
+        requests.extend(ran());
+        requests.push(jobs());
+    }
+    let sources = [
+        "INSERT INTO entities(id,kind,title) VALUES('00000000-0000-4000-8000-0000000000a1','document','A'),\
+         ('00000000-0000-4000-8000-0000000000a2','document','B'),('00000000-0000-4000-8000-0000000000a3','document','C')",
+        "INSERT INTO sources(id,entity_id,provider,account,external_id,status) VALUES\
+         ('00000000-0000-4000-8000-0000000000b1','00000000-0000-4000-8000-0000000000a1','manual','','a','active'),\
+         ('00000000-0000-4000-8000-0000000000b2','00000000-0000-4000-8000-0000000000a2','manual','','b','active'),\
+         ('00000000-0000-4000-8000-0000000000b3','00000000-0000-4000-8000-0000000000a3','manual','','c','deleted')",
+        "INSERT INTO versions(id,source_id,content_hash,original_path) VALUES\
+         ('00000000-0000-4000-8000-0000000000c1','00000000-0000-4000-8000-0000000000b1','h1','p1'),\
+         ('00000000-0000-4000-8000-0000000000c3','00000000-0000-4000-8000-0000000000b3','h3','p3')",
+        "UPDATE sources SET current_version_id='00000000-0000-4000-8000-0000000000c1' WHERE external_id='a'",
+        "UPDATE sources SET current_version_id='00000000-0000-4000-8000-0000000000c3' WHERE external_id='c'",
+    ];
+    add("fresh", requests, vec![], &sources);
+
+    // The model each engine begins with.
+    let first = |engine: &str, more: Value| {
+        let mut requests = vec![says(json!({ "preferred": engine })), says(more)];
+        requests.extend(ran());
+        requests.extend(ran());
+        requests
+    };
+    let named = |name: &str, family: &str| json!({ "name": name, "family": family });
+    let cases = [
+        (
+            "codex_cli",
+            json!({ "codex_cli": models(json!([{ "id": "x" }, { "id": "y" }])) }),
+        ),
+        ("codex_cli", json!({ "codex_cli": models(json!([])) })),
+        (
+            "codex_cli",
+            json!({ "codex_cli": models(json!([{ "name": "sin id", "default": true }])) }),
+        ),
+        ("kiro", json!({})),
+        (
+            "opencode",
+            json!({ "opencode": models(json!([{ "id": "p/m" }, { "id": "p/n", "default": true }])) }),
+        ),
+        (
+            "opencode",
+            json!({ "opencode": { "installed": true, "models": [], "detail": "Conectá" } }),
+        ),
+        (
+            "ollama",
+            json!({ "ollama": [named("nomic-embed-text", "nomic-bert"), named("BGE", "Bert"),
+            named("Embed2", ""), named("llama", "llama"), named("otro", "")] }),
+        ),
+        ("ollama", json!({ "ollama": [named("bge", "bert")] })),
+        ("ollama", json!({ "ollama": [] })),
+        ("ollama", json!({})),
+        ("deepseek", json!({})),
+    ];
+    for (at, (engine, more)) in cases.into_iter().enumerate() {
+        add(&format!("first-{at}"), first(engine, more), vec![], &[]);
+    }
+
+    // Settings of a version that prepared nothing, or prepared another model.
+    let old = "INSERT INTO settings(key,value) VALUES('ai','{\"extraction\":\"ollama\",\"extraction_model\":\"m\",\"de_mas\":1}')";
+    let other = "INSERT INTO settings(key,value) VALUES('ai_defaults','{\"target\":\"viejo\",\"embedding_state\":\"ready\"}')";
+    let mut requests: Vec<Value> = ran().into();
+    let native = "/api/memory/embeddings/native";
+    let failed = json!({ "state": "error", "error": "Sin red" });
+    requests.push(says(json!({ "embeddings": failed })));
+    requests.extend(ran());
+    requests.push(says(json!({ "embeddings": { "state": "missing" } })));
+    requests.extend(ran());
+    requests.extend([
+        get(native),
+        post(&format!("{native}/install"), json!({})),
+        asked(),
+        settings(),
+    ]);
+    requests.extend(ran());
+    requests.extend([
+        post(&format!("{native}/cancel"), json!({})),
+        asked(),
+        settings(),
+    ]);
+    requests.push(says(json!({ "embeddings": { "state": "missing" } })));
+    requests.extend(ran());
+    requests.extend([post(&format!("{native}/install"), json!({})), asked()]);
+    requests.push(says(json!({ "embeddings": { "state": "error" } })));
+    requests.extend(ran());
+    requests.push(says(json!({ "embeddings": ready() })));
+    requests.extend(ran());
+    requests.extend([post(&format!("{native}/install"), json!({})), asked()]);
+    requests.extend(ran());
+    requests.push(jobs());
+    add("old", requests, vec![], &[old]);
+    add("other", ran().into(), vec![], &[old, other]);
+    add("other-only", ran().into(), vec![], &[other]);
+
+    // Who decides about the models of files.
+    let media = |value: &str| format!("INSERT INTO settings(key,value) VALUES('media','{value}')");
+    let ready_first = || {
+        let mut requests = vec![says(json!({ "embeddings": ready() }))];
+        requests.extend(ran());
+        requests
+    };
+    add(
+        "media-off",
+        ready_first(),
+        vec![],
+        &[&media("{\"automatic\":false}")],
+    );
+    add(
+        "media-wrong",
+        ready_first(),
+        vec![],
+        &[&media("{\"language\":\"xx\"}")],
+    );
+    add(
+        "media-more",
+        ready_first(),
+        vec![],
+        &[&media("{\"otra\":1}")],
+    );
+    add("media-module", ready_first(), vec!["transcriptions"], &[]);
+
+    // What the person saves while a slow program answers stays.
+    let meanwhile =
+        "UPDATE settings SET value=json_set(value,'$.extraction_model','elegido') WHERE key='ai'";
+    let slow = json!({ "preferred": "kiro", "kiro": models(json!([{ "id": "a" }])), "meanwhile": meanwhile });
+    let mut requests = vec![says(slow)];
+    requests.extend(ran());
+    requests.push(says(json!({ "meanwhile": null })));
+    requests.extend(ran());
+    requests.push(says(
+        json!({ "preferred": "opencode", "opencode": models(json!([{ "id": "p/m" }])) }),
+    ));
+    requests.extend([
+        post("/api/memory/defaults/provider", json!({})),
+        asked(),
+        settings(),
+    ]);
+    requests.extend(ran());
+    requests.push(says(json!({ "preferred": "deepseek" })));
+    requests.extend([
+        post("/api/memory/defaults/provider", json!({})),
+        asked(),
+        settings(),
+    ]);
+    add("meanwhile", requests, vec![], &[]);
+
+    // What the person saves.
+    let whole = json!({ "extraction": "ollama", "extraction_model": "m", "extraction_reasoning_effort": "",
+        "embeddings_enabled": false, "embedding_model": "otro", "ollama_url": "http://127.0.0.1:11434",
+        "remote_processing_enabled": false, "identity_auto_merge": false, "project_auto_assign": false });
+    let with = |more: Value| {
+        let mut body = whole.clone();
+        for (key, value) in more.as_object().unwrap() {
+            match value.is_null() {
+                true => drop(body.as_object_mut().unwrap().remove(key)),
+                false => body[key] = value.clone(),
+            }
+        }
+        put("/api/memory/ai", body)
+    };
+    let remote = |engine: &str, model: &str| {
+        with(
+            json!({ "extraction": engine, "extraction_model": model, "remote_processing_enabled": true,
+            "extraction_reasoning_effort": "high" }),
+        )
+    };
+    let unused = |engine: &str, model: &str| {
+        with(json!({ "extraction": engine, "extraction_model": model }))
+    };
+    let wrong = [
+        json!({ "method": "PUT", "url": "/api/memory/ai" }),
+        put("/api/memory/ai", json!({})),
+        with(json!({ "otra": 1 })),
+        with(json!({ "extraction": "gemini" })),
+        with(json!({ "extraction_model": "x".repeat(201) })),
+        with(json!({ "extraction_reasoning_effort": "muy alto" })),
+        with(json!({ "extraction_reasoning_effort": "x".repeat(81) })),
+        with(json!({ "embedding_model": "" })),
+        with(json!({ "embeddings_enabled": "true" })),
+        with(json!({ "ollama_url": "127.0.0.1" })),
+        with(json!({ "ollama_url": "http://192.168.0.2:11434" })),
+        with(json!({ "ollama_url": "http://localhost.otra.com" })),
+        with(json!({ "ollama_url": "ftp://localhost" })),
+        unused("opencode", "sin barra"),
+        unused("opencode", "p/"),
+        unused("opencode", " p/m"),
+        unused("opencode", "p/m m"),
+        unused("codex_cli", "-m"),
+        unused("codex_cli", "a b"),
+        unused("kiro", "a\u{7f}"),
+        remote("opencode", ""),
+        remote("claude_code", ""),
+        remote("deepseek", " "),
+        remote("deepseek", ""),
+        remote("ollama", ""),
+    ];
+    let mut requests: Vec<Value> = wrong.into();
+    requests.extend([asked(), settings()]);
+    let good = [
+        with(json!({})),
+        with(
+            json!({ "extraction_reasoning_effort": null, "identity_auto_merge": null, "project_auto_assign": null }),
+        ),
+        with(json!({ "ollama_url": " http://[::1]:11434/ " })),
+        with(json!({ "ollama_url": "https://LOCALHOST/algo/" })),
+        unused("opencode", ""),
+        unused("opencode", "p/m/n"),
+        unused("codex_cli", ""),
+        unused("codex_cli", &"\u{f1}".repeat(200)),
+        remote("disabled", ""),
+        remote("ollama", "m"),
+        remote("deepseek", "m"),
+        remote("opencode", "p/m"),
+        remote("claude_code", "m"),
+        remote("codex_cli", "m"),
+        remote("kiro", "m"),
+    ];
+    for request in good {
+        requests.extend([request, asked(), settings()]);
+    }
+    let refused = json!({ "status": 409, "detail": "El proveedor rechazó el acceso" });
+    requests.push(says(json!({ "refused": refused })));
+    requests.extend([
+        remote("kiro", "otro"),
+        remote("opencode", "p/otro"),
+        unused("kiro", "otro"),
+        asked(),
+        settings(),
+    ]);
+    requests.push(says(json!({ "refused": null })));
+    let program = |url: &str, body: Value| post(&format!("/api/memory/{url}/test"), body);
+    requests.extend([
+        program("opencode", json!({ "model": "p/m" })),
+        program(
+            "opencode",
+            json!({ "model": "p/m", "reasoning_effort": "high" }),
+        ),
+        program("opencode", json!({ "model": "m" })),
+        program(
+            "opencode",
+            json!({ "model": "", "reasoning_effort": "a b", "otra": 1 }),
+        ),
+        program("extraction-cli/kiro", json!({ "model": "m" })),
+        program(
+            "extraction-cli/claude_code",
+            json!({ "model": "m", "reasoning_effort": "low" }),
+        ),
+        program("extraction-cli/codex_cli", json!({ "model": "-m" })),
+        program("extraction-cli/opencode", json!({ "model": "m" })),
+        program("extraction-cli/kiro", json!({})),
+        get("/api/memory/opencode"),
+        get("/api/memory/extraction-cli/kiro"),
+        get("/api/memory/extraction-cli/otra"),
+        asked(),
+    ]);
+    add("saved", requests, vec![], &[]);
+
+    // The native model is chosen before it is here, over other settings or none, and once it is.
+    let native_on = || {
+        with(
+            json!({ "embeddings_enabled": true, "embedding_model": "embeddinggemma-2-native-q8-v1" }),
+        )
+    };
+    let native_off = || with(json!({ "embedding_model": "embeddinggemma-2-native-q8-v1" }));
+    let other_on = || with(json!({ "embeddings_enabled": true }));
+    let choose = |choices: Vec<Value>| {
+        let mut requests = Vec::new();
+        for choice in choices {
+            requests.extend([
+                choice,
+                json!({ "pause": true }),
+                tick(),
+                asked(),
+                settings(),
+            ]);
+        }
+        requests
+    };
+    add(
+        "chosen",
+        choose(vec![native_on(), native_on()]),
+        vec![],
+        &[],
+    );
+    let mut requests = choose(vec![
+        other_on(),
+        native_on(),
+        native_off(),
+        other_on(),
+        native_on(),
+    ]);
+    requests.push(says(json!({ "embeddings": ready() })));
+    requests.extend(ran());
+    requests.extend(choose(vec![
+        native_on(),
+        native_off(),
+        native_on(),
+        other_on(),
+        native_on(),
+    ]));
+    requests.push(jobs());
+    add("chosen-over", requests, vec!["transcriptions"], &[]);
+
+    // The credentials.
+    let kiro = "/api/memory/credentials/kiro";
+    let deepseek = "/api/memory/credentials/deepseek";
+    let kept = |key: &str| json!({ "file": format!("secrets/{key}.json") });
+    let delete = |url: &str| json!({ "method": "DELETE", "url": url });
+    let nobody = |mut asked: Value| {
+        asked["nobody"] = true.into();
+        asked
+    };
+    let requests = vec![
+        get(kiro),
+        delete(kiro),
+        put(kiro, json!({ "api_key": " clave-de-prueba " })),
+        kept("kiro"),
+        get(kiro),
+        put(kiro, json!({ "api_key": "con espacio" })),
+        put(kiro, json!({ "api_key": "  " })),
+        put(kiro, json!({ "api_key": "x".repeat(4001) })),
+        put(kiro, json!({ "api_key": 1, "otra": 1 })),
+        put(kiro, json!({})),
+        kept("kiro"),
+        delete(kiro),
+        kept("kiro"),
+        get(kiro),
+        put(deepseek, json!({ "api_key": " clave de prueba " })),
+        kept("deepseek"),
+        put(deepseek, json!({ "api_key": "" })),
+        put(deepseek, json!({ "api_key": "x".repeat(2001) })),
+        json!({ "method": "PUT", "url": deepseek }),
+        kept("deepseek"),
+        nobody(get(kiro)),
+        nobody(delete(kiro)),
+        nobody(put(kiro, json!({ "api_key": "a" }))),
+        nobody(put(deepseek, json!({ "api_key": "a" }))),
+        nobody(native_on()),
+        nobody(get(native)),
+        nobody(post(&format!("{native}/install"), json!({}))),
+        nobody(post("/api/memory/defaults/provider", json!({}))),
+        nobody(get("/api/memory/opencode")),
+        nobody(get("/api/memory/extraction-cli/kiro")),
+        asked(),
+    ];
+    add("keys", requests, vec![], &[]);
+    worlds
+}
+
+struct Without(Vec<&'static str>);
+
+impl Switches for Without {
+    fn enabled(&self, module: ModuleId) -> bool {
+        !self.0.contains(&module.as_str())
+    }
+    fn collaboration(&self) -> bool {
+        true
+    }
+}
+
+/// Neither program has the same clock.
+fn undated(value: &mut Value) {
+    match value {
+        Value::String(text) if hub_js::parse_date(text).is_some() && text.len() == 24 => {
+            *value = "FECHA".into();
+        }
+        Value::Array(items) => items.iter_mut().for_each(undated),
+        Value::Object(fields) => fields.values_mut().for_each(undated),
+        _ => {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engines_are_set_up_as_in_1_0_3() {
+    let worlds = engines();
+    let case = worlds.iter().map(|(world, off)| {
+        json!({ "directory": world.theirs.0, "requests": world.requests, "off": off })
+    });
+    let expected = reference("engines", &case.collect::<Vec<_>>());
+    let expected = expected["answers"].as_array().unwrap();
+    let mut different = Vec::new();
+    for ((world, off), theirs) in worlds.iter().zip(expected) {
+        let machine = Arc::new(Machine {
+            database: world.ours.file(),
+            says: Mutex::new(json!({})),
+            asked: Mutex::default(),
+        });
+        let switches = Arc::new(Without(off.clone()));
+        let config = config_with(&world.ours.0, switches, machine.clone());
+        let memory = Memory::new(config, modules);
+        for (step, theirs) in world.requests.iter().zip(theirs.as_array().unwrap()) {
+            let mut ours = if let Some(says) = step.get("engines") {
+                machine.says(says);
+                json!([200, null])
+            } else if step.get("asked").is_some() {
+                json!([200, std::mem::take(&mut *machine.asked.lock().unwrap())])
+            } else if step.get("tick").is_some() {
+                let done = memory.open().await.unwrap().setup.tick().await;
+                json!([200, done.err().map(|error| error.to_string())])
+            } else if step.get("pause").is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                json!([200, null])
+            } else if let Some(query) = step["sql"].as_str() {
+                let db = memory.open().await.unwrap().store.context.db.clone();
+                let rows = db.query(query.to_owned(), vec![]).await.unwrap();
+                json!([200, hub_memory::sql::jsons(&rows).unwrap().to_serde()])
+            } else if let Some(name) = step["file"].as_str() {
+                json!([200, std::fs::read_to_string(world.ours.0.join(name)).ok()])
+            } else {
+                seen(&memory, step).await
+            };
+            let mut theirs = theirs.clone();
+            let url = step["url"].as_str().unwrap_or_default();
+            if url.ends_with("/status") {
+                assert_eq!(ours[1]["worker"]["state"].take(), "starting");
+                assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
+            }
+            undated(&mut ours);
+            undated(&mut theirs);
+            let differ = apart(&ours, &theirs);
+            if !differ.is_empty() {
+                different.push(format!("{:?} {step}: {differ:#?}", world.ours.0));
+            }
+        }
+        memory.close().await.unwrap();
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
 }
 
 /// 1.0.3 draws the page itself, so only what goes around it is known here.
@@ -754,7 +1427,7 @@ async fn a_backup_waits_for_who_writes_and_lets_them_go_on() {
     let open = memory.open().await.unwrap();
     let agents = |fleet: usize, work: usize| *watched.busy.lock().unwrap() = Busy { fleet, work };
     agents(1, 0);
-    let receipt = open.create_snapshot(None, false).await.unwrap();
+    let receipt = open.backups.create(None, false).await.unwrap();
     let backups = folder.0.join("backups");
     let backup = |id: &str| {
         let files = std::fs::read_dir(&backups).unwrap().flatten();
@@ -763,19 +1436,22 @@ async fn a_backup_waits_for_who_writes_and_lets_them_go_on() {
             .count()
     };
     assert!(backup(&receipt.id) > 0);
-    let copying = open.create_snapshot(None, true);
+    let copying = open.backups.create(None, true);
     let during = async {
         while !open.admission.is_closed() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        open.busy(None).await.unwrap().work
+        open.backups.busy(None).await.unwrap().work
     };
     let (copied, during) = tokio::join!(copying, during);
     let error = copied.unwrap_err();
-    assert_eq!((during, open.busy(None).await.unwrap().work), (1, 0));
+    assert_eq!(
+        (during, open.backups.busy(None).await.unwrap().work),
+        (1, 0)
+    );
     assert_eq!(error.to_string(), "backup_barrier_timeout");
     agents(0, 1);
-    let error = open.create_snapshot(None, false).await.unwrap_err();
+    let error = open.backups.create(None, false).await.unwrap_err();
     assert_eq!(error.to_string(), "backup_barrier_timeout");
     assert!(!open.admission.is_closed());
     let asked = watched.asked.lock().unwrap().clone();

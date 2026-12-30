@@ -59,8 +59,9 @@ const model = async (url, { body: sent }) => {
     ? { choices: [{ finish_reason: "stop", message: { content: text } }], usage: { prompt_tokens: 3, completion_tokens: 4 }, model: "answered" }
     : { message: { content: text }, prompt_eval_count: 3, eval_count: 4, model: "answered" })
 }
-const embed = async (texts) => {
-  asked.push({ embed: texts })
+/** `query` only when the native model is asked. */
+const embed = async (texts, query = null) => {
+  asked.push({ embed: texts, query })
   if (says.deaf) throw new Error("no answer")
   return texts.map((text) => {
     const vector = Array(8).fill(0.25)

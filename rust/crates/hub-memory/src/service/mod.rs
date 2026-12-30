@@ -1,8 +1,10 @@
 //! The memory from its opening to its close, and what it answers while it cannot open.
 
 pub mod admission;
+pub mod backups;
 mod integrity;
 pub mod revisions;
+pub mod setup;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -16,12 +18,9 @@ use hub_contracts::memory::id;
 use hub_contracts::schema::{Schema, any, array, coerced_number, object, string};
 use hub_js::JsValue;
 use hub_store::paths::{MEMORY_FILE, PREVIOUS_MEMORY_FILE};
-use hub_store::snapshot::{
-    Barrier, CreateOptions, Receipt, RecoveryAction, Resume, SnapshotOptions, SnapshotStore,
-};
+use hub_store::snapshot::{RecoveryAction, SnapshotOptions, SnapshotStore};
 use hub_store::vault::Vault;
 use hub_store::{Database, DatabaseOptions, Transaction};
-use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::Caller;
@@ -29,24 +28,25 @@ use crate::ai::{AiConfig, NATIVE_EMBEDDING_MODEL};
 use crate::cancel::{Cancel, CancelHandle};
 use crate::context::{Context, Host, Signals, Switches, SystemClock};
 use crate::data::{Data, head, js, object as value, to_text};
+use crate::engines::Engines;
 use crate::error::{Error, Result};
 use crate::jobs::{Runner, Wake, Worker};
 use crate::log::{Log, tail};
-use crate::module::{Access, Busy, Call, Module, Request, Response, Route, Scope};
+use crate::module::{Access, Call, Module, Request, Response, Route, Scope};
 use crate::registry::{Doors, Registry};
 use crate::report::{Problem, build};
 use crate::sql::{count, json, one, text};
 use crate::store::Store;
-use admission::{Admission, Work};
+use admission::Admission;
+use backups::Backups;
 use revisions::Revisions;
+use setup::Setup;
 
 const UNAVAILABLE: &str = "La memoria local no está disponible";
 /// The data of a version whose format this one does not read yet.
 const OLDER_DATA: &str = "memory_older_data";
 const POLL: Duration = Duration::from_secs(25);
 const TIDY_AFTER: Duration = Duration::from_secs(30);
-/// For the writers to stop before a backup.
-const QUIET: Duration = Duration::from_secs(3);
 
 /// They belong to no module: they answer with all of them off, and while the memory cannot open.
 pub const ROUTES: &[Route] = &[
@@ -80,6 +80,7 @@ pub struct Config {
     pub switches: Arc<dyn Switches>,
     pub google_redirect_url: String,
     pub snapshots: SnapshotOptions,
+    pub engines: Arc<dyn Engines>,
 }
 
 /// What the modules are built with.
@@ -142,7 +143,8 @@ pub struct Open {
     pub registry: Arc<Registry>,
     pub admission: Arc<Admission>,
     pub worker: Worker,
-    snapshots: Arc<SnapshotStore>,
+    pub backups: Arc<Backups>,
+    pub setup: Arc<Setup>,
     stop: CancelHandle,
     stopping: Cancel,
     background: Mutex<Vec<JoinHandle<()>>>,
@@ -345,8 +347,22 @@ impl Memory {
         };
         let jobs = self.signals.jobs.clone();
         let wake = jobs.clone();
+        let (stop, stopping) = Cancel::pair();
+        let backups = Arc::new(Backups::new(
+            store.clone(),
+            self.snapshots.clone(),
+            wiring.admission.clone(),
+        ));
+        let mut modules = (self.build)(&wiring);
+        modules.push(Arc::new(backups::Doors(backups.clone())));
+        let setup = Arc::new(Setup::new(
+            store.clone(),
+            self.config.engines.clone(),
+            stopping.clone(),
+        ));
+        modules.push(Arc::new(setup::Doors(setup.clone())));
         let registry = Registry::new(
-            (self.build)(&wiring),
+            modules,
             Arc::new(store.clone()),
             context.switches.clone(),
             move || wake.kick(),
@@ -355,14 +371,15 @@ impl Memory {
             self.signals.log(&format!("[memory] {defect}"));
             ContractError::internal()
         })?);
+        backups.watch(&registry);
         registry.prepare().await?;
-        let (stop, stopping) = Cancel::pair();
         Ok(Arc::new(Open {
             worker: Worker::new(Runner::new(context, registry.clone()), jobs),
             store,
             registry,
             admission: wiring.admission,
-            snapshots: self.snapshots.clone(),
+            backups,
+            setup,
             stop,
             stopping,
             background: Mutex::default(),
@@ -574,7 +591,8 @@ impl Open {
             .background
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        background.extend([tidy, check]);
+        let setup = tokio::spawn(self.setup.clone().keep());
+        background.extend([tidy, check, setup]);
     }
 
     fn counts(sql: &Transaction<'_>) -> Result<Data> {
@@ -648,80 +666,6 @@ impl Open {
         status.set("ready", true);
         status.set("state", "ready");
         Ok(status.into_value())
-    }
-
-    /// What a stop would lose or repeat, without the short work of `except`.
-    pub async fn busy(&self, except: Option<Work>) -> Result<Busy> {
-        let query = "SELECT count(*) AS count FROM jobs WHERE state='running'";
-        let jobs = self.store.read(|sql| one(sql, query, &[])).await?;
-        let mut busy = self.registry.busy().await?;
-        busy.work += count(jobs.as_ref(), "count") as usize;
-        busy.work += self.admission.active_except(except);
-        Ok(busy)
-    }
-
-    /// Returns what [`Open::resume`] needs once nobody writes.
-    async fn pause(&self, fleet_too: bool) -> Result<String> {
-        let token = self.admission.close().await?;
-        let quiet = async {
-            self.registry.pause().await?;
-            loop {
-                let busy = self.busy(Some(Work::Backup)).await?;
-                if busy.work == 0 && (busy.fleet == 0 || !fleet_too) {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        let failed = match tokio::time::timeout(QUIET, quiet).await {
-            Ok(Ok(())) => return Ok(token),
-            Ok(Err(error)) => error,
-            Err(_) => Error::Store(hub_store::Error::rejected("backup_barrier_timeout")),
-        };
-        self.resume(&token).await;
-        Err(failed)
-    }
-
-    async fn resume(&self, token: &str) {
-        let resumed = self.registry.resume().await;
-        let reopened = self.admission.reopen(token).await;
-        let signals = &self.store.context.signals;
-        if let Err(error) = resumed.map_err(Error::from).and(reopened) {
-            signals.log(&format!("[memory] resume: {error}"));
-        }
-    }
-
-    /// Copies every database and file of the hub while nobody writes. `fleet_too` also asks that
-    /// no agent of the fleet be alive.
-    pub async fn create_snapshot(
-        self: &Arc<Self>,
-        reason: Option<String>,
-        fleet_too: bool,
-    ) -> Result<Receipt> {
-        let _permit = self.admission.enter(Work::Backup)?;
-        let (open, runtime) = (self.clone(), Handle::current());
-        blocking(move || {
-            let barrier: Barrier<'_> = Box::new(|| {
-                let paused = runtime.block_on(open.pause(fleet_too));
-                let token = paused.map_err(|error| match error {
-                    Error::Store(error) => error,
-                    Error::Refused(error) => hub_store::Error::Rejected {
-                        code: error.code.unwrap_or(error.message),
-                        status: error.status,
-                    },
-                })?;
-                let (open, runtime) = (open.clone(), runtime.clone());
-                let resume: Resume = Box::new(move || runtime.block_on(open.resume(&token)));
-                Ok(resume)
-            });
-            let options = CreateOptions {
-                barrier: Some(barrier),
-                originals: Some(&open.store.context.db),
-                reason: reason.as_deref(),
-            };
-            Ok(open.snapshots.create(options)?)
-        })
-        .await
     }
 
     async fn close(&self) -> Result<(), ContractError> {

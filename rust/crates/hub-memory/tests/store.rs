@@ -14,7 +14,9 @@ use std::time::Duration;
 use common::{AllOn, Nobody, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_js::{JsValue, stringify};
-use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage, Usage};
+use hub_memory::ai::{
+    AiConfig, Embeddings, Extracted, Extraction, Infer, NATIVE_EMBEDDING_MODEL, PdfPage, Usage,
+};
 use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
 use hub_memory::data::{canonical, hash, js, object};
 use hub_memory::projects::operations::{Neighbors, Projects};
@@ -231,11 +233,12 @@ impl Infer for Outside {
         &'a self,
         config: &'a AiConfig,
         texts: Vec<String>,
-        _: bool,
+        query: bool,
         _: &'a Cancel,
     ) -> Reply<'a, Embeddings, JobFailure> {
         let deaf = self.says.lock().unwrap()["deaf"] == true;
-        self.remember(json!({ "embed": texts }));
+        let native = config.embedding_model == NATIVE_EMBEDDING_MODEL;
+        self.remember(json!({ "embed": texts, "query": native.then_some(query) }));
         Box::pin(async move {
             match deaf {
                 true => Err(JobFailure::default()),
