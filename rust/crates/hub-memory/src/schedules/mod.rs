@@ -1,10 +1,15 @@
 //! What runs at a given time.
 
+pub mod activation;
 pub mod admin;
 pub mod archive;
+pub mod automation;
+mod automation_routes;
 pub mod contract;
+pub mod git;
 pub mod operations;
 pub mod ports;
+pub mod push_policy;
 pub mod quota;
 pub mod runtime;
 pub mod store;

@@ -1,6 +1,6 @@
 //! The `schedules` module: its tools, its routes and what it offers to the others.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use hub_contracts::ContractError;
 use hub_contracts::error::{check, parse};
@@ -14,12 +14,17 @@ use hub_store::Transaction;
 use serde_json::{Value, json};
 
 use super::Agenda;
+use super::activation::Activations;
 use super::admin::{Admin, Principal};
+use super::automation_routes::{
+    AUTOMATION, BRANCHES, ONE_REPOSITORY, REPOSITORIES, route as owner,
+};
 use super::contract::{RUN_STATES, STATES, TARGETS, TEMPLATES, recurrence_schema};
+use super::runtime::Runtime;
 use super::store::{Ledger, RunFilter};
 use crate::data::{js, new_id, object as record, string as text_of};
 use crate::error::{Error, Result};
-use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::module::{Access, Busy, Call, Module, Operation, Reply, Request, Response, Route};
 use crate::sql::jsons;
 use crate::{Scope, sql};
 
@@ -210,6 +215,9 @@ const OPERATIONS: &[Operation] = &[
     Operation::write("schedule_delete").input(&MUTATION),
     Operation::write("schedule_run_now").input(&RUN_NOW),
     Operation::read("schedule_runs").input(&RUNS).scoped(),
+    Operation::read("project_automation_status").scoped(),
+    Operation::write("project_automation_activate"),
+    Operation::write("push_propose"),
 ];
 
 const LISTING: &str = "/api/memory/schedules";
@@ -251,10 +259,20 @@ const ROUTES: &[Route] = &[
     route("POST", RUNNING).body_limit(4096),
     route("GET", RESTRICTIONS),
     route("POST", LIFTING).body_limit(1024),
+    owner("GET", AUTOMATION),
+    owner("PUT", AUTOMATION).body_limit(32_768),
+    owner("POST", REPOSITORIES).body_limit(8192),
+    owner("PUT", ONE_REPOSITORY).body_limit(8192),
+    owner("DELETE", ONE_REPOSITORY),
+    owner("PUT", REPOSITORIES).body_limit(32_768),
+    owner("GET", BRANCHES),
 ];
 
 pub struct Schedules {
     pub admin: Admin,
+    pub automation: Activations,
+    /// The clock; without one the module only serves what is asked of it.
+    pub runtime: Option<Arc<Runtime>>,
 }
 
 fn number_of(input: &Value, key: &str) -> f64 {
@@ -301,11 +319,24 @@ fn schedule_of(answer: &JsValue) -> JsValue {
 }
 
 impl Schedules {
-    pub fn new(admin: Admin) -> Self {
-        Self { admin }
+    pub fn new(admin: Admin, automation: Activations) -> Self {
+        Self {
+            admin,
+            automation,
+            runtime: None,
+        }
+    }
+
+    /// Ties the clock to the life of the module.
+    pub fn running(mut self, runtime: Arc<Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     async fn tool(&self, call: Call) -> Result<JsValue> {
+        if !call.operation.starts_with("schedule_") {
+            return self.automation_tool(call).await;
+        }
         let agent = call.caller.agent;
         let agent = agent.filter(|agent| !agent.agent_id.is_empty());
         check(
@@ -441,6 +472,9 @@ impl Schedules {
         let owner = || Principal::Human("owner".to_owned());
         let scope = Scope::default;
         let ok = |value: JsValue| Ok(Response::json(200, value));
+        if route.path.starts_with("/api/memory/projects/") {
+            return self.automation_route(route, request).await;
+        }
         match (route.method, route.path) {
             ("GET", LISTING) => {
                 let input = query(&request, &LIST_QUERY)?;
@@ -594,6 +628,53 @@ impl Module for Schedules {
 
     fn schedule_requires(&self) -> &'static [ModuleId] {
         &[ModuleId::Schedules]
+    }
+
+    fn start(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.start();
+        }
+    }
+
+    fn busy(&self) -> Reply<'_, Busy> {
+        let busy = self.runtime.as_ref().map(|runtime| runtime.busy());
+        Box::pin(async move { Ok(busy.unwrap_or_default()) })
+    }
+
+    fn pause(&self) -> Reply<'_, ()> {
+        Box::pin(async {
+            if let Some(runtime) = &self.runtime {
+                runtime.pause().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn resume(&self) -> Reply<'_, ()> {
+        Box::pin(async {
+            if let Some(runtime) = &self.runtime {
+                runtime.resume();
+            }
+            Ok(())
+        })
+    }
+
+    fn modules_changed(&self, _changed: ModuleId) -> Reply<'_, ()> {
+        Box::pin(async {
+            if let Some(runtime) = &self.runtime {
+                runtime.modules_changed();
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&self) -> Reply<'_, ()> {
+        Box::pin(async {
+            if let Some(runtime) = &self.runtime {
+                runtime.close().await;
+            }
+            Ok(())
+        })
     }
 }
 

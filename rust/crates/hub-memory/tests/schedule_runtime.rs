@@ -15,11 +15,13 @@ use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, parse, parse_date, stringify};
 use hub_memory::agents::runtime::Process;
 use hub_memory::ai::Extraction;
+use hub_memory::schedules::activation::{Activations, Session, Sessions};
 use hub_memory::schedules::admin::{Admin, Waker};
 use hub_memory::schedules::contract::{
     AttentionLine, Availabilities, Availability, DecisionRequest, DeliveryReceipt, Effects,
     Refusal, Teams, Templates,
 };
+use hub_memory::schedules::git::InstalledGit;
 use hub_memory::schedules::operations::Schedules;
 use hub_memory::schedules::ports::{
     Engine, Processes, Quota, RunEvents, SynthesisFailure, Synthesized, Synthesizer, Usability,
@@ -336,13 +338,22 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
             owner_id: "owner".into(),
         },
     );
-    let schedules = Arc::new(Schedules::new(Admin {
+    let admin = Admin {
         store: store.clone(),
         templates,
         effects: Some(world.clone()),
         zone,
         waker: world.clone(),
-    }));
+    };
+    // No step of the clock reaches the activation of a project.
+    let activations = Activations {
+        store: store.clone(),
+        sessions: Arc::new(NoSessions),
+        teams: None,
+        admin: admin.clone(),
+        git: Arc::new(InstalledGit),
+    };
+    let schedules = Arc::new(Schedules::new(admin, activations));
     let modules: Vec<Arc<dyn Module>> = vec![schedules];
     let registry = Registry::new(modules, Arc::new(store), Arc::new(Admitted), || {}).unwrap();
 
@@ -766,6 +777,18 @@ fn steps() -> Vec<Value> {
     step(at("06T23:30:00"));
     step(tick());
     steps
+}
+
+struct NoSessions;
+
+impl Sessions for NoSessions {
+    fn session<'a>(
+        &'a self,
+        _: &'a AgentContext,
+        _: Option<&'a str>,
+    ) -> Reply<'a, Option<Session>, Error> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[tokio::test]
