@@ -251,7 +251,7 @@ await writeFile(new URL("functions.json", import.meta.url), table(functions))
 
 const operations = [...new Set([...modules.appModules.flatMap(module => [...module.operations, ...module.operationPrefixes.flatMap(prefix => [`${prefix}x`, prefix])]), "unknown", "", "team_join", "chat_interhub_join", "shared_status", "schedule_list", "project_automation_status"])]
 const prefixes = modules.appModules.flatMap(module => [...module.routes, ...module.destinations, ...Object.keys(module.routeRequires ?? {})])
-const paths = [...new Set([...prefixes.flatMap(prefix => [prefix, `${prefix}/`, `${prefix}/x/:id`, `${prefix}x`]), "/", "/health", "/api/modules", "/api/memory/projects/:id", "/api/memory/projects/:id/automation", "/api/memory/schedules/runs/:runId"])]
+const paths = [...new Set([...prefixes.flatMap(prefix => [prefix, `${prefix}/`, `${prefix}/x/:id`, `${prefix}x`]), "/", "/health", "/api/modules", "/api/memory/projects/:id", "/api/memory/projects/:id/automation", "/api/memory/schedules/runs/:runId", "/api/memory/chat/native", ...["", "/login", "/cancel", "/code"].map(action => `/api/memory/teams/claude-session${action}`)])]
 const jobs = [...new Set([...modules.appModules.flatMap(module => module.jobs), "unknown"])]
 const moduleCases = {
   definitions: modules.appModules,
