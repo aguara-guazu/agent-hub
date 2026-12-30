@@ -818,6 +818,12 @@ async fn an_interrupted_turn_leaves_the_terminal_open() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// A notification whose text would end the bracketed paste and submit on its own.
+fn hostile_delivery() -> Value {
+    let context = "Delivery\u{1b}[201~\rdialog\r\ndone\u{7f}";
+    json!({ "Watch": [{ "body": { "context": context, "messages": [1] } }] })
+}
+
 /// The keys of a person, each after a marker of the output or a pause.
 enum Key {
     After(&'static str, &'static str),
@@ -1006,14 +1012,14 @@ async fn native_interfaces_match_the_reference() {
         let reference = base.join(format!("{scenario}-node"));
         let bin = fake_claude(&reference);
         state(&reference, &broker, "claude_code");
-        broker.script(&delivery()).await;
+        broker.script(&hostile_delivery()).await;
         let wanted_code = tokio::task::block_in_place(|| reference_tui(&reference, &bin, &keys()));
         let wanted = reported(broker.log().await, &reference);
         let wanted_input = received(&reference);
 
         let ported = base.join(format!("{scenario}-rust"));
         let bin = fake_claude(&ported);
-        broker.script(&delivery()).await;
+        broker.script(&hostile_delivery()).await;
         let code = tui(&ported, &broker, &bin, &keys()).await;
         let found = reported(broker.log().await, &ported);
 
