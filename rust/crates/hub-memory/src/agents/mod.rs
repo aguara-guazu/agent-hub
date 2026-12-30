@@ -29,6 +29,7 @@ pub mod teams;
 pub mod threads;
 pub mod turns;
 pub mod usage;
+pub mod watchdog;
 pub mod work;
 
 /// The Hub itself, and those of another hub, among the authors of the messages.
