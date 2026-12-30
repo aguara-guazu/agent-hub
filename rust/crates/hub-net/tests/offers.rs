@@ -9,11 +9,11 @@ use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::JsValue;
 use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, HubNetwork, Identity, JoinAccepted,
-    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep, NetError, NetFuture,
-    NetworkConfig, NetworkTopic, OfferAnswer, OfferCoordinator, OfferOutcome, OfferPort,
-    OfferStatus, OfferTarget, PeerSession, ProjectOffer, authenticate_connection, channel_topic,
-    check_frame, digest, frame_limit, identity, offer_answered_retry_at_ms, offer_retry_at_ms,
-    rendezvous_topic, sign,
+    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep, ManagedNetwork,
+    ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic, OfferAnswer, OfferCoordinator,
+    OfferOutcome, OfferPort, OfferStatus, OfferTarget, PeerSession, PeeroxideFactory, ProjectOffer,
+    TopicGroups, authenticate_connection, channel_topic, check_frame, digest, frame_limit,
+    identity, offer_answered_retry_at_ms, offer_retry_at_ms, rendezvous_topic, sign,
 };
 
 mod support;
@@ -280,6 +280,32 @@ async fn accept(mut network: HubNetwork, who: &Identity) -> TestResult<Link> {
         .ok_or_else(|| std::io::Error::other("network stopped before connection"))?;
     let session = authenticate_connection(connection, who, network.public_key(), &[]).await?;
     Ok(Link { network, session })
+}
+
+/// `link` over the network the module switches start and stop.
+async fn managed_link(
+    managed: &mut ManagedNetwork<PeeroxideFactory>,
+    groups: &TopicGroups,
+    who: &Identity,
+) -> TestResult<PeerSession> {
+    let on = ModuleState {
+        sharing: true,
+        agents: true,
+    };
+    for _ in 0..18 {
+        let driver = managed
+            .driver_mut()
+            .ok_or_else(|| std::io::Error::other("network is off"))?;
+        let waited = tokio::time::timeout(Duration::from_secs(5), driver.next_connection()).await;
+        if let Ok(connection) = waited {
+            let connection = connection.ok_or_else(|| std::io::Error::other("network stopped"))?;
+            let local = driver.public_key();
+            return Ok(authenticate_connection(connection, who, local, &[]).await?);
+        }
+        managed.apply(on, &TopicGroups::default()).await?;
+        managed.apply(on, groups).await?;
+    }
+    Err(std::io::Error::other("no connection").into())
 }
 
 /// Next frame of `kind`, skipping the announcements 1.0.1 sends on its own.
@@ -563,6 +589,42 @@ async fn offers_of_a_real_1_0_1_creator_and_their_retries() -> TestResult {
     member_with(&mut node, &channel, &rust_hub, "accepted").await?;
     session.close().await;
     running.shutdown().await?;
+
+    let mut managed = ManagedNetwork::new(
+        PeeroxideFactory,
+        NetworkConfig {
+            bootstrap: vec![format!("127.0.0.1:{port}")],
+            bind_host: "127.0.0.1".to_owned(),
+            max_peers: 8,
+        },
+    );
+    let groups = TopicGroups {
+        shared_projects: Vec::new(),
+        interhub: wanted(&[channel_bytes]),
+    };
+    for (sharing, agents) in [
+        (true, true),
+        (true, false),
+        (true, true),
+        (false, true),
+        (true, true),
+    ] {
+        managed
+            .apply(ModuleState { sharing, agents }, &groups)
+            .await?;
+        assert_eq!(managed.running(), sharing && agents);
+        if !managed.running() {
+            offers.reset()?;
+            continue;
+        }
+        let mut session = managed_link(&mut managed, &groups, &who).await?;
+        node.command(of_member("forget_offer", &channel, &rust_hub))
+            .await?;
+        answer_offer(&offers, &mut session, &mut node, false).await?;
+        member_with(&mut node, &channel, &rust_hub, "accepted").await?;
+        session.close().await;
+    }
+    managed.stop().await?;
 
     let stranger = hub("CgoK", "Rust stranger")?;
     let Link {
