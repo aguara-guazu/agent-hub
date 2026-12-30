@@ -24,6 +24,7 @@ use crate::connectors::mail_text::{Address, addresses, html_to_text, strip_quote
 use crate::connectors::values::{filled, given, items, or_null, present, shown};
 use crate::data::{Data, head, js, list, object, string, to_text};
 use crate::decisions::exclusions::is_excluded_any;
+use crate::decisions::exclusions::{CONTROL_HEADER, referenced_message_ids};
 use crate::module::JobFailure;
 use crate::projects::files::{file_text, mime};
 use crate::projects::sources::FRAGMENT_UNITS;
@@ -47,8 +48,6 @@ const WINDOW_DAYS: i64 = 90;
 const MAX_BODY: usize = 200_000;
 const MAX_ATTACHMENT: f64 = 25_000_000.0;
 /// The header of the control messages of the hub, which are never read.
-const CONTROL_HEADER: &str = "x-agent-hub-control";
-
 static TEXT_ATTACHMENT: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::with_flags(r"\.(txt|md|csv|tsv|json|log|ya?ml)$", "i").ok());
 static PDF_NAME: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::with_flags(r"\.pdf$", "i").ok());
@@ -62,7 +61,6 @@ static ATTACHED: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::with_flags(r"^attachment", "i").ok());
 static CHARSET: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::with_flags(r#"charset="?([^";\s]+)"#, "i").ok());
-static MESSAGE_ID: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"<[^<>\s]{1,998}>").ok());
 
 impl From<crate::error::Error> for Failed {
     fn from(error: crate::error::Error) -> Self {
@@ -103,7 +101,7 @@ fn search_query(since: &str, until: Option<&str>) -> String {
 }
 
 /// Base64 in either alphabet, with or without padding, as `Buffer.from` reads it.
-fn decode(data: &str) -> Vec<u8> {
+pub(crate) fn decode(data: &str) -> Vec<u8> {
     let config = GeneralPurposeConfig::new()
         .with_decode_padding_mode(DecodePaddingMode::Indifferent)
         .with_decode_allow_trailing_bits(true);
@@ -450,17 +448,9 @@ impl Import<'_> {
         if let Some(thread) = filled(message.get("threadId")) {
             refs.push(("thread", to_text(thread)));
         }
-        let mut cited = HashSet::new();
-        for name in ["Message-ID", "In-Reply-To", "References"] {
-            let value = header(name).unwrap_or_default();
-            let found = MESSAGE_ID.as_ref().map(|form| form.find_iter(&value));
-            for found in found.into_iter().flatten() {
-                let reference = value[found.range()].to_owned();
-                if cited.insert(reference.clone()) {
-                    refs.push(("rfc_message_id", reference));
-                }
-            }
-        }
+        let cited = ["Message-ID", "In-Reply-To", "References"].map(header);
+        let cited = referenced_message_ids(cited);
+        refs.extend(cited.into_iter().map(|id| ("rfc_message_id", id)));
         if self.control(mailbox, refs).await? {
             return Ok(false);
         }

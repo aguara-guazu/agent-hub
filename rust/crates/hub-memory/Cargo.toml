@@ -10,12 +10,14 @@ publish.workspace = true
 base64.workspace = true
 encoding_rs.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
 hub-contracts.workspace = true
 hub-js.workspace = true
 hub-net.workspace = true
 hub-store.workspace = true
 icu_normalizer.workspace = true
 regress.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -27,7 +29,6 @@ uuid.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
