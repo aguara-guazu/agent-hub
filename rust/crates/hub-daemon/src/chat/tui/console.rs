@@ -6,7 +6,7 @@ mod system {
 
     use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 
-    use rustix::termios::LocalModes;
+    use rustix::termios::{LocalModes, OutputModes};
 
     pub struct RawMode(Termios);
 
@@ -46,6 +46,18 @@ mod system {
     }
 
     impl RawMode {
+        /// Raw input that leaves the processing of the output, so a line feed still returns.
+        pub fn enter_input() -> io::Result<Self> {
+            let raw = Self::enter()?;
+            let stdin = io::stdin();
+            let mut modes = tcgetattr(&stdin)?;
+            modes
+                .output_modes
+                .insert(OutputModes::OPOST | OutputModes::ONLCR);
+            tcsetattr(&stdin, OptionalActions::Now, &modes)?;
+            Ok(raw)
+        }
+
         /// Puts the standard input in raw mode until the value is dropped.
         pub fn enter() -> io::Result<Self> {
             let stdin = io::stdin();
@@ -150,6 +162,11 @@ mod system {
     }
 
     impl RawMode {
+        /// Raw input; the output keeps its own mode.
+        pub fn enter_input() -> io::Result<Self> {
+            Self::enter()
+        }
+
         /// Puts the console input in raw mode until the value is dropped.
         pub fn enter() -> io::Result<Self> {
             let original = get(STD_INPUT_HANDLE)?;
