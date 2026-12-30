@@ -345,10 +345,12 @@ async fn a_job_waits_while_a_module_it_needs_is_off() {
     };
     let registry = registry(&world, vec![Arc::new(module)]);
     assert!(registry.job_module("sync").is_some() && registry.job_module("media").is_none());
-    assert!(registry.blocked_jobs().is_empty());
+    // What nobody here can run stays in the queue.
+    let blocked = |kind| registry.blocked_jobs().contains(&kind);
+    assert!(!blocked("sync") && !blocked("process") && blocked("media"));
     *world.off.lock().unwrap() = vec![ModuleId::Connections];
     assert!(!registry.job_enabled("sync") && registry.job_enabled("process"));
-    assert!(registry.blocked_jobs().contains(&"sync"));
+    assert!(blocked("sync") && !blocked("process"));
     *world.off.lock().unwrap() = vec![ModuleId::Memory];
     assert!(!registry.job_enabled("sync") && !registry.job_enabled("process"));
 }

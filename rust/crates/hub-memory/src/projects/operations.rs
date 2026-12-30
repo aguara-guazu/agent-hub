@@ -12,15 +12,17 @@ use hub_js::JsValue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::ai::Infer;
 use crate::data::{js, new_id, object as value};
 use crate::error::Result;
-use crate::module::{Call, Module, Operation, Reply};
+use crate::jobs::enqueue;
+use crate::module::{Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply};
 use crate::presence::{project_for_agent, shared_without_folder};
 use crate::projects::deletion::Farewell;
 use crate::projects::entities::{check_projects, link, require_entity, unlink};
+use crate::projects::index;
 use crate::projects::people::merge_people;
 use crate::projects::{evidence, listing, records};
-use crate::queue::enqueue;
 use crate::sql::text;
 use crate::store::Store;
 use crate::{AgentContext, Caller};
@@ -104,6 +106,7 @@ const OPERATIONS: &[Operation] = &[
 pub struct Projects {
     store: Store,
     others: Arc<dyn Farewell>,
+    infer: Arc<dyn Infer>,
 }
 
 #[derive(Deserialize)]
@@ -125,8 +128,12 @@ fn typed<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, ContractErr
 }
 
 impl Projects {
-    pub fn new(store: Store, others: Arc<dyn Farewell>) -> Self {
-        Self { store, others }
+    pub fn new(store: Store, others: Arc<dyn Farewell>, infer: Arc<dyn Infer>) -> Self {
+        Self {
+            store,
+            others,
+            infer,
+        }
     }
 
     /// An agent keeps to the project it is in unless the person asked for another one.
@@ -341,7 +348,25 @@ impl Module for Projects {
         OPERATIONS
     }
 
+    fn jobs(&self) -> &'static [&'static str] {
+        &["index_entities"]
+    }
+
     fn call(&self, call: Call) -> Reply<'_, JsValue> {
         Box::pin(async { Ok(self.run(call).await?) })
+    }
+
+    fn run_job<'a>(&'a self, job: &'a Job, run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
+        Box::pin(async {
+            match job.kind.as_str() {
+                "index_entities" => index::index(&self.store, &*self.infer, run).await?,
+                _ => return Err(ContractError::internal().into()),
+            }
+            Ok(JobEnd::Completed)
+        })
+    }
+
+    fn schedule(&self) -> Reply<'_, Option<i64>> {
+        Box::pin(async { Ok(index::schedule(&self.store).await?) })
     }
 }

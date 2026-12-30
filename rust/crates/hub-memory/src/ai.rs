@@ -1,0 +1,98 @@
+//! The engines the person chose, and what the memory asks of them.
+
+use hub_js::JsValue;
+use hub_store::Transaction;
+
+use crate::cancel::Cancel;
+use crate::data::{string, truthy};
+use crate::error::Result;
+use crate::module::{JobFailure, Reply};
+use crate::sql::one;
+
+/// Vectors of different models never share an index: the id carries precision and revision.
+pub const NATIVE_EMBEDDING_MODEL: &str = "embeddinggemma-2-native-q8-v1";
+
+/// The `ai` row of the settings over the defaults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiConfig {
+    pub extraction: String,
+    pub extraction_model: String,
+    pub extraction_reasoning_effort: String,
+    pub embeddings_enabled: bool,
+    pub embedding_model: String,
+    pub ollama_url: String,
+    pub remote_processing_enabled: bool,
+    /// Identities and duplicates with high confidence are applied without waiting for a review.
+    pub identity_auto_merge: bool,
+    /// A source without project goes to the one the model names with high confidence.
+    pub project_auto_assign: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            extraction: "disabled".into(),
+            extraction_model: "deepseek-flash".into(),
+            extraction_reasoning_effort: String::new(),
+            embeddings_enabled: false,
+            embedding_model: NATIVE_EMBEDDING_MODEL.into(),
+            ollama_url: "http://127.0.0.1:11434".into(),
+            remote_processing_enabled: false,
+            identity_auto_merge: true,
+            project_auto_assign: true,
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn load(sql: &Transaction<'_>) -> Result<Self> {
+        let row = one(sql, "SELECT value FROM settings WHERE key='ai'", &[])?;
+        let stored = row.as_ref().map_or(Ok(None), |row| row.json("value"))?;
+        Ok(stored.map_or_else(Self::default, Self::over_defaults))
+    }
+
+    fn over_defaults(stored: &JsValue) -> Self {
+        let defaults = Self::default();
+        let text = |key: &str, default: String| string(stored.get(key)).unwrap_or(default);
+        let flag = |key: &str, default: bool| match stored.get(key) {
+            None => default,
+            value => truthy(value),
+        };
+        Self {
+            extraction: text("extraction", defaults.extraction),
+            extraction_model: text("extraction_model", defaults.extraction_model),
+            extraction_reasoning_effort: text(
+                "extraction_reasoning_effort",
+                defaults.extraction_reasoning_effort,
+            ),
+            embeddings_enabled: flag("embeddings_enabled", defaults.embeddings_enabled),
+            embedding_model: text("embedding_model", defaults.embedding_model),
+            ollama_url: text("ollama_url", defaults.ollama_url),
+            remote_processing_enabled: flag(
+                "remote_processing_enabled",
+                defaults.remote_processing_enabled,
+            ),
+            identity_auto_merge: flag("identity_auto_merge", defaults.identity_auto_merge),
+            project_auto_assign: flag("project_auto_assign", defaults.project_auto_assign),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Embeddings {
+    pub model: String,
+    /// One for each text, in their order.
+    pub vectors: Vec<Vec<f64>>,
+}
+
+/// The models that turn content into vectors, with the engine of `config`.
+pub trait Infer: Send + Sync {
+    /// `query` when the texts are searched for rather than stored.
+    fn embed<'a>(
+        &'a self,
+        config: &'a AiConfig,
+        texts: Vec<String>,
+        query: bool,
+        cancel: &'a Cancel,
+    ) -> Reply<'a, Embeddings, JobFailure>;
+}

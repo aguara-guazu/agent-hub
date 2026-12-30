@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::caller::Caller;
 use crate::cancel::Cancel;
+use crate::error::Error;
 
 pub type Reply<'a, T, E = ContractError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
@@ -255,25 +256,38 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobEnd {
     Completed,
-    /// The module left the job in the queue with a later date.
-    Waiting,
+    /// Back to the queue for this long, without spending the attempt.
+    Later(Duration),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct JobFailure {
-    pub error: ContractError,
+    /// What the person reads, and whether another attempt makes sense. `None` when the job was
+    /// interrupted or the failure is not of the memory.
+    pub error: Option<Box<ContractError>>,
     /// What the provider asked to wait.
     pub retry_after: Option<Duration>,
-    /// For the log; `error` is what the person sees.
+    /// For the log.
     pub diagnostic: Option<String>,
 }
 
 impl From<ContractError> for JobFailure {
     fn from(error: ContractError) -> Self {
         Self {
-            error,
-            retry_after: None,
-            diagnostic: None,
+            error: Some(Box::new(error)),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<Error> for JobFailure {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Refused(error) => error.into(),
+            Error::Store(error) => Self {
+                diagnostic: Some(error.to_string()),
+                ..Self::default()
+            },
         }
     }
 }
@@ -282,6 +296,8 @@ impl From<ContractError> for JobFailure {
 pub trait JobRun: Send + Sync {
     /// Merges `value` into the progress. Fails when the job is no longer of this process or one of
     /// its modules was turned off, and then the job is to return.
-    fn progress(&self, value: JsValue) -> Reply<'_, ()>;
+    fn progress(&self, value: JsValue) -> Reply<'_, (), JobFailure>;
     fn cancel(&self) -> &Cancel;
+    /// Fails as [`JobRun::progress`] does. To be called after a long wait and before writing.
+    fn check(&self) -> Result<(), JobFailure>;
 }

@@ -1,15 +1,16 @@
 //! The memory service (`packages/memory`): one folder per product module, joined by [`Registry`].
 
+pub mod ai;
 pub mod caller;
 pub mod cancel;
 pub mod connectors;
 pub mod context;
 pub mod data;
 pub mod error;
+pub mod jobs;
 pub mod module;
 pub mod presence;
 pub mod projects;
-pub mod queue;
 pub mod registry;
 pub mod sql;
 pub mod store;

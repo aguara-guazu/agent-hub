@@ -16,11 +16,11 @@ use serde_json::Value;
 
 use crate::data::{Data, canonical, hash, js, new_id, object, same, to_text, truthy};
 use crate::error::Result;
+use crate::jobs::enqueue;
 use crate::projects::entities::{
     attach_projects, audit, check_id, check_projects, distinct, require_entity, require_writable,
 };
 use crate::projects::people::{is_placeholder, unify_by_email};
-use crate::queue::enqueue;
 use crate::sql::{exists, json, one, text, texts};
 use crate::transcriptions::transcript::{Part, parse_transcript, split_text};
 

@@ -11,8 +11,8 @@ use crate::locks::{
     acquire_shared_lock, admission_for_lock, register_data_handle_provider,
 };
 use crate::migrations::{
-    MigrationOptions, VersionState, migrate_engine, migrate_file, migration_count, migration_error,
-    read_versions, validate_versions,
+    MigrationOptions, VersionState, compact_change_batch, migrate_engine, migrate_file,
+    migration_count, migration_error, read_versions, validate_versions,
 };
 use crate::paths::{
     FileIdentity, database_file_identity, database_lock_path, verify_database_identity,
@@ -187,6 +187,11 @@ impl Transaction<'_> {
 
     pub fn many(&self, sql: &str, rows: &[Vec<Param>]) -> Result<usize> {
         self.engine.many(sql, rows)
+    }
+
+    /// Compresses one batch of the values of old changes; the result is the number of rows read.
+    pub fn compact_changes(&self) -> Result<usize> {
+        compact_change_batch(self.engine)
     }
 
     /// Runs after the outermost commit; a rollback discards it.

@@ -4,6 +4,7 @@ pub mod archive;
 pub mod deletion;
 pub mod entities;
 pub mod evidence;
+pub mod index;
 pub mod listing;
 pub mod operations;
 pub mod people;

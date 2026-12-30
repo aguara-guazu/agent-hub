@@ -259,10 +259,15 @@ impl Registry {
         job_modules(kind).iter().all(|module| self.on(*module))
     }
 
-    /// Kinds that stay in the queue because their module is off.
+    /// Kinds that stay in the queue: their module is off, or it is not in this build.
     pub fn blocked_jobs(&self) -> Vec<&'static str> {
-        let off = MODULES.iter().filter(|module| !self.on(module.id));
-        off.flat_map(|module| module.jobs.iter().copied()).collect()
+        let kinds = MODULES
+            .iter()
+            .flat_map(|module| module.jobs.iter().map(|kind| (module.id, *kind)));
+        kinds
+            .filter(|(module, kind)| !self.on(*module) || !self.jobs.contains_key(kind))
+            .map(|(_, kind)| kind)
+            .collect()
     }
 
     /// Lets every module queue what is due; returns the earliest instant they gave.

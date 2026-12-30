@@ -23,6 +23,8 @@ pub trait Signals: Send + Sync {
     fn wake_jobs(&self);
     /// Something a shared project publishes may have changed.
     fn sharing_dirty(&self);
+    /// A line for the log of the service.
+    fn log(&self, _line: &str) {}
 }
 
 pub trait Clock: Send + Sync {

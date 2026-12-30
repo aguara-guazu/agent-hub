@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, stringify};
+use hub_memory::ai::{AiConfig, Embeddings, Infer};
 use hub_memory::data::{canonical, hash};
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::Projects;
@@ -19,8 +20,8 @@ use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::{
-    AgentContext, Call, Caller, Cancel, Context, Error, Module, Registry, Reply, Scope, Signals,
-    Switches, SystemClock,
+    AgentContext, Call, Caller, Cancel, Context, Error, JobFailure, Module, Registry, Reply, Scope,
+    Signals, Switches, SystemClock,
 };
 use hub_store::vault::Vault;
 use hub_store::{Database, DatabaseOptions};
@@ -99,6 +100,18 @@ impl Farewell for Nobody {
     }
 }
 
+impl Infer for Nobody {
+    fn embed<'a>(
+        &'a self,
+        _: &'a AiConfig,
+        _: Vec<String>,
+        _: bool,
+        _: &'a Cancel,
+    ) -> Reply<'a, Embeddings, JobFailure> {
+        Box::pin(async { Err(JobFailure::default()) })
+    }
+}
+
 struct World {
     store: Store,
     notices: Arc<Notices>,
@@ -118,7 +131,11 @@ fn open(memory: &Path) -> World {
     };
     let store = Store::new(context);
     let modules: Vec<Arc<dyn Module>> = vec![
-        Arc::new(Projects::new(store.clone(), Arc::new(Nobody))),
+        Arc::new(Projects::new(
+            store.clone(),
+            Arc::new(Nobody),
+            Arc::new(Nobody),
+        )),
         Arc::new(System::new(store.clone())),
     ];
     let records = Arc::new(store.clone());
