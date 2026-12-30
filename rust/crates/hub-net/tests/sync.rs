@@ -295,7 +295,7 @@ async fn replay(world: &JsValue, case: &JsValue) -> Value {
 
 #[tokio::test]
 async fn every_sequence_ends_as_in_the_transport_of_1_0_2() {
-    let mut compared = 0;
+    let (mut compared, mut differing) = (0, 0);
     for seed in [1, 977, 31_337] {
         let world = reference(seed);
         for case in list(world.get("cases").unwrap()) {
@@ -310,9 +310,19 @@ async fn every_sequence_ends_as_in_the_transport_of_1_0_2() {
                 stringify(case.get("steps").unwrap())
             );
             compared += 1;
+            if case.get("differs") == Some(&JsValue::Bool(true)) {
+                differing += 1;
+                let steps = stringify(case.get("steps").unwrap());
+                assert!(
+                    steps.contains("\"exchange\"") || steps.contains("\"reset\""),
+                    "{steps}"
+                );
+            }
         }
     }
     assert!(compared > 1200);
+    eprintln!("{differing} of {compared} sequences use the accepted difference");
+    assert!(differing > 0);
 }
 
 fn hub(seed: u8, name: &str) -> Identity {

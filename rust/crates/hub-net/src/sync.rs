@@ -111,10 +111,12 @@ pub trait SyncStore: MemberPort {
     fn commit_event(&self, command: CommitEvent) -> NetFuture<'_, CommitResult>;
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Request {
-    Asked,
-    Applying,
+#[derive(Clone, Copy, Default)]
+struct Request {
+    applying: bool,
+    /// Asked before an `exchange` or a restore: its page is applied, and says nothing about how
+    /// far the channel has been read.
+    stale: bool,
 }
 
 #[derive(Default)]
@@ -144,6 +146,8 @@ struct State {
     connections: HashMap<ConnectionId, Connection>,
     /// By peer and channel, so that they outlive the connection.
     cursors: HashMap<(String, String), u64>,
+    /// Number of calls to `reset_cursors`.
+    resets: u64,
 }
 
 pub struct SyncEngine<S: SyncStore> {
@@ -173,11 +177,20 @@ impl<S: SyncStore> SyncEngine<S> {
     /// To be called after a restore: a restored log may have holes under a high head, so every
     /// peer is read again from the beginning.
     pub fn reset_cursors(&self) {
-        self.state().cursors.clear();
+        let mut state = self.state();
+        state.cursors.clear();
+        state.resets += 1;
+        for connection in state.connections.values_mut() {
+            for request in connection.requests.values_mut() {
+                request.stale = true;
+            }
+        }
     }
 
     /// Forgets what was announced on this connection and what the peer announced, and announces
-    /// again. Requests in course are kept.
+    /// again. Requests in course are kept, but their pages move no cursor and do not tell that the
+    /// channel is known, so the next `ih_have` compares positions again. 1.0.2 lets such a page do
+    /// both, and then does not look for holes on this connection.
     pub async fn exchange(
         &self,
         connection: ConnectionId,
@@ -186,6 +199,9 @@ impl<S: SyncStore> SyncEngine<S> {
         if let Some(found) = self.state().connections.get_mut(&connection) {
             found.announced.clear();
             found.remote.clear();
+            for request in found.requests.values_mut() {
+                request.stale = true;
+            }
         }
         self.announce(connection, peer).await
     }
@@ -317,7 +333,9 @@ impl<S: SyncStore> SyncEngine<S> {
             return Ok(None);
         }
         if let Some(found) = state.connections.get_mut(&connection) {
-            found.requests.insert(channel_id.to_owned(), Request::Asked);
+            found
+                .requests
+                .insert(channel_id.to_owned(), Request::default());
         }
         Ok(Some(SyncReply::open(pull_value(channel_id, after))))
     }
@@ -438,28 +456,37 @@ impl<S: SyncStore> SyncEngine<S> {
         page: Page,
     ) -> Result<SyncOutcome, NetError> {
         let key = (peer.identity.id.clone(), channel_id.clone());
-        let before = {
+        let (before, resets) = {
             let mut state = self.state();
+            let resets = state.resets;
             let Some(request) = state
                 .connections
                 .get_mut(&connection)
                 .and_then(|found| found.requests.get_mut(&channel_id))
-                .filter(|request| **request == Request::Asked)
+                .filter(|request| !request.applying)
             else {
                 return Ok(SyncOutcome::default());
             };
             // The request stays in course while its page is applied.
-            *request = Request::Applying;
-            state.cursors.get(&key).copied().unwrap_or_default()
+            request.applying = true;
+            let before = state.cursors.get(&key).copied().unwrap_or_default();
+            (before, resets)
         };
         let mut outcome = SyncOutcome::default();
         let finished = |state: &mut State| {
-            if let Some(found) = state.connections.get_mut(&connection) {
-                found.requests.remove(&channel_id);
-            }
+            let request = state
+                .connections
+                .get_mut(&connection)
+                .and_then(|found| found.requests.remove(&channel_id));
+            state.resets != resets || request.is_some_and(|request| request.stale)
         };
         if page.cursor < before {
-            finished(&mut self.state());
+            let stale = finished(&mut self.state());
+            if stale {
+                outcome
+                    .replies
+                    .extend(self.pull(connection, peer, &channel_id).await?);
+            }
             return Ok(outcome);
         }
         let mut cursor = before;
@@ -483,11 +510,12 @@ impl<S: SyncStore> SyncEngine<S> {
         }
         {
             let mut state = self.state();
-            finished(&mut state);
-            state.cursors.insert(key, cursor);
-            if let Some(found) = state.connections.get_mut(&connection) {
-                let last = found.remote(&channel_id).unwrap_or_default().max(page.last);
-                found.set_remote(&channel_id, last);
+            if !finished(&mut state) {
+                state.cursors.insert(key, cursor);
+                if let Some(found) = state.connections.get_mut(&connection) {
+                    let last = found.remote(&channel_id).unwrap_or_default().max(page.last);
+                    found.set_remote(&channel_id, last);
+                }
             }
         }
         if outcome.interrupted.is_none() {

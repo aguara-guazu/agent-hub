@@ -76,7 +76,24 @@ for (let index = 0; index < 400; index++) {
   cases.push({ name: `random ${index}`, positions: random(2) === 0, local, voided: [1 + random(6)], steps: Array.from({ length: 4 + random(10) }, operation) })
 }
 
-async function reference({ positions, local, voided, steps }) {
+// The one accepted difference from 1.0.2: the page of a request made before an `exchange` or a
+// restore is applied, but moves no cursor and does not mark the channel as known.
+async function stalePage(T, peer, step) {
+  const channel = step.channel_id, state = T.state(peer), key = `${peer.identity.id}:${channel}`
+  const cursor = T.cursors.get(key), remote = state.remote.get(channel)
+  const restore = (map, at, value) => (value === undefined ? map.delete(at) : map.set(at, value))
+  T.pull = async () => {}
+  try {
+    await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
+  } finally {
+    delete T.pull
+    restore(T.cursors, key, cursor)
+    restore(state.remote, channel, remote)
+  }
+  await T.pull(peer, channel)
+}
+
+async function reference({ positions, local, voided, steps }, corrected) {
   const T = Object.create(InterhubTransport.prototype)
   const N = Object.create(InterhubNetwork.prototype)
   const log = structuredClone(local)
@@ -106,17 +123,21 @@ async function reference({ positions, local, voided, steps }) {
   Object.assign(T, { localId: L.id, states: new Map(), cursors: new Map(), touched: new Map([[B.id, Date.now()]]), store: { db }, network: N, retryPending: async () => {}, announceSoon() {} })
   const connect = () => ({ identity: pub(B), positions, send: async (frame) => { sent.push(frame) }, closed: () => false })
   let peer = connect()
+  const stale = new Set()
+  const markStale = () => { for (const channel of T.state(peer).pulling) stale.add(channel) }
   const answers = []
   for (const step of steps) {
     sent = []
     try {
-      if (step === "reconnect") peer = connect()
+      if (step === "reconnect") { peer = connect(); stale.clear() }
       else if (step === "announce") await T.announce(peer)
-      else if (step === "exchange") await T.exchange(peer)
-      else if (step === "reset") T.resetCursors()
+      else if (step === "exchange") { markStale(); await T.exchange(peer) }
+      else if (step === "reset") { markStale(); T.resetCursors() }
       else if (step === "tick") {
         await T.announce(peer)
         for (const channel of T.state(peer).remote.keys()) await T.pull(peer, channel)
+      } else if (corrected && step.type === "ih_page" && T.state(peer).pulling.has(step.channel_id) && stale.delete(step.channel_id)) {
+        await stalePage(T, peer, step)
       } else await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
       answers.push(JSON.parse(JSON.stringify(sent)))
     } catch {
@@ -126,5 +147,9 @@ async function reference({ positions, local, voided, steps }) {
   return { steps: answers, stored, cursor: [...T.cursors.values()][0] ?? 0 }
 }
 
-for (const item of cases) item.expected = await reference(item)
+for (const item of cases) {
+  const pure = await reference(item, false)
+  item.expected = await reference(item, true)
+  item.differs = JSON.stringify(pure) !== JSON.stringify(item.expected)
+}
 process.stdout.write(`${JSON.stringify({ channel: CH, local: pub(L), peer: pub(B), members, cases })}\n`)
