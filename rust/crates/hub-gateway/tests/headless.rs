@@ -12,8 +12,10 @@ fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-fn observe(command: Value) -> Value {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gateway-client.mjs");
+fn observe(fixture: &str, command: Value) -> Value {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture);
     let output = Command::new("node")
         .arg(script)
         .arg(command.to_string())
@@ -24,17 +26,33 @@ fn observe(command: Value) -> Value {
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
 }
 
-#[test]
-fn answers_a_client_as_1_0_1_does() {
+fn compare(fixture: &str) -> Value {
     let original = repository().join("packages/gateway/dist/gateway-cli.js");
     assert!(
         original.exists(),
         "falta {}: corré `npm run build` en la raíz del repositorio antes de las pruebas",
         original.display()
     );
-    let expected = observe(json!(["node", original]));
-    let actual = observe(json!([env!("CARGO_BIN_EXE_agenthub-gateway")]));
+    let expected = observe(fixture, json!(["node", original]));
+    let actual = observe(fixture, json!([env!("CARGO_BIN_EXE_agenthub-gateway")]));
     for (key, value) in expected.as_object().unwrap() {
         assert_eq!(&actual[key], value, "{key}");
     }
+    expected
+}
+
+#[test]
+fn answers_a_client_as_1_0_1_does() {
+    compare("gateway-client.mjs");
+}
+
+#[test]
+fn skills_from_disk_run_profiles_and_oauth_upstreams_match_1_0_1() {
+    let seen = compare("gateway-features.mjs");
+    assert_eq!(
+        seen["oauth"]["first"]["content"][0]["text"], "from the remote server",
+        "{}",
+        seen["oauth"]
+    );
+    assert_eq!(seen["saved"]["access_token"], "fresh");
 }
