@@ -42,6 +42,7 @@ const sequences = {
   "exchange while downloading": [have(2), "exchange", have(2), page([at(1), at(2)], 2, 2), "tick"],
   "exchange forgets what the peer said": [have(3), page([at(1)], 1, 3), "exchange", "tick", page([at(2), at(3)], 3, 3)],
   "cursors emptied after a restore": [have(2), page([at(1), at(2)], 2, 2), "exchange", have(2), "reset", "exchange", have(2), page([at(1), at(2)], 2, 2)],
+  "exchange announces the same head again": ["announce", "announce", "exchange", "announce"],
   "history of a removed hub for a newcomer": [have(5), page([at(1, event(X)), at(2), at(3, event(X)), at(4, event(B)), at(5, event(X))], 5, 5), "reconnect", have(5)],
 }
 
