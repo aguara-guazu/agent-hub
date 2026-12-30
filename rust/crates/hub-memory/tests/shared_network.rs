@@ -440,8 +440,13 @@ async fn a_project_is_replicated_with_a_1_0_3_hub_in_both_directions() {
     theirs.ask(json!({ "do": "say", "text": "after the release" }));
     until!("released", ours, theirs, ours.messages().await.len() == 8);
 
-    // Closed, and then a new start that connects on its own.
+    // Closed, and then a new start that connects on its own. Whoever stops the hub gives the
+    // network three seconds.
+    assert_eq!(ours.status().await["connected_peers"], 1);
+    let closing = Instant::now();
     module.close().await.unwrap();
+    eprintln!("closed: {:?}", closing.elapsed());
+    assert!(closing.elapsed() < Duration::from_secs(3));
     assert_eq!(ours.status().await["connected_peers"], 0);
     let again = Sharing::connected(ours.store.clone(), Arc::new(Wake::default()), None);
     theirs.ask(json!({ "do": "say", "text": "after the restart" }));
