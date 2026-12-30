@@ -3,10 +3,11 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agents from "./cases/agents.mjs"
-import assistants from "./cases/assistants.mjs"
+import assistants, { background } from "./cases/assistants.mjs"
 import commands from "./cases/commands.mjs"
 import connections from "./cases/connections.mjs"
 import core from "./cases/core.mjs"
+import { crossPhase } from "./cases/cross.mjs"
 import extras from "./cases/extras.mjs"
 import { restorePhase } from "./cases/restore.mjs"
 import mcp from "./cases/mcp.mjs"
@@ -23,7 +24,7 @@ import { buildInventory } from "./inventory.mjs"
 import { backupMask, difference, RULES, unorderedEvidence } from "./lib.mjs"
 import { MUTATIONS, startMutationProxy } from "./proxy.mjs"
 import { normalizationFailures } from "./selfcheck.mjs"
-import { compareDatabases, homeFiles } from "./state.mjs"
+import { compareDatabases, compareStateFiles, homeFiles } from "./state.mjs"
 import { ANY, NIL, ParityError, Session } from "./session.mjs"
 
 // Order matters: later suites reuse identifiers created by earlier ones.
@@ -120,6 +121,16 @@ function unchanged(s, label, before, after) {
       if (found) throw new ParityError(`${s.scope} / ${label}: ${step.label} changed on the ${side} hub: ${found}`)
     }
   })
+}
+
+/** Every read of the API that needs no identifier; the assistant timer writes into the assistant ones. */
+function crossOptions(inventory) {
+  const routes = inventory.routes.filter(route => route.method === "GET" && !route.path.includes(":")).map(route => route.path)
+  const assistantReads = routes.filter(path => path.startsWith("/api/assistants")).map(path => {
+    const key = `GET ${path}`
+    return [key, MASKS[key] ? body => MASKS[key](background(body)) : background]
+  })
+  return { routes, masks: { ...MASKS, ...Object.fromEntries(assistantReads) } }
 }
 
 const concrete = path => path.replace(/:[A-Za-z]+/g, NIL)
@@ -222,8 +233,10 @@ async function parityRun(workspace, seed, inventory, coverage, run) {
     await timed("state on disk", async () => {
       s.same("files under HOME at the end", await s.both(hub => homeFiles(hub.root)))
       await Promise.all(Object.values(s.hubs).map(hub => hub.stop()))
+      await compareStateFiles(s, "files of the memory directory at the end")
       await compareDatabases(s)
     })
+    await timed("cross", () => crossPhase(s, crossOptions(inventory)))
     await timed("restore", () => restorePhase(s, ctx, seed))
     if (s.unexpected.length) throw new ParityError(`${s.unexpected.length} steps failed on the reference without declaring it:\n${s.unexpected.join("\n")}`)
     return { run, steps: s.steps, modules }

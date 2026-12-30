@@ -131,16 +131,23 @@ async function authExtras(s) {
   await s.http("login", "POST", "/api/auth/login", { auth: "none", body: account, expect: 200 })
 }
 
-async function recordingExtras(s) {
-  const id = "00000000-0000-4000-8000-0000000000a1"
+/** A recording as the desktop app leaves it: one track and its metadata, in a directory named after its id. */
+async function register(s, id, title) {
   const directory = side => join(s.hubs[side].root, "tmp", id)
   const track = { file: "mic.webm", started_at: "2026-01-05T10:00:00.000Z", bytes: 15 }
   await s.both(async (hub, side) => {
     await mkdir(directory(side), { recursive: true })
     await writeFile(join(directory(side), "mic.webm"), "synthetic audio")
-    await writeFile(join(directory(side), "meta.json"), JSON.stringify({ schema: 1, id, title: "Parity recording", started_at: track.started_at, ended_at: "2026-01-05T10:00:30.000Z", tracks: { mic: track } }))
+    await writeFile(join(directory(side), "meta.json"), JSON.stringify({ schema: 1, id, title, started_at: track.started_at, ended_at: "2026-01-05T10:00:30.000Z", tracks: { mic: track } }))
   })
   await s.http("register recording", "POST", "/api/memory/recordings", { body: side => ({ directory: directory(side) }), expect: 201 })
+}
+
+async function recordingExtras(s) {
+  const id = "00000000-0000-4000-8000-0000000000a1"
+  // The first one loses its audio below; this one keeps it, to be read after the restore.
+  await register(s, "00000000-0000-4000-8000-0000000000a2", "Parity kept recording")
+  await register(s, id, "Parity recording")
   await s.http("registered recording", "GET", "/api/memory/recordings", { expect: 200 })
   await s.http("delete audio of a queued recording", "DELETE", `/api/memory/recordings/${id}/audio`, { expect: 409 })
   const jobs = await s.tool("jobs with the recording", "list_jobs", { limit: 100, offset: 0 })

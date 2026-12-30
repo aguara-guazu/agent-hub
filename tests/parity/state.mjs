@@ -3,7 +3,7 @@ import { lstat, readdir, readFile, readlink, stat as follow } from "node:fs/prom
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import toml from "@iarna/toml"
-import { INSTANT, jsonFormat, Normalizer, unorderedEvidence, UUID } from "./lib.mjs"
+import { backupMask, INSTANT, jsonFormat, Normalizer, SIDECAR, unorderedEvidence, UUID } from "./lib.mjs"
 import { content, digest } from "./payload.mjs"
 
 /** What is left of an item without the parts that are random or timed. */
@@ -157,9 +157,87 @@ export function databaseContent(path, normalizer) {
   } finally { db.close() }
 }
 
+/** A diagnostics file that records nothing but sidecars set aside. */
+const onlySidecars = bytes => JSON.parse(bytes).warnings.every(warning => SIDECAR.test(warning.path ?? ""))
+
+/** What two hubs cannot share: their key material, and everything in a snapshot that covers their identifiers. */
+function unrelated(path, value) {
+  if (path.startsWith("secrets/")) return value.replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, key => `<key:${key.length}>`)
+  if (!path.startsWith("backups/")) return value
+  if (typeof value !== "string") return "<binary>"
+  return value.replace(/("(?:length|offset|size|total_[a-z_]+|[a-z_]*bytes)":\s*)\d+/g, '$1"<size>"')
+    .replace(/("(?:value|[a-z0-9_]*(?:sha256|digest|hash|mac))":\s*")[0-9a-f]{64}"/g, '$1<digest>"')
+    .replace(/originals\/[0-9a-f]{64}/g, "originals/<hash>")
+    // A capture names its owner by the inode and birth time of the file it holds.
+    .replace(/("(?:birth|ino|dev)":\s*")\d+"/g, '$1<owner>"')
+}
+
+/** Databases are compared by their rows; lock files and logs hold no data of the profile. */
+const NOT_STATE_FILES = /\.(db|sqlite)(-wal|-shm|-journal)?$|\.lock(\.|$)|\.log$/
+
+/**
+ * Files of the memory directory: originals, recordings, snapshots and secrets. A name that is the hash of its
+ * content is verified against it instead of being compared. `independent` is for two hubs that made their own
+ * keys: the key material under secrets is then compared by length.
+ */
+export async function stateFiles(root, { independent = false } = {}) {
+  const base = join(root, "state/memory")
+  const entries = []
+  for (const path of (await readdir(base, { recursive: true })).sort()) {
+    if (NOT_STATE_FILES.test(path)) continue
+    // Whether a restore finds a `-shm` index to set aside is timing, in either implementation.
+    if (path === "backups/quarantine" || SIDECAR.test(path)) continue
+    const stat = await lstat(join(base, path))
+    const shown = path.replace(/[0-9a-f]{64}/g, "<hash>")
+    const entry = { path: shown, mode: (stat.mode & 0o7777).toString(8) }
+    if (stat.isSymbolicLink()) entries.push({ ...entry, link: await readlink(join(base, path)) })
+    else if (stat.isDirectory()) entries.push({ ...entry, directory: true })
+    else {
+      const bytes = await readFile(join(base, path))
+      if (path === "backups/restore-diagnostics.json" && onlySidecars(bytes)) continue
+      const named = path.match(/[0-9a-f]{64}/)?.[0]
+      entries.push({ ...entry, ...(named ? { matches_name: digest(bytes) === named } : {}), content: independent ? unrelated(path, content(bytes)) : content(bytes) })
+    }
+  }
+  return entries
+}
+
+/** Names are random identifiers: entries are ordered after aliasing them with those the hub has already answered. */
+export function aliasedFiles(entries, hub, known, mask = value => value) {
+  const normalizer = new Normalizer({ root: hub.root, port: hub.port, frozen: known })
+  // Aliases already given order the files they name; the rest keep the order of their shape.
+  return byShape(entries.map(entry => mask(normalizer.value(entry)))).sort((a, b) => a.path.localeCompare(b.path, "en", { numeric: true }))
+}
+
+export async function compareStateFiles(session, label) {
+  session.check(label, await session.both(async (hub, side) => aliasedFiles(await stateFiles(hub.root, { independent: true }), hub, session.normalizers[side], backupMask)))
+}
+
+/** Rows of `sql` in the database that holds `table`; the hub decides which file that is. */
+export async function rowsOf(root, table, sql) {
+  for (const name of await databases(root)) {
+    const db = new DatabaseSync(join(root, "state", name), { readOnly: true })
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) return db.prepare(sql).all()
+    } finally { db.close() }
+  }
+  throw new Error(`no database under ${root} has the table ${table}`)
+}
+
+/** Each stored track, read from the directory its row names. */
+export async function recordingTracks(root) {
+  const rows = await rowsOf(root, "recordings", "SELECT id,directory,tracks FROM recordings ORDER BY id")
+  return Promise.all(rows.map(async row => ({
+    id: row.id,
+    tracks: await Promise.all(Object.entries(JSON.parse(row.tracks)).map(async ([name, track]) => ({
+      name, read: await readFile(join(row.directory, track.file)).then(digest, error => error.code),
+    }))),
+  })))
+}
+
 const DATABASE = /\.(db|sqlite)$/
 /** Lock files hold no data. */
-const databases = async root => (await readdir(join(root, "state"), { recursive: true })).filter(path => DATABASE.test(path) && !path.includes(".lock.")).sort()
+export const databases = async root => (await readdir(join(root, "state"), { recursive: true })).filter(path => DATABASE.test(path) && !path.includes(".lock.")).sort()
 
 /** Both databases sets, with the identifiers already seen in responses keeping their alias. Hubs must be stopped. */
 export async function compareDatabases(session) {

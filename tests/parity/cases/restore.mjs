@@ -1,7 +1,7 @@
 import { cp, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { backupMask } from "../lib.mjs"
-import { compareDatabases, homeFiles } from "../state.mjs"
+import { compareDatabases, compareStateFiles, homeFiles, recordingTracks } from "../state.mjs"
 
 /**
  * Restores on an empty memory, under the same sandbox root so stored paths stay comparable. The hubs
@@ -26,8 +26,12 @@ export async function restorePhase(s, ctx, seed) {
   await s.http("request before restarting", "GET", "/api/memory/backups", { expect: "any", mask: backupMask })
   await Promise.all(sides.map(([, hub]) => hub.stop()))
   await Promise.all(sides.map(([, hub]) => hub.start()))
+  await s.tamper?.(s.hubs.right.root, "restore")
   await reads("after restart")
+  await s.http("after restart: original", "GET", side => `/api/memory/originals/${ctx.version(side)}`, { expect: 200 })
+  s.same("recordings read after the restore", await s.both(hub => recordingTracks(hub.root)))
   s.same("files under HOME after the restore", await s.both(hub => homeFiles(hub.root)))
+  await compareStateFiles(s, "files of the memory directory after the restore")
   await Promise.all(sides.map(([, hub]) => hub.stop()))
   await compareDatabases(s)
 }
