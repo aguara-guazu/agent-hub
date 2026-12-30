@@ -7,7 +7,7 @@ pub mod files;
 pub mod kiro;
 pub mod origins;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use hub_contracts::usage::ConsumptionEvent;
@@ -20,12 +20,11 @@ use crate::Error;
 use crate::chat::client::stopped;
 use crate::chat::wire::{grants, is_local, post};
 use crate::js::{field, number, object, set, text};
-use crate::quota::{now_millis, private_directory};
+use crate::quota::now_millis;
 use crate::state::DaemonState;
 use files::{Link, ReadResult};
 
 const CYCLE: Duration = Duration::from_secs(60);
-const STALE_LEASE: Duration = Duration::from_secs(300);
 const BATCH: usize = 500;
 const NOT_FOUND_RETRY: i64 = 3_600_000;
 const LINKS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -145,22 +144,6 @@ fn cursor(link: &Link, file_path: Option<&str>, offset: u64, scan_state: JsValue
     ])
 }
 
-/// The lease directory of one agent. As in 1.0.x, creating it succeeds when it already exists,
-/// so it does not exclude another process; ingestion dedupes by event key.
-fn acquire_lease(directory: &Path) -> bool {
-    if private_directory(directory, true).is_ok() {
-        return true;
-    }
-    let stale = std::fs::metadata(directory)
-        .and_then(|info| info.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > STALE_LEASE);
-    stale
-        && std::fs::remove_dir_all(directory).is_ok()
-        && private_directory(directory, false).is_ok()
-}
-
 /// What a cycle takes from its surroundings.
 #[derive(Clone)]
 pub struct Sources {
@@ -242,22 +225,28 @@ async fn collect_agent(
     if !client.usage_enabled() {
         return Ok(());
     }
-    let lease = state
-        .root()
-        .join("usage-consumption")
-        .join(format!("{agent_id}.lock"));
-    if !acquire_lease(&lease) {
-        return Ok(());
+    for link in client.links().await? {
+        collect_link(&client, link, sources).await?;
     }
-    let outcome = async {
-        for link in client.links().await? {
-            collect_link(&client, link, sources).await?;
+    Ok(())
+}
+
+/// Removes the lease folders 1.0.x leaves in the state folder.
+fn remove_old_leases(state: &DaemonState) {
+    let folder = state.root().join("usage-consumption");
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "lock")
+        {
+            let _ = std::fs::remove_dir_all(path);
         }
-        Ok(())
     }
-    .await;
-    let _ = std::fs::remove_dir_all(&lease);
-    outcome
+    // Kept when something else is in it.
+    let _ = std::fs::remove_dir(folder);
 }
 
 /// One reading of every agent; a failure of one is retried from its cursor in the next.
@@ -275,6 +264,7 @@ pub async fn run_consumption_collectors(
     sources: &Sources,
     stop: &mut watch::Receiver<bool>,
 ) {
+    remove_old_leases(state);
     while !*stop.borrow() {
         collect_consumption(state, sources).await;
         tokio::select! {

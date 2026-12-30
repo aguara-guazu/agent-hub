@@ -62,13 +62,17 @@ fn system() -> System<'static> {
 
 /// One pass over a client in the order of the daemon; returns the reported drift.
 fn sync(home: &Path, kind: &str, skills: &[&str]) -> Vec<String> {
+    sync_with(home, kind, skills, &endpoint())
+}
+
+fn sync_with(home: &Path, kind: &str, skills: &[&str], endpoint: &Endpoint) -> Vec<String> {
     let snapshot = snapshot(kind, skills);
     let mut drift = Vec::new();
     for step in 0..3 {
         let planned = match step {
-            0 => plan(&system(), kind, &snapshot, &endpoint(), home, &[]),
-            1 => plan_memory_hooks(&system(), &snapshot, &endpoint(), home, false),
-            _ => plan_usage_statusline(&snapshot, &endpoint(), home, false),
+            0 => plan(&system(), kind, &snapshot, endpoint, home, &[]),
+            1 => plan_memory_hooks(&system(), &snapshot, endpoint, home, false),
+            _ => plan_usage_statusline(&snapshot, endpoint, home, false),
         };
         let applied = apply_changes(&planned.changes).unwrap();
         drift.extend(
@@ -319,4 +323,155 @@ fn a_dropped_skill_goes_with_the_temporary_of_a_cut_write() {
     assert!(drift.is_empty(), "{drift:?}");
     assert!(!home.join(".agenthub/skills/alpha").exists());
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_hook_of_the_person_inside_a_group_of_the_hub_stays() {
+    for existing in [true, false] {
+        let home = fresh(if existing { "group" } else { "group-new" });
+        let settings = home.join(".claude/settings.json");
+        if existing {
+            write(&home, ".claude/settings.json", "{\"model\": \"x\"}\n");
+        }
+        assert!(sync(&home, "claude_code", &[]).is_empty());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let own = json!({ "type": "command", "command": "echo mio" });
+        value["hooks"]["Stop"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(own.clone());
+        std::fs::write(&settings, value.to_string()).unwrap();
+        assert!(remove_all(&home, &[]).is_empty());
+        let left = std::fs::read_to_string(&settings).unwrap();
+        assert!(!left.contains("--agenthub-memory-hook"), "{left}");
+        let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["hooks"]["Stop"][0]["hooks"], json!([own]), "{left}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn a_comment_keeps_a_file_the_hub_created() {
+    for (index, above) in [true, false].into_iter().enumerate() {
+        let home = fresh(&format!("comment-{index}"));
+        let config = home.join(".codex/config.toml");
+        assert!(sync(&home, "codex_cli", &[]).is_empty());
+        let written = std::fs::read_to_string(&config).unwrap();
+        let edited = if above {
+            format!("# mi nota\n{written}")
+        } else {
+            format!("{written}# mi nota\n")
+        };
+        std::fs::write(&config, edited).unwrap();
+        assert!(remove_all(&home, &[]).is_empty());
+        let left = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(left.trim(), "# mi nota", "above: {above}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// Without a history of its own, as when 1.0.x connected the client.
+fn connected_by_1_0(home: &Path, kind: &str) {
+    assert!(sync(home, kind, &[]).is_empty());
+    std::fs::remove_dir_all(home.join(".agenthub/history")).unwrap();
+}
+
+#[test]
+fn what_was_written_while_1_0_was_connected_stays() {
+    let moved = Endpoint {
+        command: "/moved/hub".into(),
+        ..endpoint()
+    };
+    let home = fresh("previous");
+    let config = write(&home, ".codex/config.toml", "model = \"m\"\n");
+    let json = write(&home, ".claude.json", "{\"big\": 9007199254740992}\n");
+    for kind in ["codex_cli", "claude_code"] {
+        connected_by_1_0(&home, kind);
+    }
+    let edit = |path: &Path, from: &str, to: &str| {
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(content.contains(from), "{content}");
+        std::fs::write(path, content.replacen(from, to, 1)).unwrap();
+    };
+    edit(
+        &config,
+        "model = \"m\"",
+        "# mi nota\nmodel = \"m\" # favorito",
+    );
+    edit(&json, "9007199254740992", "9007199254740993");
+    for kind in ["codex_cli", "claude_code"] {
+        assert!(sync_with(&home, kind, &[], &moved).is_empty());
+    }
+    assert!(remove_all(&home, &[]).is_empty());
+    let left = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        left.contains("# mi nota") && left.contains("# favorito"),
+        "{left}"
+    );
+    let left = std::fs::read_to_string(&json).unwrap();
+    assert!(left.contains("9007199254740993"), "{left}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_cut_disconnection_does_not_rewrite_a_restored_file() {
+    let home = fresh("restored");
+    write(&home, ".claude.json", "{ \"mine\":1.0 }");
+    write(&home, ".codex/config.toml", "a   =   1\n");
+    let before = files(&home);
+    for kind in ["claude_code", "codex_cli"] {
+        assert!(sync(&home, kind, &[]).is_empty());
+    }
+    let (record, kept) = (home.join(".agenthub"), fresh("restored-record"));
+    copy_tree(&record, &kept);
+    assert!(remove_all(&home, &[]).is_empty());
+    assert_eq!(files(&home), before);
+    // Cut after the files were restored and before anything about them was forgotten.
+    std::fs::remove_dir_all(&record).unwrap();
+    copy_tree(&kept, &record);
+    assert!(remove_all(&home, &[]).is_empty());
+    assert_eq!(files(&home), before);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(kept).unwrap();
+}
+
+#[test]
+fn files_of_the_hub_without_record_go_only_as_the_hub_writes_them() {
+    let files_of = [
+        ("kiro", ".kiro/hooks/agenthub-memory.json"),
+        ("opencode", ".config/opencode/plugins/agenthub-memory.js"),
+    ];
+    for (index, edited) in [false, true].into_iter().enumerate() {
+        let home = fresh(&format!("unrecorded-{index}"));
+        for (kind, file) in files_of {
+            assert!(sync(&home, kind, &[]).is_empty());
+            let path = home.join(file);
+            if edited {
+                let content = std::fs::read_to_string(&path).unwrap();
+                // Still a file of the hub by its mark, no longer what the hub writes.
+                std::fs::write(&path, format!("{content}\n \n")).unwrap();
+            }
+        }
+        std::fs::remove_file(home.join(".agenthub/managed.json")).unwrap();
+        let drift = remove_all(&home, &[]);
+        for (_, file) in files_of {
+            assert_eq!(home.join(file).exists(), edited, "{file}");
+            let told = drift.iter().any(|item| item.contains(file));
+            assert_eq!(told, edited, "{file}: {drift:?}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

@@ -9,8 +9,8 @@ use super::clients::same_path;
 use super::document::Document;
 use super::manifest::Manifest;
 use super::region::{
-    Region, RegionKind, Unreadable, config_text, content_digest, digest, is_hub_hook,
-    parse_failure, read_region,
+    Region, RegionKind, Unreadable, config_text, content_digest, digest, is_hub_command,
+    is_hub_hook, parse_failure, read_region,
 };
 use super::toml;
 use crate::js::{object, text};
@@ -107,6 +107,19 @@ pub struct Planner<'a> {
 
 fn wrong_type(key: &str, kind: &str) -> Unreadable {
     Unreadable(format!("'{key}' no es {kind}; el hub no lo reemplaza"))
+}
+
+/// A group without the commands of the hub; `None` when nothing else was in it.
+fn of_the_person(group: &Document) -> Option<Document> {
+    if !is_hub_hook(&value_of(group)) {
+        return Some(group.clone());
+    }
+    let mut kept = group.clone();
+    let Some(Document::Array(hooks)) = kept.get_mut("hooks") else {
+        return None;
+    };
+    hooks.retain(|hook| !is_hub_command(&value_of(hook)));
+    (!hooks.is_empty()).then_some(kept)
 }
 
 /// The object that holds the last key of a path, creating the ones missing on the way. A key of
@@ -218,11 +231,9 @@ impl Edit {
                     let name = event.to_string_lossy();
                     let mut groups = match hooks.get(&name) {
                         None => Vec::new(),
-                        Some(Document::Array(groups)) => groups
-                            .iter()
-                            .filter(|group| !is_hub_hook(&value_of(group)))
-                            .cloned()
-                            .collect(),
+                        Some(Document::Array(groups)) => {
+                            groups.iter().filter_map(of_the_person).collect()
+                        }
                         Some(_) => {
                             return Err(Unreadable("La lista de hooks no es válida".into()));
                         }

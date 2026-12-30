@@ -235,12 +235,15 @@ pub(crate) fn is_hub_hook(group: &JsValue) -> bool {
     let Some(JsValue::Array(hooks)) = group.get("hooks") else {
         return false;
     };
-    hooks.iter().any(|hook| {
-        hook.get("command")
-            .and_then(JsValue::as_str_units)
-            .map(JsString::to_string_lossy)
-            .is_some_and(|command| hook_text(&command).contains("--agenthub-memory-hook"))
-    })
+    hooks.iter().any(is_hub_command)
+}
+
+/// One hook of a group.
+pub(crate) fn is_hub_command(hook: &JsValue) -> bool {
+    hook.get("command")
+        .and_then(JsValue::as_str_units)
+        .map(JsString::to_string_lossy)
+        .is_some_and(|command| hook_text(&command).contains("--agenthub-memory-hook"))
 }
 
 /// The part of a parsed configuration that a region owns.

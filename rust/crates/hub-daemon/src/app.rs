@@ -210,6 +210,16 @@ fn list<'a>(record: &'a JsValue, key: &str) -> &'a [JsValue] {
     }
 }
 
+/// The agents of a bootstrap. An answer without the list is not one that disconnects them all.
+fn agents_of(boot: &JsValue) -> Result<Vec<JsValue>, Error> {
+    match boot.get("agents") {
+        Some(JsValue::Array(items)) => Ok(items.clone()),
+        _ => Err(Error(
+            "el control plane devolvió una respuesta sin la lista de agentes".into(),
+        )),
+    }
+}
+
 fn module_on(modules: &JsValue, name: &str) -> bool {
     modules.get(name) != Some(&JsValue::Bool(false))
 }
@@ -431,8 +441,9 @@ impl DaemonApp {
         roster: &mut Vec<JsValue>,
     ) -> Result<(), Error> {
         let boot = client.bootstrap().await?;
+        let agents = agents_of(&boot)?;
         *modules = boot.get("modules").cloned().unwrap_or(JsValue::Null);
-        *roster = list(&boot, "agents").to_vec();
+        *roster = agents;
         self.state.save_agents(roster).map_err(io)?;
         if !module_on(modules, "agents") {
             return Ok(());
@@ -450,7 +461,7 @@ impl DaemonApp {
             .register_agents(machine_id, &registration(&added))
             .await?;
         let refreshed = client.bootstrap().await?;
-        *roster = list(&refreshed, "agents").to_vec();
+        *roster = agents_of(&refreshed)?;
         self.state.save_agents(roster).map_err(io)?;
         Ok(())
     }

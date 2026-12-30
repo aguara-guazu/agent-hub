@@ -215,9 +215,9 @@ impl Probe<'_> {
                 cwd: self.home,
                 env: &env,
             };
-            let mut protocol =
+            let protocol =
                 ChatProtocol::spawn(format, &launch).map_err(|error| QuotaError(error.0))?;
-            let sample = collect_protocol_quota(&mut protocol, cli, &broker, Some(&profile));
+            let sample = collect_protocol_quota(&protocol, cli, &broker, Some(&profile));
             let outcome = within(Duration::from_secs(35), sample).await;
             protocol.close().await;
             outcome

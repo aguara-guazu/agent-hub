@@ -373,3 +373,23 @@ fn the_kiro_observer_as_in_1_0_x() {
     let text = |value: &Value| hub_js::stringify(&hub_js::parse(&value.to_string()).unwrap());
     assert_eq!(text(&found), text(&expected));
 }
+
+#[tokio::test]
+async fn the_cycle_starts_without_the_lease_folders_of_1_0() {
+    let directory = std::env::temp_dir().join(format!("hub-leases-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let folder = directory.join("usage-consumption");
+    std::fs::create_dir_all(folder.join("agent-1.lock")).unwrap();
+    let state = hub_daemon::state::DaemonState::new(&directory);
+    let sources = hub_daemon::consumption::Sources {
+        home: directory.clone(),
+        claude_dir: None,
+        codex_dir: None,
+    };
+    let (_stop, mut stopped) = tokio::sync::watch::channel(true);
+    for _ in 0..2 {
+        hub_daemon::consumption::run_consumption_collectors(&state, &sources, &mut stopped).await;
+        assert!(!folder.exists());
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+}

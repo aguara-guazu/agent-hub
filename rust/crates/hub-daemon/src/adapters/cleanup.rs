@@ -3,17 +3,18 @@
 //! byte; otherwise only the region of the hub is taken out. What the person edited inside an
 //! entry or a skill of the hub is reported and left.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use hub_js::{JsString, JsValue, KeyOrder};
+use hub_js::{JsString, KeyOrder};
 
 use super::apply::{Applied, delete, is_stale};
 use super::base::CLI_KINDS;
 use super::clients::{config_path, same_path, skills_roots};
 use super::document::Document;
 use super::files::{self, History};
-use super::hooks::hook_paths;
+use super::hooks::{hook_paths, written_by_hub};
 use super::manifest::Manifest;
 use super::plan::{Action, DriftItem, Edit, FileChange};
 use super::region::{
@@ -136,10 +137,6 @@ fn marked(system: &System<'_>, home: &Path, windows: bool) -> Vec<(PathBuf, Regi
     found
 }
 
-fn value_of(document: &Document) -> JsValue {
-    hub_js::parse(&document.to_text()).unwrap_or(JsValue::Null)
-}
-
 fn at<'a>(document: Option<&'a Document>, keys: &[JsString]) -> Option<&'a Document> {
     keys.iter()
         .try_fold(document?, |found, key| found.get(&key.to_string_lossy()))
@@ -216,22 +213,39 @@ fn without(
     Ok(after.to_text())
 }
 
+/// The document with its keys in one order and the last value of each, as `JSON.parse` takes
+/// them. Numbers keep their written form: large integers differ by their digits.
+fn canonical(document: Document) -> Document {
+    match document {
+        Document::Scalar(raw) => Document::Scalar(raw),
+        Document::Array(items) => Document::Array(items.into_iter().map(canonical).collect()),
+        Document::Object(entries) => {
+            let ordered: BTreeMap<Vec<u16>, (JsString, Document)> = entries
+                .into_iter()
+                .map(|(key, value)| (key.units().to_vec(), (key, canonical(value))))
+                .collect();
+            Document::Object(ordered.into_values().collect())
+        }
+    }
+}
+
 /// Whether two contents hold the same data.
 fn same_data(path: &Path, toml_file: bool, left: &str, right: &str) -> bool {
-    let data = |text: &str| {
-        if text.trim().is_empty() {
-            return Some(JsValue::Object(Vec::new()));
+    if toml_file {
+        let data = |content: &str| {
+            let parsed = toml::parse(path, content).ok()?;
+            let plain = toml::plain(&parsed);
+            Some(hub_js::canonical(&plain, KeyOrder::CodeUnits))
+        };
+        return data(left).is_some_and(|left| Some(left) == data(right));
+    }
+    let data = |content: &str| {
+        if content.trim().is_empty() {
+            return Some(Document::empty());
         }
-        if toml_file {
-            return toml::parse(path, text)
-                .ok()
-                .map(|found| toml::plain(&found));
-        }
-        Document::parse(text).ok().map(|found| value_of(&found))
+        Document::parse(content).ok().map(canonical)
     };
-    let canonical =
-        |text: &str| data(text).map(|value| hub_js::canonical(&value, KeyOrder::CodeUnits));
-    canonical(left).is_some_and(|left| Some(left) == canonical(right))
+    data(left).is_some_and(|left| Some(left) == data(right))
 }
 
 /// Takes the regions of the hub out of one configuration file. `true` when none is left.
@@ -262,9 +276,21 @@ fn clean_file(
             "{shown} es de solo lectura; el hub no lo escribe"
         )));
     }
-    if history.created() && same_data(path, toml_file, &next, "") {
+    // A comment is of the person; a JSON file cannot hold one.
+    let nothing_left = if toml_file {
+        next.trim().is_empty()
+    } else {
+        same_data(path, toml_file, &next, "")
+    };
+    if history.created() && nothing_left {
         files::remove_path(path).map_err(io_error)?;
         applied.removed.push(shown);
+        history.close().map_err(io_error)?;
+        return Ok(true);
+    }
+    // Nothing of the hub is left, as after a run cut once the file was restored.
+    let absent = |region: &Region| matches!(region_digest(path, region), Ok(None));
+    if regions.iter().all(absent) {
         history.close().map_err(io_error)?;
         return Ok(true);
     }
@@ -316,6 +342,26 @@ fn clean_tree(
     let found = region_digest(path, &region)?;
     let expected = manifest.expected(path, &region, found.as_deref());
     let folder = std::fs::symlink_metadata(path).is_ok_and(|info| info.is_dir());
+    // A whole file of the hub found by its mark, with no record to compare it with.
+    if found.is_some()
+        && expected.is_none()
+        && !folder
+        && path
+            .file_stem()
+            .is_some_and(|stem| stem == ANTIGRAVITY_HOOKS)
+    {
+        if !std::fs::read_to_string(path).is_ok_and(|content| written_by_hub(path, &content)) {
+            applied.drift.push(DriftItem::new(
+                path,
+                region.label(),
+                "no está registrado y no es lo que escribe el hub; se deja como está",
+            ));
+            return Ok(false);
+        }
+        files::remove_path(path).map_err(io_error)?;
+        applied.removed.push(path.to_string_lossy().into_owned());
+        return Ok(true);
+    }
     if found.is_some() && (folder || expected == found) {
         let change = FileChange {
             home: home.to_path_buf(),

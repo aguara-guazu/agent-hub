@@ -6,6 +6,7 @@ pub mod claude;
 pub mod hook;
 pub mod http;
 pub mod installed;
+pub mod session;
 pub mod statusline;
 
 use std::future::Future;
@@ -269,7 +270,7 @@ pub fn quota_profile_key(
     profile_parts(cli, command, env, cwd, true)
 }
 
-async fn account(protocol: &mut ChatProtocol) -> Result<Option<String>, QuotaError> {
+async fn account(protocol: &ChatProtocol) -> Result<Option<String>, QuotaError> {
     let params = object([("refreshToken", JsValue::Bool(false))]);
     let answer = protocol
         .request("account/read", params, Duration::from_secs(5))
@@ -280,7 +281,7 @@ async fn account(protocol: &mut ChatProtocol) -> Result<Option<String>, QuotaErr
 
 /// Reads the account quota of `cli` over its protocol and reports it.
 pub async fn collect_protocol_quota(
-    protocol: &mut ChatProtocol,
+    protocol: &ChatProtocol,
     cli: &str,
     broker: &impl Broker,
     profile_ref: Option<&str>,

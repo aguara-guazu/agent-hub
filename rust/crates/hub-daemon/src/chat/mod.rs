@@ -1,6 +1,8 @@
 //! Local collaboration of a native conversation: broker client and lifecycle hooks.
 
+pub mod bridge;
 pub mod client;
 pub mod hook;
 pub mod protocol;
+pub mod terminal;
 pub(crate) mod wire;
