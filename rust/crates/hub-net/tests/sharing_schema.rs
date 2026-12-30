@@ -3,10 +3,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use hub_js::JsValue;
-use hub_net::validate_policy;
+use hub_net::{validate_invitation, validate_policy};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn policy_text(extra: &str, members: &str) -> String {
     format!(
@@ -57,7 +60,11 @@ fn node_policy_results(texts: &[String]) -> TestResult<Vec<bool>> {
         ))
         .into());
     }
-    let output = std::env::temp_dir().join(format!("agenthub-policy-1.0.1-{}", std::process::id()));
+    let output = std::env::temp_dir().join(format!(
+        "agenthub-policy-1.0.1-{}-{}",
+        std::process::id(),
+        FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let status = Command::new("node")
         .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-1.0.1.mjs"))
         .arg(&repository)
@@ -108,6 +115,44 @@ fn policy_acceptance_matches_agent_hub_1_0_1() -> TestResult {
     let rust = cases
         .iter()
         .map(|text| hub_js::parse(text).map(|value| validate_policy(&value).is_ok()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rust, node);
+    Ok(())
+}
+
+fn invitation_text(format: &str, proofs: bool) -> String {
+    let identity = format!(
+        r#"{{"id":"{}","signing":"sign","encryption":"enc","name":"Hub"}}"#,
+        "a".repeat(64)
+    );
+    let proofs = if proofs {
+        format!(r#", "proofs":[{}]"#, policy_text("", &member()))
+    } else {
+        String::new()
+    };
+    format!(
+        r#"{{"format":"{format}","genesis":{{"id":"018f47f2-a662-7ba4-a43f-f4ac61844f4f","title":"Proyecto","description":"","recovery":{identity},"owner":{identity},"created_at":"2026-12-29T20:00:00.000Z","signature":"proof"}},"policies":[{}]{proofs}}}"#,
+        policy_text("", &member())
+    )
+}
+
+#[test]
+fn invitation_schema_matches_agent_hub_1_0_1_from_text() -> TestResult {
+    let cases = [
+        invitation_text("agenthub-invitation-v1", false),
+        invitation_text("agenthub-invitation-v1", true),
+        invitation_text("agenthub-invitation-v2", false),
+        invitation_text("agenthub-invitation-v1", false)
+            .replace("\"policies\":[", "\"policies\":[],\"unused\":["),
+    ];
+    let requests = cases
+        .iter()
+        .map(|text| format!(r#"{{"schema":"invitation","value":{text}}}"#))
+        .collect::<Vec<_>>();
+    let node = node_policy_results(&requests)?;
+    let rust = cases
+        .iter()
+        .map(|text| hub_js::parse(text).map(|value| validate_invitation(&value).is_ok()))
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(rust, node);
     Ok(())

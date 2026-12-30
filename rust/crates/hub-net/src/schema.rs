@@ -67,6 +67,45 @@ fn policy_schema() -> Schema {
     .strict()
 }
 
+fn genesis_schema() -> Schema {
+    schema::object(vec![
+        ("id", schema::string().uuid()),
+        ("title", schema::string().min(1).max(300)),
+        ("description", schema::string().max(8_000)),
+        ("recovery", public_identity_schema()),
+        ("owner", public_identity_schema()),
+        ("created_at", schema::string().datetime(false)),
+        ("signature", schema::string().max(200)),
+    ])
+    .strict()
+}
+
+fn invitation_schema() -> Schema {
+    schema::object(vec![
+        ("format", schema::one_of(&["agenthub-invitation-v1"])),
+        ("genesis", genesis_schema()),
+        (
+            "policies",
+            schema::array(policy_schema()).min(1).max(10_000),
+        ),
+        (
+            "proofs",
+            schema::array(policy_schema()).max(10_000).optional(),
+        ),
+    ])
+    .strict()
+}
+
+pub fn validate_invitation(value: &JsValue) -> Result<(), NetError> {
+    invitation_schema()
+        .parse(Some(&value.to_serde()))
+        .map(|_| ())
+        .map_err(|failure| {
+            let error = hub_contracts::ContractError::from(failure);
+            NetError::new(error.status, "invitation_schema_invalid", error.message)
+        })
+}
+
 pub fn validate_policy(value: &JsValue) -> Result<(), NetError> {
     policy_schema()
         .parse(Some(&value.to_serde()))

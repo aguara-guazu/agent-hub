@@ -37,7 +37,7 @@ await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memo
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/crypto.ts')], outfile: path.join(output, 'real-crypto.mjs') })
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/invitation-code.ts')], outfile: path.join(output, 'real-invitation.mjs') })
 const schemaEntry = path.join(output, 'schema-entry.ts')
-await writeFile(schemaEntry, `export { policySchema } from ${JSON.stringify(path.join(source, 'packages/memory/src/sharing/schema.ts'))}\n`)
+await writeFile(schemaEntry, `export { invitationSchema, policySchema } from ${JSON.stringify(path.join(source, 'packages/memory/src/sharing/schema.ts'))}\n`)
 await esbuild.build({ ...options, entryPoints: [schemaEntry], outfile: path.join(output, 'real-schema.mjs') })
 const interhubEntry = path.join(output, 'interhub-entry.ts')
 const interhubSource = await readFile(path.join(source, 'packages/memory/src/interhub/network.ts'), 'utf8')

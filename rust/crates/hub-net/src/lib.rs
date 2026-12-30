@@ -38,7 +38,8 @@ pub use protocol::{
     verify_hello, verify_hello_at,
 };
 pub use schema::{
-    VerifiedSharedEvent, validate_policy, verify_shared_event, verify_shared_event_at,
+    VerifiedSharedEvent, validate_invitation, validate_policy, verify_shared_event,
+    verify_shared_event_at,
 };
 pub use session::{PeerSession, ReceivedFrame, authenticate_connection};
 pub use sync::{CommitEvent, CommitResult, StoredEvent, SyncEngine, SyncOutcome, SyncStore};
