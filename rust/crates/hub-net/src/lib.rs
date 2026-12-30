@@ -31,7 +31,7 @@ pub use join::{
 };
 pub use join_protocol::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, JoinAccepted,
-    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep,
+    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep, OutgoingJoin,
 };
 pub use limits::{
     JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, check_frame, frame_limit,

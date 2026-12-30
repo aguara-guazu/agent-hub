@@ -2,6 +2,7 @@ use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hub_contracts::Secret;
@@ -99,8 +100,12 @@ fn build_fixture() -> TestResult<Fixture> {
         ))
         .into());
     }
-    let output =
-        std::env::temp_dir().join(format!("agenthub-invitation-1.0.1-{}", std::process::id()));
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    let output = std::env::temp_dir().join(format!(
+        "agenthub-invitation-1.0.1-{}-{}",
+        std::process::id(),
+        BUILDS.fetch_add(1, Ordering::Relaxed)
+    ));
     let status = Command::new("node")
         .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-reference.mjs"))
         .arg(&repository)
@@ -202,5 +207,52 @@ fn invitation_codes_interoperate_with_agent_hub_1_0_1_both_ways() -> TestResult 
         canonical(&rust_decoded, KeyOrder::CodeUnits),
         canonical(&packet, KeyOrder::CodeUnits)
     );
+    Ok(())
+}
+
+/// The value or the refusal of each implementation for the same pasted text.
+fn both_decode(fixture: &Path, pasted: &str) -> TestResult<(Option<String>, Option<String>)> {
+    let request = object(vec![
+        ("cmd", JsValue::String("decode".into())),
+        ("code", JsValue::String(pasted.into())),
+    ]);
+    let node = node_call(fixture, &request)
+        .ok()
+        .and_then(|response| response.get("value").cloned())
+        .map(|value| canonical(&value, KeyOrder::CodeUnits));
+    let rust = decode_invitation(&Secret::new(pasted))
+        .ok()
+        .map(|value| canonical(&value, KeyOrder::CodeUnits));
+    Ok((node, rust))
+}
+
+#[test]
+fn text_around_a_code_decodes_as_in_1_0_x() -> TestResult {
+    let fixture = build_fixture()?;
+    let mut accepted = 0;
+    for title in ["a", "ab", "abc", "abcd", "abcde"] {
+        let packet = hub_js::parse(&format!(r#"{{"title":"{title}"}}"#))?;
+        let code = encode_invitation(&packet)?;
+        let code = code.expose();
+        for suffix in [
+            "",
+            " Te paso el código",
+            "x",
+            "xy",
+            "xyz",
+            "wxyz",
+            " .",
+            "\u{feff}\u{85}fin",
+        ] {
+            let (node, rust) = both_decode(&fixture.0, &format!("{code}{suffix}"))?;
+            assert_eq!(rust, node, "title {title}, suffix {suffix:?}");
+            accepted += usize::from(node.is_some());
+        }
+        for cut in 1..6 {
+            let (node, rust) = both_decode(&fixture.0, &code[..code.len() - cut])?;
+            assert_eq!(rust, node, "title {title}, cut {cut}");
+        }
+    }
+    assert!(accepted > 0);
     Ok(())
 }

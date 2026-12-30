@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
@@ -133,8 +133,28 @@ pub trait AdmissionPort: Send + Sync + 'static {
     fn complete(&self, accepted: JoinAccepted) -> NetFuture<'_, ()>;
 }
 
+type Refusals = Mutex<HashMap<String, u8>>;
+
+/// One join with one code, held by the caller until it settles. The refusals that lead to the
+/// version 1 fallback are counted here; dropping it also voids the answers still in flight.
+#[derive(Debug)]
+pub struct OutgoingJoin {
+    key: Secret,
+    refusals: Arc<Refusals>,
+}
+
+impl OutgoingJoin {
+    pub fn new(key: Secret) -> Self {
+        Self {
+            key,
+            refusals: Arc::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Pending {
+    join: Weak<Refusals>,
     peer_id: String,
     key: Secret,
     transcript: JoinTranscript,
@@ -148,7 +168,6 @@ pub struct JoinCoordinator<P: AdmissionPort> {
     /// Requests of the last minute per peer identity, and per open connection.
     recent: Mutex<HashMap<String, Vec<i64>>>,
     connection: Mutex<HashMap<String, u32>>,
-    refusals: Mutex<HashMap<String, u8>>,
 }
 
 impl<P: AdmissionPort> JoinCoordinator<P> {
@@ -158,7 +177,6 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
             pending: Mutex::new(HashMap::new()),
             recent: Mutex::new(HashMap::new()),
             connection: Mutex::new(HashMap::new()),
-            refusals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -188,16 +206,22 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
     /// to it are forgotten. `true` when one was still waiting, so the join should redial.
     pub fn disconnected(&self, peer_id: &str) -> Result<bool, NetError> {
         self.lock(&self.connection)?.remove(peer_id);
-        let mut pending = self.lock(&self.pending)?;
-        let before = pending.len();
-        pending.retain(|_, request| request.peer_id != peer_id);
-        Ok(pending.len() != before)
+        let mut waiting = false;
+        self.lock(&self.pending)?.retain(|_, request| {
+            let dropped = request.peer_id == peer_id;
+            waiting |= dropped && request.join.strong_count() > 0;
+            !dropped
+        });
+        Ok(waiting)
     }
 
     /// Forgets the requests whose answer time passed and returns the peers to ask again.
     pub fn drop_unanswered(&self, now_ms: i64) -> Result<Vec<String>, NetError> {
         let mut peers = Vec::new();
         self.lock(&self.pending)?.retain(|_, request| {
+            if request.join.strong_count() == 0 {
+                return false;
+            }
             let waiting = now_ms < request.deadline;
             if !waiting {
                 peers.push(request.peer_id.clone());
@@ -209,8 +233,8 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
 
     pub fn begin(
         &self,
+        join: &OutgoingJoin,
         peer: &JoinPeer,
-        key: &Secret,
         leader: JoinLeader,
         request: &str,
         nonce: &str,
@@ -228,8 +252,9 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
             ));
         }
         validate_leader(&leader)?;
+        let key = &join.key;
         let protocol = if self
-            .lock(&self.refusals)?
+            .lock(&join.refusals)?
             .get(&peer.identity.id)
             .copied()
             .unwrap_or(0)
@@ -259,6 +284,7 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
                 V1_ANSWER_MS
             };
         let pending = Pending {
+            join: Arc::downgrade(&join.refusals),
             peer_id: peer.identity.id.clone(),
             key: key.clone(),
             transcript,
@@ -429,6 +455,13 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
                 "La respuesta llegó desde otro peer",
             ));
         }
+        let Some(refusals) = pending.join.upgrade() else {
+            self.lock(&self.pending)?.remove(&request);
+            return Err(NetError::invalid(
+                "join_result_unexpected",
+                "Respuesta de ingreso inesperada",
+            ));
+        };
         if now_ms > pending.deadline {
             self.lock(&self.pending)?.remove(&request);
             return Err(NetError::new(
@@ -464,21 +497,14 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         }
         self.lock(&self.pending)?.remove(&request);
         if !ok {
-            let retry_legacy = pending.protocol == 2 && version.is_none();
-            if retry_legacy {
-                let mut refusals = self.lock(&self.refusals)?;
+            let mut retry_legacy = false;
+            if pending.protocol == 2 && version.is_none() {
+                let mut refusals = self.lock(&refusals)?;
                 let count = refusals.entry(peer.identity.id.clone()).or_insert(0);
                 *count = count.saturating_add(1);
+                retry_legacy = *count >= 2;
             }
-            return Ok(JoinResult::Refused {
-                retry_legacy: retry_legacy
-                    && self
-                        .lock(&self.refusals)?
-                        .get(&peer.identity.id)
-                        .copied()
-                        .unwrap_or(0)
-                        >= 2,
-            });
+            return Ok(JoinResult::Refused { retry_legacy });
         }
         let roster = field(frame, "roster")?.clone();
         let proof = string_field(frame, "proof")?;

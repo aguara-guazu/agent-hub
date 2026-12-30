@@ -9,6 +9,7 @@ use hub_js::JsValue;
 use zeroize::Zeroizing;
 
 use crate::NetError;
+use crate::crypto::{is_js_space, lenient_base64};
 
 pub const INVITATION_PREFIX: &str = "ahinv1.";
 pub const MAX_INVITATION_BYTES: usize = 32 * 1024 * 1024;
@@ -23,8 +24,7 @@ fn invalid(code: &'static str, message: &'static str) -> NetError {
 }
 
 fn invisible(character: char) -> bool {
-    character.is_whitespace()
-        || matches!(character, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+    is_js_space(character) || matches!(character, '\u{200b}'..='\u{200d}' | '\u{2060}')
 }
 
 fn leading_noise(character: char) -> bool {
@@ -91,11 +91,7 @@ pub fn decode_invitation(input: &Secret) -> Result<JsValue, NetError> {
     }
     let encoded =
         std::str::from_utf8(&encoded).map_err(|_| invalid("invitation_invalid", INVALID))?;
-    let compressed = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|_| invalid("invitation_invalid", INVALID))?,
-    );
+    let compressed = Zeroizing::new(lenient_base64(encoded));
     if compressed.is_empty() {
         return Err(invalid("invitation_invalid", INVALID));
     }

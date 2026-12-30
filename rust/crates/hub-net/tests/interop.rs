@@ -8,7 +8,7 @@ use tokio::process::Command;
 use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, HubNetwork, JoinAccepted, JoinCoordinator,
     JoinLeader, JoinPeer, JoinResult, NetError, NetFuture, NetworkConfig, NetworkTopic,
-    PeerSession, authenticate_connection, code_key, identity,
+    OutgoingJoin, PeerSession, authenticate_connection, code_key, identity,
 };
 
 mod support;
@@ -287,9 +287,10 @@ async fn run() -> TestResult {
         completed: Mutex::new(0),
     });
     let rust_joiner = JoinCoordinator::new(Arc::clone(&completion));
+    let outgoing = OutgoingJoin::new(completion.key.clone());
     let request = rust_joiner.begin(
+        &outgoing,
         &join_peer(&first)?,
-        &completion.key,
         JoinLeader {
             id: "rust-leader".into(),
             label: "Rust leader".into(),

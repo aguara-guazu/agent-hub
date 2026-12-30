@@ -1,6 +1,9 @@
 use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hpke::{
@@ -53,6 +56,38 @@ fn decode(value: &str, code: &'static str) -> Result<Vec<u8>, NetError> {
     URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|_| NetError::invalid(code, "codificación base64url inválida"))
+}
+
+/// `Buffer.from(text, 'base64')`: both alphabets, other characters skipped, `=` ends the data.
+pub(crate) fn lenient_base64(text: &str) -> Vec<u8> {
+    let mut symbols: String = text
+        .chars()
+        .take_while(|c| *c != '=')
+        .filter_map(|c| match c {
+            '-' => Some('+'),
+            '_' => Some('/'),
+            c if c.is_ascii_alphanumeric() || c == '+' || c == '/' => Some(c),
+            _ => None,
+        })
+        .collect();
+    if symbols.len() % 4 == 1 {
+        symbols.pop();
+    }
+    // Unused trailing bits are ignored by Node; they are cleared so the strict decoder accepts them.
+    if !symbols.len().is_multiple_of(4) {
+        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        if let Some(last) = symbols.pop() {
+            let mask = if symbols.len() % 4 == 1 { 0x30 } else { 0x3c };
+            let index = ALPHABET.find(last).unwrap_or_default() & mask;
+            symbols.push(ALPHABET.as_bytes()[index] as char);
+        }
+    }
+    STANDARD_NO_PAD.decode(symbols).unwrap_or_default()
+}
+
+/// ECMAScript `\s`, which unlike `char::is_whitespace` has U+FEFF and not U+0085.
+pub(crate) fn is_js_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
 
 fn decode_secret(value: &Secret, code: &'static str) -> Result<Zeroizing<Vec<u8>>, NetError> {
@@ -301,12 +336,13 @@ pub fn recovery(phrase: Option<&str>) -> Result<(Secret, Identity), NetError> {
     let mnemonic = match phrase {
         Some(words) => {
             let normalized = words
-                .split_whitespace()
+                .split(is_js_space)
+                .filter(|word| !word.is_empty())
                 .map(str::to_lowercase)
                 .collect::<Vec<_>>()
                 .join(" ");
             bip39::Mnemonic::parse_in(bip39::Language::English, normalized).map_err(|_| {
-                NetError::invalid("recovery_invalid", "frase de recuperación inválida")
+                NetError::invalid("recovery_invalid", "Frase de recuperación inválida")
             })?
         }
         None => {
@@ -315,13 +351,13 @@ pub fn recovery(phrase: Option<&str>) -> Result<(Secret, Identity), NetError> {
                 NetError::new(500, "random_unavailable", "no se pudo generar aleatoriedad")
             })?;
             bip39::Mnemonic::from_entropy_in(bip39::Language::English, entropy.as_ref()).map_err(
-                |_| NetError::invalid("recovery_invalid", "frase de recuperación inválida"),
+                |_| NetError::invalid("recovery_invalid", "Frase de recuperación inválida"),
             )?
         }
     };
     let entropy = Zeroizing::new(mnemonic.to_entropy());
     let seed: [u8; 32] = entropy.as_slice().try_into().map_err(|_| {
-        NetError::invalid("recovery_invalid", "la recuperación requiere 24 palabras")
+        NetError::invalid("recovery_invalid", "La recuperación requiere 24 palabras")
     })?;
     let seed = Zeroizing::new(seed);
     let words = Secret::new(mnemonic.to_string());

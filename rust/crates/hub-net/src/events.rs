@@ -1,7 +1,5 @@
 //! Acceptance of a shared event, in the order of the checks of `SharedEvents.receive` of 1.0.1.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD_NO_PAD;
 use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_contracts::schema;
@@ -9,6 +7,7 @@ use hub_js::{JsString, JsValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::crypto::lenient_base64;
 use crate::schema::event_schema;
 use crate::{BoxValue, MAX_FRAME, NetError, decrypt, digest, validate_payload, verify};
 
@@ -159,33 +158,6 @@ fn web_url(text: &str, message: &str) -> Result<(), NetError> {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"),
         message,
     )
-}
-
-/// `Buffer.from(text, 'base64')`: both alphabets, other characters skipped, `=` ends the data.
-fn lenient_base64(text: &str) -> Vec<u8> {
-    let mut symbols: String = text
-        .chars()
-        .take_while(|c| *c != '=')
-        .filter_map(|c| match c {
-            '-' => Some('+'),
-            '_' => Some('/'),
-            c if c.is_ascii_alphanumeric() || c == '+' || c == '/' => Some(c),
-            _ => None,
-        })
-        .collect();
-    if symbols.len() % 4 == 1 {
-        symbols.pop();
-    }
-    // Unused trailing bits are ignored by Node; they are cleared so the strict decoder accepts them.
-    if !symbols.len().is_multiple_of(4) {
-        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        if let Some(last) = symbols.pop() {
-            let mask = if symbols.len() % 4 == 1 { 0x30 } else { 0x3c };
-            let index = ALPHABET.find(last).unwrap_or_default() & mask;
-            symbols.push(ALPHABET.as_bytes()[index] as char);
-        }
-    }
-    STANDARD_NO_PAD.decode(symbols).unwrap_or_default()
 }
 
 fn check_publication(payload: &JsValue) -> Result<(), NetError> {
