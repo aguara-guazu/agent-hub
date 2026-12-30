@@ -628,8 +628,11 @@ fn opening(folder: &Path) -> Vec<Value> {
         ])
     };
     let inside = |name: &str| folder.join(name).to_string_lossy().replace('\\', "\\\\");
+    let mut own = vec![inside("uno")];
+    // There 1.0.3 does not see that a worktree is of the repository of a project.
+    own.extend(cfg!(windows).then(|| inside("uno-rama")));
     let mut steps = vec![
-        project(1, "Uno", json!([inside("uno")])),
+        project(1, "Uno", json!(own)),
         project(2, "Dos", json!([inside("dos"), "/synthetic/nowhere"])),
         project(3, "Tres", json!([])),
         json!([
