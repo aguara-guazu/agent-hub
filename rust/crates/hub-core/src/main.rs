@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hub_core::assembly::{Absent, Outside};
+use hub_core::companions::Nearby;
 use hub_core::start::{Settings, run};
 use hub_core::web::Network;
 
@@ -12,6 +13,7 @@ fn attend() -> Result<(), String> {
     let outside = Outside {
         infer: Arc::new(Absent),
         web: Arc::new(Network::new()?),
+        programs: Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default())),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

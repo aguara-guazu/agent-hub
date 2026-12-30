@@ -111,18 +111,20 @@ pub struct Shared {
 
 impl Shared {
     pub fn load(sql: &Sql<'_>, user: User) -> Result<Self> {
+        let servers = sql.servers_of_user(&user.id)?;
+        let skills = sql.skills_of_user(&user.id)?;
+        Self::with(sql, user, servers, skills)
+    }
+
+    fn with(sql: &Sql<'_>, user: User, servers: Vec<Server>, skills: Vec<Skill>) -> Result<Self> {
         let with_tools = |server: Server| {
             let tools = sql.tools_of_server(&server.id)?;
             Ok((server, tools))
         };
         let modules = MODULES.iter().map(|module| module.id);
         Ok(Self {
-            servers: sql
-                .servers_of_user(&user.id)?
-                .into_iter()
-                .map(with_tools)
-                .collect::<Result<_>>()?,
-            skills: sql.skills_of_user(&user.id)?,
+            servers: servers.into_iter().map(with_tools).collect::<Result<_>>()?,
+            skills,
             rules: by_resource(sql.user_rules(&user.id)?),
             off: modules.filter(|module| !sql.module(*module)).collect(),
             collaboration: sql.on(COLLABORATION) && sql.module(ModuleId::Agents),
@@ -242,6 +244,13 @@ impl<'a> Context<'a> {
         self.own(resource)
     }
 
+    /// Also with what the profile of a run leaves out.
+    fn offers(&self, server: &Server, tool: &Tool) -> bool {
+        let profile = RunProfileKind::parse(&self.agent.cli_kind);
+        self.decide(Resource::Tool(server, tool)).exposed
+            && profile.is_none_or(|profile| self.within(profile, server, tool))
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let profile = RunProfileKind::parse(&self.agent.cli_kind);
         let mut denied = Vec::new();
@@ -328,6 +337,35 @@ impl<'a> Context<'a> {
     }
 }
 
+/// Whether a client has all of `tools` of the memory, without looking at the rest of the catalog.
+pub fn has_memory_tools(sql: &Sql<'_>, agent: Agent, tools: &[&str]) -> Result<bool> {
+    let server = match sql.setting(MEMORY_SERVER) {
+        Some(id) => sql.server(&id)?,
+        None => None,
+    };
+    let (user, machine) = owner_of(sql, &agent)?;
+    let Some(server) = server.filter(|server| server.user_id == user.id) else {
+        return Ok(false);
+    };
+    let shared = Shared::with(sql, user, vec![server], Vec::new())?;
+    let context = Context::load(sql, &shared, agent, machine)?;
+    let has = |name: &&str| {
+        let mut servers = shared.servers.iter();
+        servers.any(|(server, tools)| {
+            let mut tools = tools.iter();
+            tools.any(|tool| tool.name == *name && context.offers(server, tool))
+        })
+    };
+    Ok(tools.iter().all(has))
+}
+
+fn owner_of(sql: &Sql<'_>, agent: &Agent) -> Result<(User, Machine)> {
+    let machine = sql.machine(&agent.machine_id)?;
+    let machine = machine.ok_or_else(ContractError::internal)?;
+    let user = sql.user(&machine.user_id)?;
+    Ok((user.ok_or_else(ContractError::internal)?, machine))
+}
+
 pub fn quarantine(tool: &Tool) -> &str {
     match tool.quarantine_reason.as_str() {
         "" => "definicion cambiada, pendiente de revision",
@@ -344,10 +382,8 @@ pub struct Snapshot {
 impl Snapshot {
     /// Of a client that exists.
     pub fn of(sql: &Sql<'_>, agent: Agent) -> Result<Self> {
-        let machine = sql.machine(&agent.machine_id)?;
-        let machine = machine.ok_or_else(ContractError::internal)?;
-        let user = sql.user(&machine.user_id)?;
-        let shared = Shared::load(sql, user.ok_or_else(ContractError::internal)?)?;
+        let (user, machine) = owner_of(sql, &agent)?;
+        let shared = Shared::load(sql, user)?;
         Ok(Context::load(sql, &shared, agent, machine)?.snapshot())
     }
 

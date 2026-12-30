@@ -16,8 +16,11 @@ use base64::engine::general_purpose::STANDARD;
 use common::{Folder, item, items, plain, saved, steps};
 use hmac::{Hmac, Mac};
 use hub_core::store::Store;
+#[cfg(unix)]
+use hub_gateway::native_process::{Inspection, inspect_native_process};
 use hub_js::{JsValue, parse, stringify};
 use hub_memory::data::{js, string};
+use serde_json::{Value, json};
 use sha2::Sha256;
 
 const SECRET: &str = "a secret of the tests, long enough";
@@ -164,6 +167,11 @@ impl Side {
     fn ask(&mut self, step: &JsValue) -> String {
         let step = self.filled(step);
         let what = string(Some(item(&step, 0))).unwrap();
+        if let Some(change) = what.strip_prefix("SQL ") {
+            let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
+            let memory = rusqlite::Connection::open(memory).unwrap();
+            return format!("SQL {}", memory.execute(change, []).unwrap());
+        }
         let (body, more) = (item(&step, 1), item(&step, 2));
         let port = self.port;
         let mut head =
@@ -847,6 +855,341 @@ fn in_any_order(answers: Vec<String>) -> Vec<String> {
         rows.join("\n")
     };
     answers.into_iter().map(one).collect()
+}
+
+/// What the hook of a client of the agents sends.
+fn hooked(work: &Path, agent: &str, event: &str, more: Value) -> Value {
+    let mut body = json!({
+        "agent_id": format!("{{{{{agent}}}}}"),
+        "native_id": format!("native-{agent}"),
+        "session_key": agent.repeat(8),
+        "cwd": work,
+        "at": "2026-12-01T10:00:00.000Z",
+        "event": event,
+    });
+    let mut options = json!({ "as": "daemon" });
+    for (name, value) in more.as_object().unwrap() {
+        let into = match name.as_str() {
+            "as" | "save" => &mut options,
+            _ => &mut body,
+        };
+        into[name] = value.clone();
+    }
+    json!(["POST /api/memory/chat/native", body, options])
+}
+
+/// A tool that an agent uses, as the gateway passes it on.
+fn called(work: &Path, agent: &str, tool: &str, input: Value, save: Value) -> Value {
+    let mut arguments = input;
+    arguments["session_key"] = json!(agent.repeat(8));
+    let who = json!({
+        "agent_id": format!("{{{{{agent}}}}}"),
+        "cli_kind": "claude_code",
+        "client": "test",
+        "session_id": "session-0001",
+        "cwd": work,
+    });
+    let params =
+        json!({ "name": tool, "arguments": arguments, "_meta": { "agenthub/agent": who } });
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+    let headers = json!({
+        "Authorization": "{{memory}}",
+        "Accept": "application/json, text/event-stream",
+    });
+    json!(["POST /api/memory/mcp", body, { "headers": headers, "save": save }])
+}
+
+fn person(what: &str, body: Value) -> Value {
+    json!([what, body, { "as": "owner" }])
+}
+
+/// Codex receives a notice through its own program, and a session ends with its process.
+#[cfg(unix)]
+#[test]
+fn both_servers_reach_the_programs_of_the_agents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pages = Folder::new("codex-pages");
+    console(&pages.0);
+    let work = Folder::new("codex-work");
+    let run = |server: Command, name: &str| {
+        let folder = Folder::new(name);
+        let codex = folder.0.join("tmp/codex");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\nfor word in \"$@\"; do echo \"$word\"; done >> \"$HOME/told\"\n";
+        std::fs::write(&codex, script).unwrap();
+        std::fs::set_permissions(&codex, PermissionsExt::from_mode(0o755)).unwrap();
+        // The only other program they find.
+        std::os::unix::fs::symlink("/bin/ps", folder.0.join("tmp/ps")).unwrap();
+        let port = free_port();
+        let _program = Program::start(server, &folder.0, &pages.0, port);
+        let mut side = Side::new(port, &folder.0);
+        side.enter();
+        let mut seen = Vec::new();
+        let mut ask = |steps: Vec<Value>| {
+            for step in steps {
+                seen.push(side.ask(&JsValue::from(&step)));
+            }
+            seen.last().unwrap().clone()
+        };
+        let machine = json!({ "hostname": "mac-uno", "os": "darwin", "daemon_version": "1.0.3" });
+        let given = json!({ "daemon": "/token", "machine": "/machine/id" });
+        let agents = json!([{ "cli_kind": "claude_code" }, { "cli_kind": "codex_cli" }]);
+        let places = json!({ "clau": "/0/id", "code": "/1/id" });
+        let mut alive = Command::new("sleep").arg("60").spawn().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let born = runtime.block_on(inspect_native_process(alive.id()));
+        let Inspection::Running(born) = born else {
+            panic!("it is running");
+        };
+        let process = json!({ "process_id": alive.id(), "process_started": born.started });
+        let nick = |agent: &str| {
+            let name = json!({ "nickname": format!("Nick {agent}") });
+            called(&work.0, agent, "chat_set_nick", name, json!({}))
+        };
+        let stopped = json!({ "save": { "code_id": "/session/id" } });
+        let channel = json!({ "name": "Uno", "task_key": "uno" });
+        let mention = json!({
+            "channel_id": "{{channel}}",
+            "text": "Hola",
+            "title": "Un hilo",
+            "request_id": "r1",
+            "mentions": ["{{code_id}}"],
+        });
+        let listed = json!({ "operation": "chat_channels", "input": {} });
+        ask(vec![
+            json!(["POST /api/machines/enroll", machine, { "as": "owner", "save": given }]),
+            json!(["POST /api/machines/{{machine}}/agents", { "agents": agents }, { "as": "daemon", "save": places }]),
+            hooked(&work.0, "clau", "SessionStart", json!({})),
+            nick("clau"),
+            called(&work.0, "clau", "chat_create_channel", channel, json!({})),
+            json!(["POST /api/memory/call", listed, { "as": "owner", "save": { "channel": "/items/0/id" } }]),
+            hooked(&work.0, "code", "SessionStart", process),
+            nick("code"),
+            hooked(&work.0, "code", "Stop", stopped),
+            json!([
+                "SQL UPDATE chat_sessions SET channel_id='{{channel}}' WHERE nickname='Nick code'",
+                null
+            ]),
+            called(&work.0, "clau", "chat_send", mention, json!({})),
+        ]);
+        let limit = Instant::now() + Duration::from_secs(30);
+        let told = loop {
+            let told = std::fs::read_to_string(folder.0.join("told")).unwrap_or_default();
+            if told.lines().count() >= 5 {
+                break told;
+            }
+            assert!(Instant::now() < limit, "Codex was not told");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let agents = || called(&work.0, "clau", "chat_agents", json!({}), json!({}));
+        let online = |answer: &str| answer.matches(r#"\"connection_state\":\"online\""#).count();
+        assert_eq!(online(&ask(vec![agents()])), 2);
+        alive.kill().unwrap();
+        alive.wait().unwrap();
+        let mut left = agents();
+        while online(&ask(vec![left])) > 1 {
+            assert!(Instant::now() < limit, "the session of Codex goes on");
+            std::thread::sleep(Duration::from_millis(500));
+            left = agents();
+        }
+        let last = seen.pop().unwrap();
+        // How many times it was asked depends on the moment.
+        seen.truncate(12);
+        seen.extend([last, told]);
+        plain(seen, false)
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "codex-theirs"));
+        (run(ours(), "codex-ours"), theirs.join().unwrap())
+    });
+    assert_eq!(ours, theirs);
+}
+
+/// Their hooks, their tools and what the person decides from the interface.
+#[test]
+fn both_servers_let_the_agents_talk() {
+    let pages = Folder::new("agents-pages");
+    console(&pages.0);
+    let work = Folder::new("agents-work");
+    let hook = |agent: &str, event: &str, more: Value| hooked(&work.0, agent, event, more);
+    let call = |agent: &str, tool: &str, input: Value, save: Value| {
+        called(&work.0, agent, tool, input, save)
+    };
+    let nothing = || json!({});
+    let agents = json!([
+        { "cli_kind": "claude_code" }, { "cli_kind": "opencode" }, { "cli_kind": "claude_desktop" },
+        { "cli_kind": "gemini_cli" },
+    ]);
+    let places = json!({ "clau": "/0/id", "desk": "/1/id", "gemi": "/2/id", "open": "/3/id" });
+    let machine = json!({ "hostname": "mac-uno", "os": "darwin", "daemon_version": "1.0.3" });
+    let given = json!({ "daemon": "/token", "machine": "/machine/id" });
+    let channel = "{{channel}}";
+    let mut asked = vec![
+        json!(["POST /api/machines/enroll", machine, { "as": "owner", "save": given }]),
+        json!(["POST /api/machines/{{machine}}/agents", { "agents": agents }, { "as": "daemon", "save": places }]),
+        hook("clau", "Probe", nothing()),
+        hook("clau", "Probe", json!({ "as": "owner" })),
+        hook("clau", "Probe", json!({ "agent_id": "nobody" })),
+        hook("clau", "Other", nothing()),
+        hook("clau", "Probe", json!({ "cwd": "" })),
+        hook(
+            "clau",
+            "Probe",
+            json!({ "orca_workspace_id": "FOLDER:00000000-0000-4000-8000-000000000001" }),
+        ),
+        hook("clau", "Probe", json!({ "orca_workspace_id": "folder" })),
+        hook("clau", "Probe", json!({ "source": "Mal" })),
+        hook("clau", "Probe", json!({ "more": 1 })),
+        json!(["POST /api/memory/chat/native", 20_000, { "as": "daemon" }]),
+        json!(["POST /api/memory/chat/native", null, { "as": "daemon" }]),
+        json!(["POST /api/memory/chat/native", null]),
+    ];
+    for (agent, transports) in [
+        ("clau", ["acp_prompt", "tui_prompt"]),
+        ("open", ["acp_prompt", "opencode_prompt"]),
+        ("desk", ["tui_prompt", "codex_appserver"]),
+        ("gemi", ["antigravity_stream", "acp_prompt"]),
+    ] {
+        for transport in transports {
+            asked.push(hook(agent, "Heartbeat", json!({ "transport": transport })));
+        }
+        asked.push(hook(agent, "SessionStart", json!({ "source": "startup" })));
+        let name = json!({ "nickname": format!("Nick {agent}") });
+        asked.push(call(agent, "chat_set_nick", name, nothing()));
+        let told = json!({ "save": { (format!("{agent}_id")): "/session/id" } });
+        asked.push(hook(agent, "Stop", told));
+    }
+    asked.extend([
+        call("clau", "chat_create_channel", json!({ "name": "Uno", "task_key": "uno" }), nothing()),
+        json!(["POST /api/memory/call", { "operation": "chat_channels", "input": {} }, { "as": "owner", "save": { "channel": "/items/0/id" } }]),
+        call("clau", "chat_channels", json!({}), nothing()),
+        call("clau", "chat_agents", json!({}), nothing()),
+        call("clau", "chat_send", json!({ "text": "Hola", "title": "Un hilo", "request_id": "r1", "mentions": ["{{open_id}}"] }), nothing()),
+        call("clau", "chat_send", json!({ "channel_id": channel, "text": "Hola", "title": "Un hilo", "request_id": "r1", "mentions": [] }), nothing()),
+        call("open", "chat_inbox", json!({ "unread_only": true }), nothing()),
+        call("open", "chat_nothing", json!({}), nothing()),
+        // Only a team brings others to a channel.
+        json!(["SQL UPDATE chat_sessions SET channel_id='{{channel}}' WHERE nickname IN ('Nick open','Nick desk')", null]),
+        call("clau", "chat_agents", json!({}), nothing()),
+        call("clau", "chat_send", json!({ "channel_id": channel, "text": "Hola", "title": "Un hilo", "request_id": "r2", "mentions": ["{{open_id}}"], "response_required": true }), nothing()),
+        json!(["POST /api/memory/call", { "operation": "chat_threads", "input": { "channel_id": channel } }, { "as": "owner", "save": { "thread": "/items/0/id" } }]),
+        hook("open", "UserPromptSubmit", json!({ "turn_id": "t2" })),
+        hook("open", "PostToolUse", json!({ "turn_id": "t2" })),
+        hook("open", "Stop", json!({ "turn_id": "t2" })),
+        call("open", "chat_inbox", json!({ "unread_only": true }), nothing()),
+        call("open", "chat_send", json!({ "thread_id": "{{thread}}", "text": "Listo", "request_id": "r3", "mentions": ["{{clau_id}}"] }), nothing()),
+        hook("clau", "Watch", json!({ "watch_started": "2026-12-01T10:00:00.000Z", "turn_id": "t1" })),
+        call("clau", "chat_inbox", json!({}), nothing()),
+        call("clau", "chat_inbox", json!({ "unread_only": true }), nothing()),
+    ]);
+    for path in ["kick", "coordinator", "channels/delete", "channels/restore"] {
+        let what = format!("POST /api/memory/chat/{path}");
+        let unknown = "00000000-0000-4000-8000-000000000009";
+        for body in [
+            json!({}),
+            json!({ "channel_id": unknown }),
+            json!({ "channel_id": unknown, "reason": "Sobra" }),
+            json!({ "channel_id": unknown, "reason": "Sobra", "participant_id": "{{open_id}}" }),
+            json!({ "channel_id": unknown, "participant_id": "{{open_id}}", "expected_leader_id": null }),
+        ] {
+            asked.push(person(&what, body));
+        }
+        asked.push(json!([what, {}]));
+        asked.push(json!([what, 5000, { "as": "owner" }]));
+    }
+    asked.extend([
+        person("POST /api/memory/chat/coordinator", json!({ "channel_id": channel, "participant_id": "{{open_id}}", "expected_leader_id": "{{desk_id}}" })),
+        person("POST /api/memory/chat/coordinator", json!({ "channel_id": channel, "participant_id": "{{open_id}}", "expected_leader_id": "{{clau_id}}" })),
+        person("POST /api/memory/chat/kick", json!({ "channel_id": channel, "participant_id": "{{desk_id}}", "reason": "Sobra" })),
+        person("POST /api/memory/chat/kick", json!({ "channel_id": channel, "participant_id": "{{open_id}}", "reason": "Sobra", "project_id": channel })),
+        call("desk", "chat_inbox", json!({}), nothing()),
+        person("POST /api/memory/chat/channels/delete", json!({ "channel_id": channel, "reason": "Sobra" })),
+        person("POST /api/memory/chat/channels/restore", json!({ "channel_id": channel })),
+    ]);
+    for (path, filters) in [
+        (
+            "read-requests",
+            [
+                "",
+                "?state=granted&limit=3&offset=2",
+                "?state=other",
+                "?limit=0",
+            ],
+        ),
+        (
+            "read-grants",
+            ["", "?active=false", "?active=yes", "?limit=101"],
+        ),
+        (
+            "authority-events",
+            [
+                "",
+                "?kind=kick&limit=1",
+                "?kind=kick&kind=channel_deleted",
+                "?kind=NO",
+            ],
+        ),
+    ] {
+        for filter in filters {
+            asked.push(person(
+                &format!("GET /api/memory/chat/{path}{filter}"),
+                Value::Null,
+            ));
+        }
+        asked.push(person(
+            &format!("GET /api/memory/chat/{path}?more=1"),
+            Value::Null,
+        ));
+        asked.push(person(
+            &format!("GET /api/memory/chat/{path}?project_id=1"),
+            Value::Null,
+        ));
+        asked.push(json!([format!("GET /api/memory/chat/{path}"), null]));
+    }
+    let still = |asked: &mut Vec<Value>| {
+        asked.extend([
+            hook("clau", "Probe", nothing()),
+            hook("clau", "Heartbeat", nothing()),
+            call("clau", "chat_inbox", json!({}), nothing()),
+            person(
+                "POST /api/memory/call",
+                json!({ "operation": "list_entities", "input": {} }),
+            ),
+            person("GET /api/memory/chat/read-grants", Value::Null),
+            person(
+                "POST /api/memory/chat/channels/restore",
+                json!({ "channel_id": channel }),
+            ),
+            person(
+                "POST /api/memory/call",
+                json!({ "operation": "chat_agents", "input": {} }),
+            ),
+        ]);
+    };
+    for what in ["PUT /api/modules/agents", "PUT /api/collaboration"] {
+        for on in [false, true] {
+            asked.push(person(what, json!({ "enabled": on })));
+            still(&mut asked);
+        }
+    }
+    let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
+    let asked = JsValue::Array(asked);
+    let programs = [
+        (ours as fn() -> Command, "agents-ours"),
+        (theirs, "agents-theirs"),
+    ];
+    let seen = programs.map(|(server, name)| {
+        let (asked, pages) = (asked.clone(), pages.0.clone());
+        std::thread::spawn(move || answers(server(), &Folder::new(name).0, &pages, &asked))
+    });
+    let [ours, theirs] = seen.map(|seen| seen.join().unwrap());
+    if let Ok(kept) = std::env::var("AGENTS_TRACE") {
+        std::fs::write(kept, theirs.join("\n=====\n")).unwrap();
+    }
+    let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
 
 struct Atlassian(Child);

@@ -169,6 +169,10 @@ impl Upstream {
         })
     }
 
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
     pub fn switches(&self) -> &Store {
         &self.store
     }

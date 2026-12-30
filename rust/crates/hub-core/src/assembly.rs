@@ -4,6 +4,10 @@ use std::sync::Arc;
 
 use hub_contracts::ContractError;
 use hub_js::JsValue;
+use hub_memory::agents::archive::Timing;
+use hub_memory::agents::chat::Chat;
+use hub_memory::agents::operations::Agents;
+use hub_memory::agents::runtime::{Programs, Reach};
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::connectors::Connections;
 use hub_memory::connectors::google_auth::GoogleAuth;
@@ -18,11 +22,13 @@ use hub_memory::schedules::Agenda;
 use hub_memory::service::{Config, Memory, Wiring};
 use hub_memory::sharing::operations::Sharing;
 use hub_memory::skills::Skills;
+use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::transcriptions::MediaIndex;
 use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
 
+use crate::companions::Book;
 use crate::upstream::Upstream;
 
 /// What the memory uses of the computer and of the network.
@@ -30,6 +36,8 @@ use crate::upstream::Upstream;
 pub struct Outside {
     pub infer: Arc<dyn Infer>,
     pub web: Arc<dyn Web>,
+    /// The ones of the agents that the person opened.
+    pub programs: Arc<dyn Programs>,
 }
 
 /// In the place of the modules that are not here yet.
@@ -146,13 +154,31 @@ fn modules(
             },
         },
     );
+    let book = Book {
+        store: upstream.switches().clone(),
+        owner: upstream.owner().to_owned(),
+    };
     vec![
         Arc::new(Skills),
         Arc::new(projects),
         Arc::new(Connections::new(store.clone(), google, web.clone())),
         Arc::new(System::new(store.clone(), None)),
         sharing,
+        Arc::new(agents(store, outside, book)),
     ]
+}
+
+fn agents(store: &Store, outside: &Outside, book: Book) -> Agents {
+    let (quotas, allowed) = (book.clone(), book.clone());
+    let quotas = Arc::new(move |agent: &str| quotas.offers(agent, &["usage_status"]));
+    let reach = Reach {
+        programs: outside.programs.clone(),
+        workers: None,
+        neighbours: None,
+        allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
+    };
+    let chat = Chat::new(store.clone(), Timing::default(), quotas);
+    Agents::new(chat, reach, Arc::new(book))
 }
 
 pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>) -> Memory {

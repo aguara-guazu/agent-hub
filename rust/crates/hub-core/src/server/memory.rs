@@ -43,6 +43,18 @@ impl Doors for Keys {
         })
     }
 
+    fn known<'a>(&'a self, request: &'a Request) -> Reply<'a, ()> {
+        Box::pin(async move {
+            let known = self.0.store.work(|sql| {
+                match session::bearer(request)?.starts_with(session::DAEMON_PREFIX) {
+                    true => session::daemon(sql, request).map(drop),
+                    false => session::user(sql, &self.0.signer, request).map(drop),
+                }
+            });
+            Ok(known?)
+        })
+    }
+
     fn update<'a>(&'a self, request: &'a Request) -> Reply<'a, ()> {
         Box::pin(async move {
             let given = request.header(UPDATE_SECRET);

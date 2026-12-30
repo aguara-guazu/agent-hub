@@ -10,6 +10,7 @@ use hub_core::assembly::{self, Outside};
 use hub_core::store::Store;
 use hub_core::upstream::Upstream;
 use hub_js::{JsValue, parse};
+use hub_memory::agents::runtime::{Process, Programs, Undelivered};
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
 use hub_memory::data::{js, object, string};
@@ -85,7 +86,7 @@ pub fn plain(answers: impl IntoIterator<Item = String>, shared: bool) -> Vec<Str
         Regex::new(concat!(
             r"(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)",
             r"|(?<id>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})",
-            r"|(?<hash>\b[0-9a-f]{64}\b)|(?<token>ahd_[\w-]{43}|(?<=code_challenge=)[\w-]{43}|(?<=\bstate\W{1,3})[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
+            r"|(?<hash>\b[0-9a-f]{64}\b|(?<=guidance_version\W{1,5})[0-9a-f]{16})|(?<token>ahd_[\w-]{43}|(?<=code_challenge=)[\w-]{43}|(?<=\bstate\W{1,3})[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
         ))
         .unwrap()
     });
@@ -148,6 +149,15 @@ impl Web for Nobody {
     }
 }
 
+impl Programs for Nobody {
+    fn queue<'a>(&'a self, _: &'a str, _: &'a str) -> Reply<'a, (), Undelivered> {
+        Box::pin(async { Err(Undelivered::Failed) })
+    }
+    fn process(&self, _: u32) -> Reply<'_, Process> {
+        Box::pin(async { Ok(Process::Unknown) })
+    }
+}
+
 impl Engines for Nobody {
     fn model(&self, _: LocalModel) -> JsValue {
         object([("state", js("missing"))])
@@ -194,6 +204,7 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
         let outside = Outside {
             infer: Arc::new(Nobody),
             web: Arc::new(Nobody),
+            programs: Arc::new(Nobody),
         };
         assembly::memory(config(store), outside, upstream)
     }

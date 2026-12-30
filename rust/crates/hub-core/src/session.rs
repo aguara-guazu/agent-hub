@@ -14,7 +14,7 @@ use sha2::Sha256;
 
 use crate::store::{Machine, Sql, User};
 
-const DAEMON_PREFIX: &str = "ahd_";
+pub const DAEMON_PREFIX: &str = "ahd_";
 
 /// Mark of an account without a password.
 pub const NO_PASSWORD: &str = "!";
