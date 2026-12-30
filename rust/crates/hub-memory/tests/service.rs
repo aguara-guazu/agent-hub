@@ -1668,6 +1668,23 @@ async fn what_a_previous_hub_closed_is_open_again() {
     after.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn it_does_not_repeat_the_numbers_of_what_it_shared() {
+    let folder = Folder::new("numbers");
+    memory(&folder).open().await.unwrap();
+    folder.sql(&[
+        "INSERT INTO p2p_signer_positions(signer,kind,origin_seq,at,event_id,updated_at) \
+         VALUES('one','shared_events',7,'2026-01-01T00:00:00.000Z','gone','2026-01-01')",
+    ]);
+    let hub = memory(&folder);
+    let open = hub.open().await.unwrap();
+    // The event of that position went away with the copy that was restored.
+    let left = "SELECT count(*) AS n FROM p2p_signer_positions";
+    let left = open.store.context.db.query(left, vec![]).await.unwrap();
+    assert_eq!(left[0].number("n"), Some(0.0));
+    hub.close().await.unwrap();
+}
+
 struct AllOff;
 
 impl Switches for AllOff {

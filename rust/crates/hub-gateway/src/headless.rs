@@ -21,6 +21,7 @@ use reqwest::{Client, Url};
 use crate::audit::HttpReporter;
 use crate::js::{object, string};
 use crate::memory_outbox::{MemoryOutbox, integration_directory};
+use crate::platform::asked_to_leave;
 use crate::policy::{PolicyStore, SnapshotView};
 use crate::runtime::{ConnectionPool, PoolOptions, container_engine_available, default_runtimes};
 use crate::secrets::SecretResolver;
@@ -214,35 +215,13 @@ pub async fn build_headless_gateway(
     Ok((server, pool))
 }
 
-/// Resolves on the signals that ask the process to leave.
-async fn signalled() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut interrupt), Ok(mut terminate)) = (
-            signal(SignalKind::interrupt()),
-            signal(SignalKind::terminate()),
-        ) else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 async fn serve(options: HeadlessOptions) -> Result<(), String> {
     let (gateway, pool) = build_headless_gateway(options).await?;
     let transport = stdio(tokio::io::stdin(), tokio::io::stdout());
     gateway.connect(transport.channels);
     tokio::select! {
         () = gateway.closed() => {}
-        () = signalled() => {}
+        () = asked_to_leave() => {}
     }
     gateway.close().await;
     pool.close().await;

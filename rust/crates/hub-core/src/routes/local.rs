@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use hub_js::JsValue;
 use hub_memory::data::{Data, js, object, string};
-use hub_memory::error::Result;
+use hub_memory::error::{Error, Result};
 use hub_memory::{Request, Response};
 
 use super::{Endpoint, as_user, ok, quick};
@@ -16,9 +16,28 @@ use crate::store::{Agent, Sql, User};
 use crate::views;
 
 pub const ENDPOINTS: &[Endpoint] = &[
+    quick("GET", "/health", health),
     quick("GET", "/api/local/overview", overview),
     quick("GET", "/api/local/pending-restarts", pending_restarts),
 ];
+
+/// For the desktop, that waits for it to answer, and for its interface.
+fn health(hub: &Hub, _: &Request) -> Result<Response> {
+    const CLOSED: [&str; 2] = ["restart_required", "database_admission_closed"];
+    if let Err(Error::Store(error)) = hub.memory.check_admission()
+        && let Some(code) = error.code().filter(|code| CLOSED.contains(&code.as_str()))
+    {
+        let state = [("status", js("restart_required")), ("code", js(code))];
+        return Ok(Response::json(503, object(state)));
+    }
+    let warnings = JsValue::Array(hub.memory.restore_warnings()?);
+    ok(object([
+        ("status", js("ok")),
+        ("service", js("agenthub-control-plane")),
+        ("warnings", warnings.clone()),
+        ("restore_warnings", warnings),
+    ]))
+}
 
 fn count(snapshot: &Snapshot, name: &str) -> usize {
     match snapshot.body.get(name) {

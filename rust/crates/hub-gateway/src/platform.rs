@@ -247,6 +247,76 @@ pub fn kill_tree(pid: u32, signal: Signal) -> io::Result<()> {
     }
 }
 
+/// `os.hostname()`
+pub fn host_name() -> String {
+    #[cfg(unix)]
+    let name = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    let name = win::host_name().unwrap_or_default();
+    name
+}
+
+/// The account that runs this process.
+pub fn user_name() -> String {
+    let names: &[&str] = if cfg!(windows) {
+        &["USERNAME"]
+    } else {
+        &["USER", "LOGNAME"]
+    };
+    let named = names.iter().filter_map(|name| std::env::var(name).ok());
+    named
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .unwrap_or_default()
+}
+
+/// Name, version and architecture of the system, as Node writes them: `darwin 25.6.0 (arm64)`.
+pub fn system() -> String {
+    #[cfg(unix)]
+    let release = rustix::system::uname()
+        .release()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    let release = win::release();
+    let name = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        name => name,
+    };
+    let architecture = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        architecture => architecture,
+    };
+    format!("{name} {release} ({architecture})")
+}
+
+/// Resolves on the signals that ask the process to leave.
+pub async fn asked_to_leave() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod sys {
@@ -350,12 +420,16 @@ mod win {
     use std::io;
     use std::time::Duration;
 
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW, OSVERSIONINFOW,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -396,6 +470,28 @@ mod win {
             // SAFETY: the handle is open while `self` lives.
             unsafe { WaitForSingleObject(self.0.0, millis) != WAIT_TIMEOUT }
         }
+    }
+
+    pub fn host_name() -> Option<String> {
+        // As many as the longest name needs, plus its end.
+        let mut name = [0_u16; 256];
+        let mut size = name.len() as u32;
+        // SAFETY: `size` says how many units of `name` it may write.
+        let named =
+            unsafe { GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &mut size) };
+        (named != 0).then(|| String::from_utf16_lossy(&name[..size as usize]))
+    }
+
+    pub fn release() -> String {
+        // SAFETY: the structure holds integers and an array of integers, valid as zeros.
+        let mut version: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+        version.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+        // SAFETY: `version` carries its own size. It has no way to fail.
+        unsafe { RtlGetVersion(&mut version) };
+        format!(
+            "{}.{}.{}",
+            version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
+        )
     }
 
     pub fn parent_of(pid: u32) -> io::Result<u32> {

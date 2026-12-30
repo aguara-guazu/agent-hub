@@ -55,6 +55,7 @@ async fn serves_the_sdk_client() {
         name: "agenthub".to_owned(),
         version: "9".to_owned(),
         instructions: Some("do".to_owned()),
+        announces_changes: true,
     };
     let server = Server::start(channels, info, Arc::new(Fixture));
 
