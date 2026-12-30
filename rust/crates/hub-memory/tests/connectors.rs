@@ -511,7 +511,7 @@ impl Names {
                 (regex("(?<=expires_at\\\\?\":)1[6-9]\\d{11}"), "<expiry>"),
                 // Seconds since the epoch of the present, as Slack takes them.
                 (
-                    regex("(?<![\\da-f.])1(?:79|8\\d)\\d{7}(?:\\.\\d+)?(?![\\da-f])"),
+                    regex("(?<![\\da-f.-])1(?:79|8\\d)\\d{7}(?:\\.\\d+)?(?![\\da-f-])"),
                     "<seconds>",
                 ),
             ],

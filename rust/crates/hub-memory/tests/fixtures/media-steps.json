@@ -1,0 +1,1849 @@
+[
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "capabilities"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "entity",
+  "ana",
+  {
+   "kind": "person",
+   "title": "Ana"
+  }
+ ],
+ [
+  "entity",
+  "beto",
+  {
+   "kind": "person",
+   "title": "Beto",
+   "data": {
+    "email": "beto@example.com"
+   }
+  }
+ ],
+ [
+  "entity",
+  "alfa",
+  {
+   "kind": "project",
+   "title": "Alfa"
+  }
+ ],
+ [
+  "entity",
+  "gama",
+  {
+   "kind": "project",
+   "title": "Gama"
+  }
+ ],
+ [
+  "import",
+  "pdf",
+  {
+   "kind": "document",
+   "title": "pdf",
+   "provider": "manual",
+   "external_id": "pdf",
+   "text": "contenido de pdf",
+   "metadata": {
+    "attachment": {
+     "mime_type": "application/pdf",
+     "filename": "pdf"
+    }
+   }
+  }
+ ],
+ [
+  "import",
+  "png",
+  {
+   "kind": "document",
+   "title": "png",
+   "provider": "manual",
+   "external_id": "png",
+   "text": "contenido de png",
+   "metadata": {
+    "attachment": {
+     "mime_type": "image/png",
+     "filename": "png"
+    }
+   }
+  }
+ ],
+ [
+  "import",
+  "wav",
+  {
+   "kind": "document",
+   "title": "wav",
+   "provider": "manual",
+   "external_id": "wav",
+   "text": "contenido de wav",
+   "metadata": {
+    "attachment": {
+     "mime_type": "audio/wav",
+     "filename": "wav"
+    }
+   }
+  }
+ ],
+ [
+  "import",
+  "mp4",
+  {
+   "kind": "document",
+   "title": "mp4",
+   "provider": "manual",
+   "external_id": "mp4",
+   "text": "contenido de mp4",
+   "metadata": {
+    "attachment": {
+     "mime_type": "video/mp4",
+     "filename": "mp4"
+    }
+   }
+  }
+ ],
+ [
+  "import",
+  "txt",
+  {
+   "kind": "document",
+   "title": "txt",
+   "provider": "manual",
+   "external_id": "txt",
+   "text": "contenido de txt",
+   "metadata": {
+    "attachment": {
+     "mime_type": "text/plain",
+     "filename": "txt"
+    }
+   }
+  }
+ ],
+ [
+  "import",
+  "none",
+  {
+   "kind": "document",
+   "title": "none",
+   "provider": "manual",
+   "external_id": "none",
+   "text": "contenido de none"
+  }
+ ],
+ [
+  "import",
+  "talk",
+  {
+   "kind": "meeting",
+   "title": "talk",
+   "provider": "manual",
+   "external_id": "talk",
+   "text": "Ana: hola a todos\nBeto: buenas\nAna: arrancamos"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@png.version"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@pdf.version"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@none.version"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "00000000-0000-4000-8000-000000000000"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "no"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "force": "yes"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "extra": 1
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "ready"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "engine",
+  "vision",
+  "ready"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "ready"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "ready"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "ready"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "ready"
+ ],
+ [
+  "engine",
+  "audio",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "missing"
+ ],
+ [
+  "engine",
+  "diarization",
+  "missing"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "capabilities"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": true,
+   "transcription": true,
+   "vision": true,
+   "audio": true,
+   "language": "es",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": true,
+   "ocr": false,
+   "transcription": true,
+   "vision": true,
+   "audio": true,
+   "language": "es",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": true,
+   "ocr": true,
+   "transcription": false,
+   "vision": true,
+   "audio": true,
+   "language": "es",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": true,
+   "ocr": true,
+   "transcription": true,
+   "vision": false,
+   "audio": true,
+   "language": "es",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": true,
+   "ocr": true,
+   "transcription": true,
+   "vision": true,
+   "audio": false,
+   "language": "es",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": true,
+   "ocr": false,
+   "transcription": false,
+   "vision": false,
+   "audio": false,
+   "language": "pt",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": true,
+   "transcription": false,
+   "vision": false,
+   "audio": false,
+   "language": "pt",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": false,
+   "transcription": true,
+   "vision": false,
+   "audio": false,
+   "language": "pt",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": false,
+   "transcription": false,
+   "vision": true,
+   "audio": false,
+   "language": "pt",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": false,
+   "transcription": false,
+   "vision": false,
+   "audio": true,
+   "language": "pt",
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": false,
+   "transcription": false,
+   "vision": false,
+   "audio": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": false,
+   "ocr": false,
+   "transcription": false,
+   "vision": false,
+   "audio": false,
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='failed' WHERE kind='media'"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='cancelled' WHERE kind='media'"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='waiting' WHERE kind='media'"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='running' WHERE kind='media'"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='completed' WHERE kind='media'"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET state='failed' WHERE kind='media'"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "automatic": false
+  }
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "language": "xx"
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": "si"
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "otra": true
+  }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  [
+   1
+  ]
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "automatic": false
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@pdf.version"
+  }
+ ],
+ [
+  "mark",
+  "pdf"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@pdf.version"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@pdf.version",
+   "force": true
+  }
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "rebuild",
+  "nomic-embed-text"
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "vision": false,
+   "audio": false,
+   "automatic": false
+  }
+ ],
+ [
+  "rebuild",
+  "embeddinggemma-2-native-q8-v1"
+ ],
+ [
+  "sql",
+  "UPDATE sources SET status='missing' WHERE external_id='png'"
+ ],
+ [
+  "call",
+  "process_files",
+  {
+   "version_id": "@png.version"
+  }
+ ],
+ [
+  "call",
+  "process_files",
+  {}
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "ocr",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "ocr",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "ocr",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "decoder",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "decoder",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "decoder",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "vision",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "vision",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "vision",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "audio",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "audio",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "audio",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "speech",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "speech",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "speech",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "speech_small",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "speech_small",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "speech_small",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "diarization",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "diarization",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "diarization",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "otro",
+   "action": "install"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "otro",
+   "action": "cancel"
+  },
+  null
+ ],
+ [
+  "route",
+  "POST",
+  "/api/memory/media/:module/:action",
+  {
+   "module": "otro",
+   "action": "borrar"
+  },
+  null
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/media",
+  {},
+  null
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "limit": 1,
+   "offset": 1
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "version_id": "@talk.version"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "version_id": "@pdf.version"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "limit": 0
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "limit": 201
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "offset": -1
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "00000000-0000-4000-8000-000000000000"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {}
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "extra": 1
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.2",
+   "project_ids": [],
+   "extra": 1
+  }
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.0",
+   "project_ids": [
+    "@alfa",
+    "@alfa",
+    "@gama"
+   ]
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.0",
+   "project_ids": [
+    "@alfa"
+   ],
+   "person_id": "@beto"
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.1",
+   "project_ids": []
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.1",
+   "project_ids": [
+    "@gama"
+   ],
+   "person_id": null
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.2",
+   "project_ids": [
+    "@ana"
+   ]
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.2",
+   "project_ids": [],
+   "person_id": "@alfa"
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.2",
+   "project_ids": [],
+   "person_id": "00000000-0000-4000-8000-000000000000"
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "00000000-0000-4000-8000-000000000000",
+   "project_ids": []
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.2",
+   "project_ids": "@alfa"
+  }
+ ],
+ [
+  "call",
+  "assign_fragment",
+  {
+   "fragment_id": "@talk.2"
+  }
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "person_id": "@beto"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "project_id": "@alfa"
+  }
+ ],
+ [
+  "call",
+  "transcript",
+  {
+   "entity_id": "@talk.entity",
+   "project_id": "@gama"
+  }
+ ]
+]

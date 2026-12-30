@@ -1,7 +1,9 @@
 //! Google, Notion, Slack and Jira.
 
 pub mod calendar_window;
-mod gmail;
+pub mod email_html;
+pub(crate) mod gmail;
+pub mod gmail_send;
 mod google;
 pub mod google_auth;
 mod google_document;
