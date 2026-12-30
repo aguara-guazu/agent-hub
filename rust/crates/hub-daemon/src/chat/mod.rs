@@ -5,4 +5,5 @@ pub mod client;
 pub mod hook;
 pub mod protocol;
 pub mod terminal;
+pub mod tui;
 pub(crate) mod wire;

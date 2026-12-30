@@ -381,7 +381,7 @@ where
             .start(&cwd, &servers, resume)
             .await
             .map_err(|failure| Error(failure.0))?;
-        let mut broker = broker_of(&native)?;
+        let broker = broker_of(&native)?;
         let registration = broker
             .start(std::process::id())
             .await
