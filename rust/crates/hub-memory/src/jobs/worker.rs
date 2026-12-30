@@ -51,7 +51,7 @@ impl Wake {
         self.0.send_modify(|count| *count += 1);
     }
 
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         *self.0.borrow()
     }
 

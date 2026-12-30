@@ -308,7 +308,8 @@ async fn every_sequence_ends_as_in_the_shared_projects_of_1_0_3() {
         cases.len(),
         refusals.len()
     );
-    fs::remove_dir_all(directory).unwrap();
+    // Windows does not remove the files of a memory that is still open.
+    let _ = fs::remove_dir_all(directory);
 }
 
 /// What Rust writes, taken by 1.0.3 under the identity it was written for.
@@ -387,7 +388,8 @@ async fn invitations_written_here_are_accepted_by_1_0_3() {
     assert_eq!(answers[0][5]["ok"], 24);
     assert_eq!(answers[1][3]["ok"], "reader");
     assert_eq!(answers[2][1]["ok"], "owner");
-    fs::remove_dir_all(directory).unwrap();
+    // Windows does not remove the files of a memory that is still open.
+    let _ = fs::remove_dir_all(directory);
 }
 
 fn agent(value: Option<&JsValue>) -> Option<AgentContext> {
@@ -706,7 +708,8 @@ async fn the_log_of_a_project_ends_as_in_1_0_3() {
         cases.len(),
         refusals.len()
     );
-    fs::remove_dir_all(directory).unwrap();
+    // Windows does not remove the files of a memory that is still open.
+    let _ = fs::remove_dir_all(directory);
 }
 
 /// Contributions written here, received and read by 1.0.3 as the member they are for.
@@ -798,5 +801,6 @@ async fn contributions_written_here_are_read_by_1_0_3() {
     let claim = &answers[answers.len() - 1]["ok"];
     assert_eq!(claim["claimed"], false);
     assert_eq!(claim["owner"], people[0].id);
-    fs::remove_dir_all(directory).unwrap();
+    // Windows does not remove the files of a memory that is still open.
+    let _ = fs::remove_dir_all(directory);
 }

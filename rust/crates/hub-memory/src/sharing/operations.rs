@@ -1,6 +1,6 @@
 //! The tools of the shared projects, and what they offer to the rest of the memory.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
@@ -14,13 +14,17 @@ use crate::ai::AiConfig;
 use crate::caller::{AgentContext, Caller};
 use crate::data::{js, object as value, string as string_of};
 use crate::error::Result;
-use crate::module::{Call, Module, Operation, Reply};
+use crate::jobs::Wake;
+use crate::module::{Call, Module, Operation, Reply, Request, Response, Route};
 use crate::projects::archive::is_archived;
 use crate::projects::entities::FOLDER;
 use crate::sharing::events::{Message, Page};
+use crate::sharing::network::{Extension, SharedNetwork};
 use crate::sharing::policy::{field, items, text_of};
 use crate::sharing::projects::Book;
 use crate::sharing::publications::{in_transaction, with_originals};
+use crate::sharing::routes::{self, ROUTES};
+use crate::sharing::services::Services;
 use crate::sharing::{Claim, Forum, Shift, Turn};
 use crate::sql::{exists, one, text, texts};
 use crate::store::Store;
@@ -167,14 +171,57 @@ fn read_messages(
     Ok(found)
 }
 
+/// Joins a project from its invitation, as a tool or the console asks for it.
+pub(crate) async fn accept(
+    store: &Store,
+    invitation: JsValue,
+    folder: Option<String>,
+    phrase: Option<String>,
+    actor: String,
+) -> Result<JsValue> {
+    let imported = in_transaction(store, move |book| {
+        let (folder, phrase) = (folder.as_deref(), phrase.as_deref());
+        book.accept_invitation(&invitation, folder, phrase, &actor)
+    })
+    .await?;
+    // A diverged chain fails after its mark is committed.
+    let answer = imported.answer()?;
+    store.changed();
+    Ok(answer)
+}
+
 /// The module of the shared projects.
 pub struct Sharing {
     store: Store,
+    /// Absent where the module only answers its tools.
+    services: Option<Services>,
 }
 
 impl Sharing {
+    /// The module without its network.
     pub fn new(store: Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            services: None,
+        }
+    }
+
+    /// The module with its network. `changes` moves when something a project publishes may have
+    /// changed, and `extension` is what else rides its connections.
+    pub fn connected(
+        store: Store,
+        changes: Arc<Wake>,
+        extension: Option<Arc<dyn Extension>>,
+    ) -> Self {
+        let services = Services::new(store.clone(), changes, extension);
+        Self {
+            store,
+            services: Some(services),
+        }
+    }
+
+    pub fn network(&self) -> Option<&SharedNetwork> {
+        self.services.as_ref().map(|services| &services.network)
     }
 
     async fn run(&self, call: Call) -> Result<JsValue> {
@@ -187,8 +234,15 @@ impl Sharing {
             }
             "shared_join" => self.join(call).await,
             "shared_pause" => {
-                let message = "La sincronización compartida no está disponible en este servicio";
-                Err(ContractError::new(503, message).into())
+                let Some(network) = self.network() else {
+                    let message =
+                        "La sincronización compartida no está disponible en este servicio";
+                    return Err(ContractError::new(503, message).into());
+                };
+                let paused = call.input["paused"] == Value::Bool(true);
+                network
+                    .set_paused(&input(&call, "project_id"), paused)
+                    .await
             }
             "shared_version" => {
                 let (project, event) = (input(&call, "project_id"), input(&call, "event_id"));
@@ -271,17 +325,10 @@ impl Sharing {
         let message = "Aceptar una invitación compartida por MCP requiere la identidad del agente";
         check(call.caller.agent.is_some(), message, 403)?;
         let author = Caller::author(&call.caller);
-        let folder = input(&call, "folder");
+        let folder = Some(input(&call, "folder"));
         let invitation = call.raw.as_ref().and_then(|raw| raw.get("invitation"));
         let invitation = invitation.cloned().unwrap_or(JsValue::Null);
-        let imported = in_transaction(&self.store, move |book| {
-            book.accept_invitation(&invitation, Some(&folder), None, &author)
-        })
-        .await?;
-        // A diverged chain fails after its mark is committed.
-        let answer = imported.answer()?;
-        self.store.changed();
-        Ok(answer)
+        accept(&self.store, invitation, folder, None, author).await
     }
 
     /// What is added to the result of a read operation of an agent about a shared project with
@@ -397,6 +444,77 @@ impl Module for Sharing {
 
     fn call(&self, call: Call) -> Reply<'_, JsValue> {
         Box::pin(async move { Ok(self.run(call).await?) })
+    }
+
+    fn routes(&self) -> &'static [Route] {
+        match self.services {
+            Some(_) => ROUTES,
+            None => &[],
+        }
+    }
+
+    fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
+        Box::pin(async move {
+            let Some(services) = &self.services else {
+                return Err(ContractError::internal());
+            };
+            Ok(routes::handle(&self.store, services, route, request).await?)
+        })
+    }
+
+    fn prepare(&self) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Some(services) = &self.services {
+                services.keep();
+            }
+            Ok(())
+        })
+    }
+
+    fn tidy(&self) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Some(services) = &self.services {
+                // A hint that cannot be evaluated now is replayed by the next one.
+                let _ = services.hints.sweep().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn pause(&self) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Some(services) = &self.services {
+                services.pause().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn resume(&self) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Some(services) = &self.services {
+                services.resume().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn modules_changed(&self, changed: ModuleId) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Some(services) = &self.services {
+                services.modules_changed(changed).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&self) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Some(services) = &self.services {
+                services.close().await;
+            }
+            Ok(())
+        })
     }
 }
 
