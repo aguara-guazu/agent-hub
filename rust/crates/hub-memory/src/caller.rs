@@ -6,6 +6,8 @@ use hub_contracts::schema::{Schema, object, string};
 use hub_js::JsValue;
 use serde_json::Value;
 
+use crate::data::{hash, js};
+
 /// Key of the agent identity in `params._meta`, added by the gateway.
 pub const AGENT_META_KEY: &str = "agenthub/agent";
 
@@ -22,9 +24,11 @@ pub struct AgentContext {
     pub orca_workspace_id: Option<String>,
 }
 
-/// `orcaWorkspaceSchema`, whose pattern ignores case.
-const ORCA_WORKSPACE: &str =
-    r"^(?:[Ff][Oo][Ll][Dd][Ee][Rr]:[A-Fa-f0-9-]{36}|[A-Fa-f0-9-]{36}::[^\r\n]+)$";
+const ORCA_WORKSPACE: &str = r"^(?:folder:[a-f0-9-]{36}|[a-f0-9-]{36}::[^\r\n]+)$";
+
+pub(crate) fn orca_workspace() -> Schema {
+    string().max(4000).regex_any_case(ORCA_WORKSPACE)
+}
 
 static AGENT_META: LazyLock<Schema> = LazyLock::new(|| {
     object(vec![
@@ -33,14 +37,24 @@ static AGENT_META: LazyLock<Schema> = LazyLock::new(|| {
         ("client", string().max(200).default("")),
         ("session_id", string().min(8).max(200)),
         ("cwd", string().max(4000).nullable().default(Value::Null)),
-        (
-            "orca_workspace_id",
-            string().max(4000).regex(ORCA_WORKSPACE).optional(),
-        ),
+        ("orca_workspace_id", orca_workspace().optional()),
     ])
 });
 
 impl AgentContext {
+    /// The one whose program calls its conversation `session`. The gateway names it the same.
+    pub fn native(agent: &str, cli: &str, session: &str, cwd: &str) -> Self {
+        let id = hash(&JsValue::Array(vec![js(agent), js(session)]));
+        Self {
+            agent_id: agent.to_owned(),
+            cli_kind: cli.to_owned(),
+            client: cli.to_owned(),
+            session_id: format!("native:{id}"),
+            cwd: Some(cwd.to_owned()),
+            orca_workspace_id: None,
+        }
+    }
+
     /// `None` without a valid identity: the call then counts as made by nobody known.
     pub fn from_meta(meta: Option<&JsValue>) -> Option<Self> {
         let raw = meta?.get(AGENT_META_KEY)?.to_serde();

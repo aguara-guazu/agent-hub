@@ -46,6 +46,10 @@ pub trait Doors: Send + Sync {
     /// Id of the person.
     fn session<'a>(&'a self, request: &'a Request) -> Reply<'a, String>;
     fn update<'a>(&'a self, request: &'a Request) -> Reply<'a, ()>;
+    /// Whether it is the person or one of its computers.
+    fn known<'a>(&'a self, request: &'a Request) -> Reply<'a, ()> {
+        Box::pin(async move { self.session(request).await.map(drop) })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,7 +264,7 @@ impl Registry {
         {
             // Nobody unknown learns which modules are off.
             if mounted.route.access == Access::Handler {
-                doors.session(&request).await?;
+                doors.known(&request).await?;
             }
             return Ok(disabled(module, error));
         }
@@ -312,6 +316,12 @@ impl Registry {
     /// Closes every module, and then returns the first failure.
     pub async fn close(&self) -> Result<(), ContractError> {
         self.every(|module| module.close()).await
+    }
+
+    pub fn start(&self) {
+        for module in &self.modules {
+            module.start();
+        }
     }
 
     pub async fn tidy(&self) -> Result<(), ContractError> {

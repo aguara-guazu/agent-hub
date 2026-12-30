@@ -69,6 +69,9 @@ pub trait Module: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Once the hub attends: starts what runs in the background.
+    fn start(&self) {}
+
     /// Half a minute after the start: the cleaning nobody waits for.
     fn tidy(&self) -> Reply<'_, ()> {
         Box::pin(async { Ok(()) })

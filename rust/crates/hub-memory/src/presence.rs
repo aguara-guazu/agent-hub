@@ -10,7 +10,7 @@ use crate::module::Scope;
 use crate::sql::{exists, flag, one, text};
 
 /// States in which a team plan still gives its members a place.
-const ACTIVE_PLANS: &str = "'launching','launched','partial','uncertain','active'";
+pub(crate) const ACTIVE_PLANS: &str = "'launching','launched','partial','uncertain','active'";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentProject {

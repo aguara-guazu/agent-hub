@@ -613,6 +613,7 @@ impl Memory {
 impl Open {
     /// Once the server listens: what can wait and, with `jobs`, the queue and the engines.
     pub fn start(self: &Arc<Self>, jobs: bool) {
+        self.registry.start();
         let (open, stopping) = (self.clone(), self.stopping.clone());
         let tidy = tokio::spawn(async move {
             if stopping.or(tokio::time::sleep(TIDY_AFTER)).await.is_some()
