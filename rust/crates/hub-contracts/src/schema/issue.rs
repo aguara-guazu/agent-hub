@@ -181,6 +181,7 @@ impl Issue {
             Format::Datetime => "Invalid ISO datetime".to_owned(),
             Format::Date => "Invalid ISO date".to_owned(),
             Format::Regex => format!("Invalid string: must match pattern /{source}/"),
+            Format::RegexAnyCase => format!("Invalid string: must match pattern /{source}/i"),
         };
         Self::new(Code::InvalidFormat, message, true)
     }

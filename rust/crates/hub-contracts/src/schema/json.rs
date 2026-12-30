@@ -129,7 +129,7 @@ impl Schema {
                     Format::Email => Some("email"),
                     Format::Datetime => Some("date-time"),
                     Format::Date => Some("date"),
-                    Format::Regex => None,
+                    Format::Regex | Format::RegexAnyCase => None,
                 };
                 schema.extend(format.map(|format| entry("format", text(format))));
                 // The expression of a date, which no answer asks for, is not kept.

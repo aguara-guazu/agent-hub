@@ -59,6 +59,7 @@ pub enum Format {
     Datetime,
     Date,
     Regex,
+    RegexAnyCase,
 }
 
 #[derive(Clone)]
@@ -225,6 +226,15 @@ impl Schema {
     /// `source` is the expression between the slashes of the JavaScript literal; it is quoted in the message.
     pub fn regex(self, source: &'static str) -> Self {
         self.pattern(source, source, Format::Regex)
+    }
+
+    /// The literal with the `i` flag.
+    pub fn regex_any_case(self, source: &'static str) -> Self {
+        self.with(Check::Pattern {
+            regex: regress::Regex::with_flags(source, "i").ok(),
+            source,
+            format: Format::RegexAnyCase,
+        })
     }
 
     /// `z.url()`: parses the trimmed value and keeps it trimmed.
