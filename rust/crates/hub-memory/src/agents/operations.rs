@@ -178,6 +178,9 @@ pub trait Clients: Send + Sync {
     /// The program of `agent`, when the request comes from this computer and the agent may use the
     /// chat.
     fn enter<'a>(&'a self, request: &'a Request, agent: &'a str) -> Reply<'a, String>;
+
+    /// The same for who tells what an agent uses.
+    fn report<'a>(&'a self, request: &'a Request, agent: &'a str) -> Reply<'a, String>;
 }
 
 /// How the hub can tell something to a program that is already open.
