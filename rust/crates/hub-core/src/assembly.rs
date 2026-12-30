@@ -216,6 +216,7 @@ fn agents(
     let fleet = Ground {
         launcher: outside.launcher.clone(),
         environment: std::env::vars_os().collect(),
+        home: std::env::home_dir().unwrap_or_default(),
         directory: wiring.store.context.directory.clone(),
         programs: outside.programs.clone(),
         catalog: outside.catalog.clone(),
