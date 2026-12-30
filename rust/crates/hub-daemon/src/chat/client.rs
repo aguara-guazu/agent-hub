@@ -2,6 +2,7 @@
 //! Dropping a request future cancels it.
 
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use hub_contracts::core::now_iso;
@@ -108,7 +109,7 @@ pub struct NativeChatClient {
     url: Url,
     token: String,
     started: String,
-    process: Option<(u32, String)>,
+    process: OnceLock<(u32, String)>,
     orca_workspace: Option<String>,
     http: Client,
 }
@@ -147,16 +148,17 @@ impl NativeChatClient {
             url,
             token: credentials.token,
             started: now_iso(),
-            process: None,
+            process: OnceLock::new(),
             orca_workspace: orca_workspace_id(orca).map(str::to_owned),
             http: network::loopback_client()
                 .map_err(|_| Error("no se pudo preparar el cliente HTTP".into()))?,
         })
     }
 
-    pub async fn start(&mut self, pid: u32) -> Result<JsValue, ChatError> {
+    pub async fn start(&self, pid: u32) -> Result<JsValue, ChatError> {
         if let Some(found) = process_fields(pid).await {
-            self.process = Some(found);
+            // Every start of one conversation is of the same process.
+            let _ = self.process.set(found);
         }
         self.send("SessionStart").await
     }
@@ -175,7 +177,7 @@ impl NativeChatClient {
         set(&mut body, "at", text(&now_iso()));
         set(&mut body, "transport", text(self.transport.name()));
         set(&mut body, "watch_started", text(&self.started));
-        if let Some((pid, started)) = &self.process {
+        if let Some((pid, started)) = self.process.get() {
             set(&mut body, "process_id", number(u64::from(*pid)));
             set(&mut body, "process_started", text(started));
         }

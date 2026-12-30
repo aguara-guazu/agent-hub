@@ -32,7 +32,7 @@ async function serve() {
     }
     if (url.pathname === "/__usage") { usage = true; return send({}) }
     if (url.pathname === "/__agents_off") { modules = { agents: false }; return send({}) }
-    // A bootstrap whose `agents` is not a list: absent or null.
+    // A bootstrap whose `agents` cannot be read: no list, or items without `id` or `cli_kind`.
     if (url.pathname === "/__roster") { roster = url.searchParams.get("as"); return send({}) }
     if (url.pathname === "/__down") { down = true; return send({}) }
     if (url.pathname === "/__log") { const taken = log; log = []; return send(taken) }
@@ -45,7 +45,14 @@ async function serve() {
       return send(agents)
     }
     if (route === "/sync/bootstrap") {
-      const listed = { absent: {}, null: { agents: null } }[roster ?? "list"] ?? { agents }
+      const broken = {
+        absent: {},
+        null: { agents: null },
+        hole: { agents: [null] },
+        empty: { agents: [{}] },
+        kindless: { agents: agents.map(({ cli_kind, ...rest }) => rest) },
+      }
+      const listed = broken[roster ?? "list"] ?? { agents }
       return send({ machine_id: "m", ...listed, modules })
     }
     if (route === "/sync/external-skills") return send({ created: ["x"], updated: [], removed: [], skipped: [] })

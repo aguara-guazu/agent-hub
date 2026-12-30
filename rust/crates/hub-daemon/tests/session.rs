@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use hub_daemon::chat::bridge::{BridgeOptions, run_chat_bridge};
 use hub_daemon::chat::terminal::{ChatOptions, Terminal, TerminalSignal, run_chat_terminal};
+use hub_daemon::chat::tui::console::RawMode;
+use hub_daemon::chat::tui::{Host, HostEvent, TuiOptions, run_chat_tui};
 use hub_daemon::state::{Credentials, DaemonState};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, BufReader as AsyncReader, DuplexStream};
@@ -813,4 +816,251 @@ async fn an_interrupted_turn_leaves_the_terminal_open() {
         .position(|line| line["result"]["outcome"]["outcome"] == "cancelled");
     assert!(cancel.is_some() && cancel < permission, "{received:?}");
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// The keys of a person, each after a marker of the output or a pause.
+enum Key {
+    After(&'static str, &'static str),
+    Pause(u64, &'static str),
+    /// `SIGTERM` to the interface.
+    Terminate(u64),
+}
+
+fn visit() -> Vec<Key> {
+    vec![
+        // Typed while the notification is being pasted.
+        Key::After("PASTED", "abc"),
+        Key::Pause(2500, "\r"),
+        Key::Pause(6000, "dialog"),
+        Key::Pause(500, "\r"),
+        Key::Pause(3500, "1"),
+        Key::Pause(6000, "quit"),
+        Key::Pause(500, "\r"),
+    ]
+}
+
+fn terminated() -> Vec<Key> {
+    vec![Key::After("PASTED", ""), Key::Terminate(2500)]
+}
+
+fn fake_claude(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(directory.join("home")).unwrap();
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let path = bin.join("claude");
+    let script = format!(
+        "#!/bin/sh\nCLI_LOG='{}' exec '{}' '{}' \"$@\"\n",
+        directory.join("cli.jsonl").display(),
+        String::from_utf8(node.stdout).unwrap().trim(),
+        manifest().join("tests/fixtures/tui-cli.cjs").display()
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn pty_size() -> PtySize {
+    PtySize {
+        cols: 80,
+        rows: 24,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn reference_tui(directory: &Path, bin: &Path, keys: &[Key]) -> i32 {
+    let pair = native_pty_system().openpty(pty_size()).unwrap();
+    let mut command = CommandBuilder::new("node");
+    command.arg(manifest().join("tests/fixtures/session-reference.mjs"));
+    command.arg("tui");
+    command.cwd(directory);
+    command.env("REPOSITORY", manifest().join("../../.."));
+    command.env("STATE", directory);
+    command.env("HOME", directory.join("home"));
+    command.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    command.env("TERM", "xterm-256color");
+    command.env_remove("ORCA_WORKTREE_ID");
+    let found = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    // The harness is found on the narrowed PATH by its full name.
+    command.get_argv_mut()[0] = String::from_utf8(found.stdout).unwrap().trim().into();
+    let output = collect(pair.master.try_clone_reader().unwrap());
+    let mut writer = pair.master.take_writer().unwrap();
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    for key in keys {
+        match key {
+            Key::After(marker, text) => {
+                wait_for(&output, marker, 1);
+                writer.write_all(text.as_bytes()).unwrap();
+            }
+            Key::Pause(millis, text) => {
+                std::thread::sleep(Duration::from_millis(*millis));
+                writer.write_all(text.as_bytes()).unwrap();
+            }
+            Key::Terminate(millis) => {
+                std::thread::sleep(Duration::from_millis(*millis));
+                let pid = child.process_id().unwrap().to_string();
+                Command::new("/bin/kill").arg(pid).status().unwrap();
+            }
+        }
+    }
+    i32::try_from(child.wait().unwrap().exit_code()).unwrap()
+}
+
+async fn tui(directory: &Path, broker: &Broker, bin: &Path, keys: &[Key]) -> i32 {
+    let state = state(directory, broker, "claude_code");
+    let (events, hosted) = mpsc::channel(16);
+    let output: Text = Arc::default();
+    let painted = output.clone();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let options = TuiOptions {
+        agent_id: "agent-1".into(),
+        args: Vec::new(),
+        cwd: directory.to_path_buf(),
+        home: directory.join("home"),
+        runtime: "node".into(),
+        env: Arc::new(move |name: &str| (name == "PATH").then(|| path.clone())),
+    };
+    let host = Host {
+        events: hosted,
+        output: Arc::new(move |data: &[u8]| {
+            let found = String::from_utf8_lossy(data);
+            painted.lock().unwrap().push_str(&found);
+        }),
+        errors: Arc::new(|data: &[u8]| unreachable!("{}", String::from_utf8_lossy(data))),
+        cols: 80,
+        rows: 24,
+        raw: false,
+    };
+    let running = tokio::spawn(async move { run_chat_tui(&state, options, host).await });
+    for key in keys {
+        let event = match key {
+            Key::After(marker, text) => {
+                waited(&output, marker, 1).await;
+                HostEvent::Input(text.as_bytes().to_vec())
+            }
+            Key::Pause(millis, text) => {
+                tokio::time::sleep(Duration::from_millis(*millis)).await;
+                HostEvent::Input(text.as_bytes().to_vec())
+            }
+            Key::Terminate(millis) => {
+                tokio::time::sleep(Duration::from_millis(*millis)).await;
+                HostEvent::Terminate
+            }
+        };
+        events.send(event).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(30), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+/// What the client received, its reads joined.
+fn received(directory: &Path) -> (Value, String) {
+    let found = lines(&directory.join("cli.jsonl"));
+    let input = found
+        .iter()
+        .filter_map(|line| line["input"].as_str())
+        .collect();
+    let mut start = found[0].clone();
+    start["tui"]["session"] = json!(
+        start["tui"]["session"]
+            .as_str()
+            .unwrap()
+            .starts_with("tui:")
+    );
+    normalize(&mut start, directory.to_str().unwrap());
+    (start, input)
+}
+
+fn reported(log: Vec<Value>, directory: &Path) -> Vec<Value> {
+    let (mut events, _) = split(log);
+    for event in &mut events {
+        normalize(event, directory.to_str().unwrap());
+        for key in ["session_id", "native_id", "key", "session_key"] {
+            if let Some(found) = event["body"].get_mut(key) {
+                *found = Value::Null;
+            }
+        }
+    }
+    events
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_interfaces_match_the_reference() {
+    let base = std::env::temp_dir().join(format!("hub-tui-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let broker = Broker::start();
+    for (scenario, keys) in [visit, terminated].into_iter().enumerate() {
+        let reference = base.join(format!("{scenario}-node"));
+        let bin = fake_claude(&reference);
+        state(&reference, &broker, "claude_code");
+        broker.script(&delivery()).await;
+        let wanted_code = tokio::task::block_in_place(|| reference_tui(&reference, &bin, &keys()));
+        let wanted = reported(broker.log().await, &reference);
+        let wanted_input = received(&reference);
+
+        let ported = base.join(format!("{scenario}-rust"));
+        let bin = fake_claude(&ported);
+        broker.script(&delivery()).await;
+        let code = tui(&ported, &broker, &bin, &keys()).await;
+        let found = reported(broker.log().await, &ported);
+
+        let names = |events: &[Value]| -> Vec<String> {
+            events
+                .iter()
+                .map(|event| event["body"]["event"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(received(&ported), wanted_input);
+        assert_eq!(names(&found), names(&wanted));
+        assert_eq!(found, wanted);
+        assert_eq!(code, wanted_code);
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Runs inside a terminal of its own, started by the test below.
+#[test]
+#[ignore = "needs a terminal of its own"]
+fn raw_mode_of_this_terminal() {
+    let settings = || {
+        let found = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()
+            .unwrap();
+        // macOS marks pending input on its own when line editing comes back.
+        let found = String::from_utf8(found.stdout).unwrap();
+        found.replace("lflag=200005cb", "lflag=5cb")
+    };
+    let before = settings();
+    let raw = RawMode::enter().unwrap();
+    assert_ne!(settings(), before);
+    drop(raw);
+    assert_eq!(settings(), before);
+}
+
+#[test]
+fn the_terminal_is_restored() {
+    let pair = native_pty_system().openpty(pty_size()).unwrap();
+    let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "raw_mode_of_this_terminal", "--ignored"]);
+    let output = collect(pair.master.try_clone_reader().unwrap());
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let status = child.wait().unwrap();
+    wait_for(&output, "test result", 1);
+    assert!(status.success(), "{:?}", output.lock().unwrap());
 }

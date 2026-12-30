@@ -15,12 +15,12 @@ fn manifest() -> &'static Path {
 }
 
 fn reference() -> Command {
-    let path = std::env::var_os("PATH").unwrap();
-    let node = std::env::split_paths(&path)
-        .map(|directory| directory.join("node"))
-        .find(|candidate| candidate.is_file())
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
         .unwrap();
-    let mut command = Command::new(node);
+    let node = String::from_utf8(node.stdout).unwrap();
+    let mut command = Command::new(node.trim());
     command
         .arg(manifest().join("tests/fixtures/consumption-reference.mjs"))
         .env(

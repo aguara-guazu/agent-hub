@@ -82,6 +82,11 @@ fn fingerprint(observations: &[JsValue], input: &JsValue) -> String {
     hex::encode(Sha256::digest(hub_js::stringify(&record)))
 }
 
+/// The value unless it is absent or `null`, as the left side of `??`.
+fn present(value: Option<&JsValue>) -> Option<&JsValue> {
+    value.filter(|found| **found != JsValue::Null)
+}
+
 pub struct Statusline<'a> {
     pub env: &'a (dyn Fn(&str) -> Option<String> + Send + Sync),
     pub runtime: &'a Path,
@@ -114,9 +119,11 @@ impl Statusline<'_> {
         let native = if antigravity {
             Some("installed-profile".into())
         } else {
-            tui.or_else(|| string(raw.get("session_id").or_else(|| raw.get("conversation_id"))))
+            tui.or_else(|| {
+                string(present(raw.get("session_id")).or_else(|| raw.get("conversation_id")))
+            })
         };
-        let cwd = string(raw.get("cwd").or_else(|| {
+        let cwd = string(present(raw.get("cwd")).or_else(|| {
             raw.get("workspace")
                 .and_then(|workspace| workspace.get("current_dir"))
         }));

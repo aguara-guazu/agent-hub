@@ -1,5 +1,6 @@
 // The connected terminal and the OpenCode bridge of 1.0.3 against a synthetic local broker.
-// `serve` is only the broker; `terminal` and `bridge` run the reference on this process's pipes.
+// `serve` is only the broker; `terminal` and `bridge` run the reference on this process's pipes, and
+// `tui` on this process's terminal.
 import { createServer } from "node:http"
 import { appendFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
@@ -47,6 +48,13 @@ if (mode === "serve") {
   const code = await runChatTerminal(process.env.STATE, "agent-1", [], rest[0] || undefined, async (events) => {
     appendFileSync(process.env.INGEST, `${JSON.stringify(events)}\n`)
   }).catch((error) => {
+    process.stderr.write(`${error.message}\n`)
+    return 1
+  })
+  process.stdout.write("", () => process.exit(code))
+} else if (mode === "tui") {
+  const { runChatTui } = await dist("chat-tui.js")
+  const code = await runChatTui(process.env.STATE, "agent-1", []).catch((error) => {
     process.stderr.write(`${error.message}\n`)
     return 1
   })

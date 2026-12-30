@@ -88,7 +88,7 @@ impl Bridge {
     }
 
     /// The core restarts when the app updates: only a real refusal or a stop ends the attempts.
-    async fn register(&self, client: &mut NativeChatClient) -> Result<JsValue, ChatError> {
+    async fn register(&self, client: &NativeChatClient) -> Result<JsValue, ChatError> {
         loop {
             match client.start(std::process::id()).await {
                 Ok(answer) => return Ok(answer),
@@ -284,7 +284,7 @@ async fn line(
         let (Some(session), Some(cwd)) = (session, string("cwd")) else {
             return Err(Failure::Other);
         };
-        let mut client = bridge.client(&session, &cwd).map_err(|_| Failure::Other)?;
+        let client = bridge.client(&session, &cwd).map_err(|_| Failure::Other)?;
         conversation.session = session;
         conversation.cwd = cwd;
         // Pending closes go first: an old one of this session never follows its new start.
@@ -293,7 +293,7 @@ async fn line(
             conversation.client = Some(Arc::new(client));
             return Ok(());
         }
-        let registration = bridge.register(&mut client).await;
+        let registration = bridge.register(&client).await;
         let client = Arc::new(client);
         conversation.client = Some(client.clone());
         let registration = registration.map_err(Failure::Broker)?;

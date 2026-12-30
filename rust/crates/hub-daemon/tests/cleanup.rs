@@ -449,6 +449,22 @@ fn a_cut_disconnection_does_not_rewrite_a_restored_file() {
 }
 
 #[test]
+fn a_cut_connection_keeps_the_format_of_the_first_copy() {
+    let home = fresh("cut-connection");
+    write(&home, ".claude.json", "{ \"mine\":1.0 }");
+    let before = files(&home);
+    assert!(sync(&home, "claude_code", &[]).is_empty());
+    // Cut after the first copy was kept and before the file was replaced.
+    std::fs::remove_dir_all(home.join(".agenthub/history")).unwrap();
+    std::fs::remove_file(home.join(".agenthub/managed.json")).unwrap();
+    write(&home, ".claude.json", "{ \"mine\":1.0 }");
+    assert!(sync(&home, "claude_code", &[]).is_empty());
+    assert!(remove_all(&home, &[]).is_empty());
+    assert_eq!(files(&home)[".claude.json"], before[".claude.json"]);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn files_of_the_hub_without_record_go_only_as_the_hub_writes_them() {
     let files_of = [
         ("kiro", ".kiro/hooks/agenthub-memory.json"),

@@ -129,7 +129,7 @@ pub(crate) fn backup(home: &Path, path: &Path, source: &Path) -> io::Result<Opti
     let original = directory.join(format!("{base}.bak"));
     if fs::symlink_metadata(&original).is_err() {
         fs::copy(source, &original)?;
-    } else {
+    } else if fs::read(source)? != fs::read(&original)? {
         History::of(home, path).adopt()?;
     }
     set_mode(&original, 0o600)?;
@@ -263,8 +263,8 @@ impl History {
             && fs::read_to_string(self.file(".left")).is_ok_and(|left| left == sha256(current))
     }
 
-    /// A first copy that this history did not follow is of 1.0.x: the file counts as edited,
-    /// since whatever happened after that copy is unknown.
+    /// A first copy that this history did not follow is of 1.0.x or of a cut run. A file that
+    /// differs from it counts as edited, since whatever happened after that copy is unknown.
     fn adopt(&self) -> io::Result<()> {
         if self.created() || self.file(".left").exists() {
             return Ok(());
