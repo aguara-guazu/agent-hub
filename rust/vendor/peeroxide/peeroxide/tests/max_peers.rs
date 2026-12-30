@@ -468,15 +468,13 @@ async fn handshakes_never_finished_do_not_keep_others_out() {
         .expect("failed");
 }
 
-/// Start `count` handshakes the server answers and then waits on: each says it
-/// came through a relay, so the server listens for a first packet that never
-/// comes.
-async fn start_unfinished(
-    client: &peeroxide_dht::hyperdht::HyperDhtHandle,
+/// A handshake the server answers and then waits on: it says it came through a
+/// relay, so the server listens for a first packet that never comes.
+fn unfinished_handshake(
     server_pk: [u8; 32],
-    server_port: u16,
-    count: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
+    client_port: u16,
+    index: usize,
+) -> Result<peeroxide_dht::rpc::UserRequestParams, Box<dyn std::error::Error + Send + Sync>> {
     use peeroxide_dht::Router;
     use peeroxide_dht::crypto::hash;
     use peeroxide_dht::hyperdht::KeyPair;
@@ -488,44 +486,56 @@ async fn start_unfinished(
     use peeroxide_dht::noise_wrap::NoiseWrap;
     use peeroxide_dht::rpc::UserRequestParams;
 
-    for index in 0..count {
-        let stalled = KeyPair::generate();
-        let mut nw = NoiseWrap::new_initiator(
-            NoiseKeypair {
-                public_key: stalled.public_key,
-                secret_key: stalled.secret_key,
-            },
-            server_pk,
-        );
-        let noise = nw.send(&NoisePayload {
+    let stalled = KeyPair::generate();
+    let mut nw = NoiseWrap::new_initiator(
+        NoiseKeypair {
+            public_key: stalled.public_key,
+            secret_key: stalled.secret_key,
+        },
+        server_pk,
+    );
+    let noise = nw.send(&NoisePayload {
+        version: 1,
+        error: 0,
+        firewall: FIREWALL_UNKNOWN,
+        holepunch: None,
+        addresses4: vec![],
+        addresses6: vec![],
+        udx: Some(UdxInfo {
             version: 1,
-            error: 0,
-            firewall: FIREWALL_UNKNOWN,
-            holepunch: None,
-            addresses4: vec![],
-            addresses6: vec![],
-            udx: Some(UdxInfo {
-                version: 1,
-                reusable_socket: false,
-                id: index as u64 + 1,
-                seq: 0,
-            }),
-            secret_stream: None,
-            relay_through: None,
-            relay_addresses: None,
-        })?;
-        let mut params = UserRequestParams::default();
-        params.command = PEER_HANDSHAKE;
-        params.target = Some(hash(&server_pk));
-        let client_address = Ipv4Peer {
-            host: "127.0.0.1".to_string(),
-            port: client.local_port().await?,
-        };
-        params.value = Some(Router::encode_client_handshake(
-            noise,
-            Some(client_address),
-            None,
-        )?);
+            reusable_socket: false,
+            id: index as u64 + 1,
+            seq: 0,
+        }),
+        secret_stream: None,
+        relay_through: None,
+        relay_addresses: None,
+    })?;
+    let mut params = UserRequestParams::default();
+    params.command = PEER_HANDSHAKE;
+    params.target = Some(hash(&server_pk));
+    let client_address = Ipv4Peer {
+        host: "127.0.0.1".to_string(),
+        port: client_port,
+    };
+    params.value = Some(Router::encode_client_handshake(
+        noise,
+        Some(client_address),
+        None,
+    )?);
+    Ok(params)
+}
+
+/// Start `count` unfinished handshakes, one after another.
+async fn start_unfinished(
+    client: &peeroxide_dht::hyperdht::HyperDhtHandle,
+    server_pk: [u8; 32],
+    server_port: u16,
+    count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for index in 0..count {
+        let params = unfinished_handshake(server_pk, client.local_port().await?, index)
+            .map_err(|error| error.to_string())?;
         let resp = client
             .dht()
             .request(params, "127.0.0.1", server_port)
@@ -534,6 +544,128 @@ async fn start_unfinished(
             return Err(format!("handshake {index} was not answered").into());
         }
     }
+    Ok(())
+}
+
+/// Relays datagrams between one client and the server, holding back what the
+/// server sends for `delay`.
+async fn delayed_path(
+    server_port: u16,
+    delay: Duration,
+) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let address = socket.local_addr()?;
+    let server = std::net::SocketAddr::from(([127, 0, 0, 1], server_port));
+    let relay = tokio::spawn(async move {
+        let mut buffer = vec![0; 65_536];
+        let mut client = None;
+        while let Ok((length, from)) = socket.recv_from(&mut buffer).await {
+            if from != server {
+                client = Some(from);
+                let _ = socket.send_to(&buffer[..length], server).await;
+            } else if let Some(client) = client {
+                let (socket, datagram) = (socket.clone(), buffer[..length].to_vec());
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = socket.send_to(&datagram, client).await;
+                });
+            }
+        }
+    });
+    Ok((address, relay))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_peer_gets_in_while_handshakes_keep_arriving() {
+    let _ = tracing_subscriber::fmt::try_init();
+    tokio::time::timeout(Duration::from_secs(90), slow_peers_under_load())
+        .await
+        .expect("timed out")
+        .expect("failed");
+}
+
+/// Peers with 200 ms and 400 ms round trips connect while another remote starts
+/// 400 handshakes a second and finishes none.
+async fn slow_peers_under_load() -> Result<(), Box<dyn std::error::Error>> {
+    use peeroxide_dht::hyperdht::KeyPair;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rt = libudx::UdxRuntime::new()?;
+    let (_bs_join, bs, _bs_rx) = spawn(&rt, local_dht(vec![], false)).await?;
+    let bootstrap = vec![format!("127.0.0.1:{}", bs.local_port().await?)];
+
+    let mut config = SwarmConfig::default();
+    config.dht = local_dht(bootstrap.clone(), false);
+    config.max_peers = 32;
+    let (_server_task, server, mut server_rx) = spawn_swarm(config).await?;
+    let mut opts = JoinOpts::default();
+    opts.client = false;
+    server.join([0x79; 32], opts).await?;
+    let server_pk = server.key_pair().public_key;
+    let server_port = server.dht().local_port().await?;
+
+    let (_flood_join, flooder, _flood_rx) = spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+    flooder.bootstrapped().await?;
+    let flooder = Arc::new(flooder);
+    let flooder_port = flooder.local_port().await?;
+    let answered = Arc::new(AtomicUsize::new(0));
+    let flood = tokio::spawn({
+        let (flooder, answered) = (flooder.clone(), answered.clone());
+        async move {
+            let mut pace = tokio::time::interval(Duration::from_micros(2_500));
+            for index in 0.. {
+                pace.tick().await;
+                let Ok(params) = unfinished_handshake(server_pk, flooder_port, index) else {
+                    return;
+                };
+                let (flooder, answered) = (flooder.clone(), answered.clone());
+                tokio::spawn(async move {
+                    let reply = flooder
+                        .dht()
+                        .request(params, "127.0.0.1", server_port)
+                        .await;
+                    if reply.is_ok_and(|reply| reply.value.is_some()) {
+                        answered.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+    });
+    let began = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    for round_trip in [200, 400, 200, 400] {
+        let (path, relay) = delayed_path(server_port, Duration::from_millis(round_trip)).await?;
+        let (_client_join, client, _client_rx) =
+            spawn(&rt, local_dht(bootstrap.clone(), false)).await?;
+        client.bootstrapped().await?;
+        let peer = KeyPair::generate();
+        let _conn = tokio::time::timeout(
+            Duration::from_secs(8),
+            client.connect_to(&peer, server_pk, path, &rt),
+        )
+        .await
+        .map_err(|_| format!("the {round_trip} ms peer could not connect"))??;
+        let accepted = tokio::time::timeout(Duration::from_secs(8), server_rx.recv())
+            .await
+            .map_err(|_| format!("the server delivered no {round_trip} ms connection"))?
+            .ok_or("connection channel closed")?;
+        assert_eq!(accepted.remote_public_key(), &peer.public_key);
+        client.destroy().await?;
+        relay.abort();
+    }
+
+    let rate = answered.load(Ordering::Relaxed) as f64 / began.elapsed().as_secs_f64();
+    assert!(
+        rate > 340.0,
+        "only {rate:.0} handshakes a second were answered"
+    );
+    flood.abort();
+
+    server.destroy().await?;
+    flooder.dht().destroy().await?;
+    bs.destroy().await?;
     Ok(())
 }
 
