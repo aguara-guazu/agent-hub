@@ -243,14 +243,17 @@ fn read_legacy(vault: &Vault) -> Result<Option<BackupAuthKey>> {
     let Some(entry) = vault.read(LEGACY_VAULT_KEY)? else {
         return Ok(None);
     };
-    match entry.expose().get("key") {
-        Some(JsValue::String(text)) if !text.units().is_empty() => text
-            .to_utf8()
-            .and_then(|text| decode_key(&text))
-            .map(|key| Some(named("legacy", key)))
-            .ok_or_else(|| failure("backup_auth_key_corrupt")),
-        _ => Ok(None),
-    }
+    // A falsy `key` counts as absent; anything else has to be the encoded key.
+    let text = match entry.expose().get("key") {
+        None | Some(JsValue::Null | JsValue::Bool(false)) => return Ok(None),
+        Some(JsValue::Number(x)) if *x == 0.0 => return Ok(None),
+        Some(JsValue::String(text)) if text.units().is_empty() => return Ok(None),
+        Some(JsValue::String(text)) => text.to_utf8(),
+        Some(_) => None,
+    };
+    text.and_then(|text| decode_key(&text))
+        .map(|key| Some(named("legacy", key)))
+        .ok_or_else(|| failure("backup_auth_key_corrupt"))
 }
 
 fn environment_key() -> Result<Option<BackupAuthKey>> {
@@ -485,4 +488,35 @@ pub fn rotate_backup_auth_key(vault: &Vault) -> Result<BackupAuthKey> {
         verify_write(ACCOUNT, &created)?;
         Ok(created)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn legacy_key_entries_read_as_in_1_0_1() {
+        let root = std::env::temp_dir().join(format!("hub-legacy-{}", uuid::Uuid::new_v4()));
+        let vault = Vault::new(&root);
+        let read = |json: &str| {
+            let entry = Secret::new(hub_js::parse(json).unwrap());
+            vault.save(LEGACY_VAULT_KEY, &entry).unwrap();
+            read_legacy(&vault).map(|key| key.is_some())
+        };
+        for absent in ["{}", r#"{"key":""}"#, r#"{"key":0}"#, r#"{"key":null}"#] {
+            assert!(!read(absent).unwrap(), "{absent}");
+        }
+        for corrupt in [
+            r#"{"key":5}"#,
+            r#"{"key":true}"#,
+            r#"{"key":{}}"#,
+            r#"{"key":"x"}"#,
+        ] {
+            let error = read(corrupt).unwrap_err().to_string();
+            assert_eq!(error, "backup_auth_key_corrupt", "{corrupt}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

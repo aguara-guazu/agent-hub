@@ -113,8 +113,36 @@ pub fn read_journals(directory: &Path) -> Result<Vec<Journal>> {
         .collect()
 }
 
-/// Publishes a journal durably under its generation.
-pub fn write_journal(directory: &Path, value: &JsValue) -> Result<()> {
+/// A journal write that failed. With `published` the new journal already holds its name, so the
+/// next start acts on it even though its durability is unknown.
+#[derive(Debug)]
+pub struct JournalError {
+    pub error: Error,
+    pub published: bool,
+}
+
+impl From<JournalError> for Error {
+    fn from(failure: JournalError) -> Self {
+        failure.error
+    }
+}
+
+impl<E: Into<Error>> From<E> for Unpublished {
+    fn from(error: E) -> Self {
+        Self(JournalError {
+            error: error.into(),
+            published: false,
+        })
+    }
+}
+
+struct Unpublished(JournalError);
+
+/// Writes the journal under its final name, without syncing the directory.
+fn rename_into_place(
+    directory: &Path,
+    value: &JsValue,
+) -> std::result::Result<PathBuf, Unpublished> {
     let journal = record(PathBuf::new(), value.clone())?;
     let backups = directory.join("backups");
     let mut builder = fs::DirBuilder::new();
@@ -144,5 +172,14 @@ pub fn write_journal(directory: &Path, value: &JsValue) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     written?;
-    durable::sync_directory(&backups)
+    Ok(backups)
+}
+
+/// Publishes a journal durably under its generation.
+pub fn write_journal(directory: &Path, value: &JsValue) -> std::result::Result<(), JournalError> {
+    let backups = rename_into_place(directory, value).map_err(|failure| failure.0)?;
+    durable::sync_directory(&backups).map_err(|error| JournalError {
+        error,
+        published: true,
+    })
 }

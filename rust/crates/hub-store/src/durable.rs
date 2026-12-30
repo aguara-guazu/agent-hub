@@ -35,8 +35,25 @@ pub(crate) fn create_new(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Kills the process at the durable step `HUB_CRASH_AT` names, counted from 1. Recovery tests
+/// only: without the `crash-points` feature nothing is compiled.
+#[cfg_attr(all(feature = "crash-points", unix), allow(unsafe_code))]
+pub(crate) fn crash_point() {
+    #[cfg(all(feature = "crash-points", unix))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static STEPS: AtomicU64 = AtomicU64::new(0);
+        let step = STEPS.fetch_add(1, Ordering::SeqCst) + 1;
+        if std::env::var("HUB_CRASH_AT").is_ok_and(|at| at.parse() == Ok(step)) {
+            // SAFETY: `raise` takes no pointers.
+            unsafe { libc::raise(libc::SIGKILL) };
+        }
+    }
+}
+
 /// Directory entries are flushed where the platform allows opening a directory.
 pub(crate) fn sync_directory(directory: &Path) -> Result<()> {
+    crash_point();
     #[cfg(unix)]
     File::open(directory)?.sync_all()?;
     #[cfg(not(unix))]
@@ -46,6 +63,7 @@ pub(crate) fn sync_directory(directory: &Path) -> Result<()> {
 
 /// Retries the sharing violations other processes cause on Windows.
 pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
+    crash_point();
     for attempt in 1.. {
         match fs::rename(from, to) {
             Ok(()) => break,
@@ -57,6 +75,7 @@ pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
+    crash_point();
     Ok(())
 }
 

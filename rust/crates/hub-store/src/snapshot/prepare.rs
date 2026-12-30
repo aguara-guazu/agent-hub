@@ -5,7 +5,7 @@ use super::capture::{self, inspect_database, list_files, verify_version_referenc
 use super::format::{
     EntryKind, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES, Manifest, read_header, safe_entry_name,
 };
-use super::journal::{journal_file, write_journal};
+use super::journal::{JournalError, journal_file, write_journal};
 use super::store::SnapshotStore;
 use crate::backup_key::backup_auth_keys;
 use crate::locks::{
@@ -358,18 +358,23 @@ impl SnapshotStore {
         }
         let published = self
             .stage_entries(&source.path, manifest, &staging)
+            .map_err(|error| JournalError {
+                error,
+                published: false,
+            })
             .and_then(|()| {
                 let journal = self.restore_journal(&source.path, &staging, manifest, authenticated);
                 write_journal(&self.directory, &journal)
             });
-        if let Err(error) = published {
-            // The journal is renamed into place before its directory is synced.
-            if journal_file(&self.directory, &manifest.generation).exists() {
+        // A journal of this generation exists beforehand when the backup was made here: only
+        // the write itself tells whether the restore was published.
+        if let Err(failure) = published {
+            if failure.published {
                 source.temporary = false;
-                return Err(durability_unknown(&error));
+                return Err(durability_unknown(&failure.error));
             }
             let _ = fs::remove_dir_all(&staging);
-            return Err(error);
+            return Err(failure.error);
         }
         source.temporary = false;
         // The marker is durable before startup can transform any destination.

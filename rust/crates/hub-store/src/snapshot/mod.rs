@@ -25,7 +25,7 @@ pub use format::{
     MAX_MANIFEST_BYTES, MAX_TOTAL_BYTES, Manifest, SNAPSHOT_DATABASES, is_authentic, read_header,
     safe_entry_name, sign,
 };
-pub use journal::{Journal, journal_file, read_journals, write_journal};
+pub use journal::{Journal, JournalError, journal_file, read_journals, write_journal};
 pub use prepare::{PrepareOptions, Prepared};
 pub use recovery::{Recovery, RecoveryAction};
 pub use store::{
