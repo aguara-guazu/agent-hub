@@ -112,6 +112,7 @@ mod connection_set;
 mod error;
 mod peer_discovery;
 mod peer_info;
+mod server_setups;
 mod swarm;
 
 pub use error::SwarmError;
