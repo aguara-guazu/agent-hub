@@ -239,11 +239,10 @@ impl HookProbe<'_> {
                 cwd: Path::new(&cwd),
                 env: &env,
             };
-            let mut protocol =
+            let protocol =
                 ChatProtocol::spawn(Format::Codex, &launch).map_err(|error| QuotaError(error.0))?;
             let profile = quota_profile_ref("codex_cli", &executable.command, &lookup, folder);
-            let sample =
-                collect_protocol_quota(&mut protocol, "codex_cli", &broker, Some(&profile));
+            let sample = collect_protocol_quota(&protocol, "codex_cli", &broker, Some(&profile));
             let outcome = within(Duration::from_secs(25), sample).await;
             protocol.close().await;
             outcome

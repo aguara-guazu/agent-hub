@@ -1,0 +1,816 @@
+//! The connected terminal and the OpenCode bridge against the daemon of 1.0.3, with a synthetic
+//! client and a synthetic local broker. Needs `node` and `packages/daemon/dist`.
+
+#![allow(clippy::unwrap_used)]
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hub_daemon::chat::bridge::{BridgeOptions, run_chat_bridge};
+use hub_daemon::chat::terminal::{ChatOptions, Terminal, TerminalSignal, run_chat_terminal};
+use hub_daemon::state::{Credentials, DaemonState};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncWriteExt, BufReader as AsyncReader, DuplexStream};
+use tokio::sync::mpsc;
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn node(arguments: &[&str]) -> Command {
+    let mut command = Command::new("node");
+    command
+        .arg(manifest().join("tests/fixtures/session-reference.mjs"))
+        .args(arguments)
+        .env("REPOSITORY", manifest().join("../../.."))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn parsed(value: &Value) -> hub_js::JsValue {
+    hub_js::parse(&value.to_string()).unwrap()
+}
+
+struct Broker {
+    origin: String,
+    child: Child,
+}
+
+impl Broker {
+    fn start() -> Self {
+        let mut child = node(&["serve"]).spawn().unwrap();
+        let mut origin = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut origin)
+            .unwrap();
+        Self {
+            origin: origin.trim().into(),
+            child,
+        }
+    }
+
+    async fn script(&self, script: &Value) {
+        let url = format!("{}/__script", self.origin);
+        let sent = reqwest::Client::new().post(url).body(script.to_string());
+        sent.send().await.unwrap();
+    }
+
+    async fn log(&self) -> Vec<Value> {
+        let url = format!("{}/__log", self.origin);
+        let text = reqwest::get(url).await.unwrap().text().await.unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// A state folder with credentials for the broker and a synthetic snapshot.
+fn state(directory: &Path, broker: &Broker, kind: &str) -> DaemonState {
+    let state = DaemonState::new(directory);
+    state
+        .save_credentials(&Credentials {
+            control_plane_url: broker.origin.clone(),
+            machine_id: "m".into(),
+            user_email: "synthetic@example.invalid".into(),
+            token: "synthetic-token".into(),
+        })
+        .unwrap();
+    let tools = json!([{ "name": "chat_join" }, { "name": "usage_status" }]);
+    let snapshot = json!({ "agent_instance_id": "agent-1", "cli_kind": kind,
+        "servers": [{ "tools": tools }] });
+    state.save_snapshot(&parsed(&snapshot)).unwrap();
+    state
+}
+
+type Text = Arc<Mutex<String>>;
+
+fn wait_for(text: &Text, marker: &str, times: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while text.lock().unwrap().matches(marker).count() < times {
+        assert!(
+            Instant::now() < deadline,
+            "no {marker:?} x{times} in {:?}",
+            text.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn collect(mut source: impl Read + Send + 'static) -> Text {
+    let text: Text = Arc::default();
+    let collected = text.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        while let Ok(read @ 1..) = source.read(&mut chunk) {
+            let found = String::from_utf8_lossy(&chunk[..read]).into_owned();
+            collected.lock().unwrap().push_str(&found);
+        }
+    });
+    text
+}
+
+/// Waits for `times` occurrences of the marker, then types the line.
+type Step = (&'static str, usize, &'static str);
+
+fn steps(kind: &str) -> Vec<Step> {
+    // The delivery runs first and leaves no prompt behind.
+    let mut steps = vec![("turn 1", 1, "hello\n")];
+    match kind {
+        "codex_cli" => steps.extend([
+            ("> ", 2, "command\n"),
+            ("Elegí un número", 1, "1\n"),
+            ("> ", 3, "command\n"),
+            ("Elegí un número", 2, "7\n"),
+            ("> ", 4, "broken\n"),
+            ("> ", 5, "hello\n"),
+            ("> ", 6, "/exit\n"),
+        ]),
+        "antigravity" => steps.extend([
+            ("> ", 2, "   \n"),
+            ("> ", 2, "waiting\n"),
+            ("> ", 3, "/exit\n"),
+        ]),
+        _ => steps.extend([
+            ("> ", 2, "permission\n"),
+            ("Elegí un número", 1, "2\n"),
+            ("> ", 3, "permission untitled\n"),
+            ("Elegí un número", 2, "\n"),
+            ("> ", 4, "refuse\n"),
+            ("> ", 5, "fails\n"),
+            ("> ", 6, " /exit \n"),
+        ]),
+    }
+    steps
+}
+
+fn program(kind: &str) -> &'static str {
+    match kind {
+        "codex_cli" => "codex",
+        "gemini_cli" => "gemini",
+        "kiro" => "kiro-cli",
+        _ => "agy",
+    }
+}
+
+/// An executable per client that runs the synthetic one, with its log in the same folder.
+fn fake_bin(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let node = String::from_utf8(node.stdout).unwrap();
+    let fixture = manifest().join("tests/fixtures/chat-cli.cjs");
+    for kind in ["codex_cli", "gemini_cli", "kiro", "antigravity"] {
+        let path = bin.join(program(kind));
+        let script = format!(
+            "#!/bin/sh\nQUIET=1 CLI_LOG='{}' exec '{}' '{}' \"$@\"\n",
+            directory.join("cli.jsonl").display(),
+            node.trim(),
+            fixture.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+#[derive(Debug)]
+struct Observed {
+    output: String,
+    errors: String,
+    code: i32,
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Replaces what changes between the two runs.
+fn normalize(value: &mut Value, directory: &str) {
+    match value {
+        Value::String(text) => *text = text.replace(directory, "STATE"),
+        Value::Array(items) => {
+            for item in items {
+                normalize(item, directory);
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "at",
+                "watch_started",
+                "process_id",
+                "process_started",
+                "sample_started_at",
+                "profile_ref",
+                "observed_at",
+                "resets_at",
+                "expires_at",
+                "occurred_at",
+                "ts",
+                "id_at",
+            ] {
+                if let Some(found) = map.get_mut(key) {
+                    *found = Value::Null;
+                }
+            }
+            // The gateway of each side launches itself its own way.
+            let gateway = map
+                .get("args")
+                .and_then(Value::as_array)
+                .and_then(|args| args.iter().position(|arg| arg == "gateway"));
+            if let Some(start) = gateway {
+                if let Some(Value::Array(args)) = map.get_mut("args") {
+                    args.drain(..start);
+                }
+                if map.contains_key("command") {
+                    map.insert("command".into(), json!("GATEWAY"));
+                }
+            }
+            for item in map.values_mut() {
+                normalize(item, directory);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The events of the session in order, and the quota reports apart: they run on their own.
+fn split(log: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let (usage, events): (Vec<Value>, Vec<Value>) = log
+        .into_iter()
+        .partition(|entry| entry["url"].as_str().unwrap().ends_with("/usage/native"));
+    let events = events
+        .into_iter()
+        .filter(|entry| entry["body"]["event"] != "Watch")
+        .collect();
+    (events, usage)
+}
+
+/// Quota reads run on their own: apart from the turns, without the ids their order assigns.
+fn split_cli(lines: &Value) -> (Vec<Value>, Vec<Value>) {
+    let lines = lines.as_array().unwrap().iter().cloned();
+    lines
+        .map(|mut line| {
+            if line.get("method").is_some()
+                && let Some(map) = line.as_object_mut()
+            {
+                map.remove("id");
+            }
+            line
+        })
+        .partition(|line| {
+            let method = line["method"].as_str().unwrap_or_default();
+            !method.contains("account/") && !method.contains("rateLimits")
+        })
+}
+
+fn delivery() -> Value {
+    json!({ "Watch": [{ "body": { "context": "Delivery done", "messages": [1] } }] })
+}
+
+fn reference_terminal(directory: &Path, bin: &Path, kind: &str, resume: &str) -> Observed {
+    let executable = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let mut command = Command::new(String::from_utf8(executable.stdout).unwrap().trim());
+    command
+        .arg(manifest().join("tests/fixtures/session-reference.mjs"))
+        .args(["terminal", resume])
+        .current_dir(directory)
+        .env_clear()
+        .env("REPOSITORY", manifest().join("../../.."))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", directory.join("home"))
+        .env("STATE", directory)
+        .env("INGEST", directory.join("ingest.jsonl"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let output = collect(child.stdout.take().unwrap());
+    let errors = collect(child.stderr.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
+    for (marker, times, line) in steps(kind) {
+        wait_for(&output, marker, times);
+        std::thread::sleep(Duration::from_millis(150));
+        input.write_all(line.as_bytes()).unwrap();
+    }
+    let code = child.wait().unwrap().code().unwrap_or(-1);
+    drop(input);
+    std::thread::sleep(Duration::from_millis(100));
+    let output = output.lock().unwrap().clone();
+    let errors = errors.lock().unwrap().clone();
+    Observed {
+        output,
+        errors,
+        code,
+    }
+}
+
+struct Running {
+    input: DuplexStream,
+    signals: mpsc::Sender<TerminalSignal>,
+    output: Text,
+    errors: Text,
+    run: tokio::task::JoinHandle<Result<i32, String>>,
+}
+
+fn options(directory: &Path, bin: &Path, resume: &str) -> ChatOptions {
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let home = directory.join("home").to_string_lossy().into_owned();
+    let ingest = directory.join("ingest.jsonl");
+    ChatOptions {
+        agent_id: "agent-1".into(),
+        extra: Vec::new(),
+        resume: (!resume.is_empty()).then(|| resume.into()),
+        cwd: directory.into(),
+        home: directory.join("home"),
+        runtime: "node".into(),
+        gateway: ("gateway-binary".into(), Vec::new()),
+        env: Arc::new(move |name| match name {
+            "PATH" => Some(path.clone()),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        }),
+        ingest: Some(Arc::new(move |event| {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&ingest)
+                .unwrap();
+            writeln!(file, "{}", json!([event])).unwrap();
+        })),
+    }
+}
+
+fn launch(state: DaemonState, options: ChatOptions) -> Running {
+    let (input, read) = tokio::io::duplex(4096);
+    let (signals, received) = mpsc::channel(4);
+    let (output, errors): (Text, Text) = Default::default();
+    let (said, failed) = (output.clone(), errors.clone());
+    let terminal = Terminal {
+        input: AsyncReader::new(read),
+        signals: received,
+        output: Arc::new(move |text: &str| said.lock().unwrap().push_str(text)),
+        errors: Arc::new(move |text: &str| failed.lock().unwrap().push_str(text)),
+        interactive: true,
+    };
+    let run = tokio::spawn(async move {
+        run_chat_terminal(&state, options, terminal)
+            .await
+            .map_err(|failure| failure.0)
+    });
+    Running {
+        input,
+        signals,
+        output,
+        errors,
+        run,
+    }
+}
+
+async fn finish(running: Running) -> Observed {
+    let code = tokio::time::timeout(Duration::from_secs(30), running.run)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut errors = running.errors.lock().unwrap().clone();
+    let code = code.unwrap_or_else(|failure| {
+        errors.push_str(&failure);
+        errors.push('\n');
+        1
+    });
+    Observed {
+        output: running.output.lock().unwrap().clone(),
+        errors,
+        code,
+    }
+}
+
+async fn waited(text: &Text, marker: &'static str, times: usize) {
+    let text = text.clone();
+    tokio::task::spawn_blocking(move || wait_for(&text, marker, times))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminals_match_the_reference() {
+    let base = std::env::temp_dir().join(format!("hub-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let broker = Broker::start();
+
+    for (kind, resume) in [
+        ("gemini_cli", ""),
+        ("kiro", "saved"),
+        ("codex_cli", ""),
+        ("antigravity", "agy-session"),
+    ] {
+        let mut results = Vec::new();
+        for side in ["node", "rust"] {
+            let directory = base.join(format!("{kind}-{side}"));
+            std::fs::create_dir_all(directory.join("home")).unwrap();
+            let bin = fake_bin(&directory);
+            state(&directory, &broker, kind);
+            broker.script(&delivery()).await;
+            let observed = if side == "node" {
+                let (folder, bin) = (directory.clone(), bin.clone());
+                tokio::task::spawn_blocking(move || reference_terminal(&folder, &bin, kind, resume))
+                    .await
+                    .unwrap()
+            } else {
+                let mut running = launch(
+                    DaemonState::new(&directory),
+                    options(&directory, &bin, resume),
+                );
+                for (marker, times, line) in steps(kind) {
+                    waited(&running.output, marker, times).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    running.input.write_all(line.as_bytes()).await.unwrap();
+                }
+                finish(running).await
+            };
+            let folder = directory.to_string_lossy().into_owned();
+            let mut record = json!({
+                "log": broker.log().await,
+                "cli": lines(&directory.join("cli.jsonl")),
+                "ingest": lines(&directory.join("ingest.jsonl")),
+                "output": observed.output,
+                "errors": observed.errors,
+                "code": observed.code,
+            });
+            normalize(&mut record, &folder);
+            results.push(record);
+        }
+        let (mut node, mut rust) = (results.remove(0), results.remove(0));
+        let logs = |record: &mut Value| {
+            let log = record["log"].take();
+            split(log.as_array().unwrap().clone())
+        };
+        let (expected, found) = (logs(&mut node), logs(&mut rust));
+        assert_eq!(found.0, expected.0, "{kind} events");
+        assert_eq!(found.1, expected.1, "{kind} usage");
+        assert_eq!(
+            split_cli(&rust["cli"]),
+            split_cli(&node["cli"]),
+            "{kind} cli"
+        );
+        for part in ["ingest", "output", "errors", "code"] {
+            assert_eq!(rust[part], node[part], "{kind} {part}");
+        }
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+fn digest(content: &str) -> String {
+    hex::encode(Sha256::digest(content))
+}
+
+fn pending_folder(directory: &Path) -> PathBuf {
+    directory
+        .join("chat-bridge/pending")
+        .join(digest("agent-1"))
+}
+
+fn pending_name(session: &str) -> String {
+    format!("{}.json", digest(&json!(["agent-1", session]).to_string()))
+}
+
+/// Closes a previous bridge left behind: one to deliver, one claimed and one half written by a
+/// process that is gone, one claimed by a live one and two that must be set aside.
+fn seed_pending(directory: &Path) {
+    let folder = pending_folder(directory);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    let record = |session: &str, agent: &str, schema: u32| {
+        json!({ "schema": schema, "agent_id": agent, "session_id": session, "cwd": "/synthetic/old" })
+            .to_string()
+    };
+    let write = |name: String, content: String| std::fs::write(folder.join(name), content).unwrap();
+    write(pending_name("old"), record("old", "agent-1", 1));
+    write(
+        format!("{}.sending-{dead}", pending_name("claimed")),
+        record("claimed", "agent-1", 1),
+    );
+    write(
+        format!("{}.sending-{}", pending_name("held"), std::process::id()),
+        record("held", "agent-1", 1),
+    );
+    write(
+        format!("{}.tmp-{dead}-0a1b2c3d", pending_name("half")),
+        "{".into(),
+    );
+    write(pending_name("foreign"), record("foreign", "agent-2", 1));
+    write(pending_name("misnamed"), record("elsewhere", "agent-1", 1));
+}
+
+/// The names left behind, without what differs between runs.
+fn left(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(pending_folder(directory))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .map(|name| match name.split_once(".invalid-") {
+            Some((base, _)) => format!("{base}.invalid"),
+            None => name.replace(&format!("-{}", std::process::id()), "-LIVE"),
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+struct Conversation {
+    name: &'static str,
+    kind: &'static str,
+    script: Value,
+    seeded: bool,
+    /// Waits for that many output lines, then writes.
+    input: Vec<(usize, String)>,
+}
+
+fn conversations() -> Vec<Conversation> {
+    let first = format!(
+        "{}\n",
+        json!({ "session_id": "open", "cwd": "/synthetic/repo" })
+    );
+    let event = |name: &str| format!("{}\n", json!({ "event": name }));
+    let delivered = json!({ "body": { "context": "Delivery done", "messages": [1] } });
+    let talk = |name, script, input| Conversation {
+        name,
+        kind: "opencode",
+        script,
+        seeded: false,
+        input,
+    };
+    let mut events = vec![(0, first.clone())];
+    for name in [
+        "HubPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "Unknown",
+        "UserPromptSubmit",
+    ] {
+        events.push((2, event(name)));
+    }
+    events.push((2, event("SessionEnd")));
+    let refused = |code: &str| json!({ "status": 409, "body": { "code": code } });
+    vec![
+        Conversation {
+            seeded: true,
+            ..talk("events", json!({ "Watch": [delivered] }), events)
+        },
+        talk("closed input", json!({}), vec![(0, first.clone())]),
+        talk(
+            "refused",
+            json!({ "SessionStart": [refused("other")] }),
+            vec![(0, first.clone())],
+        ),
+        talk(
+            "disabled",
+            json!({ "SessionStart": [refused("module_disabled")] }),
+            vec![(0, first.clone())],
+        ),
+        talk(
+            "retried",
+            json!({ "SessionStart": [{ "status": 500 }] }),
+            vec![(0, first.clone())],
+        ),
+        talk(
+            "refused later",
+            json!({ "Stop": [refused("other")] }),
+            vec![(0, first.clone()), (1, event("Stop"))],
+        ),
+        talk(
+            "lost listener",
+            json!({ "Watch": [{ "status": 404 }] }),
+            vec![(0, first.clone())],
+        ),
+        talk("invalid line", json!({}), vec![(0, "nope\n".into())]),
+        talk(
+            "no session",
+            json!({}),
+            vec![(0, "{\"cwd\":\"/x\"}\n".into())],
+        ),
+        talk(
+            "long line",
+            json!({}),
+            vec![(0, format!("{}\n", "a".repeat(16_385)))],
+        ),
+        Conversation {
+            kind: "claude_code",
+            ..talk("other client", json!({}), Vec::new())
+        },
+    ]
+}
+
+/// The pipe of a bridge is closed once every line was written and the outputs settled.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+fn reference_bridge(directory: &Path, conversation: &Conversation) -> Observed {
+    let mut child = node(&["bridge"]).env("STATE", directory).spawn().unwrap();
+    let output = collect(child.stdout.take().unwrap());
+    let errors = collect(child.stderr.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
+    for (count, line) in &conversation.input {
+        wait_for(&output, "\n", *count);
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = input.write_all(line.as_bytes());
+    }
+    std::thread::sleep(SETTLE);
+    if conversation.name == "retried" {
+        wait_for(&output, "\n", 1);
+    }
+    drop(input);
+    let code = child.wait().unwrap().code().unwrap_or(-1);
+    std::thread::sleep(Duration::from_millis(100));
+    let output = output.lock().unwrap().clone();
+    let errors = errors.lock().unwrap().clone();
+    Observed {
+        output,
+        errors,
+        code,
+    }
+}
+
+async fn bridge(directory: &Path, conversation: &Conversation) -> Observed {
+    let (mut input, read) = tokio::io::duplex(65_536);
+    let output: Text = Arc::default();
+    let emitted = output.clone();
+    let options = BridgeOptions {
+        agent_id: "agent-1".into(),
+        orca: None,
+        emit: Arc::new(move |value| {
+            let mut text = emitted.lock().unwrap();
+            text.push_str(&hub_js::stringify(value));
+            text.push('\n');
+            true
+        }),
+    };
+    let state = DaemonState::new(directory);
+    let run = tokio::spawn(async move {
+        run_chat_bridge(
+            &state,
+            options,
+            AsyncReader::new(read),
+            std::future::pending(),
+        )
+        .await
+        .map_err(|failure| failure.0)
+    });
+    for (count, line) in &conversation.input {
+        waited(&output, "\n", *count).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = input.write_all(line.as_bytes()).await;
+    }
+    tokio::time::sleep(SETTLE).await;
+    if conversation.name == "retried" {
+        waited(&output, "\n", 1).await;
+    }
+    drop(input);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .unwrap()
+        .unwrap();
+    let (errors, code) = match outcome {
+        Ok(code) => (String::new(), code),
+        Err(failure) => (format!("{failure}\n"), 1),
+    };
+    Observed {
+        output: output.lock().unwrap().clone(),
+        errors,
+        code,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bridges_match_the_reference() {
+    let base = std::env::temp_dir().join(format!("hub-bridge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let broker = Broker::start();
+
+    for (index, conversation) in conversations().into_iter().enumerate() {
+        let conversation = Arc::new(conversation);
+        let name = conversation.name;
+        let mut results = Vec::new();
+        for side in ["node", "rust"] {
+            let directory = base.join(format!("{index}-{side}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            state(&directory, &broker, conversation.kind);
+            if conversation.seeded {
+                seed_pending(&directory);
+            }
+            broker.script(&conversation.script).await;
+            let observed = if side == "node" {
+                let (folder, talk) = (directory.clone(), conversation.clone());
+                tokio::task::spawn_blocking(move || reference_bridge(&folder, &talk))
+                    .await
+                    .unwrap()
+            } else {
+                bridge(&directory, &conversation).await
+            };
+            // The order of the keys is part of neither protocol.
+            let output: Vec<Value> = observed
+                .output
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let mut record = json!({
+                "log": broker.log().await,
+                "output": output,
+                "errors": observed.errors,
+                "code": observed.code,
+                "left": left(&directory),
+            });
+            normalize(&mut record, &directory.to_string_lossy());
+            results.push(record);
+        }
+        let (mut node, mut rust) = (results.remove(0), results.remove(0));
+        let events = |record: &mut Value| split(record["log"].take().as_array().unwrap().clone()).0;
+        assert_eq!(events(&mut rust), events(&mut node), "{name} events");
+        for part in ["output", "errors", "code", "left"] {
+            assert_eq!(rust[part], node[part], "{name} {part}");
+        }
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_turn_leaves_the_terminal_open() {
+    let base = std::env::temp_dir().join(format!("hub-interrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("home")).unwrap();
+    let base = base.canonicalize().unwrap();
+    let broker = Broker::start();
+    state(&base, &broker, "gemini_cli");
+    let bin = fake_bin(&base);
+    let mut running = launch(DaemonState::new(&base), options(&base, &bin, ""));
+    waited(&running.output, "Escucha activa", 1).await;
+    running.input.write_all(b"hold\n").await.unwrap();
+    waited(&running.output, "holding", 1).await;
+    running
+        .signals
+        .send(TerminalSignal::Interrupt)
+        .await
+        .unwrap();
+    waited(&running.output, "Turno cancelado. /exit para cerrar.", 1).await;
+    running.input.write_all(b"permission\n").await.unwrap();
+    waited(&running.output, "Elegí un número", 1).await;
+    running
+        .signals
+        .send(TerminalSignal::Interrupt)
+        .await
+        .unwrap();
+    waited(&running.output, "Turno cancelado", 2).await;
+    // Both cancellations and both turns have printed their prompt.
+    waited(&running.output, "> ", 5).await;
+    running
+        .signals
+        .send(TerminalSignal::Terminate)
+        .await
+        .unwrap();
+    let observed = finish(running).await;
+    assert_eq!((observed.code, observed.errors.as_str()), (0, ""));
+    let events: Vec<String> = split(broker.log().await)
+        .0
+        .iter()
+        .map(|entry| entry["body"]["event"].as_str().unwrap().to_owned())
+        .collect();
+    let count = |event: &str| events.iter().filter(|found| *found == event).count();
+    // Each turn ends as cancelled, after the event of its signal.
+    assert_eq!((count("Interrupt"), count("Stop")), (4, 0), "{events:?}");
+    assert_eq!(count("SessionEnd"), 1, "{events:?}");
+    let received = lines(&base.join("cli.jsonl"));
+    let cancel = received
+        .iter()
+        .rposition(|line| line["method"] == "session/cancel");
+    let permission = received
+        .iter()
+        .position(|line| line["result"]["outcome"]["outcome"] == "cancelled");
+    assert!(cancel.is_some() && cancel < permission, "{received:?}");
+    std::fs::remove_dir_all(&base).unwrap();
+}
