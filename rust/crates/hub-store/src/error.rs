@@ -14,6 +14,12 @@ pub enum Error {
         status: u16,
     },
     Io(std::io::Error),
+    /// Failure of the recovery at start: `message` and `code` are the two properties of the
+    /// error of 1.0.1.
+    Recovery {
+        message: String,
+        code: Option<String>,
+    },
     /// The volume cannot hold a backup; `missing_mib` is known only before writing.
     Space {
         missing_mib: Option<u128>,
@@ -44,6 +50,33 @@ impl Error {
             Self::Space { .. } => 507,
             _ => 500,
         }
+    }
+
+    /// A recovery failure with `message`, keeping the code of `cause`.
+    pub(crate) fn recovery(cause: &Self, message: impl Into<String>) -> Self {
+        Self::Recovery {
+            message: message.into(),
+            code: cause.code(),
+        }
+    }
+
+    /// The `code` property 1.0.1 sets on the error, which the routes and the interface read.
+    pub fn code(&self) -> Option<String> {
+        let code = match self {
+            Self::Recovery { code, .. } => return code.clone(),
+            Self::Rejected { code, .. } => match code.as_str() {
+                "restart_required"
+                | "database_admission_closed"
+                | "restore_diagnostics_busy"
+                | "restore_diagnostics_reentrant" => code,
+                _ => return None,
+            },
+            Self::Io(cause) => system_code(cause)?,
+            Self::Sqlite { .. } => "ERR_SQLITE_ERROR",
+            Self::Space { .. } => "snapshot_insufficient_space",
+            Self::Js(_) => return None,
+        };
+        Some(code.to_owned())
     }
 
     /// The text 1.0.1 shows for a refusal that carries one besides its code.
@@ -77,6 +110,29 @@ impl Error {
     }
 }
 
+/// Name Node gives a system error.
+fn system_code(error: &std::io::Error) -> Option<&'static str> {
+    use std::io::ErrorKind as Kind;
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return Some("EPERM");
+    }
+    Some(match error.kind() {
+        Kind::NotFound => "ENOENT",
+        Kind::PermissionDenied => "EACCES",
+        Kind::AlreadyExists => "EEXIST",
+        Kind::NotADirectory => "ENOTDIR",
+        Kind::IsADirectory => "EISDIR",
+        Kind::DirectoryNotEmpty => "ENOTEMPTY",
+        Kind::ReadOnlyFilesystem => "EROFS",
+        Kind::StorageFull => "ENOSPC",
+        Kind::QuotaExceeded => "EDQUOT",
+        Kind::ResourceBusy => "EBUSY",
+        Kind::CrossesDevices => "EXDEV",
+        _ => return None,
+    })
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -84,6 +140,7 @@ impl fmt::Display for Error {
             Self::Js(error) => error.fmt(f),
             Self::Rejected { code, .. } => f.write_str(code),
             Self::Io(error) => error.fmt(f),
+            Self::Recovery { message, .. } => f.write_str(message),
             Self::Space { .. } => f.write_str("snapshot_insufficient_space"),
         }
     }
