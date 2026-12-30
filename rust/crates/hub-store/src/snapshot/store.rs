@@ -39,7 +39,7 @@ const KEEP: usize = 3;
 const CUT_TIMEOUT: Duration = Duration::from_secs(3);
 const BACKUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const CONFIRMED_UPDATE: &str = "confirmed-update.json";
-const APP_VERSION: &str = "1.0.2";
+const APP_VERSION: &str = "1.0.3";
 const RESTORE_STATES: [&str; 4] = [
     "restore_prepared",
     "restoring",
