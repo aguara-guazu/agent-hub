@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// JSON, event stream and draining endpoints, in that order.
+/// JSON, event stream, draining and redirecting endpoints, in that order.
 async fn servers() -> (Child, Vec<String>) {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut child = Command::new("node")
@@ -74,6 +74,9 @@ async fn talks_to_json_and_streaming_servers() {
     assert_eq!(exercise(&urls[1], None).await, expected);
     let retry = Some(RetryBudget::default());
     assert_eq!(exercise(&urls[2], retry).await, expected);
+    // The session of the other origin travels; the configured header does not.
+    let moved = r#"{"content":[{"type":"text","text":"[null,\"2025-11-25\"]"}]}"#;
+    assert_eq!(exercise(&urls[3], None).await, moved);
 }
 
 #[tokio::test]

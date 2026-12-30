@@ -44,6 +44,8 @@ const draining = await listen((request, response) => {
   }
   return serve(true)(request, response)
 })
-process.stdout.write(`${JSON.stringify([json, stream, draining])}\n`)
+// Another origin answers for this one, sessions included.
+const moved = await listen((_request, response) => response.writeHead(307, { location: `http://127.0.0.1:${json}/mcp` }).end())
+process.stdout.write(`${JSON.stringify([json, stream, draining, moved])}\n`)
 process.stdin.on("end", () => process.exit(0))
 process.stdin.resume()

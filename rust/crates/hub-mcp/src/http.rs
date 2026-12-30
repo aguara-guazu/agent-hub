@@ -374,12 +374,8 @@ impl Shared {
             if let Some(error) = refused_elsewhere(&reply) {
                 return Err(error);
             }
-            let Reply {
-                response, left_for, ..
-            } = reply;
-            if let Some(session) =
-                header(&response, SESSION_HEADER).filter(|x| !x.is_empty() && left_for.is_none())
-            {
+            let response = reply.response;
+            if let Some(session) = header(&response, SESSION_HEADER).filter(|x| !x.is_empty()) {
                 *lock(&self.session) = Some(session);
             }
             let status = response.status();

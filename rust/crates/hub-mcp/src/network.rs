@@ -92,7 +92,7 @@ pub enum Follow {
 
 pub struct Reply {
     pub response: Response,
-    /// Where a redirect led that lost the configured headers and the session, without
+    /// Where a redirect led that lost the configured headers, without
     /// credentials, query or fragment.
     pub left_for: Option<String>,
     /// Configured headers were not sent to where the reply came from.
@@ -151,8 +151,8 @@ fn shown(url: &Url) -> String {
 }
 
 /// One exchange. Followed redirects are taken as `fetch` does, except that a hop to another
-/// host, port or to plain HTTP loses the configured headers, the credentials and the session for
-/// the rest of the chain.
+/// host, port or to plain HTTP loses the configured headers and the credentials for the rest of
+/// the chain. The session stays: behind a redirect it is the destination that issued it.
 pub async fn fetch(
     client: &Client,
     outbound: Outbound,
@@ -244,7 +244,6 @@ pub async fn fetch(
                 foreign = true;
                 withheld |= !configured.is_empty();
                 configured.clear();
-                own.remove(SESSION_HEADER);
             }
         }
         url = next;
