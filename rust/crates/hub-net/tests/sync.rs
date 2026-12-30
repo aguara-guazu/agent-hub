@@ -1,276 +1,461 @@
-use std::error::Error;
-use std::sync::atomic::{AtomicU8, Ordering};
+//! Replication against the `InterhubTransport` of 1.0.2, and convergence between two hubs. Needs
+//! `node` and `packages/memory/dist`.
+
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::{JsValue, stringify};
 use hub_net::{
-    CommitEvent, CommitResult, DecodedFrame, Identity, NetError, NetFuture, StoredEvent,
-    SyncEngine, SyncStore, identity, sign,
+    CommitEvent, CommitResult, DecodedFrame, Identity, MemberRecord, NetError, NetFuture,
+    PositionRow, StoredEvent, SyncEngine, SyncPeer, SyncStore, identity, sign,
 };
+use serde_json::Value;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-const NOW: &str = "2026-12-29T20:00:00.000Z";
-
-fn object(entries: Vec<(&str, JsValue)>) -> JsValue {
-    JsValue::Object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.into(), value))
-            .collect(),
-    )
+fn text(value: &JsValue, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(JsValue::as_str_units)
+        .and_then(|found| found.to_utf8())
+        .unwrap_or_default()
 }
 
-fn string(value: &str) -> JsValue {
-    JsValue::String(value.into())
-}
-
-fn test_identity() -> TestResult<Identity> {
-    Ok(identity(
-        Some(Secret::new("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk")),
-        "Origin",
-    )?)
-}
-
-fn signed_envelope(identity: &Identity) -> TestResult<JsValue> {
-    let unsigned = object(vec![
-        ("version", JsValue::Number(1.0)),
-        ("id", string("018f47f2-a661-7b7d-a847-327e7928e912")),
-        ("channel_id", string("018f47f2-a662-7ba4-a43f-f4ac61844f4f")),
-        ("origin_seq", JsValue::Number(1.0)),
-        ("origin_hub_id", string(&identity.public().id)),
-        ("origin_peer_public_key", string(&identity.public().signing)),
-        ("origin_agent_id", JsValue::Null),
-        ("kind", string("message")),
-        ("occurred_at", string(NOW)),
-        ("payload", object(vec![("type", string("message"))])),
-    ]);
-    let proof = sign(&unsigned, identity)?;
-    let JsValue::Object(mut fields) = unsigned else {
-        return Err(std::io::Error::other("unsigned envelope is not an object").into());
-    };
-    fields.push(("signature".into(), string(&proof)));
-    Ok(JsValue::Object(fields))
-}
-
-#[derive(Clone, Default)]
-struct State {
-    events: Vec<String>,
-    cursor: u64,
+#[derive(Default)]
+struct Log {
+    rows: Vec<StoredEvent>,
+    stored: Vec<String>,
 }
 
 struct MemoryStore {
-    local_id: String,
-    origin: InterhubPeerIdentity,
-    state: Mutex<State>,
-    fail_at: AtomicU8,
+    local: String,
+    channel: String,
+    members: Vec<MemberRecord>,
+    voided: Vec<u64>,
+    log: Mutex<Log>,
+    failing: AtomicBool,
 }
 
 impl MemoryStore {
-    fn set_failure(&self, step: u8) {
-        self.fail_at.store(step, Ordering::Release);
+    fn new(channel: &str, local: &str, members: Vec<MemberRecord>) -> Self {
+        Self {
+            local: local.into(),
+            channel: channel.into(),
+            members,
+            voided: Vec::new(),
+            log: Mutex::default(),
+            failing: AtomicBool::new(false),
+        }
     }
 
-    fn snapshot(&self) -> Result<State, NetError> {
-        self.state
-            .lock()
-            .map(|state| state.clone())
-            .map_err(|_| NetError::new(500, "test_lock", "lock poisoned"))
+    fn head(&self) -> u64 {
+        let log = self.log.lock().unwrap();
+        log.rows.iter().map(|row| row.seq).max().unwrap_or_default()
+    }
+
+    fn append(&self, envelope: JsValue) -> u64 {
+        let seq = self.head() + 1;
+        let row = StoredEvent { seq, envelope };
+        self.log.lock().unwrap().rows.push(row);
+        seq
+    }
+
+    fn ids(&self) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        let mut ids: Vec<String> = log
+            .rows
+            .iter()
+            .map(|row| text(&row.envelope, "id"))
+            .collect();
+        ids.sort();
+        ids
     }
 }
 
 impl SyncStore for MemoryStore {
     fn local_hub_id(&self) -> NetFuture<'_, String> {
-        Box::pin(async { Ok(self.local_id.clone()) })
+        Box::pin(async { Ok(self.local.clone()) })
     }
 
-    fn is_member<'a>(&'a self, _channel_id: &'a str, _hub_id: &'a str) -> NetFuture<'a, bool> {
-        Box::pin(async { Ok(true) })
+    fn is_member<'a>(&'a self, _channel: &'a str, hub: &'a str) -> NetFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self
+                .members
+                .iter()
+                .any(|member| member.identity.id == hub && !member.removed))
+        })
     }
 
-    fn cursor<'a>(&'a self, _peer_id: &'a str, _channel_id: &'a str) -> NetFuture<'a, u64> {
-        Box::pin(async { Ok(self.snapshot()?.cursor) })
+    fn member_channels(&self) -> NetFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(vec![self.channel.clone()]) })
     }
 
-    fn last_sequence<'a>(&'a self, _channel_id: &'a str) -> NetFuture<'a, u64> {
-        Box::pin(async { Ok(self.snapshot()?.cursor) })
+    fn member<'a>(
+        &'a self,
+        _channel: &'a str,
+        hub: &'a str,
+    ) -> NetFuture<'a, Option<MemberRecord>> {
+        Box::pin(async move {
+            Ok(self
+                .members
+                .iter()
+                .find(|member| member.identity.id == hub)
+                .cloned())
+        })
+    }
+
+    fn last_sequence<'a>(&'a self, _channel: &'a str) -> NetFuture<'a, u64> {
+        Box::pin(async { Ok(self.head()) })
     }
 
     fn page<'a>(
         &'a self,
-        _channel_id: &'a str,
-        _after: u64,
-        _limit: usize,
-        _max_bytes: usize,
+        _channel: &'a str,
+        after: u64,
+        limit: usize,
     ) -> NetFuture<'a, Vec<StoredEvent>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn origin_identity<'a>(
-        &'a self,
-        _channel_id: &'a str,
-        origin_hub_id: &'a str,
-    ) -> NetFuture<'a, Option<InterhubPeerIdentity>> {
-        Box::pin(async move { Ok((origin_hub_id == self.origin.id).then(|| self.origin.clone())) })
-    }
-
-    fn commit_event_and_cursor(&self, command: CommitEvent) -> NetFuture<'_, CommitResult> {
         Box::pin(async move {
-            let mut staged = self.snapshot()?;
-            if !staged.events.contains(&command.envelope.id) {
-                staged.events.push(command.envelope.id.clone());
+            let log = self.log.lock().unwrap();
+            Ok(log
+                .rows
+                .iter()
+                .filter(|row| row.seq > after)
+                .take(limit)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn is_voided(&self, seq: u64) -> NetFuture<'_, bool> {
+        Box::pin(async move { Ok(self.voided.contains(&seq)) })
+    }
+
+    fn position_rows<'a>(&'a self, _channel: &'a str) -> NetFuture<'a, Vec<PositionRow>> {
+        Box::pin(async {
+            let log = self.log.lock().unwrap();
+            Ok(log
+                .rows
+                .iter()
+                .map(|row| PositionRow {
+                    id: text(&row.envelope, "id"),
+                    signer: text(&row.envelope, "origin_hub_id"),
+                    origin_seq: match row.envelope.get("origin_seq") {
+                        Some(JsValue::Number(seq)) => Some(*seq as u64),
+                        _ => None,
+                    },
+                })
+                .collect())
+        })
+    }
+
+    fn has_event<'a>(&'a self, id: &'a str) -> NetFuture<'a, bool> {
+        Box::pin(async move {
+            let log = self.log.lock().unwrap();
+            Ok(log.rows.iter().any(|row| text(&row.envelope, "id") == id))
+        })
+    }
+
+    fn commit_event(&self, command: CommitEvent) -> NetFuture<'_, CommitResult> {
+        Box::pin(async move {
+            if self.failing.load(Ordering::Acquire) {
+                return Err(NetError::new(500, "injected", "the store failed"));
             }
-            if self.fail_at.load(Ordering::Acquire) == 1 {
-                return Err(NetError::new(500, "injected", "failed after event"));
-            }
-            staged.cursor = command.remote_seq;
-            if self.fail_at.load(Ordering::Acquire) == 2 {
-                return Err(NetError::new(500, "injected", "failed after cursor"));
-            }
-            *self
-                .state
-                .lock()
-                .map_err(|_| NetError::new(500, "test_lock", "lock poisoned"))? = staged;
+            let id = command.envelope.id.clone();
+            let seq = self.append(command.envelope.value);
+            self.log.lock().unwrap().stored.push(id);
             Ok(CommitResult {
                 stored: true,
-                local_seq: Some(command.remote_seq),
+                local_seq: Some(seq),
             })
         })
     }
-
-    fn commit_cursor<'a>(
-        &'a self,
-        _peer_id: &'a str,
-        _channel_id: &'a str,
-        cursor: u64,
-    ) -> NetFuture<'a, ()> {
-        Box::pin(async move {
-            self.state
-                .lock()
-                .map_err(|_| NetError::new(500, "test_lock", "lock poisoned"))?
-                .cursor = cursor;
-            Ok(())
-        })
-    }
 }
 
-fn have_frame(last: u64) -> DecodedFrame {
-    let value = object(vec![
-        ("type", string("ih_have")),
-        ("channel_id", string("018f47f2-a662-7ba4-a43f-f4ac61844f4f")),
-        ("last", JsValue::Number(last as f64)),
-    ]);
+fn frame(value: JsValue) -> DecodedFrame {
     DecodedFrame {
         bytes: stringify(&value).len(),
         value,
     }
 }
 
-fn page_frame(envelope: JsValue, cursor: u64, last: u64) -> DecodedFrame {
-    let value = object(vec![
-        ("type", string("ih_page")),
-        ("channel_id", string("018f47f2-a662-7ba4-a43f-f4ac61844f4f")),
-        ("cursor", JsValue::Number(cursor as f64)),
-        ("last", JsValue::Number(last as f64)),
-        (
-            "events",
-            JsValue::Array(vec![object(vec![
-                ("seq", JsValue::Number(1.0)),
-                ("envelope", envelope),
-            ])]),
-        ),
-    ]);
-    DecodedFrame {
-        bytes: stringify(&value).len(),
-        value,
-    }
+fn plain(value: &JsValue) -> Value {
+    serde_json::to_value(value.to_serde()).unwrap()
 }
 
-#[tokio::test]
-async fn event_and_cursor_commit_is_atomic_at_each_failure_point() -> TestResult {
-    let origin = test_identity()?;
-    let envelope = signed_envelope(&origin)?;
-    let store = Arc::new(MemoryStore {
-        local_id: "f".repeat(64),
-        origin: origin.public().clone(),
-        state: Mutex::new(State::default()),
-        fail_at: AtomicU8::new(0),
-    });
-    let engine = SyncEngine::new(Arc::clone(&store));
-    let peer = origin.public().clone();
-
-    for failure in [1, 2] {
-        store.set_failure(failure);
-        let request = engine.handle(&peer, have_frame(1)).await?;
-        assert_eq!(request.replies.len(), 1);
-        assert!(
-            engine
-                .handle(&peer, page_frame(envelope.clone(), 1, 1))
-                .await
-                .is_err()
-        );
-        let state = store.snapshot()?;
-        assert!(state.events.is_empty());
-        assert_eq!(state.cursor, 0);
-    }
-
-    store.set_failure(0);
-    let request = engine.handle(&peer, have_frame(1)).await?;
-    assert_eq!(request.replies.len(), 1);
-    let outcome = engine.handle(&peer, page_frame(envelope, 1, 1)).await?;
-    assert_eq!(outcome.committed.len(), 1);
-    let state = store.snapshot()?;
-    assert_eq!(state.events, vec!["018f47f2-a661-7b7d-a847-327e7928e912"]);
-    assert_eq!(state.cursor, 1);
-    Ok(())
-}
-
-fn sequence_field(value: &JsValue, key: &str) -> Option<u64> {
-    match value.get(key) {
-        Some(JsValue::Number(number)) if *number >= 0.0 => Some(*number as u64),
-        _ => None,
-    }
-}
-
-#[tokio::test]
-async fn pages_require_a_pull_continue_until_last_and_reset_lower_heads() -> TestResult {
-    let origin = test_identity()?;
-    let envelope = signed_envelope(&origin)?;
-    let store = Arc::new(MemoryStore {
-        local_id: "f".repeat(64),
-        origin: origin.public().clone(),
-        state: Mutex::new(State::default()),
-        fail_at: AtomicU8::new(0),
-    });
-    let engine = SyncEngine::new(Arc::clone(&store));
-    let peer = origin.public().clone();
-
-    let first_pull = engine.handle(&peer, have_frame(2)).await?;
-    assert_eq!(sequence_field(&first_pull.replies[0], "after"), Some(0));
-    let first_page = engine
-        .handle(&peer, page_frame(envelope.clone(), 1, 2))
-        .await?;
-    assert_eq!(sequence_field(&first_page.replies[0], "after"), Some(1));
-
-    let fresh_engine = SyncEngine::new(Arc::clone(&store));
+fn reference(seed: u32) -> JsValue {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new("node")
+        .arg(manifest.join("tests/fixtures/sync-reference.mjs"))
+        .arg(seed.to_string())
+        .env("REPOSITORY", manifest.join("../../.."))
+        .output()
+        .unwrap();
+    let written = String::from_utf8(output.stdout).unwrap();
     assert!(
-        fresh_engine
-            .handle(&peer, page_frame(envelope, 2, 2))
-            .await
-            .is_err()
+        !written.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(store.snapshot()?.cursor, 1);
+    hub_js::parse(&written).unwrap()
+}
 
-    *store
-        .state
-        .lock()
-        .map_err(|_| std::io::Error::other("lock poisoned"))? = State {
-        events: Vec::new(),
-        cursor: 5,
+fn list(value: &JsValue) -> &[JsValue] {
+    match value {
+        JsValue::Array(items) => items,
+        _ => &[],
+    }
+}
+
+fn number(value: &JsValue) -> u64 {
+    match value {
+        JsValue::Number(found) => *found as u64,
+        _ => 0,
+    }
+}
+
+fn identity_of(value: &JsValue) -> InterhubPeerIdentity {
+    serde_json::from_value(plain(value)).unwrap()
+}
+
+/// What the engine did with one sequence, in the shape the reference reports it.
+async fn replay(world: &JsValue, case: &JsValue) -> Value {
+    let field = |key: &str| case.get(key).unwrap();
+    let members = list(world.get("members").unwrap())
+        .iter()
+        .map(|member| MemberRecord {
+            identity: identity_of(member.get("identity").unwrap()),
+            removed: member.get("removed") == Some(&JsValue::Bool(true)),
+        })
+        .collect();
+    let local = identity_of(world.get("local").unwrap());
+    let channel = text(world, "channel");
+    let mut store = MemoryStore::new(&channel, &local.id, members);
+    store.voided = list(field("voided")).iter().map(number).collect();
+    for row in list(field("local")) {
+        store.log.lock().unwrap().rows.push(StoredEvent {
+            seq: number(row.get("seq").unwrap()),
+            envelope: row.get("envelope").unwrap().clone(),
+        });
+    }
+    let store = Arc::new(store);
+    let engine = SyncEngine::new(Arc::clone(&store));
+    let peer = SyncPeer {
+        identity: identity_of(world.get("peer").unwrap()),
+        positions: field("positions") == &JsValue::Bool(true),
     };
-    let reset = fresh_engine.handle(&peer, have_frame(2)).await?;
-    assert_eq!(sequence_field(&reset.replies[0], "after"), Some(0));
-    assert_eq!(store.snapshot()?.cursor, 0);
-    Ok(())
+    let mut connection = 1;
+    let mut steps = Vec::new();
+    for step in list(field("steps")) {
+        let sent = match step.as_str_units().and_then(|found| found.to_utf8()) {
+            Some(name) if name == "reconnect" => {
+                engine.disconnected(connection);
+                connection += 1;
+                Ok(Vec::new())
+            }
+            Some(name) if name == "announce" => engine.announce(connection, &peer).await,
+            Some(_) => engine.tick(connection, &peer).await,
+            None => engine
+                .handle(connection, &peer, frame(step.clone()))
+                .await
+                .map(|outcome| outcome.replies),
+        };
+        steps.push(match sent {
+            Ok(frames) => Value::Array(frames.iter().map(plain).collect()),
+            Err(_) => Value::String("error".into()),
+        });
+    }
+    serde_json::json!({ "steps": steps, "stored": store.log.lock().unwrap().stored })
+}
+
+#[tokio::test]
+async fn every_sequence_ends_as_in_the_transport_of_1_0_2() {
+    let mut compared = 0;
+    for seed in [1, 977, 31_337] {
+        let world = reference(seed);
+        for case in list(world.get("cases").unwrap()) {
+            let mut expected = plain(case.get("expected").unwrap());
+            expected.as_object_mut().unwrap().remove("cursor");
+            let actual = replay(&world, case).await;
+            assert_eq!(
+                actual,
+                expected,
+                "seed {seed}, {}: {}",
+                text(case, "name"),
+                stringify(case.get("steps").unwrap())
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 1200);
+}
+
+fn hub(seed: u8, name: &str) -> Identity {
+    let seed = base64_of([seed; 32]);
+    identity(Some(Secret::new(seed)), name).unwrap()
+}
+
+fn base64_of(bytes: [u8; 32]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+const CHANNEL: &str = "018f47f2-a662-7ba4-a43f-f4ac61844f4f";
+
+fn message(author: &Identity, number: u32) -> JsValue {
+    let string = |value: &str| JsValue::String(value.into());
+    let mut fields: Vec<(&str, JsValue)> = vec![
+        ("version", JsValue::Number(1.0)),
+        ("channel_id", string(CHANNEL)),
+        ("origin_hub_id", string(&author.public().id)),
+        ("origin_peer_public_key", string(&author.public().signing)),
+        ("origin_agent_id", JsValue::Null),
+        ("kind", string("message")),
+        ("occurred_at", string("2026-12-29T20:00:00.000Z")),
+        ("payload", JsValue::Object(Vec::new())),
+    ];
+    let id = format!("018f47f2-a661-7b7d-a847-{number:012}");
+    fields.push(("id", string(&id)));
+    let entries = |fields: Vec<(&str, JsValue)>| {
+        fields
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect()
+    };
+    let proof = sign(&JsValue::Object(entries(fields.clone())), author).unwrap();
+    fields.push(("signature", string(&proof)));
+    JsValue::Object(entries(fields))
+}
+
+struct Side {
+    store: Arc<MemoryStore>,
+    engine: SyncEngine<MemoryStore>,
+    /// The other hub, as this one sees it.
+    peer: SyncPeer,
+}
+
+fn side(own: &Identity, other: &Identity, messages: &[JsValue]) -> Side {
+    let members = [own, other]
+        .map(|hub| MemberRecord {
+            identity: hub.public().clone(),
+            removed: false,
+        })
+        .to_vec();
+    let store = Arc::new(MemoryStore::new(CHANNEL, &own.public().id, members));
+    for message in messages {
+        store.append(message.clone());
+    }
+    Side {
+        engine: SyncEngine::new(Arc::clone(&store)),
+        store,
+        peer: SyncPeer {
+            identity: other.public().clone(),
+            positions: true,
+        },
+    }
+}
+
+/// Connects both hubs and delivers every frame until neither has more to say. Returns the number
+/// of events sent.
+async fn converge(left: &Side, right: &Side, connection: u64) -> usize {
+    let mut queue = std::collections::VecDeque::new();
+    for (from_left, side) in [(true, left), (false, right)] {
+        for sent in side.engine.announce(connection, &side.peer).await.unwrap() {
+            queue.push_back((from_left, sent));
+        }
+    }
+    let mut events = 0;
+    let mut delivered = 0;
+    while let Some((from_left, sent)) = queue.pop_front() {
+        delivered += 1;
+        assert!(delivered < 1000, "the hubs never stop talking");
+        events += list(sent.get("events").unwrap_or(&JsValue::Null)).len();
+        let target = if from_left { right } else { left };
+        let outcome = target
+            .engine
+            .handle(connection, &target.peer, frame(sent))
+            .await
+            .unwrap();
+        let mut replies = outcome.replies;
+        if !outcome.committed.is_empty() {
+            replies.extend(
+                target
+                    .engine
+                    .announce(connection, &target.peer)
+                    .await
+                    .unwrap(),
+            );
+        }
+        queue.extend(replies.into_iter().map(|reply| (!from_left, reply)));
+    }
+    left.engine.disconnected(connection);
+    right.engine.disconnected(connection);
+    events
+}
+
+#[tokio::test]
+async fn holes_disorder_repeats_and_a_restored_backup_converge() {
+    let (a, b) = (hub(1, "A"), hub(2, "B"));
+    let all: Vec<JsValue> = (0..120)
+        .map(|n| message(if n % 2 == 0 { &a } else { &b }, n))
+        .collect();
+    // A hole in the middle of one log, the other in another order and with a repeated event.
+    let with_hole: Vec<JsValue> = all[..30].iter().chain(&all[70..]).cloned().collect();
+    let mut shuffled: Vec<JsValue> = all.iter().rev().cloned().collect();
+    shuffled.push(all[3].clone());
+    let (left, right) = (side(&a, &b, &with_hole), side(&b, &a, &shuffled));
+    converge(&left, &right, 1).await;
+    let expected = side(&a, &b, &all).store.ids();
+    assert_eq!(left.store.ids(), expected);
+    let mut theirs = right.store.ids();
+    theirs.dedup();
+    assert_eq!(theirs, expected);
+
+    // A first connection reads both logs; the cursors outlive it, so the next carries nothing.
+    let (left, right) = (side(&a, &b, &all), side(&b, &a, &all));
+    assert_eq!(converge(&left, &right, 1).await, 2 * all.len());
+    assert_eq!(converge(&left, &right, 2).await, 0);
+
+    // A hub restored from an old backup, with the cursors of the other already past its head.
+    let restored = side(&a, &b, &all[..10]);
+    converge(&restored, &right, 3).await;
+    assert_eq!(restored.store.ids(), expected);
+    assert_eq!(right.store.ids(), expected);
+}
+
+#[tokio::test]
+async fn a_failure_of_the_store_keeps_the_cursor_before_the_event() {
+    let (a, b) = (hub(1, "A"), hub(2, "B"));
+    let left = side(&a, &b, &[]);
+    let have = |last: u64| {
+        frame(
+            hub_js::parse(&format!(
+                r#"{{"type":"ih_have","channel_id":"{CHANNEL}","last":{last}}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    let page = || {
+        let envelope = stringify(&message(&b, 1));
+        frame(
+            hub_js::parse(&format!(
+                r#"{{"type":"ih_page","channel_id":"{CHANNEL}","cursor":1,"last":1,"events":[{{"seq":1,"envelope":{envelope}}}]}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    let engine = &left.engine;
+    engine.handle(1, &left.peer, have(1)).await.unwrap();
+    left.store.failing.store(true, Ordering::Release);
+    let failed = engine.handle(1, &left.peer, page()).await.unwrap();
+    assert!(failed.interrupted.is_some() && failed.replies.is_empty());
+    left.store.failing.store(false, Ordering::Release);
+    let asked = engine.tick(1, &left.peer).await.unwrap();
+    let pull = asked.iter().find(|sent| text(sent, "type") == "ih_pull");
+    assert_eq!(number(pull.unwrap().get("after").unwrap()), 0);
+    let done = engine.handle(1, &left.peer, page()).await.unwrap();
+    assert_eq!(done.committed.len(), 1);
 }
