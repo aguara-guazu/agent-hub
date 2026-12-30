@@ -1,4 +1,5 @@
 /* global setTimeout, structuredClone */
+import { ACCEPTED } from "./accepted.mjs"
 import { difference, jsonFormat, Normalizer, runWindow } from "./lib.mjs"
 
 const SIDES = ["left", "right"]
@@ -37,7 +38,7 @@ export class Session {
     this.captured?.push({ label, ...results })
     const found = difference(results.left, results.right, this.window)
     this.steps += 1
-    if (found) throw new ParityError(`${this.scope} / ${label}: ${found}`)
+    if (found && !ACCEPTED.some(entry => label.startsWith(`${entry.step} (`) && entry.holds(results.left, results.right))) throw new ParityError(`${this.scope} / ${label}: ${found}`)
   }
 
   async both(action) {

@@ -1,5 +1,5 @@
 /* global Buffer */
-import { backupMask } from "../lib.mjs"
+import { backupMask, SURROGATE_PROBE } from "../lib.mjs"
 import { from, NIL } from "../session.mjs"
 
 const DAY = "2026-03-02T15:00:00.000Z"
@@ -98,6 +98,10 @@ export default {
     await s.tool("export backup", "export_backup", {}, { mask: backupMask })
     await families(s, ctx)
     await s.tool("tool validation", "create_entity", { kind: "nothing" }, { error: true })
+    // Cases of the differences accepted in accepted.mjs.
+    await s.tool("accepted: validated title with a lone surrogate", "create_entity", { kind: "note", allow_duplicate: true, title: SURROGATE_PROBE, data: {}, project_ids: [] }, { error: false })
+    const deep = JSON.parse(`${"[".repeat(1001)}${"]".repeat(1001)}`)
+    await s.tool("accepted: document nested beyond 1000 levels", "create_entity", { kind: "nothing", data: { deep } }, { error: true })
     await s.operation("route validation", "write_note", {}, { expect: [400, 422] })
     await s.http("denied without token", "POST", "/api/memory/call", { auth: "none", body: { operation: "list_notes", input: {} }, expect: 401 })
     await s.rpc("denied MCP credential", "tools/list", {}, { auth: "wrong-credential", expect: 401 })

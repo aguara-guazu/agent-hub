@@ -11,7 +11,7 @@ const stable = item => JSON.stringify(item).replace(INSTANT, "").replace(/[\w+/-
 const shape = item => stable(item).replace(UUID, "").replace(/-\d+>/g, ">")
 
 /** Orders by shape; among equal shapes the aliases, which match across hubs, decide. */
-const byShape = items => items.map(item => [shape(item), stable(item), item])
+export const byShape = items => items.map(item => [shape(item), stable(item), item])
   .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])).map(([, , item]) => item)
 
 const canonical = value => value === null || typeof value !== "object" ? JSON.stringify(value)
@@ -46,7 +46,7 @@ function ownedRegion(kind, node) {
  * The ownership manifest records a digest of each managed region, which holds generated identifiers. A digest
  * that matches the region on disk is named; any other stays literal and differs from the other hub.
  */
-async function checkedManifest(text) {
+export async function checkedManifest(text) {
   let result = text
   for (const [key, recorded] of Object.entries(JSON.parse(text).files ?? {})) {
     const [path, region = ""] = key.split("#")
@@ -95,6 +95,13 @@ const PASSWORD_HASH = /^(\$argon2[a-z]*\$[^$]+\$[^$]+)\$[A-Za-z0-9+/]{16,}\$[A-Z
 /** Announcements sent in the background race the deletion of their channel. */
 const deleted = (db, channel) => Boolean(db.prepare("SELECT 1 FROM chat_channels WHERE id=? AND deleted_at IS NOT NULL").get(channel))
 
+/** Field names and value types; `kind` keeps its value. */
+const structure = (value, name) => {
+  if (value === null || Array.isArray(value)) return value === null ? null : "array"
+  if (typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, structure(item, key)]))
+  return name === "kind" ? value : typeof value
+}
+
 /** Rows and columns that depend on when background work runs. */
 const TIMED_ROWS = {
   // Publications are processed concurrently, so their insertion order varies.
@@ -103,16 +110,17 @@ const TIMED_ROWS = {
   interhub_events: {
     omit: ["seq", "id"],
     skip: (row, db) => ["project", "presence"].includes(JSON.parse(row.envelope).kind) && deleted(db, row.channel_id),
-    // Presence is republished on a timer: only which distinct announcements exist is compared.
+    // Presence is republished on a timer, with whatever state it finds: only the layout of the announcements is compared.
     repeats: row => JSON.parse(row.envelope).kind === "presence",
   },
-  interhub_outbox: { omit: [], skip: (row, db) => row.key.startsWith("presence:") && deleted(db, row.channel_id) },
+  // A presence announcement waits in the outbox only until the next timer pass sends it.
+  interhub_outbox: { omit: [], skip: row => row.key.startsWith("presence:") },
   // Sequence positions of the inter-hub log count the rows above.
   p2p_sequence_state: { omit: [], skip: () => false, counters: () => ["interhub_events_seq"] },
   floors: { omit: [], skip: () => false, counters: row => row.kind === "interhub_events" ? ["seq"] : [] },
 }
 
-function cell(normalizer, column, value) {
+export function cell(normalizer, column, value) {
   if (typeof value === "bigint") return Number.isSafeInteger(Number(value)) ? normalizer.value(Number(value), column) : `<bigint>${value}`
   if (value instanceof Uint8Array) return { sha256: digest(Buffer.from(value)), binary_bytes: value.length }
   if (typeof value === "string" && PASSWORD_HASH.test(value)) return value.replace(PASSWORD_HASH, "$1$<salt>$<hash>")
@@ -137,7 +145,8 @@ export function databaseContent(path, normalizer) {
       const rows = statement.all().filter(row => !rule?.skip(row, db)).map(row => {
         const normalized = Object.fromEntries(Object.entries(row).filter(([column]) => !rule?.omit.includes(column))
           .map(([column, value]) => [column, rule?.counters?.(row).includes(column) && value > 0n ? "<count>" : cell(normalizer, column, value)]))
-        return { normalized, repeated: rule?.repeats?.(row) }
+        const repeated = rule?.repeats?.(row)
+        return { normalized: repeated ? structure(normalized) : normalized, repeated }
       }).filter(({ normalized, repeated }) => {
         const key = stable(normalized)
         return !repeated || (!seen.has(key) && Boolean(seen.add(key)))

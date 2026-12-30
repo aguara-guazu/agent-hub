@@ -13,7 +13,7 @@ export const HERE = dirname(fileURLToPath(import.meta.url))
 export const ROOT = resolve(HERE, "../..")
 
 // Fixed credentials of the synthetic hubs: both sides must accept the same requests.
-const SYNTHETIC = {
+export const SYNTHETIC = {
   jwt: "parity-jwt-0000000000000000000000000000000000000000",
   bootstrap: "parity-bootstrap-000000000000000000000000000000",
   drain: "parity-drain-0000000000000000000000000000000000",

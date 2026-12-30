@@ -33,6 +33,40 @@ export function zipEntries(bytes) {
   })
 }
 
+/** A ZIP with stored entries, as `zipEntries` reads it; checksums are left empty. */
+export function storedZip(entries) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const { name, mode, content: body } of entries) {
+    const file = Buffer.from(name)
+    const data = Buffer.from(typeof body === "string" ? body : JSON.stringify(body))
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(file.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(file.length, 28)
+    central.writeUInt32LE((parseInt(mode, 8) << 16) >>> 0, 38)
+    central.writeUInt32LE(offset, 42)
+    locals.push(local, file, data)
+    centrals.push(central, file)
+    offset += local.length + file.length + data.length
+  }
+  const directory = Buffer.concat(centrals)
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(END_OF_DIRECTORY, 0)
+  end.writeUInt16LE(entries.length, 8)
+  end.writeUInt16LE(entries.length, 10)
+  end.writeUInt32LE(directory.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, end])
+}
+
 /** First event of a server-sent stream, or null when none arrives while the stream is open. */
 export async function firstEvent(body) {
   const reader = body.getReader()
