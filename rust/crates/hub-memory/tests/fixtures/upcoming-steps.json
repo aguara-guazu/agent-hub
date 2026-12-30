@@ -1,0 +1,3188 @@
+[
+ [
+  "upcoming"
+ ],
+ [
+  "sql",
+  "INSERT INTO connectors(id,provider,name,config,enabled) VALUES('10000000-0000-4000-8000-000000000001','google','c1','{}',1)"
+ ],
+ [
+  "secret",
+  "10000000-0000-4000-8000-000000000001",
+  {
+   "refresh_token": "synthetic-refresh",
+   "access_token": "held-1",
+   "scope": "x",
+   "expires_at": 4102444800000
+  }
+ ],
+ [
+  "sql",
+  "INSERT INTO connectors(id,provider,name,config,enabled) VALUES('10000000-0000-4000-8000-000000000002','google','c2','{\"calendars\": [\"uno@x.com\", \"dos\"]}',1)"
+ ],
+ [
+  "secret",
+  "10000000-0000-4000-8000-000000000002",
+  {
+   "refresh_token": "synthetic-refresh",
+   "access_token": "held-2",
+   "scope": "x",
+   "expires_at": 4102444800000
+  }
+ ],
+ [
+  "sql",
+  "INSERT INTO connectors(id,provider,name,config,enabled) VALUES('10000000-0000-4000-8000-000000000003','google','c3','{\"calendar_enabled\": false}',1)"
+ ],
+ [
+  "secret",
+  "10000000-0000-4000-8000-000000000003",
+  {
+   "refresh_token": "synthetic-refresh",
+   "access_token": "held-3",
+   "scope": "x",
+   "expires_at": 4102444800000
+  }
+ ],
+ [
+  "sql",
+  "INSERT INTO connectors(id,provider,name,config,enabled) VALUES('10000000-0000-4000-8000-000000000004','google','c4','{}',0)"
+ ],
+ [
+  "secret",
+  "10000000-0000-4000-8000-000000000004",
+  {
+   "refresh_token": "synthetic-refresh",
+   "access_token": "held-4",
+   "scope": "x",
+   "expires_at": 4102444800000
+  }
+ ],
+ [
+  "sql",
+  "INSERT INTO connectors(id,provider,name,config,enabled) VALUES('10000000-0000-4000-8000-000000000005','google','c5','{\"calendars\": []}',1)"
+ ],
+ [
+  "outside",
+  [
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "plain",
+       "summary": "Reunion plain",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      },
+      {
+       "id": "cancelled",
+       "summary": "Reunion cancelled",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "status": "cancelled"
+      },
+      {
+       "id": "allday",
+       "start": {
+        "date": "2030-01-01"
+       },
+       "end": {
+        "date": "2030-01-02"
+       }
+      },
+      {
+       "id": "noend",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "attendees": [
+        {
+         "email": "a@b.com"
+        }
+       ]
+      },
+      {
+       "id": "focus",
+       "summary": "Reunion focus",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "eventType": "focusTime"
+      },
+      {
+       "id": "ooo",
+       "summary": "Reunion ooo",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "eventType": "outOfOffice"
+      },
+      {
+       "id": "where",
+       "summary": "Reunion where",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "eventType": "workingLocation"
+      },
+      {
+       "id": "birth",
+       "summary": "Reunion birth",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "eventType": "birthday"
+      },
+      {
+       "id": "default",
+       "summary": "Reunion default",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "eventType": "default"
+      },
+      {
+       "id": "hangout",
+       "summary": "Reunion hangout",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "hangoutLink": "https://meet.google.com/abc"
+      },
+      {
+       "id": "meet-location",
+       "summary": "Reunion meet-location",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "location": "https://MEET.google.com/abc"
+      },
+      {
+       "id": "meet-description",
+       "summary": "Reunion meet-description",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "description": "entra a meet.google.com/x"
+      },
+      {
+       "id": "meet-entry",
+       "summary": "Reunion meet-entry",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "video",
+          "uri": "https://meet.google.com/y"
+         }
+        ]
+       }
+      },
+      {
+       "id": "declined",
+       "summary": "Reunion declined",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "a@b.com"
+        },
+        {
+         "self": true,
+         "responseStatus": "declined"
+        }
+       ]
+      },
+      {
+       "id": "other-declined",
+       "summary": "Reunion other-declined",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "a@b.com",
+         "responseStatus": "declined"
+        }
+       ]
+      },
+      {
+       "id": "alone",
+       "summary": "Reunion alone",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ]
+      },
+      {
+       "id": "nobody",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       }
+      },
+      {
+       "id": "room",
+       "summary": "Reunion room",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true
+        }
+       ]
+      },
+      {
+       "id": "teams",
+       "summary": "Reunion teams",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "description": "https://teams.microsoft.com/l/x"
+      },
+      {
+       "id": "teams-live",
+       "summary": "Reunion teams-live",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "teams.live.com"
+      }
+     ],
+     "nextPageToken": "sig"
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "teams-cloud",
+       "summary": "Reunion teams-cloud",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "<https://teams.cloud.microsoft>"
+      },
+      {
+       "id": "teams-not",
+       "summary": "Reunion teams-not",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "teams.microsoft.community"
+      },
+      {
+       "id": "zoom",
+       "summary": "Reunion zoom",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "https://us02web.zoom.us/j/1"
+      },
+      {
+       "id": "webex",
+       "summary": "Reunion webex",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "description": "acme.WEBEX.com"
+      },
+      {
+       "id": "jitsi",
+       "summary": "Reunion jitsi",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "meet.jit.si/a"
+      },
+      {
+       "id": "whereby",
+       "summary": "Reunion whereby",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "whereby.com/a"
+      },
+      {
+       "id": "goto",
+       "summary": "Reunion goto",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "gotomeeting.com/j"
+      },
+      {
+       "id": "goto2",
+       "summary": "Reunion goto2",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "location": "goto.com/meeting/1"
+      },
+      {
+       "id": "video-named",
+       "summary": "Reunion video-named",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "video",
+          "uri": "https://x.example/1"
+         }
+        ],
+        "conferenceSolution": {
+         "name": "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS\ud83d\ude00cola"
+        }
+       }
+      },
+      {
+       "id": "video-unnamed",
+       "summary": "Reunion video-unnamed",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "video",
+          "uri": "https://x.example/2"
+         }
+        ]
+       }
+      },
+      {
+       "id": "video-empty-name",
+       "summary": "Reunion video-empty-name",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "video",
+          "uri": "https://x.example/3"
+         }
+        ],
+        "conferenceSolution": {
+         "name": ""
+        }
+       }
+      },
+      {
+       "id": "phone",
+       "summary": "Reunion phone",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "phone",
+          "uri": "tel:+1"
+         }
+        ]
+       }
+      },
+      {
+       "id": "video-no-uri",
+       "summary": "Reunion video-no-uri",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "video",
+          "uri": ""
+         }
+        ]
+       }
+      },
+      {
+       "id": "long",
+       "summary": "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt\ud83d\ude00",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "sin-arroba",
+         "displayName": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+         "responseStatus": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+        },
+        {
+         "email": "B@C.COM",
+         "displayName": "",
+         "self": false
+        }
+       ]
+      },
+      {
+       "id": "crowd",
+       "summary": "Reunion crowd",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "p0@x.com"
+        },
+        {
+         "email": "p1@x.com"
+        },
+        {
+         "email": "p2@x.com"
+        },
+        {
+         "email": "p3@x.com"
+        },
+        {
+         "email": "p4@x.com"
+        },
+        {
+         "email": "p5@x.com"
+        },
+        {
+         "email": "p6@x.com"
+        },
+        {
+         "email": "p7@x.com"
+        },
+        {
+         "email": "p8@x.com"
+        },
+        {
+         "email": "p9@x.com"
+        },
+        {
+         "email": "p10@x.com"
+        },
+        {
+         "email": "p11@x.com"
+        },
+        {
+         "email": "p12@x.com"
+        },
+        {
+         "email": "p13@x.com"
+        },
+        {
+         "email": "p14@x.com"
+        },
+        {
+         "email": "p15@x.com"
+        },
+        {
+         "email": "p16@x.com"
+        },
+        {
+         "email": "p17@x.com"
+        },
+        {
+         "email": "p18@x.com"
+        },
+        {
+         "email": "p19@x.com"
+        },
+        {
+         "email": "p20@x.com"
+        },
+        {
+         "email": "p21@x.com"
+        },
+        {
+         "email": "p22@x.com"
+        },
+        {
+         "email": "p23@x.com"
+        },
+        {
+         "email": "p24@x.com"
+        },
+        {
+         "email": "p25@x.com"
+        },
+        {
+         "email": "p26@x.com"
+        },
+        {
+         "email": "p27@x.com"
+        },
+        {
+         "email": "p28@x.com"
+        },
+        {
+         "email": "p29@x.com"
+        },
+        {
+         "email": "p30@x.com"
+        },
+        {
+         "email": "p31@x.com"
+        },
+        {
+         "email": "p32@x.com"
+        },
+        {
+         "email": "p33@x.com"
+        },
+        {
+         "email": "p34@x.com"
+        },
+        {
+         "email": "p35@x.com"
+        },
+        {
+         "email": "p36@x.com"
+        },
+        {
+         "email": "p37@x.com"
+        },
+        {
+         "email": "p38@x.com"
+        },
+        {
+         "email": "p39@x.com"
+        },
+        {
+         "email": "p40@x.com"
+        },
+        {
+         "email": "p41@x.com"
+        },
+        {
+         "email": "p42@x.com"
+        },
+        {
+         "email": "p43@x.com"
+        },
+        {
+         "email": "p44@x.com"
+        },
+        {
+         "email": "p45@x.com"
+        },
+        {
+         "email": "p46@x.com"
+        },
+        {
+         "email": "p47@x.com"
+        },
+        {
+         "email": "p48@x.com"
+        },
+        {
+         "email": "p49@x.com"
+        },
+        {
+         "email": "p50@x.com"
+        },
+        {
+         "email": "p51@x.com"
+        },
+        {
+         "email": "p52@x.com"
+        },
+        {
+         "email": "p53@x.com"
+        },
+        {
+         "email": "p54@x.com"
+        },
+        {
+         "email": "p55@x.com"
+        },
+        {
+         "email": "p56@x.com"
+        },
+        {
+         "email": "p57@x.com"
+        },
+        {
+         "email": "p58@x.com"
+        },
+        {
+         "email": "p59@x.com"
+        },
+        {
+         "email": "p60@x.com"
+        },
+        {
+         "email": "p61@x.com"
+        },
+        {
+         "email": "p62@x.com"
+        },
+        {
+         "email": "p63@x.com"
+        },
+        {
+         "email": "p64@x.com"
+        },
+        {
+         "email": "p65@x.com"
+        },
+        {
+         "email": "p66@x.com"
+        },
+        {
+         "email": "p67@x.com"
+        },
+        {
+         "email": "p68@x.com"
+        },
+        {
+         "email": "p69@x.com"
+        },
+        {
+         "email": "p70@x.com"
+        },
+        {
+         "email": "p71@x.com"
+        },
+        {
+         "email": "p72@x.com"
+        },
+        {
+         "email": "p73@x.com"
+        },
+        {
+         "email": "p74@x.com"
+        },
+        {
+         "email": "p75@x.com"
+        },
+        {
+         "email": "p76@x.com"
+        },
+        {
+         "email": "p77@x.com"
+        },
+        {
+         "email": "p78@x.com"
+        },
+        {
+         "email": "p79@x.com"
+        },
+        {
+         "email": "p80@x.com"
+        },
+        {
+         "email": "p81@x.com"
+        },
+        {
+         "email": "p82@x.com"
+        },
+        {
+         "email": "p83@x.com"
+        },
+        {
+         "email": "p84@x.com"
+        },
+        {
+         "email": "p85@x.com"
+        },
+        {
+         "email": "p86@x.com"
+        },
+        {
+         "email": "p87@x.com"
+        },
+        {
+         "email": "p88@x.com"
+        },
+        {
+         "email": "p89@x.com"
+        },
+        {
+         "email": "p90@x.com"
+        },
+        {
+         "email": "p91@x.com"
+        },
+        {
+         "email": "p92@x.com"
+        },
+        {
+         "email": "p93@x.com"
+        },
+        {
+         "email": "p94@x.com"
+        },
+        {
+         "email": "p95@x.com"
+        },
+        {
+         "email": "p96@x.com"
+        },
+        {
+         "email": "p97@x.com"
+        },
+        {
+         "email": "p98@x.com"
+        },
+        {
+         "email": "p99@x.com"
+        },
+        {
+         "email": "p100@x.com"
+        },
+        {
+         "email": "p101@x.com"
+        },
+        {
+         "email": "p102@x.com"
+        },
+        {
+         "email": "p103@x.com"
+        },
+        {
+         "email": "p104@x.com"
+        },
+        {
+         "email": "p105@x.com"
+        },
+        {
+         "email": "p106@x.com"
+        },
+        {
+         "email": "p107@x.com"
+        },
+        {
+         "email": "p108@x.com"
+        },
+        {
+         "email": "p109@x.com"
+        },
+        {
+         "email": "p110@x.com"
+        },
+        {
+         "email": "p111@x.com"
+        },
+        {
+         "email": "p112@x.com"
+        },
+        {
+         "email": "p113@x.com"
+        },
+        {
+         "email": "p114@x.com"
+        },
+        {
+         "email": "p115@x.com"
+        },
+        {
+         "email": "p116@x.com"
+        },
+        {
+         "email": "p117@x.com"
+        },
+        {
+         "email": "p118@x.com"
+        },
+        {
+         "email": "p119@x.com"
+        },
+        {
+         "email": "p120@x.com"
+        },
+        {
+         "email": "p121@x.com"
+        },
+        {
+         "email": "p122@x.com"
+        },
+        {
+         "email": "p123@x.com"
+        },
+        {
+         "email": "p124@x.com"
+        },
+        {
+         "email": "p125@x.com"
+        },
+        {
+         "email": "p126@x.com"
+        },
+        {
+         "email": "p127@x.com"
+        },
+        {
+         "email": "p128@x.com"
+        },
+        {
+         "email": "p129@x.com"
+        },
+        {
+         "email": "p130@x.com"
+        },
+        {
+         "email": "p131@x.com"
+        },
+        {
+         "email": "p132@x.com"
+        },
+        {
+         "email": "p133@x.com"
+        },
+        {
+         "email": "p134@x.com"
+        },
+        {
+         "email": "p135@x.com"
+        },
+        {
+         "email": "p136@x.com"
+        },
+        {
+         "email": "p137@x.com"
+        },
+        {
+         "email": "p138@x.com"
+        },
+        {
+         "email": "p139@x.com"
+        },
+        {
+         "email": "p140@x.com"
+        },
+        {
+         "email": "p141@x.com"
+        },
+        {
+         "email": "p142@x.com"
+        },
+        {
+         "email": "p143@x.com"
+        },
+        {
+         "email": "p144@x.com"
+        },
+        {
+         "email": "p145@x.com"
+        },
+        {
+         "email": "p146@x.com"
+        },
+        {
+         "email": "p147@x.com"
+        },
+        {
+         "email": "p148@x.com"
+        },
+        {
+         "email": "p149@x.com"
+        },
+        {
+         "email": "p150@x.com"
+        },
+        {
+         "email": "p151@x.com"
+        },
+        {
+         "email": "p152@x.com"
+        },
+        {
+         "email": "p153@x.com"
+        },
+        {
+         "email": "p154@x.com"
+        },
+        {
+         "email": "p155@x.com"
+        },
+        {
+         "email": "p156@x.com"
+        },
+        {
+         "email": "p157@x.com"
+        },
+        {
+         "email": "p158@x.com"
+        },
+        {
+         "email": "p159@x.com"
+        },
+        {
+         "email": "p160@x.com"
+        },
+        {
+         "email": "p161@x.com"
+        },
+        {
+         "email": "p162@x.com"
+        },
+        {
+         "email": "p163@x.com"
+        },
+        {
+         "email": "p164@x.com"
+        },
+        {
+         "email": "p165@x.com"
+        },
+        {
+         "email": "p166@x.com"
+        },
+        {
+         "email": "p167@x.com"
+        },
+        {
+         "email": "p168@x.com"
+        },
+        {
+         "email": "p169@x.com"
+        },
+        {
+         "email": "p170@x.com"
+        },
+        {
+         "email": "p171@x.com"
+        },
+        {
+         "email": "p172@x.com"
+        },
+        {
+         "email": "p173@x.com"
+        },
+        {
+         "email": "p174@x.com"
+        },
+        {
+         "email": "p175@x.com"
+        },
+        {
+         "email": "p176@x.com"
+        },
+        {
+         "email": "p177@x.com"
+        },
+        {
+         "email": "p178@x.com"
+        },
+        {
+         "email": "p179@x.com"
+        },
+        {
+         "email": "p180@x.com"
+        },
+        {
+         "email": "p181@x.com"
+        },
+        {
+         "email": "p182@x.com"
+        },
+        {
+         "email": "p183@x.com"
+        },
+        {
+         "email": "p184@x.com"
+        },
+        {
+         "email": "p185@x.com"
+        },
+        {
+         "email": "p186@x.com"
+        },
+        {
+         "email": "p187@x.com"
+        },
+        {
+         "email": "p188@x.com"
+        },
+        {
+         "email": "p189@x.com"
+        },
+        {
+         "email": "p190@x.com"
+        },
+        {
+         "email": "p191@x.com"
+        },
+        {
+         "email": "p192@x.com"
+        },
+        {
+         "email": "p193@x.com"
+        },
+        {
+         "email": "p194@x.com"
+        },
+        {
+         "email": "p195@x.com"
+        },
+        {
+         "email": "p196@x.com"
+        },
+        {
+         "email": "p197@x.com"
+        },
+        {
+         "email": "p198@x.com"
+        },
+        {
+         "email": "p199@x.com"
+        },
+        {
+         "email": "p200@x.com"
+        },
+        {
+         "email": "p201@x.com"
+        },
+        {
+         "email": "p202@x.com"
+        },
+        {
+         "email": "p203@x.com"
+        },
+        {
+         "email": "p204@x.com"
+        },
+        {
+         "email": "p205@x.com"
+        },
+        {
+         "email": "p206@x.com"
+        },
+        {
+         "email": "p207@x.com"
+        },
+        {
+         "email": "p208@x.com"
+        },
+        {
+         "email": "p209@x.com"
+        },
+        {
+         "email": "p210@x.com"
+        },
+        {
+         "email": "p211@x.com"
+        },
+        {
+         "email": "p212@x.com"
+        },
+        {
+         "email": "p213@x.com"
+        },
+        {
+         "email": "p214@x.com"
+        },
+        {
+         "email": "p215@x.com"
+        },
+        {
+         "email": "p216@x.com"
+        },
+        {
+         "email": "p217@x.com"
+        },
+        {
+         "email": "p218@x.com"
+        },
+        {
+         "email": "p219@x.com"
+        },
+        {
+         "email": "p220@x.com"
+        },
+        {
+         "email": "p221@x.com"
+        },
+        {
+         "email": "p222@x.com"
+        },
+        {
+         "email": "p223@x.com"
+        },
+        {
+         "email": "p224@x.com"
+        },
+        {
+         "email": "p225@x.com"
+        },
+        {
+         "email": "p226@x.com"
+        },
+        {
+         "email": "p227@x.com"
+        },
+        {
+         "email": "p228@x.com"
+        },
+        {
+         "email": "p229@x.com"
+        },
+        {
+         "email": "p230@x.com"
+        },
+        {
+         "email": "p231@x.com"
+        },
+        {
+         "email": "p232@x.com"
+        },
+        {
+         "email": "p233@x.com"
+        },
+        {
+         "email": "p234@x.com"
+        },
+        {
+         "email": "p235@x.com"
+        },
+        {
+         "email": "p236@x.com"
+        },
+        {
+         "email": "p237@x.com"
+        },
+        {
+         "email": "p238@x.com"
+        },
+        {
+         "email": "p239@x.com"
+        },
+        {
+         "email": "p240@x.com"
+        },
+        {
+         "email": "p241@x.com"
+        },
+        {
+         "email": "p242@x.com"
+        },
+        {
+         "email": "p243@x.com"
+        },
+        {
+         "email": "p244@x.com"
+        },
+        {
+         "email": "p245@x.com"
+        },
+        {
+         "email": "p246@x.com"
+        },
+        {
+         "email": "p247@x.com"
+        },
+        {
+         "email": "p248@x.com"
+        },
+        {
+         "email": "p249@x.com"
+        },
+        {
+         "email": "p250@x.com"
+        },
+        {
+         "email": "p251@x.com"
+        },
+        {
+         "email": "p252@x.com"
+        },
+        {
+         "email": "p253@x.com"
+        },
+        {
+         "email": "p254@x.com"
+        },
+        {
+         "email": "p255@x.com"
+        },
+        {
+         "email": "p256@x.com"
+        },
+        {
+         "email": "p257@x.com"
+        },
+        {
+         "email": "p258@x.com"
+        },
+        {
+         "email": "p259@x.com"
+        },
+        {
+         "email": "p260@x.com"
+        },
+        {
+         "email": "p261@x.com"
+        },
+        {
+         "email": "p262@x.com"
+        },
+        {
+         "email": "p263@x.com"
+        },
+        {
+         "email": "p264@x.com"
+        },
+        {
+         "email": "p265@x.com"
+        },
+        {
+         "email": "p266@x.com"
+        },
+        {
+         "email": "p267@x.com"
+        },
+        {
+         "email": "p268@x.com"
+        },
+        {
+         "email": "p269@x.com"
+        },
+        {
+         "email": "p270@x.com"
+        },
+        {
+         "email": "p271@x.com"
+        },
+        {
+         "email": "p272@x.com"
+        },
+        {
+         "email": "p273@x.com"
+        },
+        {
+         "email": "p274@x.com"
+        },
+        {
+         "email": "p275@x.com"
+        },
+        {
+         "email": "p276@x.com"
+        },
+        {
+         "email": "p277@x.com"
+        },
+        {
+         "email": "p278@x.com"
+        },
+        {
+         "email": "p279@x.com"
+        },
+        {
+         "email": "p280@x.com"
+        },
+        {
+         "email": "p281@x.com"
+        },
+        {
+         "email": "p282@x.com"
+        },
+        {
+         "email": "p283@x.com"
+        },
+        {
+         "email": "p284@x.com"
+        },
+        {
+         "email": "p285@x.com"
+        },
+        {
+         "email": "p286@x.com"
+        },
+        {
+         "email": "p287@x.com"
+        },
+        {
+         "email": "p288@x.com"
+        },
+        {
+         "email": "p289@x.com"
+        },
+        {
+         "email": "p290@x.com"
+        },
+        {
+         "email": "p291@x.com"
+        },
+        {
+         "email": "p292@x.com"
+        },
+        {
+         "email": "p293@x.com"
+        },
+        {
+         "email": "p294@x.com"
+        },
+        {
+         "email": "p295@x.com"
+        },
+        {
+         "email": "p296@x.com"
+        },
+        {
+         "email": "p297@x.com"
+        },
+        {
+         "email": "p298@x.com"
+        },
+        {
+         "email": "p299@x.com"
+        },
+        {
+         "email": "p300@x.com"
+        },
+        {
+         "email": "p301@x.com"
+        },
+        {
+         "email": "p302@x.com"
+        },
+        {
+         "email": "p303@x.com"
+        },
+        {
+         "email": "p304@x.com"
+        },
+        {
+         "email": "p305@x.com"
+        },
+        {
+         "email": "p306@x.com"
+        },
+        {
+         "email": "p307@x.com"
+        },
+        {
+         "email": "p308@x.com"
+        },
+        {
+         "email": "p309@x.com"
+        },
+        {
+         "email": "p310@x.com"
+        },
+        {
+         "email": "p311@x.com"
+        },
+        {
+         "email": "p312@x.com"
+        },
+        {
+         "email": "p313@x.com"
+        },
+        {
+         "email": "p314@x.com"
+        },
+        {
+         "email": "p315@x.com"
+        },
+        {
+         "email": "p316@x.com"
+        },
+        {
+         "email": "p317@x.com"
+        },
+        {
+         "email": "p318@x.com"
+        },
+        {
+         "email": "p319@x.com"
+        },
+        {
+         "email": "p320@x.com"
+        },
+        {
+         "email": "p321@x.com"
+        },
+        {
+         "email": "p322@x.com"
+        },
+        {
+         "email": "p323@x.com"
+        },
+        {
+         "email": "p324@x.com"
+        },
+        {
+         "email": "p325@x.com"
+        },
+        {
+         "email": "p326@x.com"
+        },
+        {
+         "email": "p327@x.com"
+        },
+        {
+         "email": "p328@x.com"
+        },
+        {
+         "email": "p329@x.com"
+        },
+        {
+         "email": "p330@x.com"
+        },
+        {
+         "email": "p331@x.com"
+        },
+        {
+         "email": "p332@x.com"
+        },
+        {
+         "email": "p333@x.com"
+        },
+        {
+         "email": "p334@x.com"
+        },
+        {
+         "email": "p335@x.com"
+        },
+        {
+         "email": "p336@x.com"
+        },
+        {
+         "email": "p337@x.com"
+        },
+        {
+         "email": "p338@x.com"
+        },
+        {
+         "email": "p339@x.com"
+        },
+        {
+         "email": "p340@x.com"
+        },
+        {
+         "email": "p341@x.com"
+        },
+        {
+         "email": "p342@x.com"
+        },
+        {
+         "email": "p343@x.com"
+        },
+        {
+         "email": "p344@x.com"
+        },
+        {
+         "email": "p345@x.com"
+        },
+        {
+         "email": "p346@x.com"
+        },
+        {
+         "email": "p347@x.com"
+        },
+        {
+         "email": "p348@x.com"
+        },
+        {
+         "email": "p349@x.com"
+        },
+        {
+         "email": "p350@x.com"
+        },
+        {
+         "email": "p351@x.com"
+        },
+        {
+         "email": "p352@x.com"
+        },
+        {
+         "email": "p353@x.com"
+        },
+        {
+         "email": "p354@x.com"
+        },
+        {
+         "email": "p355@x.com"
+        },
+        {
+         "email": "p356@x.com"
+        },
+        {
+         "email": "p357@x.com"
+        },
+        {
+         "email": "p358@x.com"
+        },
+        {
+         "email": "p359@x.com"
+        },
+        {
+         "email": "p360@x.com"
+        },
+        {
+         "email": "p361@x.com"
+        },
+        {
+         "email": "p362@x.com"
+        },
+        {
+         "email": "p363@x.com"
+        },
+        {
+         "email": "p364@x.com"
+        },
+        {
+         "email": "p365@x.com"
+        },
+        {
+         "email": "p366@x.com"
+        },
+        {
+         "email": "p367@x.com"
+        },
+        {
+         "email": "p368@x.com"
+        },
+        {
+         "email": "p369@x.com"
+        },
+        {
+         "email": "p370@x.com"
+        },
+        {
+         "email": "p371@x.com"
+        },
+        {
+         "email": "p372@x.com"
+        },
+        {
+         "email": "p373@x.com"
+        },
+        {
+         "email": "p374@x.com"
+        },
+        {
+         "email": "p375@x.com"
+        },
+        {
+         "email": "p376@x.com"
+        },
+        {
+         "email": "p377@x.com"
+        },
+        {
+         "email": "p378@x.com"
+        },
+        {
+         "email": "p379@x.com"
+        },
+        {
+         "email": "p380@x.com"
+        },
+        {
+         "email": "p381@x.com"
+        },
+        {
+         "email": "p382@x.com"
+        },
+        {
+         "email": "p383@x.com"
+        },
+        {
+         "email": "p384@x.com"
+        },
+        {
+         "email": "p385@x.com"
+        },
+        {
+         "email": "p386@x.com"
+        },
+        {
+         "email": "p387@x.com"
+        },
+        {
+         "email": "p388@x.com"
+        },
+        {
+         "email": "p389@x.com"
+        },
+        {
+         "email": "p390@x.com"
+        },
+        {
+         "email": "p391@x.com"
+        },
+        {
+         "email": "p392@x.com"
+        },
+        {
+         "email": "p393@x.com"
+        },
+        {
+         "email": "p394@x.com"
+        },
+        {
+         "email": "p395@x.com"
+        },
+        {
+         "email": "p396@x.com"
+        },
+        {
+         "email": "p397@x.com"
+        },
+        {
+         "email": "p398@x.com"
+        },
+        {
+         "email": "p399@x.com"
+        },
+        {
+         "email": "p400@x.com"
+        },
+        {
+         "email": "p401@x.com"
+        },
+        {
+         "email": "p402@x.com"
+        },
+        {
+         "email": "p403@x.com"
+        },
+        {
+         "email": "p404@x.com"
+        },
+        {
+         "email": "p405@x.com"
+        },
+        {
+         "email": "p406@x.com"
+        },
+        {
+         "email": "p407@x.com"
+        },
+        {
+         "email": "p408@x.com"
+        },
+        {
+         "email": "p409@x.com"
+        },
+        {
+         "email": "p410@x.com"
+        },
+        {
+         "email": "p411@x.com"
+        },
+        {
+         "email": "p412@x.com"
+        },
+        {
+         "email": "p413@x.com"
+        },
+        {
+         "email": "p414@x.com"
+        },
+        {
+         "email": "p415@x.com"
+        },
+        {
+         "email": "p416@x.com"
+        },
+        {
+         "email": "p417@x.com"
+        },
+        {
+         "email": "p418@x.com"
+        },
+        {
+         "email": "p419@x.com"
+        },
+        {
+         "email": "p420@x.com"
+        },
+        {
+         "email": "p421@x.com"
+        },
+        {
+         "email": "p422@x.com"
+        },
+        {
+         "email": "p423@x.com"
+        },
+        {
+         "email": "p424@x.com"
+        },
+        {
+         "email": "p425@x.com"
+        },
+        {
+         "email": "p426@x.com"
+        },
+        {
+         "email": "p427@x.com"
+        },
+        {
+         "email": "p428@x.com"
+        },
+        {
+         "email": "p429@x.com"
+        },
+        {
+         "email": "p430@x.com"
+        },
+        {
+         "email": "p431@x.com"
+        },
+        {
+         "email": "p432@x.com"
+        },
+        {
+         "email": "p433@x.com"
+        },
+        {
+         "email": "p434@x.com"
+        },
+        {
+         "email": "p435@x.com"
+        },
+        {
+         "email": "p436@x.com"
+        },
+        {
+         "email": "p437@x.com"
+        },
+        {
+         "email": "p438@x.com"
+        },
+        {
+         "email": "p439@x.com"
+        },
+        {
+         "email": "p440@x.com"
+        },
+        {
+         "email": "p441@x.com"
+        },
+        {
+         "email": "p442@x.com"
+        },
+        {
+         "email": "p443@x.com"
+        },
+        {
+         "email": "p444@x.com"
+        },
+        {
+         "email": "p445@x.com"
+        },
+        {
+         "email": "p446@x.com"
+        },
+        {
+         "email": "p447@x.com"
+        },
+        {
+         "email": "p448@x.com"
+        },
+        {
+         "email": "p449@x.com"
+        },
+        {
+         "email": "p450@x.com"
+        },
+        {
+         "email": "p451@x.com"
+        },
+        {
+         "email": "p452@x.com"
+        },
+        {
+         "email": "p453@x.com"
+        },
+        {
+         "email": "p454@x.com"
+        },
+        {
+         "email": "p455@x.com"
+        },
+        {
+         "email": "p456@x.com"
+        },
+        {
+         "email": "p457@x.com"
+        },
+        {
+         "email": "p458@x.com"
+        },
+        {
+         "email": "p459@x.com"
+        },
+        {
+         "email": "p460@x.com"
+        },
+        {
+         "email": "p461@x.com"
+        },
+        {
+         "email": "p462@x.com"
+        },
+        {
+         "email": "p463@x.com"
+        },
+        {
+         "email": "p464@x.com"
+        },
+        {
+         "email": "p465@x.com"
+        },
+        {
+         "email": "p466@x.com"
+        },
+        {
+         "email": "p467@x.com"
+        },
+        {
+         "email": "p468@x.com"
+        },
+        {
+         "email": "p469@x.com"
+        },
+        {
+         "email": "p470@x.com"
+        },
+        {
+         "email": "p471@x.com"
+        },
+        {
+         "email": "p472@x.com"
+        },
+        {
+         "email": "p473@x.com"
+        },
+        {
+         "email": "p474@x.com"
+        },
+        {
+         "email": "p475@x.com"
+        },
+        {
+         "email": "p476@x.com"
+        },
+        {
+         "email": "p477@x.com"
+        },
+        {
+         "email": "p478@x.com"
+        },
+        {
+         "email": "p479@x.com"
+        },
+        {
+         "email": "p480@x.com"
+        },
+        {
+         "email": "p481@x.com"
+        },
+        {
+         "email": "p482@x.com"
+        },
+        {
+         "email": "p483@x.com"
+        },
+        {
+         "email": "p484@x.com"
+        },
+        {
+         "email": "p485@x.com"
+        },
+        {
+         "email": "p486@x.com"
+        },
+        {
+         "email": "p487@x.com"
+        },
+        {
+         "email": "p488@x.com"
+        },
+        {
+         "email": "p489@x.com"
+        },
+        {
+         "email": "p490@x.com"
+        },
+        {
+         "email": "p491@x.com"
+        },
+        {
+         "email": "p492@x.com"
+        },
+        {
+         "email": "p493@x.com"
+        },
+        {
+         "email": "p494@x.com"
+        },
+        {
+         "email": "p495@x.com"
+        },
+        {
+         "email": "p496@x.com"
+        },
+        {
+         "email": "p497@x.com"
+        },
+        {
+         "email": "p498@x.com"
+        },
+        {
+         "email": "p499@x.com"
+        },
+        {
+         "email": "p500@x.com"
+        },
+        {
+         "email": "p501@x.com"
+        }
+       ]
+      },
+      {
+       "id": "untitled",
+       "start": {
+        "dateTime": "@+60"
+       },
+       "end": {
+        "dateTime": "@+90"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      },
+      {
+       "start": {
+        "dateTime": "@+30"
+       },
+       "end": {
+        "dateTime": "@+40"
+       },
+       "attendees": [
+        {
+         "email": "a@b.com"
+        }
+       ]
+      },
+      {
+       "id": "earlier",
+       "summary": "Reunion earlier",
+       "start": {
+        "dateTime": "@-60"
+       },
+       "end": {
+        "dateTime": "@-30"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      },
+      {
+       "id": "offset",
+       "summary": "Reunion offset",
+       "start": {
+        "dateTime": "@+45"
+       },
+       "end": {
+        "dateTime": "@+50"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "en-uno",
+       "summary": "Reunion en-uno",
+       "start": {
+        "dateTime": "@+20"
+       },
+       "end": {
+        "dateTime": "@+30"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      },
+      {
+       "id": "dos-puntas",
+       "summary": "Reunion en-uno",
+       "start": {
+        "dateTime": "@+20"
+       },
+       "end": {
+        "dateTime": "@+30"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "phone",
+          "uri": "tel:+1"
+         },
+         {
+          "entryPointType": "video",
+          "uri": "https://x.example/9"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "en-dos",
+       "summary": "Reunion en-dos",
+       "start": {
+        "dateTime": "@+10"
+       },
+       "end": {
+        "dateTime": "@+15"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "en-cinco",
+       "summary": "Reunion en-uno",
+       "start": {
+        "dateTime": "@+20"
+       },
+       "end": {
+        "dateTime": "@+30"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "later",
+  30000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "outside",
+  [
+   {
+    "status": 500,
+    "body": {}
+   }
+  ]
+ ],
+ [
+  "later",
+  31000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "guardado",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:guardado",
+   "text": "guardado",
+   "original": {
+    "id": "guardado",
+    "summary": "Reunion guardado",
+    "start": {
+     "dateTime": "@+100"
+    },
+    "end": {
+     "dateTime": "@+130"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"guardado\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@+100\"}, \"scheduled_end\": {\"dateTime\": \"@+130\"}}' WHERE title='guardado' AND kind='event'"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "lejano",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:lejano",
+   "text": "lejano",
+   "original": {
+    "id": "lejano",
+    "summary": "Reunion lejano",
+    "start": {
+     "dateTime": "@+2000"
+    },
+    "end": {
+     "dateTime": "@+2030"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"lejano\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@+2000\"}, \"scheduled_end\": {\"dateTime\": \"@+2030\"}}' WHERE title='lejano' AND kind='event'"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "pasado",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:pasado",
+   "text": "pasado",
+   "original": {
+    "id": "pasado",
+    "summary": "Reunion pasado",
+    "start": {
+     "dateTime": "@-600"
+    },
+    "end": {
+     "dateTime": "@-500"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"pasado\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@-600\"}, \"scheduled_end\": {\"dateTime\": \"@-500\"}}' WHERE title='pasado' AND kind='event'"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "anulado",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:anulado",
+   "text": "anulado",
+   "original": {
+    "id": "anulado",
+    "summary": "Reunion anulado",
+    "start": {
+     "dateTime": "@+110"
+    },
+    "end": {
+     "dateTime": "@+120"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"anulado\", \"calendar\": \"primary\", \"status\": \"cancelled\", \"scheduled_start\": {\"dateTime\": \"@+110\"}, \"scheduled_end\": {\"dateTime\": \"@+120\"}}' WHERE title='anulado' AND kind='event'"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "meet-guardado",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:meet-guardado",
+   "text": "meet-guardado",
+   "original": {
+    "id": "meet-guardado",
+    "summary": "Reunion meet-guardado",
+    "start": {
+     "dateTime": "@+110"
+    },
+    "end": {
+     "dateTime": "@+120"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ],
+    "hangoutLink": "x"
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"meet-guardado\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@+110\"}, \"scheduled_end\": {\"dateTime\": \"@+120\"}}' WHERE title='meet-guardado' AND kind='event'"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "plain",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:plain",
+   "text": "plain",
+   "original": {
+    "id": "plain",
+    "summary": "Reunion plain",
+    "start": {
+     "dateTime": "@+200"
+    },
+    "end": {
+     "dateTime": "@+230"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"plain\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@+200\"}, \"scheduled_end\": {\"dateTime\": \"@+230\"}}' WHERE title='plain' AND kind='event'"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "plain",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:plain",
+   "text": "plain",
+   "original": {
+    "id": "plain",
+    "summary": "Reunion plain",
+    "start": {
+     "dateTime": "@+200"
+    },
+    "end": {
+     "dateTime": "@+230"
+    },
+    "attendees": [
+     {
+      "email": "Ana@Example.com",
+      "displayName": "Ana",
+      "responseStatus": "accepted"
+     },
+     {
+      "email": "yo@example.com",
+      "self": true
+     },
+     {
+      "resource": true,
+      "email": "sala@example.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"plain\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@+200\"}, \"scheduled_end\": {\"dateTime\": \"@+230\"}}' WHERE title='plain' AND kind='event'"
+ ],
+ [
+  "outside",
+  []
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "outside",
+  [
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "nuevo",
+       "summary": "Reunion nuevo",
+       "start": {
+        "dateTime": "@+5"
+       },
+       "end": {
+        "dateTime": "@+9"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": []
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": []
+    }
+   }
+  ]
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "off",
+  [
+   "connections"
+  ]
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "off",
+  [
+   "transcriptions"
+  ]
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "off",
+  []
+ ],
+ [
+  "settings",
+  {
+   "enabled": false
+  }
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "settings",
+  {
+   "enabled": true
+  }
+ ],
+ [
+  "outside",
+  [
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "otra",
+       "summary": "Reunion otra",
+       "start": {
+        "dateTime": "@+5"
+       },
+       "end": {
+        "dateTime": "@+9"
+       },
+       "attendees": [
+        {
+         "email": "Ana@Example.com",
+         "displayName": "Ana",
+         "responseStatus": "accepted"
+        },
+        {
+         "email": "yo@example.com",
+         "self": true
+        },
+        {
+         "resource": true,
+         "email": "sala@example.com"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": []
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "items": []
+    }
+   }
+  ]
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "sql",
+  "DELETE FROM connectors"
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "sql",
+  "INSERT INTO connectors(id,provider,name,config,enabled) VALUES('10000000-0000-4000-8000-000000000001','google','c1','{}',1)"
+ ],
+ [
+  "outside",
+  [
+   {
+    "status": 200,
+    "body": {
+     "items": [
+      {
+       "id": "dos-puntas",
+       "summary": "Reunion en-uno",
+       "start": {
+        "dateTime": "@+20"
+       },
+       "end": {
+        "dateTime": "@+30"
+       },
+       "attendees": [
+        {
+         "email": "yo@example.com",
+         "self": true
+        }
+       ],
+       "conferenceData": {
+        "entryPoints": [
+         {
+          "entryPointType": "phone",
+          "uri": "tel:+1"
+         },
+         {
+          "entryPointType": "video",
+          "uri": "https://x.example/9"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "roto",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:roto",
+   "text": "roto",
+   "original": {
+    "id": "roto",
+    "start": {
+     "dateTime": "nunca"
+    },
+    "end": {
+     "dateTime": "nunca"
+    },
+    "attendees": [
+     {
+      "email": "a@b.com"
+     }
+    ]
+   }
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"roto\", \"calendar\": \"primary\", \"status\": \"confirmed\", \"scheduled_start\": {\"dateTime\": \"@+60\"}, \"scheduled_end\": {\"dateTime\": \"@+90\"}}' WHERE title='roto' AND kind='event'"
+ ],
+ [
+  "outside",
+  []
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "later",
+  29000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "later",
+  2000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "sql",
+  "DELETE FROM sources WHERE external_id='calendar:primary:roto'"
+ ],
+ [
+  "later",
+  31000
+ ],
+ [
+  "upcoming"
+ ],
+ [
+  "asked"
+ ],
+ [
+  "import",
+  {
+   "kind": "event",
+   "title": "fuera",
+   "provider": "google",
+   "account": "10000000-0000-4000-8000-000000000001",
+   "external_id": "calendar:primary:dos-puntas",
+   "text": "fuera"
+  }
+ ],
+ [
+  "sql",
+  "UPDATE entities SET data='{\"event_id\": \"dos-puntas\", \"calendar\": \"primary\", \"status\": \"cancelled\", \"scheduled_start\": {\"dateTime\": \"@+60\"}, \"scheduled_end\": {\"dateTime\": \"@+90\"}}' WHERE title='fuera' AND kind='event'"
+ ],
+ [
+  "later",
+  61000
+ ],
+ [
+  "upcoming"
+ ]
+]
