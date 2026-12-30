@@ -6,9 +6,13 @@ use hub_store::Transaction;
 use crate::error::Result;
 use crate::module::Reply;
 
+pub mod analysis;
 pub mod media;
 pub mod operations;
+pub mod process;
+pub mod processing;
 pub mod recordings;
+pub mod runtime;
 pub mod settings;
 pub mod transcript;
 pub mod upcoming;

@@ -2,6 +2,8 @@
 
 use std::cell::Cell;
 use std::io::{BufRead, IsTerminal, Write};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hub_js::JsValue;
@@ -15,7 +17,7 @@ use crate::app::{DaemonApp, Pass, SyncReport, diff_for, normalize_tool_name};
 use crate::chat::line::{Key, LineEditor};
 use crate::chat::tui::console::HiddenInput;
 #[cfg(unix)]
-use crate::chat::tui::console::RawMode;
+use crate::chat::tui::console::{Cooked, RawMode};
 use crate::consumption::{Sources, run_consumption_collectors};
 use crate::js::field;
 use crate::sync::Source;
@@ -185,8 +187,11 @@ fn ask(question: &str, secret: bool) -> Result<String, Error> {
 #[cfg(unix)]
 fn ask_secret() -> Result<String, Error> {
     use std::io::Read;
+    use tokio::signal::unix::SignalKind;
 
     let failed = |error: std::io::Error| Error(error.to_string());
+    let cooked = Arc::new(Cooked::capture().map_err(failed)?);
+    restore_when_signalled(cooked.clone()).map_err(failed)?;
     let raw = RawMode::enter_input().map_err(failed)?;
     let mut keyboard = std::io::stdin().lock();
     let mut editor = LineEditor::default();
@@ -211,13 +216,38 @@ fn ask_secret() -> Result<String, Error> {
     let _ = writeln!(std::io::stdout());
     match answer {
         Some(line) => Ok(line),
-        None => {
-            // The process ends by the signal the key stands for.
-            let interrupt = rustix::process::Signal::INT;
-            let _ = rustix::process::kill_process(rustix::process::getpid(), interrupt);
-            Err(Error("Interrumpido.".into()))
-        }
+        // The process ends by the signal the key stands for.
+        None => cooked.end_by(SignalKind::interrupt()),
     }
+}
+
+/// Ends the process by SIGINT or SIGTERM with the terminal as it is now. The handlers stay for the
+/// rest of the process, so this is only for a command that ends after its question.
+#[cfg(unix)]
+fn restore_when_signalled(cooked: Arc<Cooked>) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // The caller blocks its runtime while it reads, so the signals need one of their own.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (mut interrupt, mut terminate) = {
+        let _inside = runtime.enter();
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    std::thread::Builder::new().spawn(move || {
+        let kind = runtime.block_on(async {
+            tokio::select! {
+                _ = interrupt.recv() => SignalKind::interrupt(),
+                _ = terminate.recv() => SignalKind::terminate(),
+            }
+        });
+        cooked.end_by(kind)
+    })?;
+    Ok(())
 }
 
 pub(super) async fn enroll(app: &DaemonApp, arguments: &Arguments) -> Result<i32, Error> {

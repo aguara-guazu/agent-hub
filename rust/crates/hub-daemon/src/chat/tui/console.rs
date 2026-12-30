@@ -3,12 +3,37 @@
 #[cfg(unix)]
 mod system {
     use std::io;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
 
     use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
+    use tokio::signal::unix::SignalKind;
 
     use rustix::termios::{LocalModes, OutputModes};
 
     pub struct RawMode(Termios);
+
+    /// The modes of the terminal before any raw mode, to leave it so when a signal ends the
+    /// process: the default action of a signal skips the drop of the guard.
+    pub struct Cooked(Termios);
+
+    impl Cooked {
+        pub fn capture() -> io::Result<Self> {
+            Ok(Self(tcgetattr(io::stdin())?))
+        }
+
+        /// Restores the terminal and ends the process by `kind`, one of SIGINT and SIGTERM.
+        pub fn end_by(&self, kind: SignalKind) -> ! {
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
+            let number = kind.as_raw_value();
+            // `exec` resets a caught signal to its default action, so the status is that of the
+            // signal. It returns only when there is no shell.
+            let _ = Command::new("/bin/sh")
+                .args(["-c", &format!("kill -{number} $$")])
+                .exec();
+            std::process::exit(128 + number)
+        }
+    }
 
     /// Columns and rows of the terminal on standard output.
     pub fn size() -> Option<(u16, u16)> {
@@ -186,4 +211,6 @@ mod system {
     }
 }
 
+#[cfg(unix)]
+pub use system::Cooked;
 pub use system::{HiddenInput, RawMode, VirtualOutput, size};

@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -62,6 +63,10 @@ pub struct Launched {
     pub exit: oneshot::Receiver<Exit>,
 }
 
+/// Some systems make a socket or a pipe first and close it for the other programs a moment later:
+/// two workers that start at once would hold those of each other.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// Starts the programs of the workers.
 #[derive(Clone, Debug)]
 pub struct Launcher {
@@ -78,6 +83,7 @@ impl Launcher {
         folder: &Path,
         environment: &Environment,
     ) -> io::Result<Launched> {
+        let alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut command, link) = self.command(program, arguments, environment)?;
         command
             .current_dir(folder)
@@ -88,6 +94,7 @@ impl Launcher {
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
         drop(command);
+        drop(alone);
         let streams = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (Some(input), Some(output), Some(errors)) = streams else {
             return Err(io::Error::other("the program has no streams"));
@@ -118,21 +125,24 @@ impl Launcher {
 
 #[cfg(unix)]
 mod system {
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream as Socket;
     use std::os::unix::process::ExitStatusExt;
 
+    use rustix::io::{FdFlags, fcntl_setfd};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
     use super::*;
 
-    /// Both ends of the socket with the host, until the host has its own.
-    pub(super) struct Link(Socket, OwnedFd);
+    /// The end of the hub of the socket with the host.
+    pub(super) struct Link(Socket);
 
     pub(super) struct Hold(UnixStream);
 
     impl Launcher {
+        #[allow(unsafe_code)]
         pub(super) fn command(
             &self,
             program: &str,
@@ -141,24 +151,25 @@ mod system {
         ) -> io::Result<(Command, Link)> {
             let (host, words) = self.host.split_first().ok_or(io::ErrorKind::NotFound)?;
             let (ours, theirs) = Socket::pair()?;
-            // Unlike the original, the copy outlives the start of a program. If another one that
-            // starts at the same time gets it too, nothing changes: only ours tells that the hub
-            // is gone, and that one is never left to anybody.
-            let theirs = rustix::io::dup(&theirs)?;
             let mut command = Command::new(host);
             command
                 .args(words)
                 .arg(theirs.as_raw_fd().to_string())
                 .arg(program)
                 .args(arguments);
-            Ok((command, Link(ours, theirs)))
+            // Left open only there: any other program that starts meanwhile would keep it, and the
+            // hub would not see the end of this one.
+            let open = move || Ok(fcntl_setfd(&theirs, FdFlags::empty())?);
+            // SAFETY: it runs in the new process before the program begins, where only what is safe
+            // in a signal handler can be used. It is one system call, without memory or locks.
+            unsafe { command.pre_exec(open) };
+            Ok((command, Link(ours)))
         }
     }
 
     impl Link {
         pub(super) fn hold(self, _: &Child) -> io::Result<Hold> {
             self.0.set_nonblocking(true)?;
-            drop(self.1);
             Ok(Hold(UnixStream::from_std(self.0)?))
         }
     }
@@ -195,10 +206,11 @@ mod system {
                     status = child.wait() => break status,
                 }
             };
-            while listening {
-                match answers.read(&mut piece).await {
-                    Ok(read @ 1..) => told.extend_from_slice(piece.get(..read).unwrap_or_default()),
-                    _ => listening = false,
+            // What it told is already there. The end of the socket may take longer.
+            let rest = answers.reunite(orders).ok();
+            if let Some(mut rest) = rest.and_then(|socket| socket.into_std().ok()) {
+                while let Ok(read @ 1..) = rest.read(&mut piece) {
+                    told.extend_from_slice(piece.get(..read).unwrap_or_default());
                 }
             }
             // The host ends with a signal of its own: what it told is how the program ended.

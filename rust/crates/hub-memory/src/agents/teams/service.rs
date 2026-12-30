@@ -128,7 +128,9 @@ impl Listener for News {
 pub struct Ground {
     /// What starts the process that holds each program.
     pub launcher: Launcher,
+    /// The one of the hub. Not everything in it reaches the programs.
     pub environment: Environment,
+    pub home: PathBuf,
     pub directory: PathBuf,
     pub programs: Arc<dyn Programs>,
     pub catalog: Arc<dyn Catalog>,
@@ -158,9 +160,7 @@ impl Fleet {
             chat: chat.clone(),
             admission: wiring.admission.clone(),
             launcher: ground.launcher,
-            commands: Commands {
-                environment: ground.environment,
-            },
+            commands: Commands::new(ground.environment, &ground.home),
             programs: ground.programs,
             directory: ground.directory,
             timing: Timing::default(),

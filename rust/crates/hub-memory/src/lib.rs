@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod ai;
+pub mod assistants;
 pub mod caller;
 pub mod cancel;
 pub mod clis;

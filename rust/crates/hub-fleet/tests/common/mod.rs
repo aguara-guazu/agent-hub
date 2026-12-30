@@ -161,6 +161,19 @@ pub fn processes(folder: &Path, side: &str) -> Vec<i32> {
 }
 
 #[cfg(unix)]
+pub fn end(process: i32) {
+    let process = rustix::process::Pid::from_raw(process).unwrap();
+    rustix::process::kill_process(process, rustix::process::Signal::KILL).unwrap();
+}
+
+#[cfg(windows)]
+pub fn end(process: i32) {
+    let mut end = std::process::Command::new("taskkill");
+    let end = end.args(["/F", "/PID", &process.to_string()]).output();
+    assert!(end.unwrap().status.success());
+}
+
+#[cfg(unix)]
 pub fn is_there(process: i32) -> bool {
     let process = rustix::process::Pid::from_raw(process).unwrap();
     rustix::process::test_kill_process(process).is_ok()

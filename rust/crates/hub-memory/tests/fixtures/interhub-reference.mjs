@@ -16,6 +16,9 @@ const { Vault } = await load("config.js")
 const { SharedPublications } = await load("sharing/publications.js")
 const { SharedNetwork } = await load("sharing/network.js")
 const { createInterhubServices } = await load("interhub/services.js")
+const { InterhubTools } = await load("interhub/tools.js")
+const { interhubRoutes } = await load("interhub/routes.js")
+const { LocalChat } = await load("agents/local-chat.js")
 const DHT = createRequire(`${repository}/packages/memory/dist/sharing/network.js`)("hyperdht")
 
 const loopback = { ephemeral: false, firewalled: false, host: "127.0.0.1" }
@@ -43,6 +46,11 @@ const events = new EventEmitter()
 const hub = createInterhubServices(store, { network, events, enabled: () => true })
 await hub.ready
 await network.start()
+const tools = new InterhubTools(new LocalChat(store), () => hub)
+// The handlers of the console routes, without a server.
+const routes = {}
+interhubRoutes({ get: (path, _options, handler) => { routes[path] = handler } },
+  { get: async () => ({ operations: { interhub: hub } }) }, async () => {}, () => {})
 
 const rows = (query, values = []) => db.query(query, values)
 const texts = async (query, values) => (await rows(query, values)).map((row) => row.text)
@@ -54,9 +62,9 @@ const commands = {
     return {}
   },
   // With `under`, a project of this memory alone under the id that another hub uses for its own.
-  async share({ members, under }) {
+  async share({ members, under, title }) {
     if (under) await rows("INSERT INTO entities(id,kind,title,data) VALUES($1,'project','Local','{}')", [under])
-    const project = under ?? (await store.create({ kind: "project", title: "Shared by 1.0.3", data: {}, allow_duplicate: true })).id
+    const project = under ?? (await store.create({ kind: "project", title: title ?? "Shared by 1.0.3", data: {}, allow_duplicate: true })).id
     await sharing.create(project)
     for (const member of members ?? []) await db.transaction(() => sharing.changeMember(project, member, "maintainer", false))
     await network.tick()
@@ -90,6 +98,12 @@ const commands = {
   },
   async localAgent({ caller, channel, session, action }) {
     return hub.localAgent(caller, channel, session, action)
+  },
+  async tool({ operation, input, agent }) {
+    return tools.call(operation, input, agent ?? undefined)
+  },
+  async route({ path, query, params }) {
+    return routes[path]({ query, params }, { header: () => {} })
   },
   async tick() {
     await network.tick()

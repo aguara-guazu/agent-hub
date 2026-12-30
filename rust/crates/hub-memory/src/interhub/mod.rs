@@ -4,7 +4,9 @@ mod chat;
 mod network;
 mod projects;
 mod replica;
+mod routes;
 mod services;
+mod tools;
 mod transport;
 
 pub use network::ROLES;
