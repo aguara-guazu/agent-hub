@@ -25,6 +25,7 @@ pub mod room;
 pub mod runtime;
 pub mod sessions;
 pub mod spending;
+pub mod teams;
 pub mod threads;
 pub mod turns;
 pub mod usage;

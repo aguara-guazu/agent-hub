@@ -21,12 +21,12 @@ use crate::store::Store;
 const GIT_LIMIT: Duration = Duration::from_secs(5);
 const GIT_OUTPUT: usize = 8192;
 
-fn real(path: &str) -> Option<PathBuf> {
+pub(super) fn real(path: &str) -> Option<PathBuf> {
     let path = resolve(Path::new(path)).ok()?;
     realpath_promises(&path).ok()
 }
 
-fn shown(path: &Path) -> String {
+pub(super) fn shown(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
