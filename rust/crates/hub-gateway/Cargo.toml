@@ -17,7 +17,7 @@ hub-contracts.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
 reqwest.workspace = true
-tokio = { workspace = true, features = ["io-std", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-std", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 serde_json.workspace = true
 url.workspace = true
 
