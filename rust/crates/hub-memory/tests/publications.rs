@@ -6,12 +6,11 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{AllOn, context, fixtures, repository};
+use common::{AllOn, context};
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, parse, parse_date};
 use hub_memory::ai::AiConfig;
@@ -407,14 +406,7 @@ fn open(directory: &Path, who: u8, name: &str, project: &str) -> World {
 }
 
 fn reference(directory: &Path) -> Value {
-    let output = Command::new("node")
-        .arg(fixtures().join("publications-reference.mjs"))
-        .arg(directory)
-        .env("REPOSITORY", repository())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
+    common::reference("publications-reference.mjs", &[directory]);
     let written = fs::read_to_string(directory.join("cases.json")).unwrap();
     parse(&written).unwrap().to_serde()
 }
@@ -484,15 +476,9 @@ async fn contributed_back(directory: &Path, written: &Value) -> Value {
     let file = directory.join("back.json");
     let sent = json!({ "team": written["team"], "via": owner.public().id, "documents": documents });
     fs::write(&file, sent.to_string()).unwrap();
-    let output = Command::new("node")
-        .arg(fixtures().join("publications-reference.mjs"))
-        .args([Path::new("accept"), &file])
-        .env("REPOSITORY", repository())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    serde_json::from_slice(&output.stdout).unwrap()
+    let program = "publications-reference.mjs";
+    let answer = common::reference(program, &[Path::new("accept"), &file]);
+    serde_json::from_slice(&answer).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2,7 +2,7 @@
 //   build <dir>   writes the sequences of steps into <dir>/cases.json with what 1.0.3 answers, and an
 //                 empty migrated memory into <dir>/empty.
 //   accept <file> runs the steps of <file> and prints what 1.0.3 answers to them.
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -109,8 +109,7 @@ if (mode === "accept") {
   const cases = JSON.parse(readFileSync(target, "utf8"))
   const answers = []
   for (const item of cases) answers.push(await replay(item))
-  process.stdout.write(JSON.stringify(answers))
-  rmSync(scratch, { recursive: true, force: true })
+  await new Promise((done) => process.stdout.write(JSON.stringify(answers), done))
   process.exit(0)
 }
 
@@ -268,5 +267,4 @@ add("folders", 1, [
 for (const item of cases) item.expected = await replay(item)
 await owner.db.close()
 writeFileSync(join(target, "cases.json"), JSON.stringify({ project: PROJECT, seeds: NAMES.map((_, i) => seed(i + 1)), names: NAMES, people: [A, B, R, D, S], phrase, cases }))
-rmSync(scratch, { recursive: true, force: true })
 process.exit(0)

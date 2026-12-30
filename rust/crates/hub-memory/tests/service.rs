@@ -21,7 +21,7 @@ use hub_js::{JsString, JsValue, stringify};
 use hub_memory::projects::operations::Projects;
 use hub_memory::service::admission::{Admission, Work};
 use hub_memory::service::revisions::Revisions;
-use hub_memory::service::{Config, Memory, ROUTES, Wiring};
+use hub_memory::service::{Config, Memory, Open, ROUTES, Wiring};
 use hub_memory::skills::Skills;
 use hub_memory::{
     Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
@@ -390,18 +390,19 @@ fn backups() -> Vec<World> {
         folder.sql(&["INSERT INTO entities(id,kind,title) VALUES\
              ('00000000-0000-4000-8000-0000000000a1','project','A')"]);
     };
-    let mut worlds = vec![world("backups", all, filled)];
-    if cfg!(unix) {
+    let worlds = vec![world("backups", all, filled)];
+    #[cfg(unix)]
+    let worlds = {
+        use std::os::unix::fs::PermissionsExt;
         let closed = vec![copy(), from("DIRECTORY/cerrado.ahb"), from("LAST_PATH")];
-        worlds.push(world("closed", closed, |folder| {
+        let closed = world("closed", closed, |folder| {
             let file = folder.0.join("cerrado.ahb");
             std::fs::write(&file, "AHUBSNAP1\n").unwrap();
-            let mut access = std::fs::metadata(&file).unwrap().permissions();
-            #[cfg(unix)]
-            std::os::unix::fs::PermissionsExt::set_mode(&mut access, 0);
-            std::fs::set_permissions(&file, access).unwrap();
-        }));
-    }
+            let nobody = std::fs::Permissions::from_mode(0);
+            std::fs::set_permissions(&file, nobody).unwrap();
+        });
+        worlds.into_iter().chain([closed]).collect()
+    };
     worlds
 }
 
@@ -1648,6 +1649,25 @@ async fn it_opens_once_and_again_after_a_failure() {
     memory.close().await.unwrap();
 }
 
+/// One that stopped with the gate closed left the job queue closed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_previous_hub_closed_is_open_again() {
+    let folder = Folder::new("left-closed");
+    let before = memory(&folder);
+    let open = before.open().await.unwrap();
+    open.admission.close().await.unwrap();
+    let query = "SELECT count(*) AS n FROM settings WHERE key='update_admission'";
+    let left = async |open: &Open| {
+        let rows = open.store.context.db.query(query, vec![]).await.unwrap();
+        rows[0].number("n")
+    };
+    assert_eq!(left(&open).await, Some(1.0));
+    before.close().await.unwrap();
+    let after = memory(&folder);
+    assert_eq!(left(&after.open().await.unwrap()).await, Some(0.0));
+    after.close().await.unwrap();
+}
+
 struct AllOff;
 
 impl Switches for AllOff {
@@ -1926,7 +1946,9 @@ async fn a_damaged_file_is_told_and_not_read_forever() {
     let failed = async || {
         let memory = memory(&folder);
         memory.open().await.unwrap().start();
-        for _ in 0..200 {
+        // The clock of the test runs ahead of the thread that reads the file.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let status = memory.status().await.unwrap().to_serde();
             if status.get("code").is_some() {

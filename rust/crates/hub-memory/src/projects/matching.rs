@@ -443,8 +443,13 @@ pub(crate) async fn infer(
         )?;
         Ok(saved)
     });
+    let saved = saved.await?;
+    // The extraction that follows may fail, and the source already has its project.
+    if saved.is_some() && assigned.is_some() {
+        store.changed();
+    }
     let matched = Matched {
-        outcome: match saved.await? {
+        outcome: match saved {
             Some(()) => outcome,
             None => "skipped",
         },

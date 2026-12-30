@@ -363,7 +363,8 @@ fn tool(name: &str) -> Option<&'static JsValue> {
         .find(|tool| name_of(tool).as_deref() == Some(name))
 }
 
-fn disabled(module: ModuleId, error: ContractError) -> Response {
+/// What a route answers when a module it needs is off.
+pub fn disabled(module: ModuleId, error: ContractError) -> Response {
     let text = |value: &str| JsValue::String(value.into());
     Response::json(
         error.status,
