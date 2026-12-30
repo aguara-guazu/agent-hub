@@ -229,8 +229,11 @@ impl Side {
             }
         }
         seen = format!("{seen}\n{text}");
+        // The short names of Windows have a letter that the address of a file encodes.
+        let encoded = self.folder.replace('~', "%7E");
         for (value, name) in [
             (&self.folder, "FOLDER"),
+            (&encoded, "FOLDER"),
             (&format!("127.0.0.1:{}", self.port), "ADDRESS"),
         ] {
             seen = seen.replace(value.as_str(), name);
@@ -537,6 +540,18 @@ fn upgrading(port: u16) -> Option<JsValue> {
 }
 
 /// The state without what depends on the moment.
+/// 1.0.3 asks PowerShell who has the data and waits five seconds, less than its first start may
+/// take: then it only says that it could not tell.
+fn told(text: String) -> String {
+    let unsure = "No se pudo comprobar el acceso exclusivo a tus datos. Revisá los permisos y \
+                  volvé a intentarlo.";
+    let used = "Tus datos están en uso. Cerrá el proceso que los está usando y volvé a intentarlo.";
+    match cfg!(windows) {
+        true => text.replace(unsure, used),
+        false => text,
+    }
+}
+
 fn settled(state: &JsValue) -> String {
     let JsValue::Object(fields) = state else {
         panic!("{}", stringify(state))
@@ -624,7 +639,9 @@ fn upgraded(server: Command, folder: &Path, pages: &Path) -> Vec<String> {
     seen.push(ask(retry, "other"));
     seen.push(ask(retry, ""));
     seen.push(ask("GET /api/internal/upgrade-retry", BOOTSTRAP));
-    assert_eq!(settled(&upgrading(port).unwrap()), seen[0]);
+    let settled = settled(&upgrading(port).unwrap());
+    let mut seen: Vec<String> = seen.into_iter().map(told).collect();
+    assert_eq!(told(settled), seen[0]);
     drop(used);
     seen.push(ask(retry, BOOTSTRAP));
     assert!(seen.last().unwrap().contains(" 202 "), "{seen:?}");
