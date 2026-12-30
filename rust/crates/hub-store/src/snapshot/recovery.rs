@@ -572,7 +572,10 @@ impl<'a> Engine<'a> {
             return error;
         }
         self.indeterminate.set(true);
-        rejected(reason)
+        Error::Recovery {
+            code: Some(first_segment(&reason, "restore_indeterminate")),
+            message: reason,
+        }
     }
 
     fn free(&self, path: &Path) -> Result<()> {
@@ -2318,7 +2321,10 @@ impl<'a> Engine<'a> {
         }
         if let Some(blocked) = journals.iter().find(|j| j.state == "indeterminate") {
             let reason = field(&blocked.value, "error").unwrap_or_else(|| "unknown".to_owned());
-            return Err(rejected(format!("snapshot_restore_indeterminate:{reason}")));
+            return Err(Error::Recovery {
+                code: Some(first_segment(&reason, "snapshot_restore_indeterminate")),
+                message: format!("snapshot_restore_indeterminate:{reason}"),
+            });
         }
         let restores: Vec<&Journal> = journals
             .iter()
@@ -2399,14 +2405,14 @@ impl<'a> Engine<'a> {
             return Err(error);
         }
         if self.indeterminate.get() {
-            return Err(rejected(format!(
-                "snapshot_restore_indeterminate:{message}"
-            )));
+            let message = format!("snapshot_restore_indeterminate:{message}");
+            return Err(Error::recovery(&error, message));
         }
         // Once `final_prepared` is durable a failure is retried forward at the next start:
         // rolling back could discard a partially published set.
         if finishing || state_of(&active) == "final_prepared" {
-            return Err(rejected(format!("snapshot_recovery_pending:{message}")));
+            let message = format!("snapshot_recovery_pending:{message}");
+            return Err(Error::recovery(&error, message));
         }
         if let Err(rollback) = self.roll_back(&mut active) {
             return Err(self.rollback_failure(&message, &rollback));
@@ -2414,16 +2420,17 @@ impl<'a> Engine<'a> {
         set_state(&mut active, "rolled_back", Some(&message));
         self.save(&active)?;
         clear_restore_markers(&targets.databases, &generation)?;
-        Err(rejected(format!("snapshot_recovery_failed:{message}")))
+        let message = format!("snapshot_recovery_failed:{message}");
+        Err(Error::recovery(&error, message))
     }
 
     fn rollback_failure(&self, cause: &str, rollback: &Error) -> Error {
         if self.indeterminate.get() {
-            return rejected(format!("snapshot_restore_indeterminate:{rollback}"));
+            let message = format!("snapshot_restore_indeterminate:{rollback}");
+            return Error::recovery(rollback, message);
         }
-        rejected(format!(
-            "snapshot_recovery_failed:{cause};rollback:{rollback}"
-        ))
+        let message = format!("snapshot_recovery_failed:{cause};rollback:{rollback}");
+        Error::recovery(rollback, message)
     }
 
     /// Discards or closes the journals that are not a pending restore.
@@ -2480,7 +2487,8 @@ impl<'a> Engine<'a> {
                         if error.to_string() == busy().to_string() {
                             error
                         } else {
-                            rejected(format!("snapshot_restore_cleanup_pending:{error}"))
+                            let message = format!("snapshot_restore_cleanup_pending:{error}");
+                            Error::recovery(&error, message)
                         }
                     })?;
                     changed = true;
@@ -2631,7 +2639,7 @@ impl<'a> Engine<'a> {
             format!(";owners={}", owners.join(","))
         };
         let locks = acquire_file_locks(files, LockOptions::default())
-            .map_err(|error| rejected(format!("restore_pending:{error}{detail}")))?;
+            .map_err(|error| Error::recovery(&error, format!("restore_pending:{error}{detail}")))?;
         let outcome = match self.recover_journals(files) {
             Err(error) if error.to_string() == "legacy_recordings_lock_busy" => self.recover_busy(),
             outcome => outcome,
@@ -2643,7 +2651,7 @@ impl<'a> Engine<'a> {
             if detail.is_empty() || message == busy().to_string() {
                 error
             } else {
-                rejected(format!("{message}{detail}"))
+                Error::recovery(&error, format!("{message}{detail}"))
             }
         })
     }
@@ -2727,6 +2735,12 @@ fn final_inventory(destination: &Destination) -> Inventory {
             .cloned()
             .collect(),
     )
+}
+
+/// `reason.split(":", 1)[0] || fallback`.
+fn first_segment(reason: &str, fallback: &str) -> String {
+    let first = reason.split(':').next().unwrap_or_default();
+    if first.is_empty() { fallback } else { first }.to_owned()
 }
 
 impl SnapshotStore {

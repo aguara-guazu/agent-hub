@@ -41,6 +41,7 @@ pub(crate) fn report(context: &str, error: &Error) {
         Error::Js(_) => "javascript value".to_owned(),
         Error::Rejected { code, .. } => code.clone(),
         Error::Io(cause) => format!("io: {}", cause.kind()),
+        Error::Recovery { code, .. } => code.clone().unwrap_or_else(|| "recovery".to_owned()),
         Error::Space { .. } => "insufficient space".to_owned(),
     };
     sink(&format!("{context}: {detail}"));

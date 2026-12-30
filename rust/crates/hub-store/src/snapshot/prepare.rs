@@ -165,12 +165,14 @@ pub(super) fn verify_staged(staging: &Path, manifest: &Manifest) -> Result<()> {
     let mut expected = HashSet::new();
     for entry in &manifest.entries {
         let path = staged_path(staging, &entry.name)?;
-        let named = fs::symlink_metadata(&path).map_err(|_| mismatch())?;
-        if !named.is_file() {
+        if !path.exists() {
             return Err(mismatch());
         }
         // Staged entries are private copies: this process holds no lock on them.
-        let mut file = File::open(&path).map_err(|_| mismatch())?;
+        let mut file = File::open(&path)?;
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(mismatch());
+        }
         let (held, found) = (stat_file(&file)?, stat_path(&path)?);
         if (held.dev, held.ino) != (found.dev, found.ino) {
             return Err(mismatch());
