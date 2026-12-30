@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hub_js::JsValue;
 
-use super::json::{pretty, remove, set, string, text};
+use super::json::{remove, set, string, text};
+use hub_js::pretty;
 
 /// How long a writer waits for the lock. It outlasts the longest request made while holding it.
 pub(super) const LOCK_WAIT: Duration = Duration::from_secs(90);

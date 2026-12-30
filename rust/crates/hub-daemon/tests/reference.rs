@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use hub_daemon::config::{LoadOptions, System, api_base, load_config};
+use hub_daemon::config::{
+    GATEWAY_RUNTIME_ENV, LoadOptions, System, api_base, gateway_launch, load_config,
+};
 use hub_daemon::state::{Credentials, DaemonState, ManagedFiles};
 use hub_daemon::sync::{
     Backoff, ControlPlaneError, Report, SnapshotSync, SyncClient, desktop_session, enroll_machine,
@@ -326,4 +328,134 @@ async fn the_hub_is_asked_and_answered_as_in_1_0_2() {
         assert_eq!(&seen[index], expected, "enrollment {index}");
     }
     assert_eq!(hub.log().await, expected["enrollLog"]);
+}
+
+fn state_reference(mode: &str, root: &Path) -> Value {
+    let output = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-reference.mjs"))
+        .arg(mode)
+        .arg(root)
+        .env("REPOSITORY", repository())
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| unreachable!("{}", String::from_utf8_lossy(&output.stderr)))
+}
+
+fn loaded(state: &DaemonState) -> Value {
+    let credentials = state.load_credentials().map(|found| {
+        json!({
+            "controlPlaneUrl": found.control_plane_url, "machineId": found.machine_id,
+            "userEmail": found.user_email, "token": found.token,
+        })
+    });
+    let managed: Vec<Value> = state
+        .load_managed()
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "agentId": entry.agent_id, "cliKind": entry.cli_kind, "home": entry.home,
+                "written": entry.written, "removed": entry.removed, "drift": entry.drift,
+            })
+        })
+        .collect();
+    let ports: serde_json::Map<String, Value> = state
+        .ports()
+        .into_iter()
+        .map(|(agent, port)| (agent, port.into()))
+        .collect();
+    json!({
+        "credentials": credentials,
+        "snapshot": state.load_snapshot("agent/1").as_ref().map(plain),
+        "hash": state.known_hash("agent/1"),
+        "ids": state.snapshot_agent_ids(),
+        "agents": state.load_agents().iter().map(plain).collect::<Vec<_>>(),
+        "managed": managed,
+        "ports": ports,
+        "token": state.gateway_token("a").unwrap(),
+        "secret": state.hub_secret().unwrap(),
+        "prepared": state.hub_prepared(),
+    })
+}
+
+#[test]
+fn a_state_directory_passes_between_the_versions() {
+    let base = std::env::temp_dir().join(format!("hub-daemon-both-{}", std::process::id()));
+    let theirs = base.join("written-by-1.0.2");
+    let expected = state_reference("write", &theirs);
+    assert_eq!(loaded(&DaemonState::new(theirs)), expected);
+
+    let ours = base.join("written-by-rust");
+    let state = DaemonState::new(ours.clone());
+    state
+        .save_credentials(&Credentials {
+            control_plane_url: "http://h".into(),
+            machine_id: "m".into(),
+            user_email: "synthetic@example.invalid".into(),
+            token: "secret".into(),
+        })
+        .unwrap();
+    let snapshot = json!({ "agent_instance_id": "agent/1", "snapshot_hash": "h1", "n": 1.5, "text": "á\u{2028}\"" });
+    state.save_snapshot(&parsed(&snapshot)).unwrap();
+    state
+        .save_agents(&[parsed(
+            &json!({ "id": "a", "cli_kind": "kiro", "10": true, "2": [] }),
+        )])
+        .unwrap();
+    state
+        .record_managed(ManagedFiles {
+            agent_id: "a".into(),
+            cli_kind: "kiro".into(),
+            home: "/h".into(),
+            written: vec!["x".into()],
+            removed: Vec::new(),
+            drift: vec!["z".into()],
+        })
+        .unwrap();
+    state.port_for("a", 100, |_| true).unwrap();
+    let written = loaded(&state);
+    assert_eq!(state_reference("load", &ours), written);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn the_launch_of_the_bridge_keeps_the_command_of_1_0_2() {
+    let runtime = std::env::current_exe().unwrap();
+    let script = format!(
+        "const c = await import('{}/packages/daemon/dist/config.js'); \
+         process.stdout.write(JSON.stringify(c.resolveGatewayLaunch({{ electron: true, pkg: false, \
+         execPath: '/x', appImagePath: null, packagedAppRoot: '/app', devEntry: '', cliEntry: '', \
+         gatewayRuntime: process.argv[1] }})))",
+        repository().display()
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .arg(&runtime)
+        .output()
+        .unwrap();
+    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let shown = |launch: hub_daemon::config::GatewayLaunch| {
+        let env: serde_json::Map<String, Value> = launch
+            .env
+            .into_iter()
+            .map(|(name, value)| (name, value.into()))
+            .collect();
+        json!({ "command": launch.command, "args": launch.args, "env": env })
+    };
+    let stable =
+        |name: &str| (name == GATEWAY_RUNTIME_ENV).then(|| runtime.to_string_lossy().into_owned());
+    assert_eq!(
+        shown(gateway_launch(&stable, Path::new("/bin/hub"))),
+        expected
+    );
+    let none = |_: &str| None;
+    assert_eq!(
+        shown(gateway_launch(&none, Path::new("/bin/hub"))),
+        json!({ "command": "/bin/hub", "args": ["--agenthub-headless"], "env": {} })
+    );
+    let image = |name: &str| (name == "APPIMAGE").then(|| "/a/Hub.AppImage".to_owned());
+    assert_eq!(
+        shown(gateway_launch(&image, Path::new("/tmp/mount/hub"))),
+        json!({ "command": "/a/Hub.AppImage", "args": ["--agenthub-headless"], "env": {} })
+    );
 }

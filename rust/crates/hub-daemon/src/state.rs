@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hub_gateway::platform::rename_retry;
 use hub_js::JsValue;
-use hub_mcp::oauth::pretty;
+use hub_js::pretty;
 use sha2::{Digest, Sha256};
 
 use crate::Error;

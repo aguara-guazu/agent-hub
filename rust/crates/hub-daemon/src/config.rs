@@ -91,6 +91,28 @@ pub fn stable_gateway_runtime(env: &dyn Fn(&str) -> Option<String>) -> Option<Pa
     (path.is_absolute() && path.exists()).then_some(path)
 }
 
+/// What a client is told to run. With the stable launcher it is the command 1.0.x wrote, so that
+/// updating and going back rewrite nothing; without it, this binary or its AppImage.
+pub fn gateway_launch(env: &dyn Fn(&str) -> Option<String>, executable: &Path) -> GatewayLaunch {
+    let image = env("APPIMAGE")
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
+    let stable = stable_gateway_runtime(env).filter(|_| image.is_none());
+    let variables = match stable {
+        Some(_) => vec![("ELECTRON_RUN_AS_NODE".to_owned(), "1".to_owned())],
+        None => Vec::new(),
+    };
+    let command = image.unwrap_or_else(|| {
+        let path = stable.as_deref().unwrap_or(executable);
+        path.to_string_lossy().into_owned()
+    });
+    GatewayLaunch {
+        command,
+        args: vec!["--agenthub-headless".to_owned()],
+        env: variables,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DaemonConfig {
     pub control_plane_url: String,
