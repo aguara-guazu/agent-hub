@@ -99,6 +99,28 @@ impl Stage {
         assert!(done.success());
     }
 
+    /// The requests the hub took since the last call, in no particular order.
+    fn requests(&self) -> Vec<String> {
+        let done = Command::new(&self.node)
+            .arg("-e")
+            .arg(
+                "fetch(process.argv[1]).then(r => r.json()).then(all => \
+                 all.forEach(one => console.log(one.method + ' ' + one.url)))",
+            )
+            .arg(format!("{}/__log", self.origin))
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        let mut requests: Vec<String> = String::from_utf8(done.stdout)
+            .unwrap()
+            .lines()
+            // An empty query is written by one client and left out by the other.
+            .map(|line| line.trim_end_matches('?').to_owned())
+            .collect();
+        requests.sort();
+        requests
+    }
+
     fn command(&self, side: Side, arguments: &[&str], env: &[(&str, &str)]) -> Command {
         let mut command = match side {
             Side::Rust => Command::new(env!("CARGO_BIN_EXE_agenthub-daemon")),
@@ -173,7 +195,7 @@ fn step(arguments: &[&'static str]) -> Step {
 }
 
 /// Runs `steps` on one side from a clean stage.
-fn play(stage: &Stage, side: Side, steps: &[Step]) -> Vec<Outcome> {
+fn play(stage: &Stage, side: Side, steps: &[Step]) -> Vec<(Outcome, Vec<String>)> {
     stage.reset();
     steps
         .iter()
@@ -181,7 +203,8 @@ fn play(stage: &Stage, side: Side, steps: &[Step]) -> Vec<Outcome> {
             if let Some(path) = step.hub {
                 stage.hub(path);
             }
-            stage.run(side, &step.arguments, &step.env, step.input)
+            let outcome = stage.run(side, &step.arguments, &step.env, step.input);
+            (outcome, stage.requests())
         })
         .collect()
 }
@@ -192,7 +215,7 @@ fn compare(stage: &Stage, steps: &[Step]) -> Vec<Outcome> {
     for ((step, expected), found) in steps.iter().zip(&reference).zip(&ported) {
         assert_eq!(found, expected, "{:?}", step.arguments);
     }
-    ported
+    ported.into_iter().map(|(outcome, _)| outcome).collect()
 }
 
 #[test]
@@ -237,6 +260,16 @@ fn the_commands_of_the_person_as_in_1_0_x() {
                 "--state-dir",
                 "state",
             ]),
+            // The hub of the stored credentials, not the one of the environment.
+            Step {
+                env: vec![("AGENTHUBD_URL", "http://127.0.0.1:1")],
+                ..step(&["sync"])
+            },
+            Step {
+                hub: Some("/__long"),
+                ..step(&["sync"])
+            },
+            step(&["status"]),
             Step {
                 hub: Some("/__down"),
                 ..step(&["sync"])
@@ -291,6 +324,35 @@ fn the_enrollments_without_a_password_prompt() {
     let empty = stage.run(Side::Rust, &by_environment, &[], "");
     assert_eq!(empty.code, Some(1));
     assert!(empty.err.contains("hace falta una contraseña"));
+    stage.close();
+}
+
+#[test]
+fn a_hub_that_refuses_and_then_stops_answering() {
+    let stage = Stage::new("refused");
+    let enroll = [
+        "enroll",
+        "--email",
+        "synthetic@example.invalid",
+        "--password",
+        "synthetic",
+        "--hostname",
+        "equipo",
+    ];
+    let outcomes = compare(
+        &stage,
+        &[
+            Step {
+                hub: Some("/__refuse"),
+                ..step(&enroll)
+            },
+            Step {
+                hub: Some("/__down"),
+                ..step(&["sync"])
+            },
+        ],
+    );
+    assert_eq!((outcomes[0].code, outcomes[1].code), (Some(1), Some(1)));
     stage.close();
 }
 
@@ -396,6 +458,7 @@ fn cleanup_leaves_the_home_as_the_person_had_it() {
     let done = stage.run(Side::Rust, &["cleanup"], &[], "");
     assert_eq!(done.code, Some(0), "{}", done.err);
     assert!(done.out.contains("archivos escritos"), "{}", done.out);
+    assert!(done.out.contains(" borrados"), "{}", done.out);
     let text = |found: [Option<String>; 2]| found.map(|text| text.unwrap().trim_end().to_owned());
     assert_eq!(
         text([".claude.json", ".gemini/settings.json"].map(settings)),
