@@ -1,9 +1,11 @@
 //! The library of skills of the person, `~/.agents/skills/<slug>/SKILL.md` (`external_skills.ts`).
 //! It is the folder `npx skills add -g` keeps the single copy in; nothing is copied from it.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use hub_contracts::core::{SKILL_FILENAME, canonical_js, sha256};
 use hub_contracts::skill_files::parse_frontmatter;
@@ -15,6 +17,7 @@ use crate::paths::Under;
 
 const EXTERNAL_SKILLS_DIR: &str = ".agents/skills";
 const SKILL_LOCK_FILE: &str = ".agents/.skill-lock.json";
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExternalSkill {
@@ -162,4 +165,47 @@ pub fn scan_digest(scan: &ExternalScan) -> String {
         })
         .collect();
     sha256(canonical_js(&JsValue::Array(skills)).as_bytes())
+}
+
+/// Modification times of the library: its folder, each skill folder and each `SKILL.md`. Empty
+/// while the folder does not exist.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LibraryStamp(BTreeMap<PathBuf, SystemTime>);
+
+pub fn library_stamp(home: &Path) -> LibraryStamp {
+    let mut stamp = LibraryStamp::default();
+    let root = external_skills_root(home);
+    let skills = fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| {
+            let folder = entry.path();
+            let file = folder.join(SKILL_FILENAME);
+            [folder, file]
+        });
+    for path in std::iter::once(root.clone()).chain(skills) {
+        if let Ok(modified) = fs::metadata(&path).and_then(|info| info.modified()) {
+            stamp.0.insert(path, modified);
+        }
+    }
+    stamp
+}
+
+/// Calls `on_change` when the library changes, until `stop` is true. Other files of a skill are
+/// left to the periodic read.
+pub async fn watch_external_skills(
+    home: &Path,
+    stop: &tokio::sync::watch::Receiver<bool>,
+    mut on_change: impl FnMut(),
+) {
+    let mut known = library_stamp(home);
+    while !*stop.borrow() {
+        tokio::time::sleep(WATCH_INTERVAL).await;
+        let found = library_stamp(home);
+        if found != known {
+            known = found;
+            on_change();
+        }
+    }
 }

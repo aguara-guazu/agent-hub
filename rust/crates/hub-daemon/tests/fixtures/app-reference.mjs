@@ -8,8 +8,8 @@ import { pathToFileURL } from "node:url"
 const dist = (file) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/daemon/dist/${file}`).href)
 
 async function serve() {
-  let agents, log, down
-  const reset = () => { agents = []; log = []; down = false }
+  let agents, log, down, modules
+  const reset = () => { agents = []; log = []; down = false; modules = {} }
   reset()
   const snapshot = (agent) => ({
     agent_instance_id: agent.id, cli_kind: agent.cli_kind, snapshot_hash: `h-${agent.cli_kind}`,
@@ -26,6 +26,11 @@ async function serve() {
     const route = url.pathname.replace(/^\/api/, "")
     const send = (value, status = 200) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value))
     if (url.pathname === "/__reset") { reset(); return send({}) }
+    if (url.pathname === "/__enable") {
+      for (const agent of agents) if (agent.cli_kind === url.searchParams.get("kind")) agent.enabled = url.searchParams.get("on") === "1"
+      return send({})
+    }
+    if (url.pathname === "/__agents_off") { modules = { agents: false }; return send({}) }
     if (url.pathname === "/__down") { down = true; return send({}) }
     if (url.pathname === "/__log") { const taken = log; log = []; return send(taken) }
     log.push({ method: request.method, url: request.url, authorization: request.headers.authorization ?? "", body: body ? JSON.parse(body) : null })
@@ -36,7 +41,7 @@ async function serve() {
       agents.push(...JSON.parse(body).agents.map((item) => ({ ...item, id: `id-${item.cli_kind}`, enabled: true })))
       return send(agents)
     }
-    if (route === "/sync/bootstrap") return send({ machine_id: "m", agents, modules: {} })
+    if (route === "/sync/bootstrap") return send({ machine_id: "m", agents, modules })
     if (route === "/sync/external-skills") return send({ created: ["x"], updated: [], removed: [], skipped: [] })
     if (route === "/sync/report") return send({})
     const agent = agents.find((item) => route.endsWith(`/${item.id}`) || url.searchParams.get("agent_id") === item.id)

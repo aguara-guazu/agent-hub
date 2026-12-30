@@ -10,7 +10,9 @@ use std::process::Command;
 
 use hub_daemon::adapters::CLI_KINDS;
 use hub_daemon::config::System;
-use hub_daemon::external_skills::{scan_digest, scan_external_skills};
+use hub_daemon::external_skills::{
+    library_stamp, scan_digest, scan_external_skills, watch_external_skills,
+};
 use hub_daemon::unmanaged::read_unmanaged;
 use serde_json::{Value, json};
 
@@ -144,4 +146,52 @@ fn inventories_as_in_1_0_x() {
         assert_eq!(value(&found), expected["inventories"][index], "{kind}");
     }
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn changes_of_the_library_are_noticed() {
+    let root = std::env::temp_dir().join(format!("hub-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let absent = library_stamp(&root);
+    std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    assert_ne!(library_stamp(&root), absent, "the folder appearing");
+    let file = write(&root, ".agents/skills/alpha/SKILL.md", "one");
+    let created = library_stamp(&root);
+    assert_ne!(absent, created);
+    let age = |seconds| {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    age(600);
+    assert_ne!(library_stamp(&root), created, "an edit inside a skill");
+    let edited = library_stamp(&root);
+    std::fs::create_dir_all(root.join(".agents/skills/beta")).unwrap();
+    assert_ne!(library_stamp(&root), edited, "a new folder");
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let home = root.clone();
+    let changed = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::write(home.join(".agents/skills/beta/SKILL.md"), "x").unwrap();
+    };
+    let mut calls = 0;
+    let watched = watch_external_skills(&root, &stopped, || calls += 1);
+    // Several polls after the change, so that it is told only once.
+    let settled = async {
+        changed.await;
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        stop.send(true).unwrap();
+    };
+    let both = async { tokio::join!(watched, settled) };
+    tokio::time::timeout(std::time::Duration::from_secs(10), both)
+        .await
+        .unwrap();
+    assert_eq!(calls, 1);
+    std::fs::remove_dir_all(root).unwrap();
 }

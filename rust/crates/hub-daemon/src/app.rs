@@ -3,7 +3,7 @@
 //! copies, which never open what was closed.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,12 +13,14 @@ use hub_js::JsValue;
 
 use crate::Error;
 use crate::adapters::{
-    Action, Applied, DriftItem, Endpoint, FileChange, account_cache_stamp, apply_changes, plan,
-    plan_memory_hooks, plan_usage_statusline, read_account_skills,
+    Action, Applied, DriftItem, Endpoint, FileChange, account_cache_stamp, apply_changes,
+    belongs_to, cleanup, plan, plan_memory_hooks, plan_usage_statusline, read_account_skills,
 };
 use crate::config::{DaemonConfig, GatewayLaunch, System, gateway_launch};
 use crate::detection::{Clients, detect_clis};
-use crate::external_skills::{ExternalScan, scan_digest, scan_external_skills};
+use crate::external_skills::{
+    ExternalScan, scan_digest, scan_external_skills, watch_external_skills,
+};
 use crate::js::{field, object, text};
 use crate::naming::final_name_for;
 use crate::state::{Credentials, DaemonState, ManagedFiles, port_is_free};
@@ -117,6 +119,8 @@ pub struct SyncReport {
     pub external_skills: Option<ExternalSkillsOutcome>,
     pub external_scan: Option<ExternalScan>,
     pub external_error: String,
+    /// What was removed for the disconnected clients; `None` when the pass does not clean.
+    pub cleanup: Option<Applied>,
 }
 
 struct External {
@@ -486,6 +490,10 @@ impl DaemonApp {
             Arc::new(sync)
         });
         let agents: Vec<Agent> = roster.iter().map(Agent::from_value).collect();
+        // Only a roster the hub just answered says who is disconnected.
+        if apply && client.is_some() && report.bootstrap_error.is_empty() {
+            report.cleanup = Some(self.clean(&agents)?);
+        }
         let fetches: Vec<_> = agents
             .iter()
             .map(|agent| {
@@ -517,10 +525,15 @@ impl DaemonApp {
                     error: "sin credenciales".into(),
                 }
             });
-            report.agents.push(
+            let pass = if agent.enabled {
                 self.process(agent, outcome, apply, client.as_deref())
-                    .await?,
-            );
+                    .await?
+            } else {
+                let cleaned = report.cleanup.as_ref();
+                self.disconnected(agent, outcome, cleaned, client.as_deref())
+                    .await?
+            };
+            report.agents.push(pass);
         }
         Ok(report)
     }
@@ -567,6 +580,11 @@ impl DaemonApp {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .dirty = true;
+    }
+
+    /// Keeps the next read of the library up to date with its changes, until `stop` is true.
+    pub async fn watch_library(&self, stop: &tokio::sync::watch::Receiver<bool>) {
+        watch_external_skills(&self.config.home, stop, || self.external_skills_changed()).await;
     }
 
     /// State of the skills of the snapshot in the account of Claude Desktop.
@@ -687,48 +705,141 @@ impl DaemonApp {
             pass.drift.extend(planned.drift);
         }
         self.deliver_memory(&pass.agent.id);
-        let drift: Vec<&DriftItem> = pass.drift.iter().chain(&applied.drift).collect();
-        self.state
-            .record_managed(ManagedFiles {
-                agent_id: pass.agent.id.clone(),
-                cli_kind: kind.clone(),
-                home: home.to_string_lossy().into_owned(),
-                written: applied.written.clone(),
-                removed: applied.removed.clone(),
-                drift: drift
-                    .iter()
-                    .map(|item| format!("{} [{}]: {}", item.path, item.region, item.reason))
-                    .collect(),
-            })
-            .map_err(io)?;
+        self.record(&pass.agent.id, &kind, &applied, &pass.drift)?;
         if let Some(client) = client {
-            let detail: Vec<String> = drift
-                .iter()
-                .map(|item| format!("{}: {}", item.path, item.reason))
-                .collect();
-            let report = Report {
-                drift_detected: Some(!drift.is_empty()),
-                drift_detail: Some(detail.join("\n")),
-                synced_hash: Some(if drift.is_empty() {
-                    pass.snapshot_hash.clone()
-                } else {
-                    String::new()
-                }),
-                account_skills: self.account_skills_for(
-                    &pass.agent,
-                    &snapshot,
-                    &pass.snapshot_hash,
-                ),
-                unmanaged: Some(
-                    self.with_system(|system| read_unmanaged(system, &kind, home, &now_iso())),
-                ),
-                ..Report::default()
-            };
-            // The report is informative: the next pass sends it again.
-            let _ = client.report(&pass.agent.id, report).await;
+            let drift: Vec<&DriftItem> = pass.drift.iter().chain(&applied.drift).collect();
+            let account = self.account_skills_for(&pass.agent, &snapshot, &pass.snapshot_hash);
+            self.report(client, &pass, &drift, account).await;
         }
         pass.applied = Some(applied);
         Ok(pass)
+    }
+
+    /// Removes what the hub wrote for the clients that no enabled agent drives.
+    fn clean(&self, agents: &[Agent]) -> Result<Applied, Error> {
+        let connected: Vec<&str> = agents
+            .iter()
+            .filter(|agent| agent.enabled)
+            .map(|agent| agent.cli_kind.as_str())
+            .collect();
+        let home = &self.config.home;
+        self.with_system(|system| cleanup(system, home, &connected, cfg!(windows)))
+            .map_err(io)
+    }
+
+    /// The pass of a disabled agent: no adapter runs, and what the cleanup did to the files of its
+    /// client is reported. `cleaned` is `None` when the pass does not write.
+    async fn disconnected(
+        &self,
+        agent: Agent,
+        outcome: SyncOutcome,
+        cleaned: Option<&Applied>,
+        client: Option<&SyncClient>,
+    ) -> Result<Pass, Error> {
+        let snapshot_hash = outcome
+            .snapshot
+            .as_ref()
+            .map(|snapshot| field(snapshot, "snapshot_hash"))
+            .unwrap_or_default();
+        let mut pass = Pass {
+            snapshot_hash,
+            port: 0,
+            changes: Vec::new(),
+            drift: Vec::new(),
+            applied: None,
+            skipped: "desconectado".into(),
+            agent,
+            outcome,
+        };
+        let Some(cleaned) = cleaned else {
+            return Ok(pass);
+        };
+        let home = &self.config.home;
+        let kind = pass.agent.cli_kind.clone();
+        let applied = self.with_system(|system| {
+            let own = |path: &str| belongs_to(system, home, &kind, cfg!(windows), Path::new(path));
+            Applied {
+                removed: cleaned
+                    .removed
+                    .iter()
+                    .filter(|path| own(path))
+                    .cloned()
+                    .collect(),
+                written: cleaned
+                    .written
+                    .iter()
+                    .filter(|path| own(path))
+                    .cloned()
+                    .collect(),
+                drift: cleaned
+                    .drift
+                    .iter()
+                    .filter(|item| own(&item.path))
+                    .cloned()
+                    .collect(),
+                ..Applied::default()
+            }
+        });
+        self.record(&pass.agent.id, &kind, &applied, &[])?;
+        if let Some(client) = client {
+            let drift: Vec<&DriftItem> = applied.drift.iter().collect();
+            self.report(client, &pass, &drift, None).await;
+        }
+        pass.applied = Some(applied);
+        Ok(pass)
+    }
+
+    fn record(
+        &self,
+        agent_id: &str,
+        cli_kind: &str,
+        applied: &Applied,
+        planned: &[DriftItem],
+    ) -> Result<(), Error> {
+        self.state
+            .record_managed(ManagedFiles {
+                agent_id: agent_id.to_owned(),
+                cli_kind: cli_kind.to_owned(),
+                home: self.config.home.to_string_lossy().into_owned(),
+                written: applied.written.clone(),
+                removed: applied.removed.clone(),
+                drift: planned
+                    .iter()
+                    .chain(&applied.drift)
+                    .map(|item| format!("{} [{}]: {}", item.path, item.region, item.reason))
+                    .collect(),
+            })
+            .map_err(io)
+    }
+
+    /// The report is informative: a failure is left for the next pass to send again.
+    async fn report(
+        &self,
+        client: &SyncClient,
+        pass: &Pass,
+        drift: &[&DriftItem],
+        account_skills: Option<JsValue>,
+    ) {
+        let detail: Vec<String> = drift
+            .iter()
+            .map(|item| format!("{}: {}", item.path, item.reason))
+            .collect();
+        let home = &self.config.home;
+        let unmanaged = self
+            .with_system(|system| read_unmanaged(system, &pass.agent.cli_kind, home, &now_iso()));
+        let report = Report {
+            drift_detected: Some(!drift.is_empty()),
+            drift_detail: Some(detail.join("\n")),
+            synced_hash: Some(if drift.is_empty() {
+                pass.snapshot_hash.clone()
+            } else {
+                String::new()
+            }),
+            account_skills,
+            unmanaged: Some(unmanaged),
+            ..Report::default()
+        };
+        let _ = client.report(&pass.agent.id, report).await;
     }
 
     /// Why a tool is or is not available, agent by agent, from the local snapshots.

@@ -21,7 +21,7 @@ pub(crate) use clients::same_path;
 pub use account_skills::{account_cache_stamp, read_account_skills};
 pub use apply::{Applied, apply_changes, detect_drift, sweep_stale_temporaries};
 pub use base::{CLI_KINDS, Detection, Endpoint, denied_tool_names};
-pub use cleanup::cleanup;
+pub use cleanup::{belongs_to, cleanup};
 pub use clients::{
     config_path, config_paths, desktop_data_dirs, detect, plan, read_drift, server_entry,
     skills_roots,

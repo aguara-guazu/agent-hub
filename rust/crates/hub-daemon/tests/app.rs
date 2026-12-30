@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use hub_daemon::app::{DaemonApp, Pass, Surroundings, SyncReport};
@@ -124,52 +124,114 @@ fn passes(report: &SyncReport) -> Value {
     })
 }
 
+/// The synthetic hub, the folders of one scenario and what it takes to run a daemon on them.
+struct Stage {
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    launcher: PathBuf,
+    executable: PathBuf,
+    node: PathBuf,
+    fixture: PathBuf,
+    repository: PathBuf,
+    server: Child,
+    origin: String,
+}
+
+impl Stage {
+    fn new(name: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("hub-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = hub_js::path::realpath_sync(&base).unwrap();
+        let launcher = root.join("agenthub-node");
+        write(launcher.clone(), "#!/bin/sh\n");
+        let executable = root.join("bundle/app");
+        write(executable.clone(), "");
+        write(root.join("bundle/resources/app/package.json"), "{}");
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixture = manifest.join("tests/fixtures/app-reference.mjs");
+        let repository = manifest.join("../../..").canonicalize().unwrap();
+        // Found before a child gets a PATH without the clients of this machine.
+        let path = std::env::var_os("PATH").unwrap();
+        let node = std::env::split_paths(&path)
+            .map(|directory| directory.join("node"))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        let mut server = Command::new(&node)
+            .arg(&fixture)
+            .arg("serve")
+            .env("REPOSITORY", &repository)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut origin = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut origin)
+            .unwrap();
+        Self {
+            home: root.join("home"),
+            state: root.join("state"),
+            origin: origin.trim().to_owned(),
+            root,
+            launcher,
+            executable,
+            node,
+            fixture,
+            repository,
+            server,
+        }
+    }
+
+    fn app(&self) -> DaemonApp {
+        let stable = self.launcher.to_string_lossy().into_owned();
+        let env = move |name: &str| (name == "AGENTHUB_GATEWAY_RUNTIME").then(|| stable.clone());
+        let mut config = load_config(
+            LoadOptions {
+                control_plane_url: Some(self.origin.clone()),
+                state_dir: Some(self.state.clone()),
+                home: Some(self.home.clone()),
+                local: true,
+            },
+            &System {
+                env: &|_| None,
+                home: self.home.clone(),
+            },
+        )
+        .unwrap();
+        config.request_timeout = 3.0;
+        let surroundings = Surroundings {
+            env: Arc::new(env),
+            home: self.home.clone(),
+            executable: self.executable.clone(),
+        };
+        DaemonApp::new(config, surroundings, 1)
+    }
+
+    fn close(mut self) {
+        drop(self.server.stdin.take());
+        self.server.wait().unwrap();
+        std::fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pass_as_in_1_0_x() {
-    let base = std::env::temp_dir().join(format!("hub-app-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    let root = hub_js::path::realpath_sync(&base).unwrap();
-    let (home, state) = (root.join("home"), root.join("state"));
-    let launcher = root.join("agenthub-node");
-    write(launcher.clone(), "#!/bin/sh\n");
-    let executable = root.join("bundle/app");
-    write(executable.clone(), "");
-    write(root.join("bundle/resources/app/package.json"), "{}");
+    let stage = Stage::new("reference");
+    let (root, home, state) = (&stage.root, &stage.home, &stage.state);
+    let origin = &stage.origin;
 
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture = manifest.join("tests/fixtures/app-reference.mjs");
-    let repository = manifest.join("../../..").canonicalize().unwrap();
-    // Found before the child gets a PATH without the clients of this machine.
-    let path = std::env::var_os("PATH").unwrap();
-    let binary = std::env::split_paths(&path)
-        .map(|directory| directory.join("node"))
-        .find(|candidate| candidate.is_file())
-        .unwrap();
-    let node = || {
-        let mut command = Command::new(&binary);
-        command.arg(&fixture).env("REPOSITORY", &repository);
-        command
-    };
-    let mut server = node()
-        .arg("serve")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut origin = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut origin)
-        .unwrap();
-    let origin = origin.trim().to_owned();
-
-    populate(&root);
-    let output = node()
-        .args(["run", &origin])
-        .args([&home, &state, &executable])
-        .env("HOME", &home)
+    populate(root);
+    let output = Command::new(&stage.node)
+        .arg(&stage.fixture)
+        .args(["run", origin])
+        .args([home, state, &stage.executable])
+        .env("REPOSITORY", &stage.repository)
+        .env("HOME", home)
         .env("PATH", "/nonexistent")
-        .env("AGENTHUB_GATEWAY_RUNTIME", &launcher)
+        .env("AGENTHUB_GATEWAY_RUNTIME", &stage.launcher)
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .unwrap();
@@ -179,32 +241,11 @@ async fn the_pass_as_in_1_0_x() {
         String::from_utf8_lossy(&output.stderr)
     );
     let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let expected_tree = tree(&home);
+    let expected_tree = tree(home);
 
-    hub(&origin, "/__reset");
-    populate(&root);
-    let stable = launcher.to_string_lossy().into_owned();
-    let env = move |name: &str| (name == "AGENTHUB_GATEWAY_RUNTIME").then(|| stable.clone());
-    let mut config = load_config(
-        LoadOptions {
-            control_plane_url: Some(origin.clone()),
-            state_dir: Some(state.clone()),
-            home: Some(home.clone()),
-            local: true,
-        },
-        &System {
-            env: &|_| None,
-            home: home.clone(),
-        },
-    )
-    .unwrap();
-    config.request_timeout = 3.0;
-    let surroundings = Surroundings {
-        env: Arc::new(env),
-        home: home.clone(),
-        executable,
-    };
-    let app = DaemonApp::new(config, surroundings, 1);
+    hub(origin, "/__reset");
+    populate(root);
+    let app = stage.app();
 
     let enrolled = app.enroll_local("bootstrap", "host").await.unwrap();
     let registered: Vec<_> = enrolled.registered.iter().map(|a| &a.cli_kind).collect();
@@ -214,7 +255,7 @@ async fn the_pass_as_in_1_0_x() {
         let mut wanted = expected[index].clone();
         let log = wanted.as_object_mut().unwrap().remove("log").unwrap();
         assert_eq!(
-            normalized(hub(&origin, "/__log")),
+            normalized(hub(origin, "/__log")),
             normalized(log),
             "requests of step {index}"
         );
@@ -229,7 +270,7 @@ async fn the_pass_as_in_1_0_x() {
         // A client that appears after the enrollment.
         std::fs::create_dir_all(home.join(".kiro")).unwrap();
     }
-    hub(&origin, "/__down");
+    hub(origin, "/__down");
     app.external_skills_changed();
     let report = app.sync_once(true, 0).await.unwrap();
     compare(4, passes(&report));
@@ -243,13 +284,94 @@ async fn the_pass_as_in_1_0_x() {
         })
         .collect();
     assert_eq!(json!(explain), expected[5]["explain"]);
-    let found = tree(&home);
+    let found = tree(home);
     let names: Vec<_> = found.keys().chain(expected_tree.keys()).collect();
     for name in names {
         assert_eq!(found.get(name), expected_tree.get(name), "{name}");
     }
 
-    drop(server.stdin.take());
-    server.wait().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    stage.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnected_client_gets_its_files_back() {
+    let stage = Stage::new("disconnect");
+    let (home, origin) = (stage.home.clone(), stage.origin.clone());
+    populate(&stage.root);
+    let originals = [
+        ".claude.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+    ];
+    let read = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+    let before = originals.map(read);
+    let connected = |name: &str| read(name).contains("agenthub-headless");
+    let app = stage.app();
+    app.enroll_local("bootstrap", "host").await.unwrap();
+    app.sync_once(true, 0).await.unwrap();
+    assert!(originals.iter().all(|name| connected(name)));
+
+    // A module that is off removes nothing.
+    hub(&origin, "/__agents_off");
+    app.sync_once(true, 0).await.unwrap();
+    assert!(originals.iter().all(|name| connected(name)));
+
+    for round in 0..2 {
+        hub(&origin, "/__enable?kind=claude_code&on=0");
+        hub(&origin, "/__enable?kind=codex_cli&on=0");
+        // A plan that does not write does not clean either.
+        let planned = app.sync_once(false, 0).await.unwrap();
+        assert!(planned.cleanup.is_none() && connected(originals[0]));
+        for pass in 0..2 {
+            let report = app.sync_once(true, 0).await.unwrap();
+            assert_eq!(read(originals[0]), before[0], "round {round} pass {pass}");
+            assert_eq!(read(originals[1]), before[1], "round {round} pass {pass}");
+            assert!(connected(originals[2]));
+            assert!(!home.join(".claude/settings.json").exists());
+            assert!(!home.join(".claude/skills/alpha").exists());
+            let off: Vec<_> = report
+                .agents
+                .iter()
+                .filter(|pass| pass.skipped == "desconectado")
+                .map(|pass| pass.agent.cli_kind.as_str())
+                .collect();
+            assert_eq!(off, ["claude_code", "codex_cli"]);
+            // Each disconnected agent reports only the files of its client.
+            for agent in report
+                .agents
+                .iter()
+                .filter(|pass| pass.skipped == "desconectado")
+            {
+                let applied = agent.applied.as_ref().unwrap();
+                let own = match agent.agent.cli_kind.as_str() {
+                    "claude_code" => ".claude",
+                    _ => ".codex",
+                };
+                let mut touched = applied.removed.iter().chain(&applied.written).peekable();
+                assert!(pass > 0 || touched.peek().is_some());
+                assert!(touched.all(|path| path.contains(own)), "{:?}", applied);
+            }
+            assert!(report.cleanup.unwrap().drift.is_empty());
+        }
+        hub(&origin, "/__enable?kind=claude_code&on=1");
+        hub(&origin, "/__enable?kind=codex_cli&on=1");
+        app.sync_once(true, 0).await.unwrap();
+        assert!(
+            originals.iter().all(|name| connected(name)),
+            "round {round}"
+        );
+        assert!(home.join(".claude/skills/alpha").exists());
+    }
+
+    // Without an answer of the hub the roster on disk cleans nothing.
+    let roster = stage.state.join("agents.json");
+    let cached = std::fs::read_to_string(&roster).unwrap();
+    assert!(cached.contains("\"enabled\""));
+    let cached = cached.replace("\"enabled\": true", "\"enabled\": false");
+    std::fs::write(&roster, cached).unwrap();
+    hub(&origin, "/__down");
+    let report = app.sync_once(true, 0).await.unwrap();
+    assert!(!report.bootstrap_error.is_empty() && report.cleanup.is_none());
+    assert!(originals.iter().all(|name| connected(name)));
+    stage.close();
 }
