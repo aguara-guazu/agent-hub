@@ -15,12 +15,13 @@ hub-contracts = { path = "crates/hub-contracts" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }
 hub-store = { path = "crates/hub-store" }
+libudx = { path = "vendor/peeroxide/libudx" }
 peeroxide = { path = "vendor/peeroxide/peeroxide" }
 peeroxide-dht = { path = "vendor/peeroxide/peeroxide-dht" }
 
-aes-gcm = "=0.11.1"
+aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 base64 = "=0.22.1"
-bip39 = "=2.2.0"
+bip39 = { version = "=2.2.0", features = ["zeroize"] }
 chrono = "=0.4.42"
 chrono-tz = { version = "=0.10.4", features = ["case-insensitive"] }
 ed25519-dalek = "=2.2.0"
@@ -51,7 +52,7 @@ url = "=2.5.9"
 uuid = { version = "=1.18.1", features = ["v4"] }
 webpki-root-certs = "=1.0.12"
 windows-sys = "=0.61.2"
-zeroize = "=1.8.2"
+zeroize = "=1.9.2"
 zstd = "=0.13.3"
 
 [workspace.lints.rust]

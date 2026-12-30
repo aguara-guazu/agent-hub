@@ -115,7 +115,7 @@ mod peer_info;
 mod swarm;
 
 pub use error::SwarmError;
-pub use peer_info::{PeerInfo, Priority};
+pub use peer_info::{PeerInfo, PeerTopics, Priority};
 pub use swarm::{JoinOpts, MIN_STREAM_LIMIT, SwarmConfig, SwarmConnection, SwarmHandle, spawn};
 
 // Re-export commonly used types from peeroxide-dht.

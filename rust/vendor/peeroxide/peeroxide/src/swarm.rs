@@ -32,7 +32,7 @@ use peeroxide_dht::socket_pool::SocketPool;
 use crate::connection_set::{ConnectionSet, ConnectionSlot, Released, SlotRelease};
 use crate::error::SwarmError;
 use crate::peer_discovery::{run_discovery, DiscoveryEvent, PeerDiscoveryConfig};
-use crate::peer_info::{PeerInfo, Priority};
+use crate::peer_info::{PeerInfo, PeerTopics, Priority};
 
 /// A stream id from the counter `peeroxide-dht` takes its own from: the
 /// swarm's streams share the DHT's sockets, where two streams may not hold
@@ -384,8 +384,9 @@ pub struct SwarmConnection {
     pub peer: PeerConnection,
     /// `true` if we initiated this connection.
     pub is_initiator: bool,
-    /// Topic(s) associated with this connection.
+    /// Topic(s) associated with this connection when it opened.
     pub topics: Vec<[u8; 32]>,
+    live_topics: PeerTopics,
     _runtime: UdxRuntime,
 }
 
@@ -396,7 +397,7 @@ impl SwarmConnection {
     fn new(
         peer: PeerConnection,
         is_initiator: bool,
-        topics: Vec<[u8; 32]>,
+        topics: PeerTopics,
         runtime: UdxRuntime,
         slot: ConnectionSlot,
     ) -> Option<Self> {
@@ -415,12 +416,29 @@ impl SwarmConnection {
             stream.released().await;
             drop(slot);
         });
+        let initial_topics = topics.snapshot();
         Some(Self {
             peer,
             is_initiator,
-            topics,
+            topics: initial_topics,
+            live_topics: topics,
             _runtime: runtime,
         })
+    }
+
+    /// Cloneable live topic handle for this peer.
+    pub fn peer_topics(&self) -> PeerTopics {
+        self.live_topics.clone()
+    }
+
+    /// Current discovery topics, including changes after this connection opened.
+    pub fn current_topics(&self) -> Vec<[u8; 32]> {
+        self.live_topics.snapshot()
+    }
+
+    /// Subscribe to discovery-topic additions and removals for this peer.
+    pub fn topic_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.live_topics.subscribe()
     }
 
     /// Returns the remote peer's static public key.
@@ -1142,7 +1160,7 @@ impl SwarmActor {
                 let _ = cancel.send(());
             }
             for peer in self.peers.values_mut() {
-                peer.topics.retain(|t| *t != topic);
+                peer.remove_topic(&topic);
             }
 
             if state.is_server && self.server_registered {
@@ -1254,10 +1272,8 @@ impl SwarmActor {
                 if !self.is_current_join(&topic, join) {
                     return;
                 }
-                if self.connections.has(&public_key) {
-                    return;
-                }
-                if self.connections.len() >= self.config.max_peers {
+                let connected = self.connections.has(&public_key);
+                if !connected && self.connections.len() >= self.config.max_peers {
                     return;
                 }
 
@@ -1269,8 +1285,9 @@ impl SwarmActor {
                 if !relay_addresses.is_empty() {
                     info.relay_addresses = relay_addresses;
                 }
-                if !info.topics.contains(&topic) {
-                    info.topics.push(topic);
+                info.add_topic(topic);
+                if connected {
+                    return;
                 }
 
                 if !info.queued && !info.connecting && !info.banned && !info.is_waiting() {
@@ -1441,7 +1458,10 @@ impl SwarmActor {
                 .filter(|pk| {
                     self.connections.has(pk)
                         || self.peers.get(*pk).is_none_or(|info| {
-                            info.banned || (info.topics.is_empty() && !info.explicit)
+                            info.banned
+                                || (info.topics.is_empty()
+                                    && !info.explicit
+                                    && !info.tie_breaker)
                         })
                 })
                 .copied()
@@ -1472,6 +1492,7 @@ impl SwarmActor {
             let pk = self.queue.remove(next);
             let relay_addrs = if let Some(info) = self.peers.get_mut(&pk) {
                 info.queued = false;
+                info.tie_breaker = false;
                 info.connecting = true;
                 info.attempts += 1;
                 info.relay_addresses.clone()
@@ -1594,9 +1615,9 @@ impl SwarmActor {
 
                 let topics = if let Some(info) = self.peers.get_mut(&pk) {
                     info.connected();
-                    info.topics.clone()
+                    info.live_topics.clone()
                 } else {
-                    vec![]
+                    PeerTopics::default()
                 };
 
                 if let Some(swarm_conn) = SwarmConnection::new(conn, is_initiator, topics, runtime, slot) {
@@ -1955,6 +1976,9 @@ impl SwarmActor {
         };
         if eligible {
             self.handshake_replies.insert(&msg.noise, noise_reply.clone());
+            self.peers
+                .entry(remote_pk)
+                .or_insert_with(|| PeerInfo::new(remote_pk, Vec::new()));
         }
         let _ = reply_tx.send(encode_server_handshake_reply(
             msg.mode,
@@ -1962,20 +1986,11 @@ impl SwarmActor {
             noise_reply,
         ));
         if expects_outgoing_tie && eligible {
-            let topics = self
-                .topics
-                .iter()
-                .filter_map(|(topic, state)| state.is_client.then_some(*topic))
-                .collect::<Vec<_>>();
             let info = self
                 .peers
                 .entry(remote_pk)
                 .or_insert_with(|| PeerInfo::new(remote_pk, Vec::new()));
-            for topic in topics {
-                if !info.topics.contains(&topic) {
-                    info.topics.push(topic);
-                }
-            }
+            info.tie_breaker = true;
             if !info.queued && !info.connecting && !info.banned && !info.is_waiting() {
                 info.queued = true;
                 info.priority = info.get_priority();

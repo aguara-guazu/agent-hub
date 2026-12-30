@@ -40,6 +40,8 @@ pub enum SecretstreamError {
     CiphertextTooShort,
     #[error("decryption failed")]
     DecryptionFailed,
+    #[error("OS randomness unavailable")]
+    RandomUnavailable,
 }
 
 fn hchacha20_subkey(key: &[u8; KEYBYTES], input: &[u8; 16]) -> [u8; KEYBYTES] {
@@ -235,14 +237,20 @@ pub struct Push {
 }
 
 impl Push {
-    pub fn new(key: &[u8; KEYBYTES]) -> (Self, [u8; HEADERBYTES]) {
+    pub fn new(
+        key: &[u8; KEYBYTES],
+    ) -> Result<(Self, [u8; HEADERBYTES]), SecretstreamError> {
+        Self::new_with_fill(key, |header| OsRng.try_fill_bytes(header))
+    }
+
+    fn new_with_fill<E>(
+        key: &[u8; KEYBYTES],
+        fill: impl FnOnce(&mut [u8; HEADERBYTES]) -> Result<(), E>,
+    ) -> Result<(Self, [u8; HEADERBYTES]), SecretstreamError> {
         let mut header = [0u8; HEADERBYTES];
-        // SAFETY: OsRng is the OS CSPRNG; failure indicates a fatal platform issue.
-        OsRng
-            .try_fill_bytes(&mut header)
-            .expect("OsRng should not fail");
+        fill(&mut header).map_err(|_| SecretstreamError::RandomUnavailable)?;
         let state = Self::with_header(key, &header);
-        (state, header)
+        Ok((state, header))
     }
 
     pub fn with_header(key: &[u8; KEYBYTES], header: &[u8; HEADERBYTES]) -> Self {
@@ -336,9 +344,16 @@ mod tests {
     }
 
     #[test]
+    fn push_header_random_failure_is_returned() {
+        let key = [7u8; KEYBYTES];
+        let result = Push::new_with_fill(&key, |_| Err(()));
+        assert!(matches!(result, Err(SecretstreamError::RandomUnavailable)));
+    }
+
+    #[test]
     fn push_pull_roundtrip() {
         let key = make_key();
-        let (mut push, header) = Push::new(&key);
+        let (mut push, header) = Push::new(&key).unwrap();
         let mut pull = Pull::new(&key, &header);
 
         let ct1 = push.next(b"hello");
@@ -365,7 +380,7 @@ mod tests {
     #[test]
     fn tampered_ciphertext_fails() {
         let key = make_key();
-        let (mut push, header) = Push::new(&key);
+        let (mut push, header) = Push::new(&key).unwrap();
         let mut pull = Pull::new(&key, &header);
 
         let mut ct = push.next(b"secret");
@@ -379,7 +394,7 @@ mod tests {
     #[test]
     fn empty_plaintext_size() {
         let key = make_key();
-        let (mut push, _header) = Push::new(&key);
+        let (mut push, _header) = Push::new(&key).unwrap();
         let ct = push.next(b"");
         assert_eq!(ct.len(), ABYTES);
     }
@@ -387,7 +402,7 @@ mod tests {
     #[test]
     fn tag_final_detected() {
         let key = make_key();
-        let (mut push, header) = Push::new(&key);
+        let (mut push, header) = Push::new(&key).unwrap();
         let mut pull = Pull::new(&key, &header);
 
         let ct = push.finalize(b"bye");
