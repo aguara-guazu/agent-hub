@@ -6,6 +6,7 @@ use hub_store::Transaction;
 use crate::error::Result;
 use crate::module::Reply;
 
+pub mod settings;
 pub mod transcript;
 
 /// What the module offers to whoever renews the vectors, and to whoever starts a work session.

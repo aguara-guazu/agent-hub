@@ -10,6 +10,7 @@ use hub_contracts::schema::Schema;
 use hub_js::{JsValue, iso_string, stringify};
 use hub_store::Transaction;
 use serde_json::Value;
+use url::Url;
 
 use crate::cancel::Cancel;
 use crate::context::{Clock, SystemClock};
@@ -111,6 +112,16 @@ impl AiConfig {
             project_auto_assign: flag("project_auto_assign", defaults.project_auto_assign),
         }
     }
+}
+
+/// The address of a service of this computer, without the bar at its end.
+pub fn local_url(value: &str) -> Result<String, ContractError> {
+    let url = Url::parse(value).map_err(|_| ContractError::internal())?;
+    let own = ["127.0.0.1", "localhost", "[::1]"];
+    let here = own.contains(&url.host_str().unwrap_or_default());
+    check(here, "El servicio debe estar en esta computadora", 422)?;
+    let url = url.to_string();
+    Ok(url.strip_suffix('/').unwrap_or(&url).to_owned())
 }
 
 #[derive(Clone, Debug)]
