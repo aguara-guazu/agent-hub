@@ -190,7 +190,8 @@ impl Probe<'_> {
             if cli == "claude_code" {
                 let sample = async {
                     let started = hub_contracts::core::now_iso();
-                    let raw = read_claude_usage(&executable, self.home, &env).await?;
+                    let limit = Duration::from_secs(20);
+                    let raw = read_claude_usage(&executable, self.home, &env, limit).await?;
                     let binding = broker
                         .bind("anthropic", None, &started, Some(&profile))
                         .await?;
@@ -199,7 +200,7 @@ impl Probe<'_> {
                     }
                     Ok(())
                 };
-                return within(Duration::from_secs(20), sample).await;
+                return sample.await;
             }
             let (format, extra): (Format, &[&str]) = if cli == "kiro" {
                 (Format::Acp, &["acp", "--agent-engine=v3"])

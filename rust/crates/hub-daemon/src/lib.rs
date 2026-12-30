@@ -4,6 +4,7 @@ pub mod adapters;
 pub mod app;
 pub mod chat;
 pub mod config;
+pub mod consumption;
 pub mod detection;
 pub mod external_skills;
 mod js;
