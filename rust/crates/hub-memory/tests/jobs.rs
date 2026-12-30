@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{context, fixtures, neighbors, repository};
+use common::{Dice, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::{MODULES, ModuleId};
 use hub_js::JsValue;
@@ -386,22 +386,6 @@ async fn jobs_end_and_leave_the_same_as_in_1_0_3() {
     compare("steps", serde_json::from_slice(&steps).unwrap()).await;
 }
 
-/// Linear congruential generator, so that a failure can be repeated.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963);
-        (self.0 >> 33) % sides
-    }
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
-        items[self.roll(items.len() as u64) as usize]
-    }
-}
-
 /// Jobs of every kind in every state, with what makes one wait for another.
 fn queue(dice: &mut Dice) -> String {
     let kinds: Vec<&str> = MODULES
@@ -426,7 +410,7 @@ fn queue(dice: &mut Dice) -> String {
         }
         if dice.roll(3) == 0 {
             let flags = [json!(true), json!(1), json!("true"), json!(false), json!(0)];
-            let flag = dice.roll(5) as usize;
+            let flag = dice.roll(5);
             payload.insert("index_only".into(), flags[flag].clone());
         }
         if ["sync", "gmail"].contains(&kind) {

@@ -105,3 +105,25 @@ pub fn context(memory: &Path, switches: Arc<dyn Switches>, signals: Arc<dyn Sign
         log: Arc::new(Log::new(&memory.join("logs/hub.log"))),
     }
 }
+
+/// xorshift64*: the cases are the same in every run. The seed cannot be zero.
+pub struct Dice(pub u64);
+
+impl Dice {
+    pub fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % sides
+    }
+
+    pub fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.roll(items.len())]
+    }
+
+    pub fn text(&mut self, pieces: &[&str], most: usize, between: &str) -> String {
+        let length = self.roll(most) + 1;
+        let pieces: Vec<&str> = (0..length).map(|_| self.pick(pieces)).collect();
+        pieces.join(between)
+    }
+}

@@ -13,5 +13,6 @@ pub mod people;
 pub mod records;
 pub mod reviews;
 pub mod rules;
+pub mod search;
 pub mod sources;
 pub mod suggestions;

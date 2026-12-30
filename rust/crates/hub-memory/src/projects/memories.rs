@@ -453,20 +453,12 @@ pub async fn tidy(store: &Store, payload: &JsValue, run: &dyn JobRun) -> Result<
     let project = field(&input, "project_id").map(str::to_owned);
     let (db, clock) = (&store.context.db, &store.context.clock);
     let own = project.clone();
-    let (config, rows) = store
+    let config = store
         .read(move |sql| {
             if let Some(project) = &own {
                 require_writable(sql, project, Some("project"))?;
             }
-            let rows = find(
-                sql,
-                "SELECT e.* FROM entities e WHERE e.data->>'agent_memory' IN (1,'true') AND \
-                 COALESCE(e.data->>'memory_state','active')='active' AND ($1 IS NULL OR \
-                 e.data->>'memory_project_id'=$1) ORDER BY \
-                 COALESCE(e.data->>'memory_last_reviewed_at',''),e.created_at,e.id LIMIT 500",
-                &[own.into()],
-            )?;
-            Ok((AiConfig::load(sql)?, rows))
+            AiConfig::load(sql)
         })
         .await?;
     let model = config.embeddings_enabled.then_some(config.embedding_model);
@@ -477,6 +469,19 @@ pub async fn tidy(store: &Store, payload: &JsValue, run: &dyn JobRun) -> Result<
         ("model", js(model.clone())),
     ]))
     .await?;
+    let own = project.clone();
+    let rows = store
+        .read(move |sql| {
+            find(
+                sql,
+                "SELECT e.* FROM entities e WHERE e.data->>'agent_memory' IN (1,'true') AND \
+                 COALESCE(e.data->>'memory_state','active')='active' AND ($1 IS NULL OR \
+                 e.data->>'memory_project_id'=$1) ORDER BY \
+                 COALESCE(e.data->>'memory_last_reviewed_at',''),e.created_at,e.id LIMIT 500",
+                &[own.into()],
+            )
+        })
+        .await?;
 
     let now = || hub_js::iso_string(clock.now_ms()).unwrap_or_default();
     let reviewed_at = now();

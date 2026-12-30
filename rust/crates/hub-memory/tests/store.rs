@@ -7,7 +7,7 @@ mod common;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,14 +52,26 @@ const TABLES: [&str; 20] = [
     "rules",
 ];
 
+/// Whether something changed, and whether the job queue was woken.
 #[derive(Default)]
-struct Notices(AtomicUsize);
+struct Notices {
+    changed: AtomicBool,
+    woken: AtomicBool,
+}
+
+impl Notices {
+    fn take(&self) -> [bool; 2] {
+        [&self.changed, &self.woken].map(|notice| notice.swap(false, Ordering::SeqCst))
+    }
+}
 
 impl Signals for Notices {
     fn changed(&self, _: &'static str) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.changed.store(true, Ordering::SeqCst);
     }
-    fn wake_jobs(&self) {}
+    fn wake_jobs(&self) {
+        self.woken.store(true, Ordering::SeqCst);
+    }
     fn sharing_dirty(&self) {}
 }
 
@@ -82,22 +94,38 @@ struct World {
     registry: Registry,
 }
 
-/// Keeps what a job says of its progress.
+/// Keeps what a job says of its progress. The `at`-th time runs `sql`, or stops the job.
 struct Heard {
     said: Mutex<Vec<JsValue>>,
+    during: Value,
+    db: Database,
     cancel: Cancel,
+    stopped: AtomicBool,
 }
 
 impl JobRun for Heard {
     fn progress(&self, value: JsValue) -> Reply<'_, (), JobFailure> {
-        self.said.lock().unwrap().push(value);
-        Box::pin(async { Ok(()) })
+        let mut said = self.said.lock().unwrap();
+        said.push(value);
+        let now = self.during["at"] == json!(said.len());
+        Box::pin(async move {
+            if now && self.during["stop"] == true {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+            if let Some(query) = self.during["sql"].as_str().filter(|_| now) {
+                self.db.query(query.to_owned(), vec![]).await.unwrap();
+            }
+            Ok(())
+        })
     }
     fn cancel(&self) -> &Cancel {
         &self.cancel
     }
     fn check(&self) -> Result<(), JobFailure> {
-        Ok(())
+        match self.stopped.load(Ordering::SeqCst) {
+            true => Err(JobFailure::default()),
+            false => Ok(()),
+        }
     }
 }
 
@@ -111,8 +139,10 @@ fn open(memory: &Path) -> World {
         Arc::new(Skills),
     ];
     let records = Arc::new(store.clone());
+    let signals = notices.clone();
+    let wake = move || signals.wake_jobs();
     World {
-        registry: Registry::new(modules, records, Arc::new(AllOn), || {}).unwrap(),
+        registry: Registry::new(modules, records, Arc::new(AllOn), wake).unwrap(),
         store,
         notices,
         projects,
@@ -316,11 +346,17 @@ async fn run(world: &World, step: &str, args: Vec<Value>) -> Result<JsValue, Err
             };
             let heard = Heard {
                 said: Mutex::default(),
+                during: args.get(1).cloned().unwrap_or_default(),
+                db: world.store.context.db.clone(),
                 cancel: Cancel::never(),
+                stopped: AtomicBool::new(false),
             };
             match world.projects.run_job(&job, &heard).await {
                 Ok(_) => Ok(JsValue::Array(heard.said.into_inner().unwrap())),
-                Err(failure) => Err((*failure.error.unwrap()).into()),
+                Err(JobFailure {
+                    error: Some(error), ..
+                }) => Err((*error).into()),
+                Err(_) => Err(Error::Store(hub_store::Error::rejected("stopped"))),
             }
         }
         other => panic!("{other}"),
@@ -453,8 +489,8 @@ async fn check_originals(store: &Store) {
     }
 }
 
-async fn steps(world: &World, steps: &[Value]) -> Vec<Value> {
-    let mut answers = Vec::new();
+async fn steps(world: &World, steps: &[Value]) -> (Vec<Value>, Vec<[bool; 2]>) {
+    let (mut answers, mut notices) = (Vec::new(), Vec::new());
     for step in steps {
         // The lists are ordered by times of one millisecond.
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -464,24 +500,46 @@ async fn steps(world: &World, steps: &[Value]) -> Vec<Value> {
             let filled = fill(&world.store.context.db, &answers, arg).await;
             args.push(filled.unwrap_or_default());
         }
-        let before = world.notices.0.load(Ordering::SeqCst);
+        world.notices.take();
         let answer = run(world, step[0].as_str().unwrap(), args).await;
         answers.push(match answer {
             Ok(answer) => answer.to_serde(),
-            Err(error) => {
-                let after = world.notices.0.load(Ordering::SeqCst);
-                assert_eq!(after, before, "{step:?}");
-                match ContractError::from(error) {
-                    error if error.status < 500 => {
-                        json!({ "refused": [error.status, error.message] })
-                    }
-                    _ => json!({ "refused": [500, "error interno"] }),
+            Err(error) => match ContractError::from(error) {
+                error if error.status < 500 => {
+                    json!({ "refused": [error.status, error.message] })
                 }
-            }
+                _ => json!({ "refused": [500, "error interno"] }),
+            },
         });
+        notices.push(world.notices.take());
     }
-    answers
+    (answers, notices)
 }
+
+/// The changes of which 1.0.3 says nothing.
+const UNTOLD: [&str; 21] = [
+    "add",
+    "add_record",
+    "assign",
+    "change",
+    "create_rule",
+    "delete_entity",
+    "infer_identities",
+    "manage_memory",
+    "merge",
+    "merge_people",
+    "rebuild_embeddings",
+    "reprocess",
+    "review_duplicate",
+    "review_project_suggestion",
+    "settle",
+    "tidy",
+    "tidy_memory",
+    "unlink",
+    "unlink_entities",
+    "update_record",
+    "update_rule",
+];
 
 /// Runs a fixture with both and compares every answer and the memories they leave, which stay in
 /// `theirs` and `ours`.
@@ -496,7 +554,7 @@ async fn compare(name: &str) -> (PathBuf, Vec<Value>) {
     let fixture: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let expected = reference(&theirs, &file);
     let world = open(&ours);
-    let answers = steps(&world, &fixture).await;
+    let (answers, notices) = steps(&world, &fixture).await;
 
     let (mut left, mut right) = (Names::new(), Names::new());
     let mut different = Vec::new();
@@ -505,6 +563,15 @@ async fn compare(name: &str) -> (PathBuf, Vec<Value>) {
         let theirs = right.answer(&expected["answers"][at]);
         if ours != theirs {
             different.push(format!("{at} {step}\n{}", apart(&ours, &theirs)));
+        }
+        let (ours, theirs) = (notices[at], &expected["notices"][at]);
+        let name = step[if step[0] == "call" { 1 } else { 0 }].as_str();
+        let refused = answers[at].get("refused").is_some();
+        let more = !refused && name.is_some_and(|name| UNTOLD.contains(&name));
+        if (0..2).any(|notice| ours[notice] != (theirs[notice] == true) && !(ours[notice] && more))
+        {
+            let step: String = step.to_string().chars().take(200).collect();
+            different.push(format!("{at} {step}\n  notices {ours:?} and {theirs}"));
         }
     }
     let database = tables(&world.store.context.db).await;
@@ -564,7 +631,7 @@ async fn the_same_changes_leave_the_same_memory_as_1_0_3() {
     std::fs::write(&file, serde_json::to_vec(&again).unwrap()).unwrap();
     let world = open(&directory.join("theirs"));
     check_originals(&world.store).await;
-    let here = steps(&world, &again).await;
+    let (here, _) = steps(&world, &again).await;
     world.store.context.db.close();
     let there = reference(&directory.join("ours"), &file);
     let mut unchanged = 0;

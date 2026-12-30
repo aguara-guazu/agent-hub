@@ -17,9 +17,12 @@ const { tidyMemory } = await load("projects/memory-maintenance.js")
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
 await db.migrate()
-const store = new MemoryStore(db, directory)
+/** Whether the last step said that something changed, and woke the job queue. */
+let told = [false, false]
+const store = new MemoryStore(db, directory, () => { told = [true, true] })
 const operations = new MemoryOperations(store, {})
-const answers = []
+operations.jobsChanged = () => { told[1] = true }
+const answers = [], notices = []
 /** "@3.id" is that field of the answer of step 3; "@title:Ana" is the entity with that title; "@fixture:a" is a file next to this one.
     { "@times": [3, "a"] } is "aaa", and with anything but text a list of it. */
 const lookup = async (reference) => {
@@ -48,16 +51,23 @@ const run = {
   merge: ([from, into]) => db.transaction((sql) => mergePeople(sql, from, into, "tester", "manual")).then(() => null), settle: () => db.transaction((sql) => settleIdentityProposals(sql)),
   call: ([operation, raw, actor, agent]) => operations.call(operation, raw, actor, agent),
   sql: ([query]) => db.query(query).then(() => null), rows: ([query]) => db.query(query),
-  tidy: async ([payload]) => {
-    const seen = [], settings = (await db.query("SELECT value FROM settings WHERE key='ai'"))[0]?.value
-    const result = await tidyMemory(store, { ...defaultAI, ...settings }, payload, new AbortController().signal, async (value) => { seen.push(value) })
+  // What happens when the job tells its progress for the `at`-th time.
+  tidy: async ([payload, during]) => {
+    const seen = [], stop = new AbortController(), settings = (await db.query("SELECT value FROM settings WHERE key='ai'"))[0]?.value
+    const result = await tidyMemory(store, { ...defaultAI, ...settings }, payload, stop.signal, async (value) => {
+      if (seen.push(value) !== during?.at) return
+      if (during.sql) await db.query(during.sql)
+      if (during.stop) stop.abort()
+    })
     return [...seen, result]
   },
 }
 for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
   // The lists are ordered by times of one millisecond.
   await new Promise((resolve) => setTimeout(resolve, 2))
+  told = [false, false]
   try { answers.push((await run[name](await fill(args))) ?? null) } catch (error) { answers.push({ refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] }) }
+  notices.push(told)
 }
 const tables = {}
 for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history", "rules"])
@@ -65,4 +75,4 @@ for (const table of ["entities", "sources", "versions", "fragments", "fragment_p
 let originals = []
 try { originals = readdirSync(join(directory, "originals")).sort().map((name) => [name, canonical(JSON.parse(readFileSync(join(directory, "originals", name), "utf8"))) === readFileSync(join(directory, "originals", name), "utf8")]) } catch {}
 await db.close()
-process.stdout.write(JSON.stringify({ answers, tables, originals }), () => process.exit(0))
+process.stdout.write(JSON.stringify({ answers, notices, tables, originals }), () => process.exit(0))

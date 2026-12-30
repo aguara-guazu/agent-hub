@@ -1,5 +1,9 @@
 //! The engines the person chose, and what the memory asks of them.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hub_contracts::ContractError;
 use hub_js::JsValue;
 use hub_store::Transaction;
 
@@ -127,4 +131,63 @@ pub trait Infer: Send + Sync {
 
     /// `page` counts from one.
     fn pdf_page<'a>(&'a self, data: Vec<u8>, page: u32, cancel: &'a Cancel) -> Reply<'a, PdfPage>;
+}
+
+/// How long the vector of a search is kept, for whoever asks for its next page.
+const KEPT_MS: i64 = 60_000;
+const KEPT: usize = 50;
+
+struct Kept {
+    key: [String; 3],
+    until: i64,
+    vector: Arc<Embeddings>,
+}
+
+/// The vectors of what is searched for.
+pub struct QueryVectors {
+    infer: Arc<dyn Infer>,
+    kept: Mutex<VecDeque<Kept>>,
+}
+
+impl QueryVectors {
+    pub fn new(infer: Arc<dyn Infer>) -> Self {
+        Self {
+            infer,
+            kept: Mutex::default(),
+        }
+    }
+
+    pub async fn embed(
+        &self,
+        config: &AiConfig,
+        text: &str,
+        now: i64,
+        cancel: &Cancel,
+    ) -> Result<Arc<Embeddings>, JobFailure> {
+        if !config.embeddings_enabled {
+            let message = "Los embeddings locales todavía no están configurados";
+            return Err(ContractError::new(409, message).into());
+        }
+        let key = [&config.ollama_url, &config.embedding_model, text].map(str::to_owned);
+        let kept = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = kept()
+            .iter()
+            .find(|kept| kept.key == key && now < kept.until)
+        {
+            return Ok(found.vector.clone());
+        }
+        let texts = vec![text.to_owned()];
+        let vector = Arc::new(self.infer.embed(config, texts, true, cancel).await?);
+        let mut kept = kept();
+        kept.retain(|kept| kept.key != key);
+        if kept.len() >= KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(Kept {
+            key,
+            until: now + KEPT_MS,
+            vector: vector.clone(),
+        });
+        Ok(vector)
+    }
 }

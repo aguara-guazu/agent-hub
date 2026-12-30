@@ -2,9 +2,12 @@
 //! packages.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
+use common::Dice;
 use hub_js::{JsValue, stringify};
 use hub_memory::connectors::jira_settings::site_url;
 use hub_memory::projects::people::{
@@ -133,26 +136,6 @@ const SITES: &[&str] = &[
     "%2e",
     "",
 ];
-
-/// xorshift64*: the cases are the same in every run.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % sides
-    }
-
-    fn text(&mut self, pieces: &[&str], most: usize, between: &str) -> String {
-        let length = self.roll(most) + 1;
-        let pieces: Vec<&str> = (0..length)
-            .map(|_| pieces[self.roll(pieces.len())])
-            .collect();
-        pieces.join(between)
-    }
-}
 
 fn parts(parts: &[Part]) -> JsValue {
     JsValue::Array(parts.iter().map(Part::value).collect())

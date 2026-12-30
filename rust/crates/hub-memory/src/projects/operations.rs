@@ -5,7 +5,8 @@ use std::sync::{Arc, LazyLock};
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
 use hub_contracts::memory::{
-    ENTITY_INPUT, ENTITY_PATCH, IMPORT_INPUT, KINDS, LINK_INPUT, RECORD_INPUT, RULE_INPUT, id,
+    ENTITY_INPUT, ENTITY_PATCH, IMPORT_INPUT, KINDS, LINK_INPUT, RECORD_INPUT, RULE_INPUT,
+    SEARCH_INPUT, id,
 };
 use hub_contracts::modules::ModuleId;
 use hub_contracts::schema::{Schema, any, array, boolean, number, object, one_of, record, string};
@@ -13,7 +14,7 @@ use hub_js::JsValue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::ai::Infer;
+use crate::ai::{Infer, QueryVectors};
 use crate::data::{js, new_id, object as value};
 use crate::error::Result;
 use crate::jobs::enqueue;
@@ -27,7 +28,8 @@ use crate::projects::entities::{check_projects, link, require_entity, unlink};
 use crate::projects::people::merge_people;
 use crate::projects::rules::Again;
 use crate::projects::{
-    evidence, files, index, listing, memories, records, reviews, rules, sources, suggestions,
+    evidence, files, index, listing, memories, records, reviews, rules, search, sources,
+    suggestions,
 };
 use crate::sql::{json, text, write};
 use crate::store::Store;
@@ -98,6 +100,7 @@ const OPERATIONS: &[Operation] = &[
     Operation::write("update_entity").input(&UPDATE_ENTITY),
     Operation::write("delete_entity").input(&ONLY_ID),
     Operation::write("import_source").input(&IMPORT_INPUT),
+    Operation::read("search").input(&SEARCH_INPUT).scoped(),
     Operation::read("get_evidence")
         .input(&GET_EVIDENCE)
         .scoped(),
@@ -158,6 +161,7 @@ const OPERATIONS: &[Operation] = &[
 
 const ROUTES: &[Route] = &[
     Route::new("PUT", "/api/memory/projects/:id/archive", Access::Session),
+    Route::new("POST", "/api/memory/search", Access::Session),
     Route::new("GET", "/api/memory/files/:version", Access::Session),
     Route::new(
         "GET",
@@ -185,6 +189,7 @@ pub trait Tracking: Send + Sync {
 pub struct Projects {
     store: Store,
     neighbors: Neighbors,
+    queries: QueryVectors,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +212,12 @@ fn typed<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, ContractErr
 
 impl Projects {
     pub fn new(store: Store, neighbors: Neighbors) -> Self {
-        Self { store, neighbors }
+        let queries = QueryVectors::new(neighbors.infer.clone());
+        Self {
+            store,
+            neighbors,
+            queries,
+        }
     }
 
     /// An agent keeps to the project it is in unless the person asked for another one.
@@ -312,7 +322,9 @@ impl Projects {
             Ok(rows.len())
         };
         let queued = write(&self.store.context.db, work).await?;
-        self.store.context.signals.wake_jobs();
+        if queued > 0 {
+            self.store.changed();
+        }
         Ok(value([("queued", js(queued))]))
     }
 
@@ -382,6 +394,7 @@ impl Projects {
                 ]))
             }
             "import_source" => self.import(input, &actor).await,
+            "search" => search::search(store, &self.queries, input, scope).await,
             "get_evidence" => {
                 let id = named("fragment_id");
                 store
@@ -547,6 +560,12 @@ impl Projects {
                     self.neighbors.tracking.changed(&project).await?;
                 }
                 Response::json(200, answer)
+            }
+            "/api/memory/search" => {
+                let body = request.body.as_ref().map(JsValue::to_serde);
+                let (queries, cancel) = (&self.queries, &request.cancel);
+                let found = search::global::search(store, queries, body.as_ref(), cancel);
+                Response::json(200, found.await?)
             }
             "/api/memory/files/:version" => files::download(store, &param("version")).await?,
             "/api/memory/files/:version/pages/:page" => {

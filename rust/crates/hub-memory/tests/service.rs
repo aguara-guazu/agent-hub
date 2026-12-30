@@ -370,8 +370,24 @@ async fn files_and_projects() -> World {
         archive(&project, to("archived", 1)),
         archive(&project, to("active", 1)),
     ]);
+    let search = "/api/memory/search";
+    let bodies = [
+        json!({}),
+        json!({ "query": "hola" }),
+        json!({ "query": "hola", "kind": "document", "limit": 1 }),
+        json!({ "query": "nada de esto" }),
+        json!({ "project_id": project }),
+        json!({ "project_id": missing }),
+        json!({ "limit": 51 }),
+        json!({ "mode": "text" }),
+        json!([]),
+    ];
+    let asked = bodies.map(|body| json!({ "method": "POST", "url": search, "body": body }));
+    requests.extend(asked);
+    requests.push(json!({ "method": "POST", "url": search }));
     let stranger =
         |url: &str, method: &str| json!({ "method": method, "url": url, "nobody": true });
+    requests.push(stranger(search, "POST"));
     requests.push(stranger(&format!("/api/memory/files/{version}"), "GET"));
     requests.push(stranger(&format!("/api/memory/originals/{version}"), "GET"));
     let theirs = Folder::new("files-theirs");
