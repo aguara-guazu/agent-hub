@@ -225,15 +225,19 @@ fn received(log: &Path) -> Vec<Value> {
 }
 
 /// What a scenario showed, with the number of `stderr` lines apart: each pipe keeps its own order
-/// and neither keeps one with the other.
+/// and neither keeps one with the other. A read of a pipe may carry several lines.
 fn settled(seen: &Value) -> (Vec<Value>, usize) {
-    let all = seen.as_array().cloned().unwrap_or_default();
-    let total = all.len();
-    let ordered: Vec<Value> = all
-        .into_iter()
-        .filter(|item| item["output"] != "warned\n")
-        .collect();
-    let warned = total - ordered.len();
+    const LINE: &str = "warned\n";
+    let mut warned = 0;
+    let mut ordered = seen.as_array().cloned().unwrap_or_default();
+    ordered.retain(|item| {
+        let text = item["output"].as_str().unwrap_or_default();
+        let from_stderr = !text.is_empty() && text.replace(LINE, "").is_empty();
+        if from_stderr {
+            warned += text.matches(LINE).count();
+        }
+        !from_stderr
+    });
     (ordered, warned)
 }
 
