@@ -123,7 +123,17 @@ impl Client {
 
     /// The tools of the first page, which is all the gateway reads.
     pub async fn list_tools(&self, timeout: Duration) -> Result<Vec<JsValue>, ClientError> {
-        let result = self.peer.request("tools/list", None, timeout).await?;
+        Ok(self.tools_page(None, timeout).await?.0)
+    }
+
+    /// The tools of a page, and the cursor of the next one.
+    pub async fn tools_page(
+        &self,
+        cursor: Option<JsValue>,
+        timeout: Duration,
+    ) -> Result<(Vec<JsValue>, Option<JsValue>), ClientError> {
+        let params = cursor.map(|cursor| object([("cursor", cursor)]));
+        let result = self.peer.request("tools/list", params, timeout).await?;
         let result =
             shapes::list_tools_result(&result).ok_or(ClientError::InvalidResult("tools/list"))?;
         let Some(JsValue::Array(tools)) = result.get("tools") else {
@@ -142,7 +152,7 @@ impl Client {
             .task_required
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = required;
-        Ok(tools.clone())
+        Ok((tools.clone(), result.get("nextCursor").cloned()))
     }
 
     /// Calls a tool. `outputSchema` is not enforced: the tool has already run, and rejecting its

@@ -374,6 +374,7 @@ impl Memory {
         })?);
         backups.watch(&registry);
         registry.prepare().await?;
+        wiring.admission.forget_previous().await?;
         Ok(Arc::new(Open {
             worker: Worker::new(Runner::new(context, registry.clone()), jobs),
             store,

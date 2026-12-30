@@ -6,12 +6,11 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{AllOn, context, fixtures, repository};
+use common::{AllOn, context, reference};
 use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::{JsValue, parse};
 use hub_memory::sharing::events::{Message, Page};
@@ -38,19 +37,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn node(arguments: &[&Path]) -> Vec<u8> {
-    script("sharing-reference.mjs", arguments)
-}
-
-fn script(name: &str, arguments: &[&Path]) -> Vec<u8> {
-    let output = Command::new("node")
-        .arg(fixtures().join(name))
-        .args(arguments)
-        .env("REPOSITORY", repository())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    output.stdout
+    reference("sharing-reference.mjs", arguments)
 }
 
 /// A memory of one person, as the reference seeds it.
@@ -669,7 +656,7 @@ fn comparable(answers: &[Value], me: &str) -> Vec<String> {
 #[tokio::test]
 async fn the_log_of_a_project_ends_as_in_1_0_3() {
     let directory = scratch("events");
-    script("events-reference.mjs", &[Path::new("build"), &directory]);
+    reference("events-reference.mjs", &[Path::new("build"), &directory]);
     let fixture = fs::read_to_string(directory.join("cases.json")).unwrap();
     let fixture = parse(&fixture).unwrap();
     let project = text(&fixture, "project");
@@ -726,7 +713,7 @@ async fn the_log_of_a_project_ends_as_in_1_0_3() {
 #[tokio::test]
 async fn contributions_written_here_are_read_by_1_0_3() {
     let directory = scratch("events-back");
-    script("events-reference.mjs", &[Path::new("build"), &directory]);
+    reference("events-reference.mjs", &[Path::new("build"), &directory]);
     let fixture = fs::read_to_string(directory.join("cases.json")).unwrap();
     let fixture = parse(&fixture).unwrap();
     let project = text(&fixture, "project");
@@ -793,7 +780,7 @@ async fn contributions_written_here_are_read_by_1_0_3() {
     steps.push(json!({ "claim": { "key": "extract:9" } }));
     let file = directory.join("back.json");
     fs::write(&file, json!([{ "as": 1, "steps": steps }]).to_string()).unwrap();
-    let answers = script("events-reference.mjs", &[Path::new("accept"), &file]);
+    let answers = reference("events-reference.mjs", &[Path::new("accept"), &file]);
     let answers: Value = serde_json::from_slice(&answers).unwrap();
     let answers = answers[0].as_array().unwrap();
     for (step, answer) in answers.iter().enumerate() {

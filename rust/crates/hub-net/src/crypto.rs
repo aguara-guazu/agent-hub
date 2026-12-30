@@ -59,7 +59,7 @@ fn decode(value: &str, code: &'static str) -> Result<Vec<u8>, NetError> {
 }
 
 /// `Buffer.from(text, 'base64')`: both alphabets, other characters skipped, `=` ends the data.
-pub(crate) fn lenient_base64(text: &str) -> Vec<u8> {
+pub fn lenient_base64(text: &str) -> Vec<u8> {
     let mut symbols: String = text
         .chars()
         .take_while(|c| *c != '=')

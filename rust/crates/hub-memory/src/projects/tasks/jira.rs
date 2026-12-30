@@ -404,10 +404,11 @@ pub fn mirror(
         let url = issue.url.clone().or(browse);
         let site = issue.site.clone().or(owner_site.map(str::to_owned));
         let site = site.unwrap_or_default();
+        // The same issue may be there twice, with its site and from when it was not known.
         let current = one(
             sql,
             "SELECT * FROM tasks WHERE kind='jira' AND external_key=$1 AND (external_site=$2 OR \
-             (external_site='' AND project_id=$3))",
+             (external_site='' AND project_id=$3)) ORDER BY external_site=$2 DESC",
             &[
                 issue.key.as_str().into(),
                 site.as_str().into(),

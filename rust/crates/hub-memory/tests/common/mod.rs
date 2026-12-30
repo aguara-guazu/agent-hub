@@ -2,6 +2,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 use hub_contracts::modules::ModuleId;
@@ -187,4 +188,25 @@ impl Dice {
         let pieces: Vec<&str> = (0..length).map(|_| self.pick(pieces)).collect();
         pieces.join(between)
     }
+}
+
+/// What a program of `fixtures` writes. The folder it works in is removed once it ended: Windows
+/// does not remove a file that is open.
+pub fn reference(program: &str, arguments: &[&Path]) -> Vec<u8> {
+    let scratch = std::env::temp_dir().join(format!("hub-reference-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut node = Command::new("node");
+    for variable in ["TMPDIR", "TEMP", "TMP"] {
+        node.env(variable, &scratch);
+    }
+    let output = node
+        .arg(fixtures().join(program))
+        .args(arguments)
+        .env("REPOSITORY", repository())
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(scratch).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    output.stdout
 }

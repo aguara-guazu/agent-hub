@@ -14,19 +14,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hub_contracts::interhub::{INTERHUB_JOIN_OPERATION, INTERHUB_JOIN_TIMEOUT_MS};
 use hub_js::JsValue;
-use hub_mcp::child::{self, ChildServer};
+use hub_mcp::child::{ChildServer, Errors};
 use hub_mcp::client::{Client, ClientError};
-use hub_mcp::http::{self, AuthProvider, HttpOptions, RetryBudget};
-use hub_mcp::network;
-use hub_mcp::oauth::{
-    AUTH_OAUTH, AUTHORIZATION_REQUIRED_MESSAGE, OAuthStore, Provider, ProviderOptions,
-};
+use hub_mcp::http::RetryBudget;
+use hub_mcp::oauth::{AUTH_OAUTH, AUTHORIZATION_REQUIRED_MESSAGE, OAuthStore};
 use hub_mcp::protocol::error_code;
 use hub_mcp::transport::Channels;
 
 use crate::memory_bridge::is_memory_url;
-use crate::platform::child_env;
 use crate::policy::args_digest;
+use crate::reach::{self, Accounts, Unreachable};
 use crate::secrets::SecretResolver;
 use crate::spec::UpstreamSpec;
 
@@ -321,10 +318,29 @@ async fn connect_client(
     })
 }
 
-fn references(pairs: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
-    pairs
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
+fn unreachable(spec: &UpstreamSpec, error: &Unreachable) -> UpstreamError {
+    let reason = match error {
+        Unreachable::Secret(error) => format!("SecretError: {error}"),
+        Unreachable::Start(error) => {
+            let detail = match error.kind() {
+                std::io::ErrorKind::NotFound => "ENOENT".to_owned(),
+                _ => error.to_string(),
+            };
+            format!(
+                "no se pudo conectar: Error: spawn {} {detail}",
+                spec.command
+            )
+        }
+        Unreachable::InvalidUrl => "la url del server no es valida".to_owned(),
+        Unreachable::NoHttpClient => "no se pudo preparar el cliente HTTP".to_owned(),
+        Unreachable::NoAccounts => {
+            "este gateway no tiene almacén OAuth configurado (AGENTHUB_OAUTH_DIR)".to_owned()
+        }
+        Unreachable::Unauthorized => AUTHORIZATION_REQUIRED_MESSAGE.to_owned(),
+        Unreachable::Account(error) => format!("no se pudo conectar: Error: {error}"),
+        Unreachable::Header(error) => format!("no se pudo conectar: TypeError: {error}"),
+    };
+    UpstreamError::connect(&spec.slug, reason)
 }
 
 /// A stdio server as a child process on this machine.
@@ -354,39 +370,8 @@ impl Runtime for HostProcessRuntime {
                     "el server stdio no declara comando",
                 ));
             }
-            let secrets = self
-                .resolver
-                .resolve_env(references(&spec.secret_refs))
-                .map_err(|error| {
-                    UpstreamError::connect(&spec.slug, format!("SecretError: {error}"))
-                })?;
-            let overrides = spec
-                .env
-                .iter()
-                .map(|(name, value)| (name.clone(), Some(value.clone())))
-                .chain(
-                    secrets
-                        .into_iter()
-                        .map(|(name, value)| (name, Some(value.expose().to_owned()))),
-                );
-            let cwd = Some(spec.cwd.as_str()).filter(|cwd| !cwd.is_empty());
-            let (channels, child) =
-                child::spawn(&spec.command, &spec.args, child_env(overrides), cwd).map_err(
-                    |error| {
-                        let detail = if error.kind() == std::io::ErrorKind::NotFound {
-                            "ENOENT".to_owned()
-                        } else {
-                            error.to_string()
-                        };
-                        UpstreamError::connect(
-                            &spec.slug,
-                            format!(
-                                "no se pudo conectar: Error: spawn {} {detail}",
-                                spec.command
-                            ),
-                        )
-                    },
-                )?;
+            let (channels, child) = reach::start(spec, &self.resolver, Errors::Discarded)
+                .map_err(|error| unreachable(spec, &error))?;
             let connection =
                 connect_client(&spec.slug, channels, Some(child), self.connect_timeout).await?;
             Ok(Arc::new(connection) as Arc<dyn UpstreamConnection>)
@@ -424,93 +409,28 @@ impl Runtime for RemoteHttpRuntime {
         spec: &'a UpstreamSpec,
     ) -> BoxFuture<'a, Result<Arc<dyn UpstreamConnection>, UpstreamError>> {
         Box::pin(async move {
-            let failure = |reason: String| UpstreamError::connect(&spec.slug, reason);
             if spec.url.is_empty() {
-                return Err(failure("el server http no declara url".into()));
+                let reason = "el server http no declara url";
+                return Err(UpstreamError::connect(&spec.slug, reason));
             }
-            let secrets = self
-                .resolver
-                .resolve_headers(references(&spec.secret_refs))
-                .map_err(|error| failure(format!("SecretError: {error}")))?;
-            // A secret replaces the literal header of the same name.
-            let mut headers: Vec<_> = spec
-                .headers
-                .iter()
-                .filter(|(name, _)| !secrets.iter().any(|(secret, _)| secret == name))
-                .map(|(name, value)| (name.clone(), hub_contracts::Secret::new(value.as_str())))
-                .collect();
-            headers.extend(secrets);
-            if reqwest::Url::parse(&spec.url).is_err() {
-                return Err(failure("la url del server no es valida".into()));
-            }
-            let remote = network::remote_client()
-                .map_err(|_| failure("no se pudo preparar el cliente HTTP".into()))?;
-            // Passive mode: the saved tokens are used and refreshed, nothing is registered or
-            // opened.
-            let auth = if spec.auth == AUTH_OAUTH {
-                let Some(store) = &self.oauth_store else {
-                    return Err(failure(
-                        "este gateway no tiene almacén OAuth configurado (AGENTHUB_OAUTH_DIR)"
-                            .into(),
-                    ));
-                };
-                let server_id = if spec.id.is_empty() {
-                    &spec.slug
-                } else {
-                    &spec.id
-                };
-                let has_tokens = store
-                    .has_tokens(server_id)
-                    .map_err(|error| failure(format!("no se pudo conectar: Error: {error}")))?;
-                if !has_tokens {
-                    return Err(failure(AUTHORIZATION_REQUIRED_MESSAGE.into()));
-                }
-                let provider = Provider::new(ProviderOptions {
-                    store: store.clone(),
-                    server_id: server_id.clone(),
-                    server_url: spec.url.clone(),
-                    redirect_url: self.redirect_url.clone(),
-                    interactive: false,
-                    client: remote.clone(),
-                    headers: headers
-                        .iter()
-                        .map(|(name, value)| {
-                            (name.clone(), hub_contracts::Secret::new(value.expose()))
-                        })
-                        .collect(),
-                })
-                .map_err(|error| failure(format!("no se pudo conectar: Error: {error}")))?;
-                Some(Arc::new(provider) as Arc<dyn AuthProvider>)
-            } else {
-                None
+            let accounts = Accounts {
+                store: self.oauth_store.as_ref(),
+                redirect_url: &self.redirect_url,
             };
-            // The memory upstream is the local core: its restarts are waited out.
-            let resilient = is_memory_url(&spec.url);
-            let client = if resilient {
-                network::loopback_client()
-                    .map_err(|_| failure("no se pudo preparar el cliente HTTP".into()))?
-            } else {
-                remote
-            };
-            let retry = resilient.then(RetryBudget::default);
+            // The memory upstream is the local core.
+            let retry = is_memory_url(&spec.url).then(RetryBudget::default);
             let timeout = retry.map_or(self.connect_timeout, |retry| {
                 self.connect_timeout
                     .max(retry.max_wait + Duration::from_secs(10))
             });
-            let oauth = auth.is_some();
-            let channels = http::connect(HttpOptions {
-                client,
-                url: spec.url.clone(),
-                headers,
-                auth,
-                retry,
-            })
-            .map_err(|error| failure(format!("no se pudo conectar: TypeError: {error}")))?;
+            let channels = reach::remote(spec, &self.resolver, accounts, retry)
+                .map_err(|error| unreachable(spec, &error))?;
             let connection = connect_client(&spec.slug, channels, None, timeout)
                 .await
                 .map_err(|error| {
-                    if oauth && error.reason.contains(AUTHORIZATION_REQUIRED_MESSAGE) {
-                        failure(AUTHORIZATION_REQUIRED_MESSAGE.into())
+                    let refused = error.reason.contains(AUTHORIZATION_REQUIRED_MESSAGE);
+                    if spec.auth == AUTH_OAUTH && refused {
+                        UpstreamError::connect(&spec.slug, AUTHORIZATION_REQUIRED_MESSAGE)
                     } else {
                         error
                     }
