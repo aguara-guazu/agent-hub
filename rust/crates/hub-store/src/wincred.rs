@@ -10,6 +10,7 @@ use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
 use windows_sys::Win32::Security::Credentials::{
     CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,
 };
+use zeroize::Zeroizing;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -29,7 +30,7 @@ pub(crate) fn read(target: &str) -> io::Result<Option<Secret<String>>> {
     }
     // SAFETY: a successful read returns a structure that stays valid until `CredFree`, with a
     // blob of `CredentialBlobSize` bytes when that size is not zero.
-    let units: Vec<u16> = unsafe {
+    let units: Zeroizing<Vec<u16>> = Zeroizing::new(unsafe {
         let found = &*credential;
         let size = found.CredentialBlobSize as usize;
         let blob = if size == 0 {
@@ -42,10 +43,15 @@ pub(crate) fn read(target: &str) -> io::Result<Option<Secret<String>>> {
             .iter()
             .map(|&pair| u16::from_le_bytes(pair))
             .collect()
-    };
+    });
     // SAFETY: allocated by `CredReadW` and not used afterwards.
     unsafe { CredFree(credential.cast()) };
-    let value = String::from_utf16_lossy(&units);
+    // Room for every unit up front: a string that grows leaves copies of the secret behind.
+    let mut value = Zeroizing::new(String::with_capacity(units.len() * 3));
+    value.extend(
+        char::decode_utf16(units.iter().copied())
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
     // 1.0.1 drops a leading byte order mark from what it reads.
     let value = value.strip_prefix('\u{feff}').unwrap_or(&value);
     Ok(Some(Secret::new(value.to_owned())))
