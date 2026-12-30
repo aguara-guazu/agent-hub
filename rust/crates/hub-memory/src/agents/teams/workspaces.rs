@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 use base64::Engine;
@@ -133,6 +134,9 @@ fn identity(path: &Path) -> io::Result<(String, String)> {
 fn identity(_: &Path) -> io::Result<(String, String)> {
     Ok(("0".into(), "0".into()))
 }
+
+/// Asks, as many times as it is needed, whether something may still be done.
+pub type Ask<'a> = &'a (dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync);
 
 impl Workspaces {
     /// A folder that is in no repository. Everything else that Git refuses is a fault to repair,
@@ -371,11 +375,7 @@ impl Workspaces {
     /// Takes away a working tree that the hub made, when it holds nothing of anybody and nobody
     /// is in it. Gives what happened.
     #[cfg(unix)]
-    pub async fn retire(
-        &self,
-        workspace: &Workspace,
-        closed: impl AsyncFn() -> bool,
-    ) -> Result<&'static str> {
+    pub async fn retire(&self, workspace: &Workspace, closed: Ask<'_>) -> Result<&'static str> {
         let path = Path::new(&workspace.path);
         let unique = path.file_name().map(|name| name.to_string_lossy());
         let unique = unique.unwrap_or_default();
@@ -419,7 +419,7 @@ impl Workspaces {
     }
 
     #[cfg(windows)]
-    pub async fn retire(&self, _: &Workspace, _: impl AsyncFn() -> bool) -> Result<&'static str> {
+    pub async fn retire(&self, _: &Workspace, _: Ask<'_>) -> Result<&'static str> {
         Ok("unsupported")
     }
 

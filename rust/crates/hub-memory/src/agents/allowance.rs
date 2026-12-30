@@ -468,7 +468,7 @@ pub struct Availability {
 }
 
 impl Availability {
-    fn unknown(reason: &'static str, pools: Vec<Snapshot>) -> Self {
+    pub(super) fn unknown(reason: &'static str, pools: Vec<Snapshot>) -> Self {
         Self {
             status: State::Unknown,
             reason: Some(reason),
