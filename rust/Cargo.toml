@@ -11,6 +11,7 @@ publish = false
 
 # Exact versions, shared by every crate. Member manifests reference them with `workspace = true`.
 [workspace.dependencies]
+hub-gateway = { path = "crates/hub-gateway" }
 hub-contracts = { path = "crates/hub-contracts" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }

@@ -1,0 +1,19 @@
+//! The local daemon (`packages/daemon`): what it keeps on disk and how it follows the hub.
+
+pub mod config;
+mod js;
+pub mod naming;
+pub mod state;
+pub mod sync;
+
+/// A failure with the text the person sees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}

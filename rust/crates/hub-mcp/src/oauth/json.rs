@@ -32,8 +32,17 @@ pub(super) fn remove(object: &mut JsValue, key: &str) {
     }
 }
 
+/// Sort key of the property order of ordinary objects: array indexes first.
+fn property_rank(key: &JsString) -> (u8, u32) {
+    let text = key.to_string_lossy();
+    match text.parse::<u32>() {
+        Ok(index) if index != u32::MAX && index.to_string() == text => (0, index),
+        _ => (1, 0),
+    }
+}
+
 /// `JSON.stringify(value, null, 2)`.
-pub(super) fn pretty(value: &JsValue) -> String {
+pub fn pretty(value: &JsValue) -> String {
     let mut out = String::new();
     write(value, 0, &mut out);
     out
@@ -62,7 +71,9 @@ fn write(value: &JsValue, depth: usize, out: &mut String) {
                 }
             }
             JsValue::Object(entries) => {
-                for (key, item) in entries {
+                let mut ordered: Vec<_> = entries.iter().collect();
+                ordered.sort_by_key(|(key, _)| property_rank(key));
+                for (key, item) in ordered {
                     line(out);
                     out.push_str(&hub_js::stringify(&JsValue::String(key.clone())));
                     out.push_str(": ");
