@@ -292,6 +292,12 @@ fn clean_file(
         history.close().map_err(io_error)?;
         return Ok(true);
     }
+    // Nothing of the hub is left, as after a run cut once the file was restored.
+    let absent = |region: &Region| matches!(region_digest(path, region), Ok(None));
+    if regions.iter().all(absent) {
+        history.close().map_err(io_error)?;
+        return Ok(true);
+    }
     let restored = original_bytes.filter(|_| {
         history.untouched(&bytes)
             && original

@@ -413,3 +413,37 @@ fn what_was_written_while_1_0_was_connected_stays() {
     assert!(left.contains("9007199254740993"), "{left}");
     std::fs::remove_dir_all(home).unwrap();
 }
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_cut_disconnection_does_not_rewrite_a_restored_file() {
+    let home = fresh("restored");
+    write(&home, ".claude.json", "{ \"mine\":1.0 }");
+    write(&home, ".codex/config.toml", "a   =   1\n");
+    let before = files(&home);
+    for kind in ["claude_code", "codex_cli"] {
+        assert!(sync(&home, kind, &[]).is_empty());
+    }
+    let (record, kept) = (home.join(".agenthub"), fresh("restored-record"));
+    copy_tree(&record, &kept);
+    assert!(remove_all(&home, &[]).is_empty());
+    assert_eq!(files(&home), before);
+    // Cut after the files were restored and before anything about them was forgotten.
+    std::fs::remove_dir_all(&record).unwrap();
+    copy_tree(&kept, &record);
+    assert!(remove_all(&home, &[]).is_empty());
+    assert_eq!(files(&home), before);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(kept).unwrap();
+}
