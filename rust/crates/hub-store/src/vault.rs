@@ -25,7 +25,7 @@ fn file_url(path: &Path) -> String {
     let text = format!("/{}", text.replace('\\', "/"));
     let mut url = String::from("file://");
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=@_~".contains(&byte) {
+        if byte.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=@_".contains(&byte) {
             url.push(char::from(byte));
         } else {
             url.push_str(&format!("%{byte:02X}"));

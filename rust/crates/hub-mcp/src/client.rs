@@ -67,8 +67,19 @@ fn string(text: &str) -> JsValue {
     JsValue::String(text.into())
 }
 
+/// The connection of a session that did not begin yet.
+struct Unfinished<'a>(Option<&'a Peer>);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(peer) = self.0 {
+            peer.close();
+        }
+    }
+}
+
 impl Client {
-    /// Initializes the session. A failure closes the connection.
+    /// Initializes the session. A failure closes the connection, and so does whoever stops waiting.
     pub async fn connect(
         channels: Channels,
         name: &str,
@@ -80,13 +91,11 @@ impl Client {
             peer: Peer::start(channels, handler),
             task_required: Mutex::default(),
         };
-        match client.initialize(name, version, timeout).await {
-            Ok(()) => Ok(client),
-            Err(error) => {
-                client.peer.close();
-                Err(error)
-            }
-        }
+        let mut unfinished = Unfinished(Some(&client.peer));
+        client.initialize(name, version, timeout).await?;
+        unfinished.0 = None;
+        drop(unfinished);
+        Ok(client)
     }
 
     async fn initialize(

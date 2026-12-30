@@ -23,9 +23,10 @@ use hub_memory::service::{Open, ROUTES};
 use hub_memory::{Body, Cancel, Request, Response, Route, Switches};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, StatusCode};
+use hyper::{Method, StatusCode, Version};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OnceCell;
@@ -238,23 +239,32 @@ impl Server {
     }
 
     async fn answer(self: Arc<Self>, request: hyper::Request<Incoming>) -> Reply {
-        let (shared, first) = self.shared(request.method(), request.headers());
+        let (head, mut incoming) = request.into_parts();
+        if head.version == Version::HTTP_11 && !head.headers.contains_key(header::HOST) {
+            let mut reply = Reply::new(Out::empty());
+            *reply.status_mut() = StatusCode::BAD_REQUEST;
+            let close = HeaderValue::from_static("close");
+            reply.headers_mut().insert(header::CONNECTION, close);
+            return reply;
+        }
+        let (shared, first) = self.shared(&head.method, &head.headers);
         let mut reply = match first {
             Some(reply) => reply,
-            None => match self.route(request).await {
+            None => match self.route(&head, &mut incoming).await {
                 Ok(reply) => reply,
                 Err(error) => refused(&error),
             },
         };
+        body::discard(&mut incoming).await;
         reply.headers_mut().extend(shared);
         reply
     }
 
     async fn route(
         self: &Arc<Self>,
-        request: hyper::Request<Incoming>,
+        head: &Parts,
+        incoming: &mut Incoming,
     ) -> Result<Reply, ContractError> {
-        let (head, incoming) = request.into_parts();
         let (address, method) = (head.uri.path(), &head.method);
         let path = Path::parse(address)?;
         if path.is(MCP) {
@@ -342,7 +352,7 @@ impl Server {
         &self,
         method: &Method,
         headers: &HeaderMap,
-        incoming: Incoming,
+        incoming: &mut Incoming,
     ) -> Result<Reply, ContractError> {
         let given = text(headers, header::AUTHORIZATION).unwrap_or_default();
         if !same_secret(given, self.credential.expose()) {

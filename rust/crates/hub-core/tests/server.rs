@@ -15,6 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Folder, item, items, plain, saved, steps};
 use hmac::{Hmac, Mac};
+use hub_core::store::Store;
 use hub_js::{JsValue, parse, stringify};
 use hub_memory::data::{js, string};
 use sha2::Sha256;
@@ -209,6 +210,9 @@ impl Side {
             self.saved.extend(kept);
             if let Some(only) = string(more.get("only")) {
                 text = common::at(&value, &only);
+                if let Some(promised) = string(more.get("is")) {
+                    assert_eq!(text, promised, "{what}");
+                }
             }
         }
         let mut seen = answer.status.to_string();
@@ -638,6 +642,62 @@ fn upgraded(server: Command, folder: &Path, pages: &Path) -> Vec<String> {
     let query = "SELECT title FROM entities WHERE kind='note'";
     seen.push(memory.query_row(query, [], |row| row.get(0)).unwrap());
     seen
+}
+
+/// Closing with the rest of the body unread would reset the connection.
+#[test]
+fn what_is_too_large_is_refused_with_an_answer() {
+    let (pages, folder) = (Folder::new("large-pages"), Folder::new("large"));
+    console(&pages.0);
+    let port = free_port();
+    let program = Program::start(ours(), &folder.0, &pages.0, port);
+    let body = vec![b' '; 8 * 1024 * 1024];
+    for path in ["/api/auth/login", "/api/nothing", "/api/auth/me"] {
+        for _ in 0..8 {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let answer = send(port, &[head.as_bytes(), &body].concat(), false);
+            let expected = if path.ends_with("login") { 413 } else { 404 };
+            assert_eq!(answer.status, expected, "{path}");
+        }
+    }
+    let nameless = send(port, b"GET /health HTTP/1.1\r\n\r\n", false);
+    assert_eq!((nameless.status, nameless.body.len()), (400, 0));
+    let old = send(port, b"GET /health HTTP/1.0\r\n\r\n", false);
+    assert_eq!(old.status, 200);
+    program.leave();
+}
+
+/// While the app restarts, the program that leaves and the one that arrives may write at once.
+#[test]
+fn two_programs_write_in_the_same_database() {
+    let folder = Folder::new("two-writers");
+    let file = folder.0.join("hub.db");
+    let stores = [(); 2].map(|()| Store::open(&file).unwrap());
+    let turn = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (program, store) in stores.iter().enumerate() {
+            let turn = &turn;
+            scope.spawn(move || {
+                turn.wait();
+                for number in 0..200 {
+                    let key = format!("setting-{program}-{number}");
+                    let done = store.work(|sql| {
+                        let servers = sql.all_servers()?;
+                        sql.set_setting(&key, &servers.len().to_string())
+                    });
+                    done.unwrap();
+                }
+            });
+        }
+    });
+    let count = rusqlite::Connection::open(&file).unwrap();
+    let query = "SELECT count(*) FROM app_settings WHERE key LIKE 'setting-%'";
+    let count: i64 = count.query_row(query, [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 400);
 }
 
 /// The desktop shows what the program says when it does not start.

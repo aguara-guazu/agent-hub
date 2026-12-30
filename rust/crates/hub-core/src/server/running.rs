@@ -25,12 +25,21 @@ pub struct Running {
     background: JoinSet<()>,
 }
 
+/// What a hub does on its own.
+#[derive(Clone, Copy)]
+pub struct Background {
+    /// How often a server that did not answer is asked again; zero is never.
+    pub retry_every: Duration,
+    /// Whether the jobs of the memory run.
+    pub jobs: bool,
+}
+
 /// Opens the memory without waiting for a request, and again while it does not open: meanwhile the
 /// interface works and says so.
-async fn open(hub: Arc<Hub>) {
+async fn open(hub: Arc<Hub>, jobs: bool) {
     loop {
         match hub.memory.open().await {
-            Ok(open) => return open.start(),
+            Ok(open) => return open.start(jobs),
             Err(_) => tokio::time::sleep(OPEN_EVERY).await,
         }
     }
@@ -45,21 +54,20 @@ async fn purge_deleted(hub: Arc<Hub>) {
 }
 
 impl Running {
-    /// `retry_every` is how often a server that did not answer is asked again; zero is never.
     pub fn start(
         hub: Arc<Hub>,
         options: Options,
-        retry_every: Duration,
+        own: Background,
         listener: TcpListener,
     ) -> Result<Self> {
         let (stop, stopping) = Cancel::pair();
         let server = Server::new(hub.clone(), options, stopping);
         let server = server.map_err(|error| ContractError::new(500, error))?;
         let mut background = JoinSet::new();
-        background.spawn(open(hub.clone()));
+        background.spawn(open(hub.clone(), own.jobs));
         background.spawn(purge_deleted(hub.clone()));
-        if !retry_every.is_zero() {
-            background.spawn(retry::forever(hub.clone(), retry_every));
+        if !own.retry_every.is_zero() {
+            background.spawn(retry::forever(hub.clone(), own.retry_every));
         }
         Ok(Self {
             serving: tokio::spawn(Arc::new(server).serve(listener)),

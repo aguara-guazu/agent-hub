@@ -25,12 +25,16 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// What Orca leaves in the environment of its terminals.
+const WORKSPACE: &str = "11111111-1111-4111-8111-111111111111::/synthetic/repo";
+
 fn node(arguments: &[&str]) -> Command {
     let mut command = Command::new("node");
     command
         .arg(manifest().join("tests/fixtures/session-reference.mjs"))
         .args(arguments)
         .env("REPOSITORY", manifest().join("../../.."))
+        .env("ORCA_WORKTREE_ID", WORKSPACE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -665,7 +669,7 @@ async fn bridge(directory: &Path, conversation: &Conversation) -> Observed {
     let emitted = output.clone();
     let options = BridgeOptions {
         agent_id: "agent-1".into(),
-        orca: None,
+        orca: Some(WORKSPACE.into()),
         emit: Arc::new(move |value| {
             let mut text = emitted.lock().unwrap();
             text.push_str(&hub_js::stringify(value));

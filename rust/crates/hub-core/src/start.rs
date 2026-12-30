@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use crate::assembly::{self, Outside};
 use crate::hub::{Config, Hub};
 use crate::server::Options;
-use crate::server::running::Running;
+use crate::server::running::{Background, Running};
 use crate::upgrade;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -52,6 +52,8 @@ pub struct Settings {
     pub long_poll: Duration,
     /// How often a server that did not answer is asked again. Zero is never.
     pub retry_every: Duration,
+    /// Whether the jobs of the memory run.
+    pub jobs: bool,
     /// Whether the catalog starts with the known servers and the skill of the hub.
     pub starter: bool,
     /// It leaves when its standard input ends.
@@ -105,6 +107,7 @@ impl Settings {
             update_secret: secret("AGENTHUB_UPDATE_DRAIN_SECRET"),
             long_poll: Duration::from_secs(number("AGENTHUB_SYNC_LONG_POLL_SECONDS", 25)?),
             retry_every: Duration::from_secs(number("AGENTHUB_PROBE_RETRY_SECONDS", 30)?),
+            jobs: variable("AGENTHUB_MEMORY_WORKER").as_deref() != Some("0"),
             starter: starter
                 .is_none_or(|value| !["0", "false", "no", ""].contains(&value.as_str())),
             lifeline: variable("AGENTHUB_STDIN_LIFELINE").as_deref() == Some("1"),
@@ -234,7 +237,11 @@ pub async fn start(
         console: settings.console.filter(|console| console.is_dir()),
         origins: settings.origins,
     };
-    let running = Running::start(Arc::new(hub), options, settings.retry_every, listener);
+    let own = Background {
+        retry_every: settings.retry_every,
+        jobs: settings.jobs,
+    };
+    let running = Running::start(Arc::new(hub), options, own, listener);
     running.map_err(|error| error.to_string())
 }
 

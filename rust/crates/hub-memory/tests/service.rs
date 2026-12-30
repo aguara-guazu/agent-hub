@@ -683,11 +683,6 @@ async fn it_answers_as_1_0_3() {
             }
             comparable(url, &mut ours);
             comparable(url, &mut theirs);
-            // Nobody started the queue of either.
-            if url.ends_with("/status") && ours[1]["ready"] == true {
-                assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-                assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
-            }
             let differ = apart(&ours, &theirs);
             assert!(differ.is_empty(), "{asked}: {differ:#?}");
         }
@@ -1231,12 +1226,7 @@ async fn compare(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engines_are_set_up_as_in_1_0_3() {
-    let alike = |asked: &Value, ours: &mut Value, theirs: &mut Value| {
-        let url = asked["url"].as_str().unwrap_or_default();
-        if url.ends_with("/status") {
-            assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-            assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
-        }
+    let alike = |_: &Value, ours: &mut Value, theirs: &mut Value| {
         undated(ours);
         undated(theirs);
     };
@@ -1586,10 +1576,6 @@ async fn an_old_copy_comes_in_as_in_1_0_3() {
         if theirs[0] == 500 && ours[0] == 422 {
             ours.take();
             theirs.take();
-        }
-        if ours[1].get("worker").is_some() {
-            assert_eq!(ours[1]["worker"]["state"].take(), "starting");
-            assert_eq!(theirs[1]["worker"]["state"].take(), "stopped");
         }
     };
     compare("old-copies", worlds, alike).await;
@@ -2030,7 +2016,7 @@ async fn after_a_migration_the_file_is_checked_once_nothing_is_going_on() {
     let (watched, memory) = watched(&folder);
     watched.busy.lock().unwrap().work = 1;
     let open = memory.open().await.unwrap();
-    open.start();
+    open.start(true);
     let stored = async || {
         let rows = open.store.context.db.query(marker, vec![]).await.unwrap();
         rows.first()
@@ -2067,7 +2053,7 @@ async fn a_damaged_file_is_told_and_not_read_forever() {
     set(json!({ "state": "claimed", "attempts": 3, "owner": 1, "until": 5 }));
     let failed = async || {
         let memory = memory(&folder);
-        memory.open().await.unwrap().start();
+        memory.open().await.unwrap().start(true);
         // The clock of the test runs ahead of the thread that reads the file.
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_secs(60) {

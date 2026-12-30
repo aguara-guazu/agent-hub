@@ -7,6 +7,7 @@ use hub_js::{JsValue, stringify};
 use hub_mcp::child::{Errors, spawn};
 use hub_mcp::client::{Client, ClientError};
 use hub_mcp::protocol::error_code;
+use hub_mcp::transport::Channels;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -76,4 +77,21 @@ async fn talks_to_the_sdk_server() {
     client.close();
     drop(client);
     server.close().await;
+}
+
+/// Whoever asks may stop waiting before the server answers.
+#[tokio::test]
+async fn an_abandoned_connection_is_closed() {
+    let (outgoing, mut sent) = tokio::sync::mpsc::channel(4);
+    let (answers, incoming) = tokio::sync::mpsc::channel(4);
+    let channels = Channels { outgoing, incoming };
+    let connecting = Client::connect(channels, "agenthub", "0.2.0", LIMIT);
+    let waited = tokio::time::timeout(Duration::from_millis(50), connecting).await;
+    assert!(waited.is_err());
+    assert!(sent.recv().await.is_some());
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while sent.recv().await.is_some() {}
+        answers.closed().await;
+    });
+    assert!(closed.await.is_ok());
 }

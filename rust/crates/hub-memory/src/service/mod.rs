@@ -611,9 +611,8 @@ impl Memory {
 }
 
 impl Open {
-    /// Once the server listens: the queue, and what can wait.
-    pub fn start(self: &Arc<Self>) {
-        self.worker.start();
+    /// Once the server listens: what can wait and, with `jobs`, the queue and the engines.
+    pub fn start(self: &Arc<Self>, jobs: bool) {
         let (open, stopping) = (self.clone(), self.stopping.clone());
         let tidy = tokio::spawn(async move {
             if stopping.or(tokio::time::sleep(TIDY_AFTER)).await.is_some()
@@ -628,9 +627,12 @@ impl Open {
             .background
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let setup = tokio::spawn(self.setup.clone().keep());
         let retire = tokio::spawn(self.backups.clone().retire(self.stopping.clone()));
-        background.extend([tidy, check, setup, retire]);
+        background.extend([tidy, check, retire]);
+        if jobs {
+            self.worker.start();
+            background.push(tokio::spawn(self.setup.clone().keep()));
+        }
     }
 
     fn counts(sql: &Transaction<'_>) -> Result<Data> {
