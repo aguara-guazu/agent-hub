@@ -47,15 +47,34 @@ writeFileSync(snapshotPath, JSON.stringify({
 const directory = integrationDirectory(root, "agent-1")
 const outbox = new MemoryOutbox(directory)
 const env = { PATH: process.env.PATH, HOME: root, AGENTHUB_GATEWAY_SNAPSHOT: snapshotPath }
-const running = gateways.map(([command, ...args]) => {
+const running = []
+const start = async ([command, ...args], at) => {
   const child = spawn(command, [...args, "--agent", "agent-1"], { env, stdio: ["pipe", "pipe", "ignore"] })
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "probe", version: "1" } } })}\n`)
-  return { child, ready: new Promise((done) => child.stdout.once("data", done)), exited: new Promise((done) => child.once("exit", done)) }
-})
-await Promise.all(running.map((item) => item.ready))
+  running[at] = { child, exited: new Promise((done) => child.once("exit", done)) }
+  await new Promise((done) => child.stdout.once("data", done))
+}
 
 const enqueue = (key) => outbox.enqueue({ operation: "finish_notes", args: { reason: "turn_end", key }, meta: {} })
 const queued = () => readdirSync(directory).filter((name) => name.endsWith(".json")).length
+const isNode = ([command]) => command === "node"
+const starting = (which) => Promise.all(gateways.map((gateway, at) => which(gateway) && start(gateway, at)))
+// The watcher of 1.0.3 misses what happens before the system starts it, and then waits for the
+// next change of the folder. It is running once a delivery leaves. The Rust gateway gets no help.
+await starting(isNode)
+if (gateways.some(isNode)) {
+  await enqueue("first")
+  const limit = Date.now() + 60_000
+  while (queued() > 0) {
+    if (Date.now() > limit) throw new Error("the watcher of 1.0.3 did not start")
+    await sleep(100)
+    writeFileSync(join(directory, "wake.json"), "")
+    rmSync(join(directory, "wake.json"))
+  }
+  delete arrived.first
+  delete senders.node
+}
+await starting((gateway) => !isNode(gateway))
 for (let key = 0; key < deliveries; key += 1) {
   await enqueue(`k${key}`)
   if (key % 7 === 0) await sleep(40)
