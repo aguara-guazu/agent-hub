@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::caller::{AgentContext, MCP_ACTOR};
 use crate::context::Switches;
 use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::sql::truthy;
 
 /// Name, description and input schema of every tool, in the order of 1.0.3.
 static TOOLS: LazyLock<Vec<JsValue>> = LazyLock::new(|| match parse(include_str!("tools.json")) {
@@ -153,7 +154,7 @@ impl Registry {
     pub async fn call(&self, mut call: Call) -> Result<JsValue, ContractError> {
         let name = call.operation.clone();
         let argument = |raw: &Option<JsValue>, key: &str| raw.as_ref()?.get(key).cloned();
-        let has_jira = argument(&call.raw, "jira").is_some_and(|value| truthy(&value));
+        let has_jira = truthy(argument(&call.raw, "jira").as_ref());
         ensure_operation(&name, has_jira, |id| self.on(id)).map_err(|off| off.error)?;
 
         let known = self.operations.get(name.as_str()).copied();
@@ -307,16 +308,6 @@ fn tool(name: &str) -> Option<&'static JsValue> {
     TOOLS
         .iter()
         .find(|tool| name_of(tool).as_deref() == Some(name))
-}
-
-fn truthy(value: &JsValue) -> bool {
-    match value {
-        JsValue::Null => false,
-        JsValue::Bool(flag) => *flag,
-        JsValue::Number(number) => *number != 0.0 && !number.is_nan(),
-        JsValue::String(text) => !text.units().is_empty(),
-        JsValue::Array(_) | JsValue::Object(_) => true,
-    }
 }
 
 fn disabled(module: ModuleId, error: ContractError) -> Response {

@@ -4,7 +4,9 @@ pub mod caller;
 pub mod cancel;
 pub mod context;
 pub mod module;
+pub mod projects;
 pub mod registry;
+pub mod sql;
 
 pub use caller::{AgentContext, Caller};
 pub use cancel::{Cancel, CancelHandle};
