@@ -37,7 +37,10 @@ pub use protocol::{
     hello_now, inspect_envelope, inspect_envelope_at, verify_envelope, verify_envelope_at,
     verify_hello, verify_hello_at,
 };
-pub use schema::{VerifiedSharedEvent, verify_shared_event, verify_shared_event_at};
+pub use schema::{
+    VerifiedSharedEvent, validate_invitation, validate_policy, verify_shared_event,
+    verify_shared_event_at,
+};
 pub use session::{PeerSession, ReceivedFrame, authenticate_connection};
 pub use sync::{CommitEvent, CommitResult, StoredEvent, SyncEngine, SyncOutcome, SyncStore};
 pub use wire::{DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, encode_frame};
