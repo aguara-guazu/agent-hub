@@ -13,11 +13,14 @@ use hub_gateway::platform::codex_native_launch;
 use hub_js::JsValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::js::{coerce, number, object, set, text};
 
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
+/// How long the output of an ended process is read. A grandchild may hold it open for good.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -162,10 +165,19 @@ struct State {
     prompt_meta: Option<JsValue>,
 }
 
+/// A packet in turn for the input of the process.
+struct Line {
+    bytes: Vec<u8>,
+    written: oneshot::Sender<()>,
+}
+
 struct Shared {
     format: Format,
     handlers: Handlers,
-    input: tokio::sync::Mutex<Option<ChildStdin>>,
+    /// The only way to the input: one task writes each line whole.
+    lines: mpsc::UnboundedSender<Line>,
+    /// Ends that task, which drops the input and what is still queued.
+    closing: watch::Sender<bool>,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
     /// Asks the owner of the process to terminate or kill it.
@@ -222,22 +234,49 @@ impl Shared {
         });
     }
 
+    /// Queues the packet on the first poll and waits for it to be written. Dropping the wait
+    /// leaves the line in its place.
     async fn write(&self, packet: &JsValue) -> Result<(), ProtocolError> {
         let closed = || error("La sesión de CLI está cerrada.");
-        if self.state().failed.is_some() {
+        if self.state().failed.is_some() || *self.closing.borrow() {
             return Err(closed());
         }
-        let mut input = self.input.lock().await;
-        let pipe = input.as_mut().ok_or_else(closed)?;
-        let line = format!("{}\n", hub_js::stringify(packet));
-        let written = async {
-            pipe.write_all(line.as_bytes()).await?;
-            pipe.flush().await
-        };
-        written.await.map_err(|failure| {
-            self.fail(ProtocolError(failure.to_string()));
-            closed()
-        })
+        let bytes = format!("{}\n", hub_js::stringify(packet)).into_bytes();
+        let (written, done) = oneshot::channel();
+        self.lines
+            .send(Line { bytes, written })
+            .map_err(|_| closed())?;
+        done.await.map_err(|_| closed())
+    }
+}
+
+async fn write_lines(
+    mut pipe: ChildStdin,
+    mut lines: mpsc::UnboundedReceiver<Line>,
+    shared: Arc<Shared>,
+) {
+    let mut closing = shared.closing.subscribe();
+    let writing = async {
+        while let Some(line) = lines.recv().await {
+            if shared.state().failed.is_some() {
+                break;
+            }
+            let written = async {
+                pipe.write_all(&line.bytes).await?;
+                pipe.flush().await
+            };
+            if let Err(failure) = written.await {
+                shared.fail(ProtocolError(failure.to_string()));
+                break;
+            }
+            // The request may have expired meanwhile.
+            let _ = line.written.send(());
+        }
+    };
+    tokio::select! {
+        biased;
+        () = async { let _ = closing.wait_for(|closing| *closing).await; } => {}
+        () = writing => {}
     }
 }
 
@@ -270,7 +309,12 @@ fn send_signal(pid: Option<u32>, signal: rustix::process::Signal) {
 }
 
 /// Owns the process: applies what is asked of it and reports how it ended.
-async fn supervise(mut child: Child, shared: Arc<Shared>, ended: watch::Sender<bool>) {
+async fn supervise(
+    mut child: Child,
+    shared: Arc<Shared>,
+    readers: Vec<JoinHandle<()>>,
+    ended: watch::Sender<bool>,
+) {
     let mut signal = shared.signal.subscribe();
     let status = loop {
         let wanted = *signal.borrow_and_update();
@@ -292,7 +336,15 @@ async fn supervise(mut child: Child, shared: Arc<Shared>, ended: watch::Sender<b
         }
     };
     let reason = status.map_or_else(|failure| failure.to_string(), exit_reason);
+    // What the process wrote before ending may answer the requests in course.
+    let drained = async {
+        for reader in readers {
+            let _ = reader.await;
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drained).await;
     shared.fail(ProtocolError(format!("La CLI terminó ({reason}).")));
+    shared.closing.send_replace(true);
     let _ = ended.send(true);
 }
 
@@ -365,28 +417,34 @@ impl ChatProtocol {
         let mut child = command
             .spawn()
             .map_err(|failure| ProtocolError(failure.to_string()))?;
+        let (lines, queued) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             format,
             handlers,
-            input: tokio::sync::Mutex::new(child.stdin.take()),
+            lines,
+            closing: watch::Sender::new(false),
             state: Mutex::default(),
             changed: watch::Sender::new(0),
             signal: watch::Sender::new(Signal::None),
             #[cfg(unix)]
             pid: child.id(),
         });
+        if let Some(input) = child.stdin.take() {
+            tokio::spawn(write_lines(input, queued, shared.clone()));
+        }
+        let mut readers = Vec::new();
         if let Some(mut errors) = child.stderr.take() {
             let output = shared.handlers.output.clone();
-            tokio::spawn(async move {
+            readers.push(tokio::spawn(async move {
                 let mut buffer = [0; 4096];
                 while let Ok(read @ 1..) = errors.read(&mut buffer).await {
                     output(&String::from_utf8_lossy(&buffer[..read]));
                 }
-            });
+            }));
         }
         if let Some(stream) = child.stdout.take() {
             let shared = shared.clone();
-            tokio::spawn(async move {
+            readers.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(stream).split(b'\n');
                 while let Ok(Some(line)) = lines.next_segment().await {
                     let handled = match hub_js::parse(&String::from_utf8_lossy(&line)) {
@@ -399,10 +457,10 @@ impl ChatProtocol {
                         shared.fail(failure);
                     }
                 }
-            });
+            }));
         }
         let (sender, ended) = watch::channel(false);
-        tokio::spawn(supervise(child, shared.clone(), sender));
+        tokio::spawn(supervise(child, shared.clone(), readers, sender));
         Ok(Self {
             shared,
             ended,
@@ -760,7 +818,7 @@ impl ChatProtocol {
         if *self.ended.borrow() {
             return;
         }
-        self.shared.input.lock().await.take();
+        self.shared.closing.send_replace(true);
         self.shared.raise(Signal::Terminate);
         if tokio::time::timeout(CLOSE_GRACE, self.closed())
             .await
