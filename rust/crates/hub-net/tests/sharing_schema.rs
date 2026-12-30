@@ -66,7 +66,7 @@ fn node_policy_results(texts: &[String]) -> TestResult<Vec<bool>> {
         FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
     ));
     let status = Command::new("node")
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-1.0.1.mjs"))
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-reference.mjs"))
         .arg(&repository)
         .arg(&output)
         .current_dir(&repository)

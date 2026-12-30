@@ -20,7 +20,7 @@ fn fixture() -> TestResult<JsValue> {
     let output =
         std::env::temp_dir().join(format!("agenthub-surrogate-1.0.1-{}", std::process::id()));
     let status = Command::new("node")
-        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-1.0.1.mjs"))
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build-reference.mjs"))
         .arg(&repository)
         .arg(&output)
         .current_dir(&repository)
