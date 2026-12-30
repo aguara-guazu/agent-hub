@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use crate::js;
 
 mod issue;
+mod json;
 
 pub use issue::{Code, Failure, Issue, Segment};
 

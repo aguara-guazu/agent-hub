@@ -14,25 +14,26 @@ use std::time::Duration;
 use common::{AllOn, Nobody, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_js::{JsValue, stringify};
+use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage, Usage};
 use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
-use hub_memory::data::{canonical, hash, js};
+use hub_memory::data::{canonical, hash, js, object};
 use hub_memory::projects::operations::{Neighbors, Projects};
 use hub_memory::projects::tasks::jira::{self, Jira, JiraPages, JiraReader, JiraRequest};
 use hub_memory::projects::{entities, listing, people, records, sources};
-use hub_memory::sharing::Forum;
+use hub_memory::sharing::{Claim, Forum, Shift, Turn};
 use hub_memory::skills::Skills;
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::{
-    AgentContext, Call, Caller, Cancel, Error, Job, JobFailure, JobRun, Module, Registry, Reply,
-    Scope, Signals,
+    AgentContext, Call, Caller, Cancel, CancelHandle, Error, Job, JobEnd, JobFailure, JobRun,
+    Module, Registry, Reply, Scope, Signals,
 };
 use hub_store::{Database, Secret};
 use regress::Regex;
 use serde_json::{Value, json};
 
-const TABLES: [&str; 24] = [
+const TABLES: [&str; 25] = [
     "entities",
     "sources",
     "versions",
@@ -57,6 +58,7 @@ const TABLES: [&str; 24] = [
     "task_events",
     "task_evidence",
     "agent_notes",
+    "connectors",
 ];
 
 /// Whether something changed, and whether the job queue was woken.
@@ -94,8 +96,8 @@ fn reference(memory: &Path, steps: &Path) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-/// Everybody outside: the servers of Jira, the account of the person there and the other people
-/// of a project. They answer what the last step `outside` says, and remember what they were asked.
+/// Everybody outside: the servers of Jira, the account of the person there, the other people of a
+/// project and the models. They answer what the last step `outside` says, and remember what they were asked.
 #[derive(Default)]
 struct Outside {
     says: Mutex<Value>,
@@ -191,6 +193,108 @@ impl Forum for Outside {
     }
 }
 
+impl Shift for Outside {
+    fn turn<'a>(&'a self, version: &'a str, _: &'a AiConfig) -> Reply<'a, Turn> {
+        let turn = match self.says.lock().unwrap()["turn"].as_str() {
+            Some("done") => Turn::Done,
+            Some("theirs") => Turn::Theirs,
+            Some(project) => Turn::Ours(vec![Claim {
+                project: project.to_owned(),
+                key: "key".to_owned(),
+                entity: version.to_owned(),
+            }]),
+            None => Turn::Ours(Vec::new()),
+        };
+        Box::pin(async { Ok(turn) })
+    }
+    fn publish(&self, claims: Vec<Claim>) -> Reply<'_, ()> {
+        for claim in claims {
+            self.remember(json!({ "publish": [claim.project, claim.key, claim.entity] }));
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Made of the characters of a text, to tell texts apart.
+fn vector(text: &str) -> Vec<f64> {
+    let mut vector = [0.25; 8];
+    for unit in text.encode_utf16() {
+        let more = if (unit >> 3) % 2 == 1 { 1.0 } else { -1.0 };
+        vector[usize::from(unit % 8)] += more;
+    }
+    let size = vector.iter().map(|x: &f64| x * x).sum::<f64>().sqrt();
+    vector.iter().map(|x| x / size).collect()
+}
+
+impl Infer for Outside {
+    fn embed<'a>(
+        &'a self,
+        config: &'a AiConfig,
+        texts: Vec<String>,
+        _: bool,
+        _: &'a Cancel,
+    ) -> Reply<'a, Embeddings, JobFailure> {
+        let deaf = self.says.lock().unwrap()["deaf"] == true;
+        self.remember(json!({ "embed": texts }));
+        Box::pin(async move {
+            match deaf {
+                true => Err(JobFailure::default()),
+                false => Ok(Embeddings {
+                    model: config.embedding_model.clone(),
+                    vectors: texts.iter().map(|text| vector(text)).collect(),
+                }),
+            }
+        })
+    }
+
+    fn extract<'a>(
+        &'a self,
+        config: &'a AiConfig,
+        asked: &'a Extraction,
+        _: &'a Cancel,
+    ) -> Reply<'a, Extracted, JobFailure> {
+        let messages = json!([
+            { "role": "system", "content": asked.system },
+            { "role": "user", "content": stringify(&asked.content) },
+        ]);
+        self.remember(json!({
+            "model": config.extraction_model,
+            "messages": messages,
+            "format": (config.extraction != "deepseek").then(|| asked.schema.to_serde()),
+            "stream": false,
+        }));
+        let answer = self.take("model");
+        let provider = match config.extraction.as_str() {
+            "deepseek" => "DeepSeek",
+            _ => "El modelo local",
+        };
+        let message = format!(
+            "{provider} no respondió a tiempo o cortó la conexión; se reintentará automáticamente."
+        );
+        // The reference explains the form of these answers.
+        let pairs = asked.content.get("pairs").is_some();
+        Box::pin(async move {
+            let answer = answer.ok_or_else(|| ContractError::new(503, &message))?;
+            let answer = match pairs {
+                true => serde_json::from_str(&answer.to_string().replace('#', "f")).unwrap(),
+                false => answer,
+            };
+            Ok(Extracted {
+                answer,
+                usage: Usage {
+                    input_tokens: 3.0,
+                    output_tokens: 4.0,
+                    model: "answered".to_owned(),
+                },
+            })
+        })
+    }
+
+    fn pdf_page<'a>(&'a self, file: Vec<u8>, page: u32, cancel: &'a Cancel) -> Reply<'a, PdfPage> {
+        Nobody.pdf_page(file, page, cancel)
+    }
+}
+
 struct World {
     outside: Arc<Outside>,
     store: Store,
@@ -204,8 +308,8 @@ struct Heard {
     said: Mutex<Vec<JsValue>>,
     during: Value,
     db: Database,
+    stop: CancelHandle,
     cancel: Cancel,
-    stopped: AtomicBool,
 }
 
 impl JobRun for Heard {
@@ -215,7 +319,7 @@ impl JobRun for Heard {
         let now = self.during["at"] == json!(said.len());
         Box::pin(async move {
             if now && self.during["stop"] == true {
-                self.stopped.store(true, Ordering::SeqCst);
+                self.stop.cancel();
             }
             if let Some(query) = self.during["sql"].as_str().filter(|_| now) {
                 self.db.query(query.to_owned(), vec![]).await.unwrap();
@@ -227,7 +331,7 @@ impl JobRun for Heard {
         &self.cancel
     }
     fn check(&self) -> Result<(), JobFailure> {
-        match self.stopped.load(Ordering::SeqCst) {
+        match self.cancel.is_cancelled() {
             true => Err(JobFailure::default()),
             false => Ok(()),
         }
@@ -240,11 +344,12 @@ fn open(memory: &Path) -> World {
     let outside = Arc::new(Outside::default());
     let neighbors = Neighbors {
         forum: outside.clone(),
+        shift: outside.clone(),
         jira: Jira {
             web: outside.clone(),
             reader: outside.clone(),
         },
-        ..neighbors(Arc::new(Nobody))
+        ..neighbors(outside.clone())
     };
     let projects = Arc::new(Projects::new(store.clone(), neighbors));
     let modules: Vec<Arc<dyn Module>> = vec![
@@ -479,30 +584,53 @@ async fn run(world: &World, step: &str, args: Vec<Value>) -> Result<JsValue, Err
             Ok(js(done?))
         }
         "tidy" => {
-            let job = Job {
-                id: String::new(),
-                kind: "tidy_memory".to_owned(),
-                payload: JsValue::from(&args[0]),
-                attempts: 1,
-                max_attempts: 5,
+            let (said, end) = work(world, "tidy_memory", &args).await;
+            end.map(|_| said)
+        }
+        "job" => {
+            let (said, end) = work(world, &id, &args[1..]).await;
+            let end = match end.map_err(ContractError::from) {
+                Ok(JobEnd::Completed) => ("end", js("done")),
+                Ok(JobEnd::Later(_)) => ("end", js("waiting")),
+                Err(error) => {
+                    let message = match error.status {
+                        500 => "error interno",
+                        _ => error.message.as_str(),
+                    };
+                    let told = vec![js(f64::from(error.status)), js(message)];
+                    ("refused", JsValue::Array(told))
+                }
             };
-            let heard = Heard {
-                said: Mutex::default(),
-                during: args.get(1).cloned().unwrap_or_default(),
-                db: world.store.context.db.clone(),
-                cancel: Cancel::never(),
-                stopped: AtomicBool::new(false),
-            };
-            match world.projects.run_job(&job, &heard).await {
-                Ok(_) => Ok(JsValue::Array(heard.said.into_inner().unwrap())),
-                Err(JobFailure {
-                    error: Some(error), ..
-                }) => Err((*error).into()),
-                Err(_) => Err(Error::Store(hub_store::Error::rejected("stopped"))),
-            }
+            Ok(object([("seen", said), end]))
         }
         other => panic!("{other}"),
     }
+}
+
+/// What a job of `kind` told of itself, and how it ended. After its payload comes what happens
+/// while it works.
+async fn work(world: &World, kind: &str, args: &[Value]) -> (JsValue, Result<JobEnd, Error>) {
+    let job = Job {
+        id: "job-1".to_owned(),
+        kind: kind.to_owned(),
+        payload: JsValue::from(&args[0]),
+        attempts: 1,
+        max_attempts: 5,
+    };
+    let (stop, cancel) = Cancel::pair();
+    let heard = Heard {
+        said: Mutex::default(),
+        during: args.get(1).cloned().unwrap_or_default(),
+        db: world.store.context.db.clone(),
+        stop,
+        cancel,
+    };
+    let end = world.projects.run_job(&job, &heard).await;
+    let end = end.map_err(|failure| match failure.error {
+        Some(error) => (*error).into(),
+        None => Error::Store(hub_store::Error::rejected("stopped")),
+    });
+    (JsValue::Array(heard.said.into_inner().unwrap()), end)
 }
 
 fn entities_error(id: &Value) -> Error {
@@ -538,6 +666,10 @@ fn in_order(value: &mut Value, names: &mut Names) {
                 if let ("related_memories", Value::Array(pairs)) = (key.as_str(), &mut *item) {
                     pairs.sort_by_cached_key(|pair| pair_in_order(&mut pair.clone()));
                     pairs.iter_mut().for_each(|pair| drop(pair_in_order(pair)));
+                }
+                if let ("references" | "retained", Value::Array(links)) = (key.as_str(), &mut *item)
+                {
+                    links.sort_by_key(|link| names.replace(link));
                 }
                 if let (true, Value::Array(projects)) = (key == "project_ids", item) {
                     projects.sort_by_key(|project| names.replace(project));
@@ -659,7 +791,7 @@ async fn steps(world: &World, steps: &[Value]) -> (Vec<Value>, Vec<[bool; 2]>) {
 }
 
 /// The changes of which 1.0.3 says nothing.
-const UNTOLD: [&str; 25] = [
+const UNTOLD: [&str; 27] = [
     "save_task",
     "sync_tasks",
     "write_note",
@@ -674,6 +806,8 @@ const UNTOLD: [&str; 25] = [
     "manage_memory",
     "merge",
     "merge_people",
+    "merge_projects",
+    "save_project_company",
     "rebuild_embeddings",
     "reprocess",
     "review_duplicate",
@@ -727,8 +861,14 @@ async fn compare(name: &str) -> (PathBuf, Vec<Value>) {
         if ours.len() != theirs.len() {
             different.push(format!("{table}: {} and {} rows", ours.len(), theirs.len()));
         }
-        let mut ours: Vec<String> = ours.iter().map(|row| left.replace(row)).collect();
-        let mut theirs: Vec<String> = theirs.iter().map(|row| right.replace(row)).collect();
+        let named = |rows: &[Value], names: &mut Names| -> Vec<String> {
+            let name = |row| match table {
+                "changes" => names.answer(row),
+                _ => names.replace(row),
+            };
+            rows.iter().map(name).collect()
+        };
+        let (mut ours, mut theirs) = (named(&ours, &mut left), named(&theirs, &mut right));
         if table == "fragment_projects" {
             ours.sort();
             theirs.sort();
@@ -768,6 +908,18 @@ async fn the_same_tasks_and_notes_leave_the_same_memory_as_1_0_3() {
 }
 
 #[tokio::test]
+async fn the_same_merges_and_drafts_leave_the_same_memory_as_1_0_3() {
+    let (directory, _) = compare("merge").await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn the_same_processing_leaves_the_same_memory_as_1_0_3() {
+    let (directory, _) = compare("process").await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn the_same_changes_leave_the_same_memory_as_1_0_3() {
     let (directory, fixture) = compare("store").await;
     // The content each one stored is the current one for the other, which adds no version.
@@ -796,5 +948,54 @@ async fn the_same_changes_leave_the_same_memory_as_1_0_3() {
         }
     }
     assert!(unchanged >= 8, "{unchanged}");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn one_hub_takes_the_facts_of_a_shared_source_and_publishes_them() {
+    let id = std::process::id();
+    let directory = std::env::temp_dir().join(format!("hub-memory-shift-{id}"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let world = open(&directory);
+    let source = json!({ "kind": "note", "external_id": "a", "title": "A", "text": "Hola" });
+    let source = world.store.ingest(Some(&source), "tester", false);
+    let version = source.await.unwrap().version_id;
+    let config = r#"{"extraction":"ollama","extraction_model":"m"}"#;
+    let query = "INSERT INTO settings(key,value) VALUES('ai',$1)";
+    let db = &world.store.context.db;
+    db.query(query, vec![config.into()]).await.unwrap();
+    let process = async |says: Value, more: Value| {
+        *world.outside.says.lock().unwrap() = says;
+        let mut payload = json!({ "version_id": version });
+        let asked = payload.as_object_mut().unwrap();
+        asked.extend(more.as_object().unwrap().clone());
+        let (said, end) = work(&world, "process", &[payload]).await;
+        let asked = std::mem::take(&mut *world.outside.asked.lock().unwrap());
+        let published = asked
+            .into_iter()
+            .filter(|asked| asked["publish"].is_array());
+        (said.to_serde(), end.ok(), published.collect::<Vec<Value>>())
+    };
+
+    let (said, end, published) = process(json!({ "turn": "theirs" }), json!({})).await;
+    assert_eq!(said, json!([{ "stage": "waiting_for_peer" }]));
+    assert_eq!(end, Some(JobEnd::Later(Duration::from_secs(30))));
+    assert!(published.is_empty());
+
+    // It broke before the facts.
+    let ours = json!({ "turn": "project" });
+    let (_, end, published) = process(ours, json!({})).await;
+    assert_eq!((end, published.len()), (None, 0));
+
+    let ours = json!({ "turn": "project", "model": [{ "facts": [] }] });
+    let (_, end, published) = process(ours.clone(), json!({})).await;
+    assert_eq!(end, Some(JobEnd::Completed));
+    let claim = json!({ "publish": ["project", "key", version] });
+    assert_eq!(published, [claim]);
+
+    // What the person asks for again is only of this hub.
+    let (_, end, published) = process(ours, json!({ "force": true })).await;
+    assert_eq!((end, published.len()), (Some(JobEnd::Completed), 0));
+    world.store.context.db.close();
     std::fs::remove_dir_all(directory).unwrap();
 }

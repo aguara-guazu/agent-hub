@@ -50,11 +50,20 @@ pub fn read_blocking<T: Send + 'static>(
 
 type Refused = Arc<Mutex<Option<Error>>>;
 
+/// A part of a transaction whose failure undoes only what it wrote.
+pub fn savepoint<T>(
+    sql: &Transaction<'_>,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let (work, refused) = carried(work);
+    settle(sql.savepoint(work), &refused)
+}
+
 /// The database only knows its own errors: the others travel beside it.
-fn carried<T>(
-    work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+fn carried<T, W: FnOnce(&Transaction<'_>) -> Result<T>>(
+    work: W,
 ) -> (
-    impl FnOnce(&Transaction<'_>) -> hub_store::Result<T> + Send + 'static,
+    impl FnOnce(&Transaction<'_>) -> hub_store::Result<T> + use<T, W>,
     Refused,
 ) {
     let refused = Refused::default();

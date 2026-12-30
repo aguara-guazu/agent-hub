@@ -73,6 +73,14 @@ impl Data {
         }
     }
 
+    pub fn remove(&mut self, key: &str) -> Option<JsValue> {
+        let JsValue::Object(entries) = &mut self.0 else {
+            return None;
+        };
+        let at = entries.iter().position(|(name, _)| *name == key.into())?;
+        Some(entries.remove(at).1)
+    }
+
     /// `Object.assign(this, other)`.
     pub fn assign(&mut self, other: &JsValue) {
         let JsValue::Object(entries) = other else {

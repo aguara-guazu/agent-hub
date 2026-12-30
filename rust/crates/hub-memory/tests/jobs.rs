@@ -15,7 +15,7 @@ use common::{Dice, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::{MODULES, ModuleId};
 use hub_js::JsValue;
-use hub_memory::ai::{AiConfig, Embeddings, Infer, PdfPage};
+use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::jobs::{Runner, Wake, Worker, retain};
 use hub_memory::projects::operations::Projects;
 use hub_memory::sql::{jsons, write};
@@ -174,6 +174,14 @@ impl Infer for Engine {
             })
         })
     }
+    fn extract<'a>(
+        &'a self,
+        _: &'a AiConfig,
+        _: &'a Extraction,
+        _: &'a Cancel,
+    ) -> Reply<'a, Extracted, JobFailure> {
+        Box::pin(async { Err(JobFailure::default()) })
+    }
     fn pdf_page<'a>(&'a self, _: Vec<u8>, _: u32, _: &'a Cancel) -> Reply<'a, PdfPage> {
         Box::pin(async { Err(ContractError::internal()) })
     }
@@ -189,9 +197,6 @@ impl Module for Rest {
             "gmail",
             "google_document",
             "google_repair",
-            "process",
-            "describe_source",
-            "dedupe_people",
             "media",
             "recording",
         ]

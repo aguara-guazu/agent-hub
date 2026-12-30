@@ -14,6 +14,8 @@ const { MemoryOperations } = await load("operations.js")
 const { defaultAI, Vault } = await load("config.js")
 const { refreshProjectTasks } = await load("projects/tasks.js")
 const { tidyMemory } = await load("projects/memory-maintenance.js")
+const { MemoryAI } = await load("ai.js")
+const { runProjectJob } = await load("projects/jobs.js")
 
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
@@ -39,7 +41,36 @@ const jiraMcp = async ({ key, site, agentId, updatedMinutes }, onPage) => {
     await onPage(page.issues, page.site)
   }
 }
-const operations = new MemoryOperations(store, {}, undefined, vault, fetcher, jiraMcp)
+const settings = async () => ({ ...defaultAI, ...(await db.query("SELECT value FROM settings WHERE key='ai'"))[0]?.value })
+/** What people said, in a request about pairs of them. 1.0.3 skips numbers and may repeat them: it is compared as if it counted. */
+const samples = (content) => (content.pairs ?? []).flatMap(({ a, b }) => [...a.samples, ...b.samples])
+const model = async (url, { body: sent }) => {
+  const body = JSON.parse(sent)
+  if (url.endsWith("/api/embed")) return Response.json({ embeddings: await embed(body.input) })
+  const [system, user] = body.messages, content = JSON.parse(user.content), said = samples(content)
+  // "#2" in an answer is the second of them.
+  const ids = said.map(({ id }) => id)
+  said.forEach((sample, at) => { sample.id = `f${at + 1}` })
+  asked.push({ model: body.model, messages: [system, { ...user, content: JSON.stringify(content) }], format: body.format ?? null, stream: false })
+  const answer = take("model")
+  if (answer === undefined) throw new Error("no answer")
+  const text = JSON.stringify(answer).replace(/#(\d+)/g, (found, at) => ids[at - 1] ?? found)
+  return Response.json(url.includes("deepseek")
+    ? { choices: [{ finish_reason: "stop", message: { content: text } }], usage: { prompt_tokens: 3, completion_tokens: 4 }, model: "answered" }
+    : { message: { content: text }, prompt_eval_count: 3, eval_count: 4, model: "answered" })
+}
+const embed = async (texts) => {
+  asked.push({ embed: texts })
+  if (says.deaf) throw new Error("no answer")
+  return texts.map((text) => {
+    const vector = Array(8).fill(0.25)
+    for (let i = 0; i < text.length; i++) vector[text.charCodeAt(i) % 8] += (text.charCodeAt(i) >> 3) % 2 ? 1 : -1
+    const size = Math.sqrt(vector.reduce((sum, x) => sum + x * x, 0))
+    return vector.map((x) => x / size)
+  })
+}
+const ai = new MemoryAI(settings, vault, model, {}, undefined, undefined, [], {}, { embed })
+const operations = new MemoryOperations(store, ai, undefined, vault, fetcher, jiraMcp)
 operations.networkGate = () => says.closed !== true
 operations.sharing.message = async (project, text, _until, _member, _agent, _reply, agent) => {
   asked.push({ project, text, session: agent.session_id })
@@ -83,13 +114,25 @@ const run = {
   refresh: ([id, sinceMinutes]) => refreshProjectTasks(store, vault, id, "assistant", { fetcher, jiraMcp, sinceMinutes: sinceMinutes ?? undefined }),
   // What happens when the job tells its progress for the `at`-th time.
   tidy: async ([payload, during]) => {
-    const seen = [], stop = new AbortController(), settings = (await db.query("SELECT value FROM settings WHERE key='ai'"))[0]?.value
-    const result = await tidyMemory(store, { ...defaultAI, ...settings }, payload, stop.signal, async (value) => {
-      if (seen.push(value) !== during?.at) return
+    const seen = [], stop = new AbortController()
+    const result = await tidyMemory(store, await settings(), payload, stop.signal, async (value) => {
+      if (seen.push(structuredClone(value)) !== during?.at) return
       if (during.sql) await db.query(during.sql)
       if (during.stop) stop.abort()
     })
     return [...seen, result]
+  },
+  job: async ([kind, payload, during, shared]) => {
+    const seen = [], stop = new AbortController()
+    const progress = async (value) => {
+      if (seen.push(structuredClone(value)) !== during?.at) return
+      if (during.sql) await db.query(during.sql)
+      if (during.stop) stop.abort()
+    }
+    const services = { store, ai, loadSettings: settings, sharingEnabled: () => Boolean(shared), workerId: "worker" }
+    try { return { seen, end: await runProjectJob(services, { id: "job-1", kind, payload }, stop.signal, progress) } } catch (error) {
+      return { seen, refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] }
+    }
   },
 }
 for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
@@ -100,7 +143,7 @@ for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
   notices.push(told)
 }
 const tables = {}
-for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history", "rules", "tasks", "task_events", "task_evidence", "agent_notes"])
+for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history", "rules", "tasks", "task_events", "task_evidence", "agent_notes", "connectors"])
   tables[table] = await db.query(`SELECT * FROM ${table} ORDER BY rowid`)
 let originals = []
 try { originals = readdirSync(join(directory, "originals")).sort().map((name) => [name, canonical(JSON.parse(readFileSync(join(directory, "originals", name), "utf8"))) === readFileSync(join(directory, "originals", name), "utf8")]) } catch {}

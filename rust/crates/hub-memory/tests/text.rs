@@ -11,7 +11,7 @@ use common::Dice;
 use hub_js::{JsValue, stringify};
 use hub_memory::connectors::jira_settings::site_url;
 use hub_memory::projects::people::{
-    is_placeholder, name_tokens, names_compatible, names_related, normalize_name,
+    Known, is_placeholder, name_tokens, names_compatible, normalize_name,
 };
 use hub_memory::transcriptions::transcript::{Part, parse_transcript, split_text};
 use serde_json::{Value, json};
@@ -201,7 +201,7 @@ fn transcripts_and_names_are_read_like_1_0_3() {
     for (case, theirs) in names.iter().zip(&theirs("names")) {
         let (a, b, email, other) = case;
         let same = names_compatible(a, b);
-        let near = names_related((a, *email), (b, *other));
+        let near = Known::new(a, *email).is_related(&Known::new(b, *other));
         compatible += usize::from(same);
         related += usize::from(near);
         let ours: Value = json!([

@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use hub_contracts::modules::ModuleId;
 use hub_js::JsValue;
-use hub_memory::ai::{AiConfig, Embeddings, Infer, PdfPage};
+use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
 use hub_memory::log::Log;
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::{Neighbors, Tracking};
 use hub_memory::projects::tasks::jira::{Jira, JiraPages, JiraReader, JiraRequest};
 use hub_memory::schedules::Agenda;
-use hub_memory::sharing::Forum;
+use hub_memory::sharing::{Claim, Forum, Shift, Turn};
 use hub_memory::transcriptions::MediaIndex;
 use hub_memory::{
     AgentContext, Cancel, Context, Error, Host, JobFailure, Reply, Signals, Switches, SystemClock,
@@ -68,6 +68,15 @@ impl Forum for Nobody {
     }
 }
 
+impl Shift for Nobody {
+    fn turn<'a>(&'a self, _: &'a str, _: &'a AiConfig) -> Reply<'a, Turn> {
+        Box::pin(async { Ok(Turn::Ours(Vec::new())) })
+    }
+    fn publish(&self, _: Vec<Claim>) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl JiraReader for Nobody {
     fn read<'a>(&'a self, _: JiraRequest, _: &'a dyn JiraPages) -> Reply<'a, (), JobFailure> {
         Box::pin(async { Err(JobFailure::default()) })
@@ -96,6 +105,14 @@ impl Infer for Nobody {
     ) -> Reply<'a, Embeddings, JobFailure> {
         Box::pin(async { Err(JobFailure::default()) })
     }
+    fn extract<'a>(
+        &'a self,
+        _: &'a AiConfig,
+        _: &'a Extraction,
+        _: &'a Cancel,
+    ) -> Reply<'a, Extracted, JobFailure> {
+        Box::pin(async { Err(JobFailure::default()) })
+    }
     /// The image is the file with the number of the page after it.
     fn pdf_page<'a>(&'a self, file: Vec<u8>, page: u32, _: &'a Cancel) -> Reply<'a, PdfPage> {
         let image = [file, page.to_string().into_bytes()].concat();
@@ -116,6 +133,7 @@ pub fn neighbors(infer: Arc<dyn Infer>) -> Neighbors {
         tracking: Arc::new(Nobody),
         agenda: Arc::new(Nobody),
         forum: Arc::new(Nobody),
+        shift: Arc::new(Nobody),
         jira: Jira {
             web: Arc::new(Nobody),
             reader: Arc::new(Nobody),

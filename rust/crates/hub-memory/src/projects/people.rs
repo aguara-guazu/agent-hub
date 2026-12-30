@@ -78,24 +78,40 @@ pub fn names_compatible(a: &str, b: &str) -> bool {
         || (shared == 1 && (a.first() == b.first() || a.last() == b.last()))
 }
 
-/// Related enough to ask the model, which is more than [`names_compatible`] accepts.
-pub fn names_related(a: (&str, Option<&str>), b: (&str, Option<&str>)) -> bool {
-    let words = |(title, email): (&str, Option<&str>)| {
-        let mut words: HashSet<String> = name_tokens(title).into_iter().collect();
+/// What a profile is compared by. Everybody is compared with everybody, so it is made once.
+pub struct Known {
+    /// As [`normalize_name`] leaves it.
+    pub name: String,
+    /// The words of the name and of the email.
+    words: HashSet<String>,
+    single: bool,
+}
+
+impl Known {
+    pub fn new(title: &str, email: Option<&str>) -> Self {
+        let tokens = name_tokens(title);
+        let single = tokens.len() == 1;
+        let mut words: HashSet<String> = tokens.into_iter().collect();
         words.extend(email_tokens(email));
-        words
-    };
-    let (of_a, of_b) = (words(a), words(b));
-    let shared: Vec<&String> = of_a.intersection(&of_b).collect();
-    if shared.is_empty() {
-        return false;
+        Self {
+            name: normalize_name(title),
+            words,
+            single,
+        }
     }
-    let single = |title: &str| name_tokens(title).len() == 1;
-    of_a.is_subset(&of_b)
-        || of_b.is_subset(&of_a)
-        || shared.len() >= 2
-        || (shared.iter().any(|word| word.encode_utf16().count() >= 4)
-            && (single(a.0) || single(b.0)))
+
+    /// Related enough to ask the model, which is more than [`names_compatible`] accepts.
+    pub fn is_related(&self, other: &Self) -> bool {
+        let shared: Vec<&String> = self.words.intersection(&other.words).collect();
+        if shared.is_empty() {
+            return false;
+        }
+        let long = |word: &&String| word.encode_utf16().count() >= 4;
+        self.words.is_subset(&other.words)
+            || other.words.is_subset(&self.words)
+            || shared.len() >= 2
+            || (shared.iter().any(long) && (self.single || other.single))
+    }
 }
 
 /// The profile a merged one ended in.

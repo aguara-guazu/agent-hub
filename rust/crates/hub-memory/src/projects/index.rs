@@ -15,7 +15,7 @@ use crate::store::Store;
 const ELIGIBLE: &str =
     "e.data->>'memory_state' IS NOT 'archived' AND e.data->>'merged_into' IS NULL";
 /// The fragments of a recording or an image get their vector with their file.
-const NEEDS_TEXT_VECTOR: &str =
+pub(super) const NEEDS_TEXT_VECTOR: &str =
     "COALESCE(f.metadata->>'media_embedding','false') NOT IN ('true','1',1)";
 const RECENTLY: &str = "strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes')";
 const RETRY_MS: i64 = 300_000;

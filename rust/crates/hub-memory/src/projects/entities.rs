@@ -163,7 +163,11 @@ fn check_title(sql: &Transaction<'_>, title: &str, project: Option<&str>) -> Res
     Ok(check(active.is_empty(), &message, 409)?)
 }
 
-fn check_jira_key(sql: &Transaction<'_>, project: Option<&str>, data: &Data) -> Result<()> {
+pub(crate) fn check_jira_key(
+    sql: &Transaction<'_>,
+    project: Option<&str>,
+    data: &Data,
+) -> Result<()> {
     let key = data.get("jira_project_key").filter(|key| truthy(Some(key)));
     let Some(key) = key else {
         return Ok(());
@@ -295,10 +299,12 @@ static JIRA_KEY: LazyLock<Schema> = LazyLock::new(|| {
     let message = "La clave de Jira usa mayúsculas, números o _, por ejemplo POC";
     text_schema().refine_with(jira_key, message)
 });
-static FOLDERS: LazyLock<Schema> = LazyLock::new(|| {
+/// A folder a project is worked in.
+pub(crate) static FOLDER: LazyLock<Schema> = LazyLock::new(|| {
     let folder = text_schema().trim().min(2).max(1000);
-    array(folder.refine_with(absolute, "Cada carpeta debe ser una ruta absoluta")).max(20)
+    folder.refine_with(absolute, "Cada carpeta debe ser una ruta absoluta")
 });
+static FOLDERS: LazyLock<Schema> = LazyLock::new(|| array(FOLDER.clone()).max(20));
 
 fn jira_key(key: &Value) -> Result<bool, &'static str> {
     let key = key.as_str().unwrap_or_default().as_bytes();

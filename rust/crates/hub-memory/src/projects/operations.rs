@@ -1,6 +1,7 @@
 //! The tools of the projects.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
@@ -14,8 +15,8 @@ use hub_js::JsValue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::ai::{Infer, QueryVectors};
-use crate::data::{Data, js, new_id, object as value};
+use crate::ai::{AiConfig, Infer, QueryVectors};
+use crate::data::{Data, js, new_id, object as value, string as string_of, truthy};
 use crate::error::Result;
 use crate::jobs::enqueue;
 use crate::module::{
@@ -26,14 +27,15 @@ use crate::presence::{is_shared, project_for_agent, shared_without_folder};
 use crate::projects::deletion::Farewell;
 use crate::projects::entities::{check_projects, link, require_entity, unlink};
 use crate::projects::people::merge_people;
+use crate::projects::processing::{Asked, Work, process};
 use crate::projects::rules::Again;
 use crate::projects::tasks::jira::Jira;
 use crate::projects::{
-    context, evidence, files, index, listing, memories, notes, records, reviews, rules, search,
-    sources, suggestions, tasks,
+    assistance, context, description, duplicates, evidence, files, index, listing, memories,
+    merging, notes, records, reviews, rules, search, sources, suggestions, tasks,
 };
 use crate::schedules::Agenda;
-use crate::sharing::Forum;
+use crate::sharing::{Forum, Shift, Turn};
 use crate::sql::{json, text, write};
 use crate::store::Store;
 use crate::transcriptions::MediaIndex;
@@ -169,6 +171,14 @@ const OPERATIONS: &[Operation] = &[
     Operation::read("list_notes").input(&notes::LIST).scoped(),
     Operation::write("write_note").input(&notes::WRITE),
     Operation::write("finish_notes").input(&notes::FINISH),
+    Operation::write("merge_projects").input(&merging::INPUT),
+    Operation::read("suggest_projects")
+        .input(&assistance::SUGGEST)
+        .scoped(),
+    Operation::read("draft_profile")
+        .input(&assistance::DRAFT)
+        .scoped(),
+    Operation::write("save_project_company").input(&assistance::COMPANY),
 ];
 
 const ROUTES: &[Route] = &[
@@ -183,6 +193,9 @@ const ROUTES: &[Route] = &[
     Route::new("GET", "/api/memory/originals/:version", Access::Session),
 ];
 
+/// Until asking again whether another hub took the facts of a shared source.
+const PEER_WAIT: Duration = Duration::from_secs(30);
+
 /// The modules this one asks something of.
 #[derive(Clone)]
 pub struct Neighbors {
@@ -192,6 +205,7 @@ pub struct Neighbors {
     pub tracking: Arc<dyn Tracking>,
     pub agenda: Arc<dyn Agenda>,
     pub forum: Arc<dyn Forum>,
+    pub shift: Arc<dyn Shift>,
     pub jira: Jira,
 }
 
@@ -221,6 +235,13 @@ fn take(input: &Value, key: &str) -> (String, Value) {
     (taken.unwrap_or_default(), Value::Object(rest))
 }
 
+fn version_of(payload: &JsValue) -> String {
+    let version = payload.get("version_id");
+    version
+        .and_then(|id| string_of(Some(id)))
+        .unwrap_or_default()
+}
+
 fn typed<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, ContractError> {
     serde_json::from_value(input.clone()).map_err(|_| ContractError::internal())
 }
@@ -233,6 +254,56 @@ impl Projects {
             neighbors,
             queries,
         }
+    }
+
+    fn work<'a>(&'a self, config: &'a AiConfig, run: &'a dyn JobRun) -> Work<'a> {
+        Work {
+            store: &self.store,
+            infer: &*self.neighbors.infer,
+            config,
+            run,
+        }
+    }
+
+    /// The job `process`. The facts of a source that is shared are taken by one of its hubs.
+    async fn process(&self, job: &Job, run: &dyn JobRun) -> Result<JobEnd, JobFailure> {
+        let mut config = self.store.read(AiConfig::load).await?;
+        let told = |key: &str| run.progress(value([(key, js(true))]));
+        if truthy(job.payload.get("index_only")) {
+            config.extraction = "disabled".into();
+            told("index_only").await?;
+        }
+        let asked = Asked::of(&job.payload);
+        let version = version_of(&job.payload);
+        let turn = match asked == Asked::default() {
+            true => self.neighbors.shift.turn(&version, &config).await?,
+            false => Turn::Ours(Vec::new()),
+        };
+        let claims = match turn {
+            Turn::Ours(claims) => claims,
+            Turn::Done => {
+                config.extraction = "disabled".into();
+                told("shared_result_reused").await?;
+                Vec::new()
+            }
+            Turn::Theirs => {
+                run.progress(value([("stage", js("waiting_for_peer"))]))
+                    .await?;
+                return Ok(JobEnd::Later(PEER_WAIT));
+            }
+        };
+        if asked.identity_only {
+            told("identity_only").await?;
+        }
+        if asked.projects_only {
+            told("projects_only").await?;
+        }
+        let extracted = process(self.work(&config, run), &version, asked, &job.id).await?;
+        if extracted {
+            self.neighbors.shift.publish(claims).await?;
+        }
+        self.store.changed();
+        Ok(JobEnd::Completed)
     }
 
     /// An agent keeps to the project it is in unless the person asked for another one.
@@ -660,6 +731,20 @@ impl Projects {
                 let jira = &self.neighbors.jira;
                 Ok(tasks::jira::sync(store, jira, &input, &author, agent).await?)
             }
+            "merge_projects" => {
+                store
+                    .change(move |sql| merging::merge(sql, &input, &actor))
+                    .await
+            }
+            "suggest_projects" => assistance::suggest(store, &self.queries, input, scope).await,
+            "draft_profile" => {
+                assistance::draft(store, &*self.neighbors.infer, &input, &cancel).await
+            }
+            "save_project_company" => {
+                store
+                    .change(move |sql| assistance::save_company(sql, &input, &author))
+                    .await
+            }
             "task_stats" => {
                 let now = store.context.clock.now_ms();
                 store
@@ -731,7 +816,13 @@ impl Module for Projects {
     }
 
     fn jobs(&self) -> &'static [&'static str] {
-        &["index_entities", "tidy_memory"]
+        &[
+            "process",
+            "describe_source",
+            "index_entities",
+            "tidy_memory",
+            "dedupe_people",
+        ]
     }
 
     fn call(&self, call: Call) -> Reply<'_, JsValue> {
@@ -741,6 +832,17 @@ impl Module for Projects {
     fn run_job<'a>(&'a self, job: &'a Job, run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
         Box::pin(async {
             match job.kind.as_str() {
+                "process" => return self.process(job, run).await,
+                "describe_source" => {
+                    let config = self.store.read(AiConfig::load).await?;
+                    let version = version_of(&job.payload);
+                    description::describe(self.work(&config, run), &version).await?;
+                }
+                "dedupe_people" => {
+                    let config = self.store.read(AiConfig::load).await?;
+                    duplicates::dedupe(self.work(&config, run)).await?;
+                    self.store.changed();
+                }
                 "index_entities" => {
                     index::index(&self.store, &*self.neighbors.infer, run).await?;
                 }

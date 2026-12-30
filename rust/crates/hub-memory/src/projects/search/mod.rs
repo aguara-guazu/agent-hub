@@ -55,7 +55,7 @@ impl Ranking {
 }
 
 /// The parameters of `vec_distance` and of the model it belongs to.
-fn vector_params(found: &Embeddings) -> [Param; 3] {
+pub(crate) fn vector_params(found: &Embeddings) -> [Param; 3] {
     let vector = found.vectors.first().map(Vec::as_slice).unwrap_or_default();
     [
         Param::Vector(normalized(vector)),

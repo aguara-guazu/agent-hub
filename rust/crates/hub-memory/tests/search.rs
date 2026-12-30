@@ -13,7 +13,10 @@ use common::{AllOn, Dice, Nobody, context, fixtures, repository};
 use hub_contracts::ContractError;
 use hub_contracts::memory::SEARCH_INPUT;
 use hub_js::{JsValue, parse, stringify};
-use hub_memory::ai::{AiConfig, Embeddings, Infer, NATIVE_EMBEDDING_MODEL, PdfPage, QueryVectors};
+use hub_memory::ai::{
+    AiConfig, Embeddings, Extracted, Extraction, Infer, NATIVE_EMBEDDING_MODEL, PdfPage,
+    QueryVectors,
+};
 use hub_memory::projects::search::{global, search};
 use hub_memory::store::Store;
 use hub_memory::{Cancel, Error, JobFailure, Reply, Scope, Signals};
@@ -88,6 +91,14 @@ impl Infer for Given {
                 vectors: vec![vector],
             })
         })
+    }
+    fn extract<'a>(
+        &'a self,
+        _: &'a AiConfig,
+        _: &'a Extraction,
+        _: &'a Cancel,
+    ) -> Reply<'a, Extracted, JobFailure> {
+        Box::pin(async { Err(JobFailure::default()) })
     }
     fn pdf_page<'a>(&'a self, file: Vec<u8>, page: u32, cancel: &'a Cancel) -> Reply<'a, PdfPage> {
         Nobody.pdf_page(file, page, cancel)
