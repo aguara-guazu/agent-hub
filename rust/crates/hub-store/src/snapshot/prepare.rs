@@ -276,8 +276,10 @@ impl SnapshotStore {
     fn stage_source(&self, snapshot: &Path) -> Result<Source> {
         let target = hub_js::path::resolve(snapshot)?;
         // Never opened here: closing a descriptor of a database or lock this process holds
-        // would drop its locks. Links are followed before the name is judged.
-        if is_database_name(&realpath_sync(&target)?) {
+        // would drop its locks. Links are followed before the name is judged. Windows does not even
+        // open a folder, which would look like a lack of permission.
+        let real = realpath_sync(&target)?;
+        if is_database_name(&real) || real.is_dir() {
             return Err(rejected("snapshot_format_invalid"));
         }
         let root = hub_js::path::resolve(&self.backups())?;

@@ -80,7 +80,7 @@ pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// Writes through a private temporary file and renames it over `target`.
-pub(crate) fn publish(target: &Path, content: &[u8]) -> Result<()> {
+pub fn publish(target: &Path, content: &[u8]) -> Result<()> {
     let mut name = target.as_os_str().to_owned();
     name.push(format!(
         ".{}.{}.tmp",

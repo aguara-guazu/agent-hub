@@ -340,3 +340,21 @@ pub(crate) fn sweep(paths: &[PathBuf], max_age: Duration) -> Vec<PathBuf> {
     }
     removed
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_that_changed_before_the_rename_is_kept() {
+        let root = std::env::temp_dir().join(format!("hub-replace-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("config.json");
+        fs::write(&target, "theirs").unwrap();
+        assert!(!replace(&target, b"ours", 0o600, || false).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

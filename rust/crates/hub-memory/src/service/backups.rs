@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::runtime::Handle;
 
 use super::admission::{Admission, Work};
-use super::blocking;
+use super::{blocking, legacy};
 use crate::data::{js, object as value};
 use crate::error::{Error, Result};
 use crate::module::{Access, Body, Busy, Call, Module, Operation, Reply, Request, Response, Route};
@@ -35,6 +35,9 @@ static RESTORE: LazyLock<Schema> = LazyLock::new(|| {
     object(vec![("path", path), ("allow_unauthenticated", unsigned)]).strict()
 });
 
+static LEGACY: LazyLock<Schema> =
+    LazyLock::new(|| object(vec![("path", string().min(1).max(4000))]).strict());
+
 const OPERATIONS: &[Operation] = &[Operation::write("export_backup").input(&NOTHING)];
 
 const ROUTES: &[Route] = &[
@@ -43,6 +46,7 @@ const ROUTES: &[Route] = &[
     Route::new("GET", "/api/memory/backups/:id/download", Access::Session),
     Route::new("GET", "/api/memory/backups/:id", Access::Session),
     Route::new("POST", "/api/memory/restore", Access::Session),
+    Route::new("POST", "/api/memory/restore/legacy", Access::Session),
 ];
 
 pub struct Backups {
@@ -139,6 +143,16 @@ fn not_restored(error: Error) -> Error {
         ..refused
     }
     .into()
+}
+
+/// The path of a copy that the person gives, with the rest of what they ask.
+fn copy_of(schema: &Schema, body: Option<&JsValue>) -> Result<(serde_json::Value, PathBuf)> {
+    let input = schema.parse(body.map(JsValue::to_serde).as_ref());
+    let input = input.map_err(ContractError::from)?;
+    let message = "La ruta del respaldo debe ser absoluta";
+    let path = input["path"].as_str().unwrap_or_default();
+    let path = local_path(path, message, cfg!(windows))?;
+    Ok((input, path.into()))
 }
 
 fn path_text(path: &Path) -> JsValue {
@@ -312,11 +326,7 @@ impl Backups {
     /// Leaves a copy ready for the next start to put it in place.
     async fn restore(&self, body: Option<&JsValue>) -> Result<JsValue> {
         let _permit = self.admission.enter(Work::Backup)?;
-        let input = RESTORE.parse(body.map(JsValue::to_serde).as_ref());
-        let input = input.map_err(ContractError::from)?;
-        let message = "La ruta del respaldo debe ser absoluta";
-        let path = input["path"].as_str().unwrap_or_default();
-        let path = PathBuf::from(local_path(path, message, cfg!(windows))?);
+        let (input, path) = copy_of(&RESTORE, body)?;
         let allow_unauthenticated = input["allow_unauthenticated"] == true;
         let snapshots = self.snapshots.clone();
         let prepared = blocking(move || {
@@ -371,6 +381,11 @@ impl Backups {
             }
             ("POST", "/api/memory/restore") => {
                 Response::json(200, self.restore(request.body.as_ref()).await?)
+            }
+            ("POST", "/api/memory/restore/legacy") => {
+                let _permit = self.admission.enter(Work::Backup)?;
+                let (_, path) = copy_of(&LEGACY, request.body.as_ref())?;
+                Response::json(200, legacy::import(&self.store, path).await?)
             }
             _ => return Err(ContractError::internal().into()),
         })

@@ -17,7 +17,7 @@ use url::Url;
 
 use super::record_event;
 use crate::cancel::Cancel;
-use crate::connectors::http::{ProviderHttp, Web, WebRequest, rich_text};
+use crate::connectors::http::{ProviderHttp, Web, WebBody, WebRequest, rich_text};
 use crate::connectors::jira_settings::effective_site;
 use crate::data::{Data, head, js, new_id, object, string, to_text, truthy};
 use crate::error::{Error, Result};
@@ -786,7 +786,7 @@ async fn ask(
         method: if body.is_some() { "POST" } else { "GET" },
         url: format!("{}/rest/api/3/issue/{key}{path}", access.origin),
         headers: access.headers.clone(),
-        body,
+        body: body.map(WebBody::Json),
         timeout: Duration::from_secs(30),
     };
     let answer = jira.web.send(request).await?;
