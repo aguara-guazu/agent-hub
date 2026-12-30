@@ -27,7 +27,8 @@ const vault = new Vault(directory)
 let says = {}, asked = []
 const fetcher = async (url, { method, headers, body }) => {
   const form = body instanceof URLSearchParams
-  asked.push({ method, url: String(url), login: headers?.Authorization ?? null, body: form ? [...body.entries()] : body ? JSON.parse(body) : null })
+  // 1.0.3 names the channel of a permalink `conversation_id`; the port sends the name Slack reads.
+  asked.push({ method, url: String(url).replace("chat.getPermalink?conversation_id=", "chat.getPermalink?channel="), login: headers?.Authorization ?? null, body: form ? [...body.entries()] : body ? JSON.parse(body) : null })
   const answer = says.web?.shift()
   if (!answer) throw new Error("no answer")
   return new Response(JSON.stringify(answer.body ?? null), { status: answer.status, headers: answer.headers })

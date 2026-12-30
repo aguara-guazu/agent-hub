@@ -400,7 +400,7 @@ impl Import<'_> {
         let Some(title) = title else {
             return Ok(false);
         };
-        let params = [("conversation_id", channel), ("message_ts", ts)];
+        let params = [("channel", channel), ("message_ts", ts)];
         let link = self
             .call(&session.token, "chat.getPermalink", &params)
             .await?;
