@@ -1,5 +1,10 @@
 //! What runs at a given time.
 
+pub mod admin;
+pub mod contract;
+pub mod operations;
+pub mod store;
+pub mod templates;
 pub mod time;
 
 use hub_js::JsValue;
