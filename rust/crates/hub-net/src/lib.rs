@@ -2,6 +2,7 @@
 
 mod crypto;
 mod error;
+mod invitation;
 mod join;
 mod network;
 mod protocol;
@@ -15,6 +16,9 @@ pub use crypto::{
     sign, unseal, validate_identity, verify,
 };
 pub use error::NetError;
+pub use invitation::{
+    INVITATION_PREFIX, MAX_INVITATION_BYTES, decode_invitation, encode_invitation,
+};
 pub use join::{
     JoinTranscript, channel_topic, code_key, join_proof_v1, join_proof_v2, rendezvous_topic,
     same_proof,

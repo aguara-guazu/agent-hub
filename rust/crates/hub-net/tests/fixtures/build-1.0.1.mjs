@@ -35,7 +35,9 @@ const options = {
 }
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/network.ts')], outfile: path.join(output, 'real-network.mjs') })
 await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/crypto.ts')], outfile: path.join(output, 'real-crypto.mjs') })
+await esbuild.build({ ...options, entryPoints: [path.join(source, 'packages/memory/src/sharing/invitation-code.ts')], outfile: path.join(output, 'real-invitation.mjs') })
 await symlink(path.join(repository, 'node_modules'), path.join(output, 'node_modules'), 'dir')
 await mkdir(path.join(output, 'node'), { recursive: true })
 await cp(new URL('./node/bootstrap.mjs', import.meta.url), path.join(output, 'node/bootstrap.mjs'))
 await cp(new URL('./node/real-hub.mjs', import.meta.url), path.join(output, 'node/real-hub.mjs'))
+await cp(new URL('./node/invitation.mjs', import.meta.url), path.join(output, 'node/invitation.mjs'))
