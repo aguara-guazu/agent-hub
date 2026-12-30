@@ -8,7 +8,9 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::JsValue;
+use hub_net::{Identity, JoinLeader, NetError, sign};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -272,4 +274,63 @@ pub async fn stack(fixture: &Fixture, bootstrap: u16) -> TestResult<JsonProcess>
 /// The Sharing switch of `stack.mjs`.
 pub fn toggle(on: bool) -> JsValue {
     node_command("sharing", vec![("on", JsValue::Bool(on))])
+}
+
+pub fn public(identity: &InterhubPeerIdentity) -> JsValue {
+    command(vec![
+        ("id", text(&identity.id)),
+        ("signing", text(&identity.signing)),
+        ("encryption", text(&identity.encryption)),
+        ("name", text(&identity.name)),
+    ])
+}
+
+/// The roster of a channel of `creator` that has just admitted `joiner`, signed by the creator.
+pub fn signed_roster(
+    creator: &Identity,
+    channel_id: &str,
+    joiner: &InterhubPeerIdentity,
+    leader: &JoinLeader,
+) -> Result<JsValue, NetError> {
+    let owner = creator.public();
+    let at = "1970-01-01T00:00:00.000Z";
+    let member = |peer: &InterhubPeerIdentity, session: JsValue, label: JsValue| {
+        command(vec![
+            ("hub_id", text(&peer.id)),
+            ("peer_identity", public(peer)),
+            ("leader_session_id", session),
+            ("leader_label", label),
+            ("joined_at", text(at)),
+        ])
+    };
+    let mut roster = command(vec![
+        ("version", JsValue::Number(1.0)),
+        (
+            "channel",
+            command(vec![
+                ("id", text(channel_id)),
+                ("name", text("canal")),
+                ("description", JsValue::Null),
+                ("creator_hub_id", text(&owner.id)),
+                ("created_at", text(at)),
+            ]),
+        ),
+        (
+            "members",
+            JsValue::Array(vec![
+                member(owner, text("rust-leader"), text("Rust leader")),
+                member(
+                    joiner,
+                    JsValue::String(leader.id.clone()),
+                    JsValue::String(leader.label.clone()),
+                ),
+            ]),
+        ),
+        ("issued_at", text(at)),
+    ]);
+    let signature = sign(&roster, creator)?;
+    if let JsValue::Object(entries) = &mut roster {
+        entries.push(("signature".into(), text(&signature)));
+    }
+    Ok(roster)
 }

@@ -13,7 +13,7 @@ use hub_net::{
     ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic, OfferAnswer, OfferCoordinator,
     OfferOutcome, OfferPort, OfferStatus, OfferTarget, OutgoingJoin, PeerSession, PeeroxideFactory,
     ProjectOffer, TopicGroups, authenticate_connection, channel_topic, check_frame, digest,
-    frame_limit, identity, offer_answered_retry_at_ms, offer_retry_at_ms, rendezvous_topic, sign,
+    frame_limit, identity, offer_answered_retry_at_ms, offer_retry_at_ms, rendezvous_topic,
 };
 
 mod support;
@@ -46,7 +46,12 @@ impl AdmissionPort for Admission {
             }
             let roster = lock(&self.roster)?;
             let roster = match roster.as_ref() {
-                Some(channel) => signed_roster(channel, &attempt)?,
+                Some(channel) => signed_roster(
+                    &channel.identity,
+                    &channel.channel_id,
+                    &attempt.peer,
+                    &attempt.leader,
+                )?,
                 None => command(vec![("version", JsValue::Number(1.0))]),
             };
             Ok(Some(AdmissionGrant {
@@ -63,50 +68,6 @@ impl AdmissionPort for Admission {
             Ok(())
         })
     }
-}
-
-fn signed_roster(channel: &Roster, attempt: &AdmissionAttempt) -> Result<JsValue, NetError> {
-    let creator = channel.identity.public();
-    let at = "2026-01-01T00:00:00.000Z";
-    let member = |peer: &InterhubPeerIdentity, session: JsValue, label: JsValue| {
-        command(vec![
-            ("hub_id", text(&peer.id)),
-            ("peer_identity", public(peer)),
-            ("leader_session_id", session),
-            ("leader_label", label),
-            ("joined_at", text(at)),
-        ])
-    };
-    let mut roster = command(vec![
-        ("version", JsValue::Number(1.0)),
-        (
-            "channel",
-            command(vec![
-                ("id", text(&channel.channel_id)),
-                ("name", text("canal")),
-                ("description", JsValue::Null),
-                ("creator_hub_id", text(&creator.id)),
-                ("created_at", text(at)),
-            ]),
-        ),
-        (
-            "members",
-            JsValue::Array(vec![
-                member(creator, text("rust-leader"), text("Rust leader")),
-                member(
-                    &attempt.peer,
-                    JsValue::String(attempt.leader.id.clone()),
-                    JsValue::String(attempt.leader.label.clone()),
-                ),
-            ]),
-        ),
-        ("issued_at", text(at)),
-    ]);
-    let signature = sign(&roster, &channel.identity)?;
-    if let JsValue::Object(entries) = &mut roster {
-        entries.push(("signature".into(), text(&signature)));
-    }
-    Ok(roster)
 }
 
 struct Offers {
@@ -197,15 +158,6 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, NetError> {
     mutex
         .lock()
         .map_err(|_| NetError::new(500, "test_lock", "lock poisoned"))
-}
-
-fn public(identity: &InterhubPeerIdentity) -> JsValue {
-    command(vec![
-        ("id", text(&identity.id)),
-        ("signing", text(&identity.signing)),
-        ("encryption", text(&identity.encryption)),
-        ("name", text(&identity.name)),
-    ])
 }
 
 fn hub(seed: &str, name: &str) -> Result<Identity, NetError> {

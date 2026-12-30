@@ -141,7 +141,7 @@ fn identity_value(identity: &InterhubPeerIdentity) -> JsValue {
     ])
 }
 
-fn identity_from_value(
+pub(crate) fn identity_from_value(
     value: &JsValue,
     code: &'static str,
 ) -> Result<InterhubPeerIdentity, NetError> {

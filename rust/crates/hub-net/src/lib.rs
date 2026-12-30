@@ -13,6 +13,7 @@ mod payload;
 mod positions;
 mod protocol;
 mod restore;
+mod roster;
 mod schema;
 mod session;
 mod sync;

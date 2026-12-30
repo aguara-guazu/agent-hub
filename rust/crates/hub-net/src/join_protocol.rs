@@ -6,7 +6,8 @@ use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::{JsString, JsValue};
 
 use crate::limits::{JOIN_LIMIT, frame_limit};
-use crate::schema::is_uuid;
+use crate::roster::verify_roster;
+use crate::schema::{is_uuid, validate_roster, validate_transfer};
 use crate::{
     JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, JoinTranscript, NetError, NetFuture,
     join_proof_v1, join_proof_v2, same_proof,
@@ -507,6 +508,9 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
             return Ok(JoinResult::Ignored);
         }
         let legacy = !answer.version_two;
+        if let Err(error) = verify_roster(&roster, &peer.identity, &peer.local_hub_id, now_ms) {
+            return Ok(JoinResult::Failed(error));
+        }
         let completed = self
             .port
             .complete(JoinAccepted {
@@ -564,13 +568,32 @@ impl JoinAnswer {
             {
                 return Err(NetError::invalid("join_invalid", "proof inválido"));
             }
-            answer.grant = Some((proof, field(frame, "roster")?.clone()));
+            let roster = field(frame, "roster")?;
+            validate_roster(roster)?;
+            answer.grant = Some((proof, roster.clone()));
             if version_two {
-                answer.project = Some(field(frame, "project")?.clone());
+                let project = field(frame, "project")?;
+                validate_transfer(project)?;
+                answer.project = Some(with_default_proofs(project.clone()));
             }
         }
         Ok(answer)
     }
+}
+
+/// `invitationSchema` of 1.0.x fills in `proofs`, and the answer is proven over the filled form.
+fn with_default_proofs(mut project: JsValue) -> JsValue {
+    if let JsValue::Object(entries) = &mut project {
+        for (key, value) in entries.iter_mut() {
+            if key.to_utf8().as_deref() == Some("packet")
+                && value.get("proofs").is_none()
+                && let JsValue::Object(packet) = value
+            {
+                packet.push(("proofs".into(), JsValue::Array(Vec::new())));
+            }
+        }
+    }
+    project
 }
 
 fn refusal(request: &str) -> JsValue {
