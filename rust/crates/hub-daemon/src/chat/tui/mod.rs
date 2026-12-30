@@ -153,6 +153,8 @@ struct Interface {
     draft: bool,
     composer_seen: bool,
     input_since_blank: bool,
+    /// The screen is reported only once the hub knows the session, and registering reports it.
+    registered: bool,
     reported: &'static str,
     timer: Option<Instant>,
     waiting: Option<oneshot::Sender<()>>,
@@ -204,6 +206,7 @@ impl Interface {
         // A momentary lack of quiet or a draft keeps the last report; only a dialog blocks.
         let event = state_event(next, view, quiet, self.turn.pending, self.reported);
         if let Some(event) = event
+            && self.registered
             && event != self.reported
         {
             self.emit(event);
@@ -577,6 +580,7 @@ pub async fn run_chat_tui(
         draft: false,
         composer_seen: false,
         input_since_blank: false,
+        registered: false,
         reported: "",
         timer: None,
         waiting: None,
@@ -614,6 +618,7 @@ pub async fn run_chat_tui(
             status = &mut exit => break status.map_err(failed).and_then(|status| status.map_err(failed)),
             request = asked.recv(), if listening => match request {
                 Some(Request::Registered) => {
+                    interface.registered = true;
                     interface.reported = "";
                     interface.inspect();
                 }

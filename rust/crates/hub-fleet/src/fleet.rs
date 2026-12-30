@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -108,6 +108,8 @@ struct Inner {
     shared: Arc<Shared>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     starting: Mutex<HashSet<String>>,
+    /// Those of `starting` that have no session yet: whoever ends them waits for it.
+    unborn: watch::Sender<HashSet<String>>,
     closing: AtomicBool,
 }
 
@@ -120,6 +122,7 @@ struct Starting(Fleet, String);
 
 impl Drop for Starting {
     fn drop(&mut self) {
+        self.0.born(&self.1);
         locked(&self.0.0.starting).remove(&self.1);
     }
 }
@@ -171,12 +174,26 @@ impl Fleet {
             }),
             sessions: Mutex::default(),
             starting: Mutex::default(),
+            unborn: watch::Sender::default(),
             closing: AtomicBool::new(false),
         }))
     }
 
     fn session(&self, id: &str) -> Option<Arc<Session>> {
         locked(&self.0.sessions).get(id).cloned()
+    }
+
+    fn born(&self, id: &str) {
+        self.0.unborn.send_if_modified(|unborn| unborn.remove(id));
+    }
+
+    /// Once those that are starting have a session, or are not going to.
+    async fn settled(&self, which: impl Fn(&str) -> bool) {
+        let mut unborn = self.0.unborn.subscribe();
+        let mut waited = unborn.borrow().clone();
+        waited.retain(|id| which(id));
+        // The sender is in `self`.
+        let _ = unborn.wait_for(|unborn| unborn.is_disjoint(&waited)).await;
     }
 
     fn sessions(&self) -> Vec<Arc<Session>> {
@@ -253,6 +270,10 @@ impl Fleet {
         if !locked(&self.0.starting).insert(how.id.clone()) {
             return Err(Fault("fleet_already_running"));
         }
+        // Before it looks whether the fleet closes, which looks at these once it does.
+        self.0.unborn.send_modify(|unborn| {
+            unborn.insert(how.id.clone());
+        });
         let starting = Starting(self.clone(), how.id.clone());
         // Whoever asked may leave: the program is there anyway.
         let begun = tokio::spawn(async move {
@@ -323,6 +344,7 @@ impl Fleet {
         if let Some(previous) = locked(&self.0.sessions).insert(how.id.clone(), session.clone()) {
             previous.lock().replaced = true;
         }
+        self.born(&how.id);
         session.act(|live| {
             live.own.conversation = conversation;
             live.own.trusts = v3;
@@ -510,17 +532,20 @@ impl Fleet {
     }
 
     pub async fn stop(&self, id: &str) -> Result<Status, Fault> {
+        self.settled(|unborn| unborn == id).await;
         let session = self.session(id).ok_or(Fault("fleet_unknown_id"))?;
         Ok(session.stop().await)
     }
 
     /// Tells again to leave, and makes it, one that did not.
     pub async fn stop_again(&self, id: &str) -> Result<Status, Fault> {
+        self.settled(|unborn| unborn == id).await;
         let session = self.session(id).ok_or(Fault("fleet_unknown_id"))?;
         Ok(session.stop_again().await)
     }
 
     pub async fn stop_all(&self) -> Vec<Status> {
+        self.settled(|_| true).await;
         let stops = self.sessions().into_iter();
         let stops = stops.map(|session| tokio::spawn(async move { session.stop().await }));
         let mut stopped = Vec::new();

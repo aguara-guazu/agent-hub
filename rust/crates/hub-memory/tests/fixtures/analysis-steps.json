@@ -1,0 +1,1505 @@
+[
+ [
+  "sql",
+  "INSERT INTO entities(id,kind,title,data) VALUES('30000000-0000-4000-8000-000000000001','project','Alfa','{}')"
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "a-imagen",
+   "provider": "manual",
+   "external_id": "a-imagen",
+   "fragments": [
+    {
+     "text": "Archivo a-imagen",
+     "metadata": {
+      "attachment": {
+       "filename": "a.png",
+       "mime_type": "image/png",
+       "size": 203,
+       "sha256": "d939d5f96fa41b5d037dbc63827164a4d4c007d17e8649854a4d51a997559fed"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de a-imagen",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "a.png",
+       "mime_type": "image/png",
+       "size": 203,
+       "sha256": "d939d5f96fa41b5d037dbc63827164a4d4c007d17e8649854a4d51a997559fed"
+      }
+     }
+    },
+    {
+     "text": "resto 0",
+     "metadata": {
+      "generated": false
+     }
+    },
+    {
+     "text": "resto 1",
+     "metadata": {
+      "generated": ""
+     }
+    },
+    {
+     "text": "resto 2",
+     "metadata": {
+      "generated": 0
+     }
+    },
+    {
+     "text": "resto 3",
+     "metadata": {
+      "generated": null
+     }
+    },
+    {
+     "text": "resto 4",
+     "metadata": {
+      "generated": 1
+     }
+    },
+    {
+     "text": "resto 5",
+     "metadata": {
+      "generated": "x"
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "a.png",
+     "mime_type": "image/png",
+     "size": 203,
+     "sha256": "d939d5f96fa41b5d037dbc63827164a4d4c007d17e8649854a4d51a997559fed"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBbWyIgIFByaW1lciBwXHUwMGUxcnJhZm8gXG4iLCA5MS41LCAxMCwgNSwgMTEwLCAyNV0sIFsiICAgIiwgMTAsIDAsIDAsIDEsIDFdLCBbInNlZ3VuZG8iLCA1NSwgMCwgNTAsIDIwMCwgMTAwXV0sICJ0ZXh0IjogIm5vIHNlIHVzYSIsICJjb25maWRlbmNlIjogODAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMH0=",
+    "filename": "a.png",
+    "mime_type": "image/png",
+    "size": 203,
+    "sha256": "d939d5f96fa41b5d037dbc63827164a4d4c007d17e8649854a4d51a997559fed"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "b-sin-bloques",
+   "provider": "manual",
+   "external_id": "b-sin-bloques",
+   "fragments": [
+    {
+     "text": "Archivo b-sin-bloques",
+     "metadata": {
+      "attachment": {
+       "filename": "b.png",
+       "mime_type": "image/png",
+       "size": 102,
+       "sha256": "3ad8221b5e9d1ba1e123527cecd9c7022a35c35f2db796bf8e9d4b73e151a4bb"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de b-sin-bloques",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "b.png",
+       "mime_type": "image/png",
+       "size": 102,
+       "sha256": "3ad8221b5e9d1ba1e123527cecd9c7022a35c35f2db796bf8e9d4b73e151a4bb"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "b.png",
+     "mime_type": "image/png",
+     "size": 102,
+     "sha256": "3ad8221b5e9d1ba1e123527cecd9c7022a35c35f2db796bf8e9d4b73e151a4bb"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICIgIHRleHRvIHN1ZWx0byAiLCAiY29uZmlkZW5jZSI6IDYyLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9",
+    "filename": "b.png",
+    "mime_type": "image/png",
+    "size": 102,
+    "sha256": "3ad8221b5e9d1ba1e123527cecd9c7022a35c35f2db796bf8e9d4b73e151a4bb"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "c-vacia",
+   "provider": "manual",
+   "external_id": "c-vacia",
+   "fragments": [
+    {
+     "text": "Archivo c-vacia",
+     "metadata": {
+      "attachment": {
+       "filename": "c.png",
+       "mime_type": "image/png",
+       "size": 87,
+       "sha256": "b21ca0a51ee770c3783aaddfed56126aefaae3cb90c06c8b93dab1986c7ce9e6"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de c-vacia",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "c.png",
+       "mime_type": "image/png",
+       "size": 87,
+       "sha256": "b21ca0a51ee770c3783aaddfed56126aefaae3cb90c06c8b93dab1986c7ce9e6"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "c.png",
+     "mime_type": "image/png",
+     "size": 87,
+     "sha256": "b21ca0a51ee770c3783aaddfed56126aefaae3cb90c06c8b93dab1986c7ce9e6"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBbXSwgInRleHQiOiAiICAgIiwgImNvbmZpZGVuY2UiOiAwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9",
+    "filename": "c.png",
+    "mime_type": "image/png",
+    "size": 87,
+    "sha256": "b21ca0a51ee770c3783aaddfed56126aefaae3cb90c06c8b93dab1986c7ce9e6"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "d-pdf",
+   "provider": "manual",
+   "external_id": "d-pdf",
+   "fragments": [
+    {
+     "text": "Archivo d-pdf",
+     "metadata": {
+      "attachment": {
+       "filename": "d.pdf",
+       "mime_type": "application/pdf",
+       "size": 3244,
+       "sha256": "f6c29a3a6601059d15d0d556b236b9473b5ff7065bbe295583c4beca96c7916b"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de d-pdf",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "d.pdf",
+       "mime_type": "application/pdf",
+       "size": 3244,
+       "sha256": "f6c29a3a6601059d15d0d556b236b9473b5ff7065bbe295583c4beca96c7916b"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "d.pdf",
+     "mime_type": "application/pdf",
+     "size": 3244,
+     "sha256": "f6c29a3a6601059d15d0d556b236b9473b5ff7065bbe295583c4beca96c7916b"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "JVBERi0xLjcKeyJwYWdlcyI6IFtbInVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyB1bm8gdW5vIHVubyAiLCBmYWxzZSwgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAibm8iLCAiY29uZmlkZW5jZSI6IDEsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMH1dLCBbIiIsIHRydWUsIHsicGFyYWdyYXBocyI6IFtbIiAgUHJpbWVyIHBcdTAwZTFycmFmbyBcbiIsIDkxLjUsIDEwLCA1LCAxMTAsIDI1XSwgWyIgICAiLCAxMCwgMCwgMCwgMSwgMV0sIFsic2VndW5kbyIsIDU1LCAwLCA1MCwgMjAwLCAxMDBdXSwgInRleHQiOiAiIiwgImNvbmZpZGVuY2UiOiAwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9XSwgWyIiLCBmYWxzZSwgbnVsbF0sIFsiY29uIHRleHRvIiwgdHJ1ZSwgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAiZXNjYW5lYWRvIiwgImNvbmZpZGVuY2UiOiA0MCwgIndpZHRoIjogMjAwLCAiaGVpZ2h0IjogMTAwfV1dfQ==",
+    "filename": "d.pdf",
+    "mime_type": "application/pdf",
+    "size": 3244,
+    "sha256": "f6c29a3a6601059d15d0d556b236b9473b5ff7065bbe295583c4beca96c7916b"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "e-audio",
+   "provider": "manual",
+   "external_id": "e-audio",
+   "fragments": [
+    {
+     "text": "Archivo e-audio",
+     "metadata": {
+      "attachment": {
+       "filename": "e.wav",
+       "mime_type": "audio/wav",
+       "size": 181,
+       "sha256": "9417291aa763b1fc7720ba96f1e46df748f5a779e4001a9a2210148f1c7792b3"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de e-audio",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "e.wav",
+       "mime_type": "audio/wav",
+       "size": 181,
+       "sha256": "9417291aa763b1fc7720ba96f1e46df748f5a779e4001a9a2210148f1c7792b3"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "e.wav",
+     "mime_type": "audio/wav",
+     "size": 181,
+     "sha256": "9417291aa763b1fc7720ba96f1e46df748f5a779e4001a9a2210148f1c7792b3"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6ICIgNzAuNSAifSwgInN0cmVhbXMiOiBbeyJjb2RlY190eXBlIjogImF1ZGlvIn1dfSwgImF1ZGlvIjogW1s0ODAwMDAsIDAuMV0sIFs0ODAwMDAsIDAuMF0sIFsxNjAwMDAsIDAuMl1dLCAiZnJhbWVzIjogW10sICJicm9rZW4iOiBudWxsfQ==",
+    "filename": "e.wav",
+    "mime_type": "audio/wav",
+    "size": 181,
+    "sha256": "9417291aa763b1fc7720ba96f1e46df748f5a779e4001a9a2210148f1c7792b3"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "f-video",
+   "provider": "manual",
+   "external_id": "f-video",
+   "fragments": [
+    {
+     "text": "Archivo f-video",
+     "metadata": {
+      "attachment": {
+       "filename": "f.mp4",
+       "mime_type": "video/mp4",
+       "size": 1021,
+       "sha256": "9953297bf9820cab468f815ed014afae90de3d1fb5a391698a0f879b2d3dd58c"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de f-video",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "f.mp4",
+       "mime_type": "video/mp4",
+       "size": 1021,
+       "sha256": "9953297bf9820cab468f815ed014afae90de3d1fb5a391698a0f879b2d3dd58c"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "f.mp4",
+     "mime_type": "video/mp4",
+     "size": 1021,
+     "sha256": "9953297bf9820cab468f815ed014afae90de3d1fb5a391698a0f879b2d3dd58c"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "MDAwMGZ0eXB7InByb2JlIjogeyJmb3JtYXQiOiB7ImR1cmF0aW9uIjogIjMzIn0sICJzdHJlYW1zIjogW3siY29kZWNfdHlwZSI6ICJ2aWRlbyIsICJ3aWR0aCI6IDY0MCwgImhlaWdodCI6IDQ4MH0sIHsiY29kZWNfdHlwZSI6ICJhdWRpbyJ9XX0sICJhdWRpbyI6IFtbNDgwMDAsIDAuMV1dLCAiZnJhbWVzIjogW1swLjAsIHsicGFyYWdyYXBocyI6IG51bGwsICJ0ZXh0IjogImN1YWRybyAwIiwgImNvbmZpZGVuY2UiOiAzMCwgIndpZHRoIjogMjAwLCAiaGVpZ2h0IjogMTAwfV0sIFs1LjUwMDYsIHsicGFyYWdyYXBocyI6IG51bGwsICJ0ZXh0IjogImN1YWRybyAxIiwgImNvbmZpZGVuY2UiOiAzMCwgIndpZHRoIjogMjAwLCAiaGVpZ2h0IjogMTAwfV0sIFsxMS4wMDEyLCB7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJjdWFkcm8gMiIsICJjb25maWRlbmNlIjogMzAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMH1dLCBbMTYuNTAxODAwMDAwMDAwMDAzLCB7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJjdWFkcm8gMyIsICJjb25maWRlbmNlIjogMzAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMH1dLCBbMjIuMDAyNCwgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAiY3VhZHJvIDQiLCAiY29uZmlkZW5jZSI6IDMwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9XSwgWzI3LjUwMywgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAiY3VhZHJvIDUiLCAiY29uZmlkZW5jZSI6IDMwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9XSwgWzMzLjAwMzYwMDAwMDAwMDAwNiwgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAiY3VhZHJvIDYiLCAiY29uZmlkZW5jZSI6IDMwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9XSwgWzM4LjUwNDIwMDAwMDAwMDAwNCwgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAiY3VhZHJvIDciLCAiY29uZmlkZW5jZSI6IDMwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9XV0sICJicm9rZW4iOiBudWxsfQ==",
+    "filename": "f.mp4",
+    "mime_type": "video/mp4",
+    "size": 1021,
+    "sha256": "9953297bf9820cab468f815ed014afae90de3d1fb5a391698a0f879b2d3dd58c"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "g-mudo",
+   "provider": "manual",
+   "external_id": "g-mudo",
+   "fragments": [
+    {
+     "text": "Archivo g-mudo",
+     "metadata": {
+      "attachment": {
+       "filename": "g.mp4",
+       "mime_type": "video/mp4",
+       "size": 328,
+       "sha256": "03ca6c1a55ec789be7aa40e6f9dac8cd60a8345cf343dbb45401b5523c300d5e"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de g-mudo",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "g.mp4",
+       "mime_type": "video/mp4",
+       "size": 328,
+       "sha256": "03ca6c1a55ec789be7aa40e6f9dac8cd60a8345cf343dbb45401b5523c300d5e"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "g.mp4",
+     "mime_type": "video/mp4",
+     "size": 328,
+     "sha256": "03ca6c1a55ec789be7aa40e6f9dac8cd60a8345cf343dbb45401b5523c300d5e"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "MDAwMGZ0eXB7InByb2JlIjogeyJmb3JtYXQiOiB7ImR1cmF0aW9uIjogMTJ9LCAic3RyZWFtcyI6IFt7ImNvZGVjX3R5cGUiOiAidmlkZW8iLCAid2lkdGgiOiA2NDAsICJoZWlnaHQiOiA0ODB9XX0sICJhdWRpbyI6IFtdLCAiZnJhbWVzIjogW1swLCB7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICIiLCAiY29uZmlkZW5jZSI6IDAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMH1dLCBbNS4yNSwgeyJwYXJhZ3JhcGhzIjogbnVsbCwgInRleHQiOiAiIiwgImNvbmZpZGVuY2UiOiAwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9XV0sICJicm9rZW4iOiBudWxsfQ==",
+    "filename": "g.mp4",
+    "mime_type": "video/mp4",
+    "size": 328,
+    "sha256": "03ca6c1a55ec789be7aa40e6f9dac8cd60a8345cf343dbb45401b5523c300d5e"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "h-largo",
+   "provider": "manual",
+   "external_id": "h-largo",
+   "fragments": [
+    {
+     "text": "Archivo h-largo",
+     "metadata": {
+      "attachment": {
+       "filename": "h.wav",
+       "mime_type": "audio/wav",
+       "size": 147,
+       "sha256": "c44474c5fe71e382a18ea4e926451f0e25027b41779b292683406283c6297396"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de h-largo",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "h.wav",
+       "mime_type": "audio/wav",
+       "size": 147,
+       "sha256": "c44474c5fe71e382a18ea4e926451f0e25027b41779b292683406283c6297396"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "h.wav",
+     "mime_type": "audio/wav",
+     "size": 147,
+     "sha256": "c44474c5fe71e382a18ea4e926451f0e25027b41779b292683406283c6297396"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6ICIxODAwLjUifSwgInN0cmVhbXMiOiBbeyJjb2RlY190eXBlIjogImF1ZGlvIn1dfSwgImF1ZGlvIjogW1sxMCwgMC4xXV0sICJmcmFtZXMiOiBbXSwgImJyb2tlbiI6IG51bGx9",
+    "filename": "h.wav",
+    "mime_type": "audio/wav",
+    "size": 147,
+    "sha256": "c44474c5fe71e382a18ea4e926451f0e25027b41779b292683406283c6297396"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "i-sin-duracion",
+   "provider": "manual",
+   "external_id": "i-sin-duracion",
+   "fragments": [
+    {
+     "text": "Archivo i-sin-duracion",
+     "metadata": {
+      "attachment": {
+       "filename": "i.wav",
+       "mime_type": "audio/wav",
+       "size": 143,
+       "sha256": "1d5173a4310a14df5c9991fd8f0b487f975bd9a34adf381e3d450523dad72e6c"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de i-sin-duracion",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "i.wav",
+       "mime_type": "audio/wav",
+       "size": 143,
+       "sha256": "1d5173a4310a14df5c9991fd8f0b487f975bd9a34adf381e3d450523dad72e6c"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "i.wav",
+     "mime_type": "audio/wav",
+     "size": 143,
+     "sha256": "1d5173a4310a14df5c9991fd8f0b487f975bd9a34adf381e3d450523dad72e6c"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6IG51bGx9LCAic3RyZWFtcyI6IFt7ImNvZGVjX3R5cGUiOiAiYXVkaW8ifV19LCAiYXVkaW8iOiBbWzEwLCAwLjFdXSwgImZyYW1lcyI6IFtdLCAiYnJva2VuIjogbnVsbH0=",
+    "filename": "i.wav",
+    "mime_type": "audio/wav",
+    "size": 143,
+    "sha256": "1d5173a4310a14df5c9991fd8f0b487f975bd9a34adf381e3d450523dad72e6c"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "j-roto",
+   "provider": "manual",
+   "external_id": "j-roto",
+   "fragments": [
+    {
+     "text": "Archivo j-roto",
+     "metadata": {
+      "attachment": {
+       "filename": "j.wav",
+       "mime_type": "audio/wav",
+       "size": 146,
+       "sha256": "63fffd8d0cb2983a69b0cd34e011206a1fdcea396b25d51c057cdffb650f2c84"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de j-roto",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "j.wav",
+       "mime_type": "audio/wav",
+       "size": 146,
+       "sha256": "63fffd8d0cb2983a69b0cd34e011206a1fdcea396b25d51c057cdffb650f2c84"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "j.wav",
+     "mime_type": "audio/wav",
+     "size": 146,
+     "sha256": "63fffd8d0cb2983a69b0cd34e011206a1fdcea396b25d51c057cdffb650f2c84"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6ICIxMCJ9LCAic3RyZWFtcyI6IFt7ImNvZGVjX3R5cGUiOiAiYXVkaW8ifV19LCAiYXVkaW8iOiBbWzEwLCAwLjFdXSwgImZyYW1lcyI6IFtdLCAiYnJva2VuIjogImF1ZGlvIn0=",
+    "filename": "j.wav",
+    "mime_type": "audio/wav",
+    "size": 146,
+    "sha256": "63fffd8d0cb2983a69b0cd34e011206a1fdcea396b25d51c057cdffb650f2c84"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "k-grande",
+   "provider": "manual",
+   "external_id": "k-grande",
+   "fragments": [
+    {
+     "text": "Archivo k-grande",
+     "metadata": {
+      "attachment": {
+       "filename": "k.mp4",
+       "mime_type": "video/mp4",
+       "size": 161,
+       "sha256": "8180d8a245e1f35cca8f42b0dc5c1116d23b0e082f7eaa5e5aa5f12ea4ebb6b1"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de k-grande",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "k.mp4",
+       "mime_type": "video/mp4",
+       "size": 161,
+       "sha256": "8180d8a245e1f35cca8f42b0dc5c1116d23b0e082f7eaa5e5aa5f12ea4ebb6b1"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "k.mp4",
+     "mime_type": "video/mp4",
+     "size": 161,
+     "sha256": "8180d8a245e1f35cca8f42b0dc5c1116d23b0e082f7eaa5e5aa5f12ea4ebb6b1"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "MDAwMGZ0eXB7InByb2JlIjogeyJmb3JtYXQiOiB7ImR1cmF0aW9uIjogIjEwIn0sICJzdHJlYW1zIjogW3siY29kZWNfdHlwZSI6ICJ2aWRlbyIsICJ3aWR0aCI6IDgwMDAsICJoZWlnaHQiOiA1MDAxfV19LCAiYXVkaW8iOiBbXSwgImZyYW1lcyI6IFtdLCAiYnJva2VuIjogbnVsbH0=",
+    "filename": "k.mp4",
+    "mime_type": "video/mp4",
+    "size": 161,
+    "sha256": "8180d8a245e1f35cca8f42b0dc5c1116d23b0e082f7eaa5e5aa5f12ea4ebb6b1"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "l-sin-tiempo",
+   "provider": "manual",
+   "external_id": "l-sin-tiempo",
+   "fragments": [
+    {
+     "text": "Archivo l-sin-tiempo",
+     "metadata": {
+      "attachment": {
+       "filename": "l.mp4",
+       "mime_type": "video/mp4",
+       "size": 245,
+       "sha256": "9ed4845f7deba4fa7bab635d96cf41453fa36ba5a0930723a0e5706917e4148d"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de l-sin-tiempo",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "l.mp4",
+       "mime_type": "video/mp4",
+       "size": 245,
+       "sha256": "9ed4845f7deba4fa7bab635d96cf41453fa36ba5a0930723a0e5706917e4148d"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "l.mp4",
+     "mime_type": "video/mp4",
+     "size": 245,
+     "sha256": "9ed4845f7deba4fa7bab635d96cf41453fa36ba5a0930723a0e5706917e4148d"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "MDAwMGZ0eXB7InByb2JlIjogeyJmb3JtYXQiOiB7ImR1cmF0aW9uIjogIjEwIn0sICJzdHJlYW1zIjogW3siY29kZWNfdHlwZSI6ICJ2aWRlbyIsICJ3aWR0aCI6IDY0MCwgImhlaWdodCI6IDQ4MH1dfSwgImF1ZGlvIjogW10sICJmcmFtZXMiOiBbW251bGwsIHsicGFyYWdyYXBocyI6IG51bGwsICJ0ZXh0IjogIiIsICJjb25maWRlbmNlIjogMCwgIndpZHRoIjogMjAwLCAiaGVpZ2h0IjogMTAwfV1dLCAiYnJva2VuIjogbnVsbH0=",
+    "filename": "l.mp4",
+    "mime_type": "video/mp4",
+    "size": 245,
+    "sha256": "9ed4845f7deba4fa7bab635d96cf41453fa36ba5a0930723a0e5706917e4148d"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "m-secreto",
+   "provider": "manual",
+   "external_id": "m-secreto",
+   "fragments": [
+    {
+     "text": "Archivo m-secreto",
+     "metadata": {
+      "attachment": {
+       "filename": "m.png",
+       "mime_type": "image/png",
+       "size": 108,
+       "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de m-secreto",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "m.png",
+       "mime_type": "image/png",
+       "size": 108,
+       "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "m.png",
+     "mime_type": "image/png",
+     "size": 108,
+     "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+    },
+    "redact_secrets": true
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJwYXNzd29yZDogTjRtZSFzZWNyZXQiLCAiY29uZmlkZW5jZSI6IDkwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9",
+    "filename": "m.png",
+    "mime_type": "image/png",
+    "size": 108,
+    "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "n-literal",
+   "provider": "manual",
+   "external_id": "n-literal",
+   "fragments": [
+    {
+     "text": "Archivo n-literal",
+     "metadata": {
+      "attachment": {
+       "filename": "n.png",
+       "mime_type": "image/png",
+       "size": 108,
+       "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de n-literal",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "n.png",
+       "mime_type": "image/png",
+       "size": 108,
+       "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "n.png",
+     "mime_type": "image/png",
+     "size": 108,
+     "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJwYXNzd29yZDogTjRtZSFzZWNyZXQiLCAiY29uZmlkZW5jZSI6IDkwLCAid2lkdGgiOiAyMDAsICJoZWlnaHQiOiAxMDB9",
+    "filename": "n.png",
+    "mime_type": "image/png",
+    "size": 108,
+    "sha256": "0932ee5c3fe5a00b0a721ae6b74e33c705f3fb864ada49cc0bdeb49193c0ef33"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "o-cero",
+   "provider": "manual",
+   "external_id": "o-cero",
+   "fragments": [
+    {
+     "text": "Archivo o-cero",
+     "metadata": {
+      "attachment": {
+       "filename": "o.wav",
+       "mime_type": "audio/wav",
+       "size": 142,
+       "sha256": "a967d124d00ea9a0c6727bd109da83f5d2d363ea612fd803e11eba5e92359774"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de o-cero",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "o.wav",
+       "mime_type": "audio/wav",
+       "size": 142,
+       "sha256": "a967d124d00ea9a0c6727bd109da83f5d2d363ea612fd803e11eba5e92359774"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "o.wav",
+     "mime_type": "audio/wav",
+     "size": 142,
+     "sha256": "a967d124d00ea9a0c6727bd109da83f5d2d363ea612fd803e11eba5e92359774"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6ICIwIn0sICJzdHJlYW1zIjogW3siY29kZWNfdHlwZSI6ICJhdWRpbyJ9XX0sICJhdWRpbyI6IFtbMTAsIDAuMV1dLCAiZnJhbWVzIjogW10sICJicm9rZW4iOiBudWxsfQ==",
+    "filename": "o.wav",
+    "mime_type": "audio/wav",
+    "size": 142,
+    "sha256": "a967d124d00ea9a0c6727bd109da83f5d2d363ea612fd803e11eba5e92359774"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "p-limite",
+   "provider": "manual",
+   "external_id": "p-limite",
+   "fragments": [
+    {
+     "text": "Archivo p-limite",
+     "metadata": {
+      "attachment": {
+       "filename": "p.mp4",
+       "mime_type": "video/mp4",
+       "size": 249,
+       "sha256": "4f1672b472417e996905013d4f654094f1049d68ad6275c26b8f8f1576011a69"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de p-limite",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "p.mp4",
+       "mime_type": "video/mp4",
+       "size": 249,
+       "sha256": "4f1672b472417e996905013d4f654094f1049d68ad6275c26b8f8f1576011a69"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "p.mp4",
+     "mime_type": "video/mp4",
+     "size": 249,
+     "sha256": "4f1672b472417e996905013d4f654094f1049d68ad6275c26b8f8f1576011a69"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "MDAwMGZ0eXB7InByb2JlIjogeyJmb3JtYXQiOiB7ImR1cmF0aW9uIjogIjE4MDAifSwgInN0cmVhbXMiOiBbeyJjb2RlY190eXBlIjogInZpZGVvIiwgIndpZHRoIjogODAwMCwgImhlaWdodCI6IDUwMDB9XX0sICJhdWRpbyI6IFtdLCAiZnJhbWVzIjogW1sxNzk4LCB7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICIiLCAiY29uZmlkZW5jZSI6IDAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMH1dXSwgImJyb2tlbiI6IG51bGx9",
+    "filename": "p.mp4",
+    "mime_type": "video/mp4",
+    "size": 249,
+    "sha256": "4f1672b472417e996905013d4f654094f1049d68ad6275c26b8f8f1576011a69"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "q-cambia",
+   "provider": "manual",
+   "external_id": "q-cambia",
+   "fragments": [
+    {
+     "text": "Archivo q-cambia",
+     "metadata": {
+      "attachment": {
+       "filename": "q.png",
+       "mime_type": "image/png",
+       "size": 173,
+       "sha256": "cc7c5b5dce8ea75442657e26c148fbbfaee63379b5859b516a1627e3bc5d6140"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de q-cambia",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "q.png",
+       "mime_type": "image/png",
+       "size": 173,
+       "sha256": "cc7c5b5dce8ea75442657e26c148fbbfaee63379b5859b516a1627e3bc5d6140"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "q.png",
+     "mime_type": "image/png",
+     "size": 173,
+     "sha256": "cc7c5b5dce8ea75442657e26c148fbbfaee63379b5859b516a1627e3bc5d6140"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJsZWlkbyIsICJjb25maWRlbmNlIjogOTAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMCwgIm1lYW53aGlsZSI6ICJVUERBVEUgc291cmNlcyBTRVQgc3RhdHVzPSdkZWxldGVkJyBXSEVSRSBleHRlcm5hbF9pZD0ncS1jYW1iaWEnIn0=",
+    "filename": "q.png",
+    "mime_type": "image/png",
+    "size": 173,
+    "sha256": "cc7c5b5dce8ea75442657e26c148fbbfaee63379b5859b516a1627e3bc5d6140"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "r-vector-corto",
+   "provider": "manual",
+   "external_id": "r-vector-corto",
+   "fragments": [
+    {
+     "text": "Archivo r-vector-corto",
+     "metadata": {
+      "attachment": {
+       "filename": "r.png",
+       "mime_type": "image/png",
+       "size": 111,
+       "sha256": "40dd9ec6ac739eec2c823eac49392abd7cce78c9a9c721b492cf5ff8404c273f"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de r-vector-corto",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "r.png",
+       "mime_type": "image/png",
+       "size": 111,
+       "sha256": "40dd9ec6ac739eec2c823eac49392abd7cce78c9a9c721b492cf5ff8404c273f"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "r.png",
+     "mime_type": "image/png",
+     "size": 111,
+     "sha256": "40dd9ec6ac739eec2c823eac49392abd7cce78c9a9c721b492cf5ff8404c273f"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJsZWlkbyIsICJjb25maWRlbmNlIjogOTAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMCwgInZlY3RvciI6ICJzaG9ydCJ9",
+    "filename": "r.png",
+    "mime_type": "image/png",
+    "size": 111,
+    "sha256": "40dd9ec6ac739eec2c823eac49392abd7cce78c9a9c721b492cf5ff8404c273f"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "s-vector-nan",
+   "provider": "manual",
+   "external_id": "s-vector-nan",
+   "fragments": [
+    {
+     "text": "Archivo s-vector-nan",
+     "metadata": {
+      "attachment": {
+       "filename": "s.png",
+       "mime_type": "image/png",
+       "size": 109,
+       "sha256": "007931062908dd3d388bdaf633463f82033c7d311d184b272a91578033aa427e"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de s-vector-nan",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "s.png",
+       "mime_type": "image/png",
+       "size": 109,
+       "sha256": "007931062908dd3d388bdaf633463f82033c7d311d184b272a91578033aa427e"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "s.png",
+     "mime_type": "image/png",
+     "size": 109,
+     "sha256": "007931062908dd3d388bdaf633463f82033c7d311d184b272a91578033aa427e"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "iVBORw0KGgp7InBhcmFncmFwaHMiOiBudWxsLCAidGV4dCI6ICJsZWlkbyIsICJjb25maWRlbmNlIjogOTAsICJ3aWR0aCI6IDIwMCwgImhlaWdodCI6IDEwMCwgInZlY3RvciI6ICJuYW4ifQ==",
+    "filename": "s.png",
+    "mime_type": "image/png",
+    "size": 109,
+    "sha256": "007931062908dd3d388bdaf633463f82033c7d311d184b272a91578033aa427e"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "t-media-hora",
+   "provider": "manual",
+   "external_id": "t-media-hora",
+   "fragments": [
+    {
+     "text": "Archivo t-media-hora",
+     "metadata": {
+      "attachment": {
+       "filename": "t.wav",
+       "mime_type": "audio/wav",
+       "size": 151,
+       "sha256": "bf8e0825f48aa77e175a660e5ab5f3e2149ab364bbf643c18ffe1dfcb3cacaaf"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de t-media-hora",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "t.wav",
+       "mime_type": "audio/wav",
+       "size": 151,
+       "sha256": "bf8e0825f48aa77e175a660e5ab5f3e2149ab364bbf643c18ffe1dfcb3cacaaf"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "t.wav",
+     "mime_type": "audio/wav",
+     "size": 151,
+     "sha256": "bf8e0825f48aa77e175a660e5ab5f3e2149ab364bbf643c18ffe1dfcb3cacaaf"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6ICIxODAwIn0sICJzdHJlYW1zIjogW3siY29kZWNfdHlwZSI6ICJhdWRpbyJ9XX0sICJhdWRpbyI6IFtbMjg4MDAwMDAsIDAuMF1dLCAiZnJhbWVzIjogW10sICJicm9rZW4iOiBudWxsfQ==",
+    "filename": "t.wav",
+    "mime_type": "audio/wav",
+    "size": 151,
+    "sha256": "bf8e0825f48aa77e175a660e5ab5f3e2149ab364bbf643c18ffe1dfcb3cacaaf"
+   }
+  }
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "u-mas-de-media-hora",
+   "provider": "manual",
+   "external_id": "u-mas-de-media-hora",
+   "fragments": [
+    {
+     "text": "Archivo u-mas-de-media-hora",
+     "metadata": {
+      "attachment": {
+       "filename": "u.wav",
+       "mime_type": "audio/wav",
+       "size": 151,
+       "sha256": "03109236eca043a1ce0fab9e18937e15d7bf428e00b87f8392971d0bfc4019e9"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de u-mas-de-media-hora",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "u.wav",
+       "mime_type": "audio/wav",
+       "size": 151,
+       "sha256": "03109236eca043a1ce0fab9e18937e15d7bf428e00b87f8392971d0bfc4019e9"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "u.wav",
+     "mime_type": "audio/wav",
+     "size": 151,
+     "sha256": "03109236eca043a1ce0fab9e18937e15d7bf428e00b87f8392971d0bfc4019e9"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "UklGRjAwMDBXQVZFeyJwcm9iZSI6IHsiZm9ybWF0IjogeyJkdXJhdGlvbiI6ICIxODAwIn0sICJzdHJlYW1zIjogW3siY29kZWNfdHlwZSI6ICJhdWRpbyJ9XX0sICJhdWRpbyI6IFtbMjg4MDAwMDEsIDAuMF1dLCAiZnJhbWVzIjogW10sICJicm9rZW4iOiBudWxsfQ==",
+    "filename": "u.wav",
+    "mime_type": "audio/wav",
+    "size": 151,
+    "sha256": "03109236eca043a1ce0fab9e18937e15d7bf428e00b87f8392971d0bfc4019e9"
+   }
+  }
+ ],
+ [
+  "sql",
+  "INSERT INTO links(id,from_id,to_id,type) SELECT '40000000-0000-4000-8000-000000000001',entity_id,'30000000-0000-4000-8000-000000000001','project' FROM sources WHERE external_id='a-imagen'"
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "sql",
+  "DELETE FROM sources WHERE external_id IN ('h-largo','i-sin-duracion','j-roto','k-grande','l-sin-tiempo','o-cero','q-cambia','r-vector-corto','s-vector-nan','t-media-hora','u-mas-de-media-hora')"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "sql",
+  "INSERT INTO settings(key,value) VALUES('media','{\"ocr\":false,\"transcription\":false,\"language\":\"en\"}') ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "sql",
+  "UPDATE settings SET value='{\"vision\":false,\"audio\":false,\"ocr\":false}' WHERE key='media'"
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "sql",
+  "UPDATE settings SET value='{\"vision\":false,\"audio\":false,\"transcription\":false}' WHERE key='media'"
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "sql",
+  "UPDATE settings SET value='{}' WHERE key='media'"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "vision",
+  "ready"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.ocr',json('true'),'$.settings.vision',json('true')) WHERE state='queued'"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "ocr",
+  "ready"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.version_id','50000000-0000-4000-8000-000000000001') WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.force',json('false')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "ocr",
+  "missing"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.ocr',json('true')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "ocr",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "missing"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.vision',json('true')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "vision",
+  "ready"
+ ],
+ [
+  "engine",
+  "audio",
+  "missing"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.audio',json('true')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "audio",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech",
+  "missing"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.transcription',json('true')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "speech",
+  "ready"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.transcription',json('true')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "decoder",
+  "missing"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "queue",
+  {
+   "force": true
+  }
+ ],
+ [
+  "sql",
+  "UPDATE jobs SET payload=json_set(payload,'$.settings.audio',json('true')) WHERE state='queued'"
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ]
+]

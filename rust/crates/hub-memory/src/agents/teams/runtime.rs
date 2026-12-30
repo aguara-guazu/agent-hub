@@ -24,6 +24,7 @@ use super::super::guidance::RESIDENT_APPROVAL;
 use super::super::room::{RESIDENT, Room, id_of, refused};
 use super::super::runtime::{Output, Process, Programs, Readiness, Undelivered, Workers};
 use super::commands::Commands;
+use super::lines::Lines;
 use super::workspaces::Workspaces;
 use crate::data::{Data, head, js, new_id};
 use crate::error::Result;
@@ -398,7 +399,6 @@ pub(super) struct Course {
     pub launching: HashSet<String>,
     /// The stop of the whole hub that has the fleet.
     pub stopping: Option<String>,
-    lines: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     kiro: HashMap<String, Option<f64>>,
     warned: HashSet<String>,
 }
@@ -425,6 +425,7 @@ pub struct Runtime {
     pub login: Login,
     pub(super) residents: Option<Arc<dyn Residents>>,
     course: Mutex<Course>,
+    lines: Lines,
     unjoined: OnceLock<Unjoined>,
     kiro: mpsc::UnboundedSender<KiroInfo>,
     /// Taken by whoever hears them, with the first one.
@@ -514,6 +515,7 @@ impl Runtime {
                 commands: parts.commands,
                 residents: parts.residents,
                 course: Mutex::default(),
+                lines: Lines::default(),
                 unjoined: OnceLock::new(),
                 kiro,
                 told: Mutex::new(Some(told)),
@@ -554,18 +556,9 @@ impl Runtime {
         Err(error)
     }
 
-    /// What is done with a member goes one after another, in the order in which it was asked for.
-    fn line(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut course = self.course();
-        let lines = &mut course.lines;
-        lines.retain(|_, line| Arc::strong_count(line) > 1);
-        lines.entry(id.to_owned()).or_default().clone()
-    }
-
     /// Once what is known of the member until now is kept.
     pub(super) async fn settled(&self, id: &str) {
-        let line = self.line(id);
-        let _turn = line.lock().await;
+        let _turn = self.lines.turn(id).await;
     }
 
     /// The process of a member, when it is still the one of what is kept.
@@ -585,8 +578,7 @@ impl Runtime {
 
     async fn changed(&self, status: Status) -> Result<()> {
         let id = status.id.clone();
-        let line = self.line(&id);
-        let _turn = line.lock().await;
+        let _turn = self.lines.turn(&id).await;
         let generation = {
             let mut course = self.course();
             if status.state == State::Starting {
@@ -673,8 +665,7 @@ impl Runtime {
     }
 
     async fn used_by_kiro(&self, info: KiroInfo) {
-        let line = self.line(&info.id);
-        let _turn = line.lock().await;
+        let _turn = self.lines.turn(&info.id).await;
         let id = info.id.clone();
         let last = self.course().kiro.get(&id).copied().flatten();
         let used = self.chat.write(move |room| {
@@ -725,8 +716,7 @@ impl Runtime {
 
     /// Once a member joined, also when its process had already done its work.
     pub async fn bind(&self, member: &str, session: &str) -> Result<()> {
-        let line = self.line(member);
-        let _turn = line.lock().await;
+        let _turn = self.lines.turn(member).await;
         let (id, own) = (member.to_owned(), session.to_owned());
         let kept = self.chat.write(move |room| {
             let found = one(room.sql, MEMBER, &[id.into()])?;

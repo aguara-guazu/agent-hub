@@ -19,9 +19,18 @@ const BATCH: usize = 2048;
 const MOST_SECRETS: usize = 128;
 const MOST_SECRET_BYTES: usize = 16_384;
 const LONGEST_KEY: usize = 1024;
+/// The longest name of a key, with its quotes and spaces.
+const NAME: usize = 64;
 
+/// A mark before the quotes is of a JSON inside another.
 static SECRETS: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    let pattern = r#"(?:invitation|session_key|AGENTHUB_CHAT_SESSION_KEY)["']?\s*[:=]\s*["']?([A-Za-z0-9_./+\-=]{16,500})"#;
+    let pattern = r#"(?:invitation|session_key|AGENTHUB_CHAT_SESSION_KEY)(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?([A-Za-z0-9_./+\-=]{16,500})"#;
+    Regex::with_flags(pattern, "i").ok()
+});
+
+/// A key at the end of a text, which may not be the whole of it.
+static BEGUN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    let pattern = r#"(?:invitation|session_key|AGENTHUB_CHAT_SESSION_KEY)(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?([A-Za-z0-9_./+\-=]{1,500})$"#;
     Regex::with_flags(pattern, "i").ok()
 });
 
@@ -63,6 +72,8 @@ struct Stream {
     ended: bool,
     /// The end of what came, while it can be the beginning of a secret.
     tail: String,
+    /// What came just before: the name of a key that comes in the next piece.
+    before: String,
 }
 
 pub(crate) struct Record {
@@ -95,6 +106,20 @@ fn at_unit(text: &str, unit: usize) -> usize {
         seen += character.len_utf16();
     }
     text.len()
+}
+
+/// How much of the end of a text is a key that may go on.
+fn begun(text: &str) -> usize {
+    let found = BEGUN.as_ref().and_then(|pattern| pattern.find(text));
+    let key = found.and_then(|found| found.group(1));
+    key.map_or(0, |key| key.len())
+}
+
+/// The end of a text, without breaking a character.
+fn last(text: &str, bytes: usize) -> &str {
+    let from = text.len().saturating_sub(bytes);
+    let from = (from..text.len()).find(|at| text.is_char_boundary(*at));
+    from.map_or("", |from| split(text, from).1)
 }
 
 fn split(text: &str, at: usize) -> (&str, &str) {
@@ -209,7 +234,7 @@ impl Record {
         }
     }
 
-    /// How much of the end of a text can be the beginning of a secret.
+    /// How much of the end of a text can be the beginning of a known secret.
     fn unsure(&self, text: &str) -> usize {
         let mut keep = 0;
         for secret in &self.secrets {
@@ -239,8 +264,13 @@ impl Record {
         if previous.as_ref().is_some_and(|previous| previous.ended) {
             return;
         }
-        let (length, tail) = previous.map_or_else(Default::default, |previous| {
-            (previous.length, std::mem::take(&mut previous.tail))
+        let (length, tail, before) = previous.map_or_else(Default::default, |previous| {
+            let (tail, before) = (&mut previous.tail, &mut previous.before);
+            (
+                previous.length,
+                std::mem::take(tail),
+                std::mem::take(before),
+            )
         });
         self.tail_bytes -= tail.len();
         let new = match ended {
@@ -251,9 +281,10 @@ impl Record {
             self.works(kind);
         }
         let mut safe = tail + new;
+        let mut seen = before + &safe;
         let mut kept = String::new();
         if !ended {
-            let keep = self.unsure(&safe);
+            let keep = self.unsure(&safe).max(begun(&seen)).min(safe.len());
             if keep > 0 {
                 let (start, end) = split(&safe, safe.len() - keep);
                 kept = end.to_owned();
@@ -266,6 +297,8 @@ impl Record {
                 }
             }
         }
+        seen.truncate(seen.len() - kept.len());
+        self.learn(&seen);
         // Another stream closes the batch, so what is interleaved stays in order.
         let other = |batch: &Batch| batch.key != key || batch.kind != kind;
         if self.batch.as_ref().is_some_and(other) {
@@ -303,6 +336,7 @@ impl Record {
             length,
             ended,
             tail: kept,
+            before: last(&seen, NAME).to_owned(),
         };
         match known.and_then(|at| self.streams.get_mut(at)) {
             Some(slot) => *slot = stream,
@@ -334,4 +368,64 @@ pub(crate) fn call(name: &str, input: Option<&serde_json::Value>) -> String {
     let input = input.filter(|input| !input.is_null());
     let input = input.map_or_else(|| "{}".to_owned(), |input| stringify(&JsValue::from(input)));
     format!("{name} {input}")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789";
+
+    fn shown(record: &mut Record) -> String {
+        let items = record.read(0).items.into_iter();
+        items.map(|item| item.text).collect()
+    }
+
+    #[test]
+    fn a_new_key_is_hidden_wherever_its_text_is_cut() {
+        let texts = [
+            format!("Use session_key={KEY} from now on"),
+            format!("Use session_key = {KEY}"),
+            format!(r#"{{"text":"{{\"session_key\":\"{KEY}\",\"x\":1}}"}}"#),
+            format!(r#"\\\"AGENTHUB_CHAT_SESSION_KEY\\\": \\\"{KEY}\\\""#),
+            format!("ñ invitation: '{KEY}' ñ"),
+        ];
+        for text in &texts {
+            let whole = text.replace(KEY, "[redacted]");
+            let mut record = Record::new("");
+            record.add(Kind::Assistant, text);
+            assert_eq!(shown(&mut record), whole);
+            let cuts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            for first in &cuts {
+                for second in cuts.iter().filter(|second| *second >= first) {
+                    let mut record = Record::new("");
+                    let pieces = [
+                        text.get(..*first),
+                        text.get(*first..*second),
+                        text.get(*second..),
+                    ];
+                    let mut before = String::new();
+                    for piece in pieces {
+                        record.stream("one", Kind::Assistant, piece.unwrap(), false);
+                        before = shown(&mut record);
+                        let part = KEY.get(..4).unwrap();
+                        assert!(!before.contains(part), "{first} {second}: {before}");
+                    }
+                    record.stream("one", Kind::Assistant, text, true);
+                    let after = shown(&mut record);
+                    assert_eq!(after, whole, "{first} {second}: {before}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_key_comes_as_it_is_said() {
+        let mut record = Record::new("");
+        for piece in ["the pages", " of its session", "_key are", " again"] {
+            record.stream("one", Kind::Assistant, piece, false);
+        }
+        assert_eq!(shown(&mut record), "the pages of its session_key are again");
+    }
 }

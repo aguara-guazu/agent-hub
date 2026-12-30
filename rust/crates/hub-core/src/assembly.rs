@@ -3,13 +3,17 @@
 use std::sync::Arc;
 
 use hub_contracts::ContractError;
+use hub_fleet::launch::Launcher;
 use hub_js::JsValue;
 use hub_memory::agents::archive::Timing;
 use hub_memory::agents::chat::Chat;
 use hub_memory::agents::operations::Agents;
 use hub_memory::agents::runtime::{Programs, Reach};
+use hub_memory::agents::teams::Catalog;
+use hub_memory::agents::teams::service::{Fleet, Ground};
 use hub_memory::agents::usage::Usage;
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
+use hub_memory::assistants::teams::AssistantResidents;
 use hub_memory::connectors::Connections;
 use hub_memory::connectors::google_auth::GoogleAuth;
 use hub_memory::connectors::http::Web;
@@ -31,6 +35,7 @@ use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
 
 use crate::companions::Book;
+use crate::store::PRIORITY;
 use crate::upstream::Upstream;
 
 /// What the memory uses of the computer and of the network.
@@ -40,6 +45,10 @@ pub struct Outside {
     pub web: Arc<dyn Web>,
     /// The ones of the agents that the person opened.
     pub programs: Arc<dyn Programs>,
+    /// The programs and models with which a team can be made.
+    pub catalog: Arc<dyn Catalog>,
+    /// What starts the process that holds each worker.
+    pub launcher: Launcher,
 }
 
 /// In the place of the modules that are not here yet.
@@ -110,6 +119,15 @@ impl Farewell for Others {
     }
 }
 
+impl Catalog for Absent {
+    fn view(&self) -> Reply<'_, JsValue> {
+        Box::pin(async { absent() })
+    }
+    fn validate<'a>(&'a self, _: &'a str, _: &'a str, _: Option<&'a str>) -> Reply<'a, JsValue> {
+        Box::pin(async { absent() })
+    }
+}
+
 impl Tracking for Absent {
     fn changed<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
         Box::pin(async { Ok(()) })
@@ -153,7 +171,9 @@ fn modules(
     let projects = Projects::new(
         store.clone(),
         Neighbors {
-            farewell: Arc::new(Others { channels }),
+            farewell: Arc::new(Others {
+                channels: channels.clone(),
+            }),
             infer: outside.infer.clone(),
             media: transcriptions.clone(),
             tracking: Arc::new(Absent),
@@ -173,8 +193,9 @@ fn modules(
         Arc::new(Connections::new(store.clone(), google, web.clone())),
         Arc::new(System::new(store.clone(), None)),
         sharing,
+        channels.clone(),
     ];
-    modules.extend(agents(chat, outside, book));
+    modules.extend(agents(chat, channels, wiring, outside, book));
     modules
 }
 
@@ -184,18 +205,37 @@ fn chat(store: &Store, book: &Book) -> Chat {
     Chat::new(store.clone(), Timing::default(), quotas)
 }
 
-fn agents(chat: Chat, outside: &Outside, book: Book) -> [Arc<dyn Module>; 2] {
-    let allowed = book.clone();
+fn agents(
+    chat: Chat,
+    channels: Arc<Interhub>,
+    wiring: &Wiring,
+    outside: &Outside,
+    book: Book,
+) -> [Arc<dyn Module>; 3] {
+    let (allowed, switches) = (book.clone(), book.store.clone());
+    let fleet = Ground {
+        launcher: outside.launcher.clone(),
+        environment: std::env::vars_os().collect(),
+        home: std::env::home_dir().unwrap_or_default(),
+        directory: wiring.store.context.directory.clone(),
+        programs: outside.programs.clone(),
+        catalog: outside.catalog.clone(),
+        priority: Arc::new(move || switches.on(PRIORITY)),
+        residents: Some(Arc::new(AssistantResidents)),
+    };
+    let fleet = Fleet::new(chat.clone(), wiring, fleet);
+    let teams = fleet.teams();
     let reach = Reach {
         programs: outside.programs.clone(),
-        workers: None,
-        neighbours: None,
+        workers: Some(teams.workers()),
+        neighbours: Some(channels),
         allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
     };
     let book = Arc::new(book);
     [
-        Arc::new(Usage::new(chat.clone(), book.clone())),
-        Arc::new(Agents::new(chat, reach, book)),
+        Arc::new(Usage::new(chat.clone(), book.clone(), teams.clone())),
+        Arc::new(Agents::new(chat, reach, book, teams)),
+        Arc::new(fleet),
     ]
 }
 

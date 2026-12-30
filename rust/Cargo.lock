@@ -1096,6 +1096,7 @@ dependencies = [
  "hmac 0.12.1",
  "http-body-util",
  "hub-contracts",
+ "hub-fleet",
  "hub-gateway",
  "hub-js",
  "hub-mcp",

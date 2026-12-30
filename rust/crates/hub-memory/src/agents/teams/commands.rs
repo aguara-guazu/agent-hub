@@ -19,7 +19,7 @@ const LONGEST: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Commands {
-    pub environment: Environment,
+    pub(super) environment: Environment,
 }
 
 #[derive(Debug, Default)]

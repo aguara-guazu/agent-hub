@@ -283,6 +283,19 @@ impl Side {
     }
 }
 
+/// A port that this process just let go may still accept, while another of its threads starts a
+/// program that has a copy of it.
+fn attends(port: u16) -> bool {
+    let answer = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        stream.read(&mut [0; 16])
+    };
+    answer().is_ok_and(|read| read > 0)
+}
+
 /// One of the two programs, as the app starts it, without others at hand.
 struct Program(Child);
 
@@ -368,7 +381,7 @@ impl Program {
         let mut server = Self::command(server, folder, console, port);
         let mut program = Self(server.spawn().unwrap());
         let limit = Instant::now() + Duration::from_secs(60);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        while !attends(port) {
             assert_eq!(program.0.try_wait().unwrap(), None, "it left");
             assert!(Instant::now() < limit, "it does not listen");
             std::thread::sleep(Duration::from_millis(20));

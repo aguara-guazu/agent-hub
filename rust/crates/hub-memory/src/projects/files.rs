@@ -270,10 +270,10 @@ fn read_local(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-struct Attachment {
-    data: Vec<u8>,
-    name: String,
-    mime: &'static str,
+pub(crate) struct Attachment {
+    pub(crate) data: Vec<u8>,
+    pub(crate) name: String,
+    pub(crate) mime: &'static str,
     sha256: String,
 }
 
@@ -461,7 +461,7 @@ pub async fn import(store: &Store, input: Value, author: &str) -> Result<JsValue
     Ok(located(Data::new(Some(&imported.json())), &attachment))
 }
 
-async fn attachment(store: &Store, version: &str) -> Result<Attachment> {
+pub(crate) async fn attachment(store: &Store, version: &str) -> Result<Attachment> {
     let (directory, version) = (store.context.directory.clone(), version.to_owned());
     let read = move |sql: &Transaction<'_>| sources::original(sql, &directory, &version);
     let original = store.read(read).await?;

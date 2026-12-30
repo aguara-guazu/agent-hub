@@ -22,6 +22,10 @@ use crate::sql::one;
 /// Vectors of different models never share an index: the id carries precision and revision.
 pub const NATIVE_EMBEDDING_MODEL: &str = "embeddinggemma-2-native-q8-v1";
 
+/// Left on a job that the expired session of Claude Code stopped, and by which it is found again.
+pub const CLAUDE_LOGIN_EXPIRED: &str =
+    "La sesión de Claude Code venció. Iniciá sesión para continuar el procesamiento.";
+
 /// The `ai` row of the settings over the defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiConfig {

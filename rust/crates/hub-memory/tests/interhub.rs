@@ -20,13 +20,15 @@ use hub_contracts::modules::ModuleId;
 use hub_js::JsValue;
 use hub_memory::agents::archive::Timing;
 use hub_memory::agents::chat::Chat;
+use hub_memory::caller::{AgentContext, Caller as Asking};
+use hub_memory::cancel::Cancel;
 use hub_memory::interhub::{Caller, Interhub};
 use hub_memory::jobs::Wake;
 use hub_memory::sharing::network::{Extension as _, SharedNetwork};
 use hub_memory::sharing::operations::Sharing;
 use hub_memory::sql::{text, write};
 use hub_memory::store::Store;
-use hub_memory::{Context, Error, Module as _, Signals, Switches};
+use hub_memory::{Body, Call, Context, Error, Module as _, Request, Scope, Signals, Switches};
 use hub_store::Secret;
 use serde_json::{Value, json};
 
@@ -41,6 +43,7 @@ impl Signals for Quiet {
 #[derive(Default)]
 struct Toggle {
     sharing_off: AtomicBool,
+    alone: AtomicBool,
 }
 
 impl Switches for Toggle {
@@ -48,7 +51,7 @@ impl Switches for Toggle {
         module != ModuleId::Sharing || !self.sharing_off.load(Ordering::SeqCst)
     }
     fn collaboration(&self) -> bool {
-        true
+        !self.alone.load(Ordering::SeqCst)
     }
 }
 
@@ -1112,4 +1115,314 @@ async fn two_hubs_of_this_version_share_a_channel_and_its_project() {
 
     joiner.stop().await;
     creator.stop().await;
+}
+
+/// An answer with what each run makes up replaced.
+fn alike(value: &Value) -> Value {
+    match value {
+        Value::String(text) if uuid::Uuid::parse_str(text).is_ok() => json!("<id>"),
+        Value::String(text) if text.ends_with('Z') && hub_js::parse_date(text).is_some() => {
+            json!("<time>")
+        }
+        Value::Array(items) => items.iter().map(alike).collect(),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, value)| match key.as_str() {
+                    "code" if value.is_string() => (key.clone(), json!("<code>")),
+                    _ => (key.clone(), alike(value)),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The same call to both versions, which have to answer alike.
+struct Pair {
+    ours: Ours,
+    theirs: Reference,
+}
+
+impl Pair {
+    /// Both answers: `{"ok": ..}` or `{"refused": [status, message]}`.
+    async fn tool(&mut self, agent: Option<&str>, operation: &str, input: Value) -> [Value; 2] {
+        let folder = self.ours.directory.join("work").display().to_string();
+        let context = agent.map(|id| {
+            let mut context = AgentContext::native(id, "codex", id, &folder);
+            context.session_id = id.to_owned();
+            context
+        });
+        let call = Call {
+            operation: format!("chat_interhub_{operation}"),
+            raw: Some(JsValue::from(&input)),
+            input: Value::Null,
+            caller: Asking {
+                actor: "mcp".into(),
+                agent: context,
+            },
+            scope: Scope::default(),
+            cancel: Cancel::never(),
+        };
+        let mine = match self.ours.hub.call(call).await {
+            Ok(answer) => json!({ "ok": answer.to_serde() }),
+            Err(error) => json!({ "refused": [error.status, error.message] }),
+        };
+        let agent =
+            agent.map(|id| json!({ "agent_id": id, "session_id": id, "cli_kind": "codex" }));
+        let id = self.theirs.send(
+            json!({ "do": "tool", "operation": format!("chat_interhub_{operation}"),
+                                          "input": input, "agent": agent }),
+        );
+        let mut their = self.theirs.answer(id);
+        their.as_object_mut().unwrap().remove("id");
+        [mine, their]
+    }
+
+    /// Asks both the same and compares what they answer.
+    async fn same(&mut self, agent: Option<&str>, operation: &str, input: Value) -> [Value; 2] {
+        let [mine, their] = self.tool(agent, operation, input.clone()).await;
+        assert_eq!(alike(&mine), alike(&their), "{operation} {input}");
+        eprintln!(
+            "{operation}: {}",
+            mine.get("refused").unwrap_or(&json!("ok"))
+        );
+        [mine, their]
+    }
+
+    /// [`Pair::same`] where each side is asked about its own channel.
+    async fn on(
+        &mut self,
+        agent: Option<&str>,
+        operation: &str,
+        channel: &[String; 2],
+        extra: Value,
+    ) -> Value {
+        let (mut mine, mut their) = (extra.clone(), extra);
+        mine["channel_id"] = json!(channel[0]);
+        their["channel_id"] = json!(channel[1]);
+        let [mine, _] = self.tool(agent, operation, mine).await;
+        let [_, their] = self.tool(agent, operation, their).await;
+        assert_eq!(alike(&mine), alike(&their), "{operation}");
+        eprintln!(
+            "{operation}: {}",
+            mine.get("refused").unwrap_or(&json!("ok"))
+        );
+        mine
+    }
+
+    /// A route of the console, where each side names its own channel and project.
+    async fn route(&mut self, path: &str, query: [Value; 2], id: [&str; 2]) {
+        let route = self
+            .ours
+            .hub
+            .routes()
+            .iter()
+            .find(|route| route.path == path);
+        let request = Request {
+            params: vec![("id".to_owned(), id[0].to_owned())],
+            query: JsValue::from(&query[0]),
+            headers: Vec::new(),
+            body: None,
+            actor: Some("person".to_owned()),
+            cancel: Cancel::never(),
+        };
+        let mine = match self.ours.hub.handle(route.unwrap(), request).await {
+            Ok(response) => {
+                assert_eq!(response.headers, [("Cache-Control", "no-store".to_owned())]);
+                match response.body {
+                    Body::Json(body) => json!({ "ok": body.to_serde() }),
+                    other => panic!("{other:?}"),
+                }
+            }
+            Err(error) => json!({ "refused": [error.status, error.message] }),
+        };
+        let asked = self
+            .theirs
+            .send(json!({ "do": "route", "path": path, "query": query[1],
+                                             "params": { "id": id[1] } }));
+        let mut their = self.theirs.answer(asked);
+        their.as_object_mut().unwrap().remove("id");
+        assert_eq!(alike(&mine), alike(&their), "{path} {query:?}");
+        eprintln!("{path}: {}", mine.get("refused").unwrap_or(&json!("ok")));
+    }
+}
+
+fn answered(answers: &[Value; 2], field: &str) -> [String; 2] {
+    let of = |answer: &Value| answer["ok"][field].as_str().unwrap().to_owned();
+    [of(&answers[0]), of(&answers[1])]
+}
+
+/// Each hub works on its own, under one identity and one set of agents, so that their answers
+/// differ only in what each run makes up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tools_and_routes_answer_as_1_0_3() {
+    let mut theirs = Reference::start();
+    theirs.ask(json!({ "do": "agents", "agents": agents("owner") }));
+    let ours = Ours::start("owner", 1, theirs.port).await;
+    let mut pair = Pair { ours, theirs };
+    let (lead, peer) = (Some("lead-owner"), Some("peer-owner"));
+    let missing = "99999999-0000-4000-8000-000000000000";
+
+    pair.same(None, "create", json!({ "name": "x" })).await;
+    pair.same(None, "create", json!({})).await;
+    pair.same(lead, "create", json!({})).await;
+    pair.same(
+        lead,
+        "create",
+        json!({ "name": "  ", "role": "boss", "extra": 1 }),
+    )
+    .await;
+    pair.same(lead, "code", json!({ "channel_id": "x", "action": "drop" }))
+        .await;
+    let revoke = json!({ "channel_id": missing, "action": "revoke", "role": "owner" });
+    pair.same(lead, "code", revoke).await;
+    pair.same(Some("ghost-agent"), "create", json!({ "name": "x" }))
+        .await;
+    pair.same(
+        lead,
+        "create",
+        json!({ "name": "x", "project_id": missing }),
+    )
+    .await;
+    pair.same(lead, "join", json!({ "code": "short" })).await;
+
+    let created = pair.same(lead, "create", json!({ "name": "Canal" })).await;
+    let channel = answered(&created, "channel_id");
+
+    let (stranger, leader) = (
+        pair.on(peer, "hubs", &channel, json!({})).await,
+        pair.on(lead, "hubs", &channel, json!({})).await,
+    );
+    assert_eq!(stranger["refused"][0], 403);
+    assert_eq!(leader["ok"]["hubs"].as_array().unwrap().len(), 1);
+    let member = json!({ "session_id": "peer-owner" });
+    pair.on(lead, "add_local_agent", &channel, member.clone())
+        .await;
+    pair.on(peer, "hubs", &channel, json!({})).await;
+    pair.on(peer, "code", &channel, json!({ "action": "revoke" }))
+        .await;
+    pair.on(lead, "remove_local_agent", &channel, member).await;
+    pair.on(peer, "hubs", &channel, json!({})).await;
+
+    // Without a project: the console lists it, with no candidate and then with one.
+    let page = |query: Value| [query.clone(), query];
+    let orphans = "/api/memory/interhub/orphans";
+    let roster = "/api/memory/interhub/channels/:id/roster";
+    pair.route(orphans, page(json!({})), ["", ""]).await;
+    pair.on(
+        lead,
+        "assign_project",
+        &channel,
+        json!({ "project_id": missing }),
+    )
+    .await;
+    let project = uuid::Uuid::new_v4().to_string();
+    pair.ours.share_as(&project).await;
+    let shared = pair
+        .theirs
+        .ask(json!({ "do": "share", "title": "Shared by owner" }));
+    let project = [project, shared["project"].as_str().unwrap().to_owned()];
+    pair.on(lead, "hubs", &channel, json!({})).await;
+    for query in [
+        json!({}),
+        json!({ "limit": "1", "offset": "1" }),
+        json!({ "limit": "0" }),
+        json!({ "other": "1" }),
+    ] {
+        pair.route(orphans, page(query), ["", ""]).await;
+    }
+    let [a, _] = pair
+        .tool(
+            lead,
+            "assign_project",
+            json!({ "channel_id": channel[0], "project_id": project[0] }),
+        )
+        .await;
+    let [_, b] = pair
+        .tool(
+            lead,
+            "assign_project",
+            json!({ "channel_id": channel[1], "project_id": project[1] }),
+        )
+        .await;
+    assert!(a.get("ok").is_some(), "{a}");
+    assert_eq!(alike(&a), alike(&b));
+
+    // An agent of the project of the leader is added, reads the channel and is taken out.
+    let placed = |project: &str| {
+        json!({ "sql": "UPDATE chat_channels SET project_id=$1 WHERE id='local-owner'",
+                "values": [project] })
+    };
+    pair.ours.run(&placed(&project[0])).await;
+    pair.theirs
+        .ask(json!({ "do": "write", "statements": [placed(&project[1])] }));
+    let member = json!({ "session_id": "peer-owner" });
+    let added = pair
+        .on(lead, "add_local_agent", &channel, member.clone())
+        .await;
+    assert!(added.get("ok").is_some(), "{added}");
+    let inside = pair.on(peer, "hubs", &channel, json!({})).await;
+    assert!(inside.get("ok").is_some(), "{inside}");
+    let removed = pair.on(lead, "remove_local_agent", &channel, member).await;
+    assert!(removed.get("ok").is_some(), "{removed}");
+    pair.on(peer, "hubs", &channel, json!({})).await;
+
+    let ids = [channel[0].as_str(), channel[1].as_str()];
+    pair.route(roster, page(json!({})), ids).await;
+    pair.route(roster, page(json!({ "project_id": missing })), ids)
+        .await;
+    let scoped = [
+        json!({ "project_id": project[0] }),
+        json!({ "project_id": project[1] }),
+    ];
+    pair.route(roster, scoped.clone(), ids).await;
+    pair.route(roster, scoped, ["x", "x"]).await;
+
+    pair.on(
+        lead,
+        "code",
+        &channel,
+        json!({ "action": "regenerate", "role": "reader" }),
+    )
+    .await;
+    pair.on(lead, "code", &channel, json!({ "action": "revoke" }))
+        .await;
+    let nothing = json!({ "thread_id": missing, "question_message_id": missing });
+    pair.on(lead, "escalate", &channel, nothing).await;
+    let nothing = json!({ "thread_id": missing, "escalation_id": missing });
+    pair.on(lead, "resolve_escalation", &channel, nothing).await;
+    let other = json!({ "session_key": "0".repeat(32) });
+    pair.on(lead, "hubs", &channel, other).await;
+
+    let closed = "UPDATE chat_sessions SET closed_at=now() WHERE id='peer-owner'";
+    pair.ours.run(&json!({ "sql": closed })).await;
+    pair.theirs
+        .ask(json!({ "do": "write", "statements": [{ "sql": closed }] }));
+    let refused = pair.on(peer, "hubs", &channel, json!({})).await;
+    assert_eq!(refused["refused"][0], 403);
+
+    // The console reads nothing while collaboration is off.
+    pair.ours.switches.alone.store(true, Ordering::SeqCst);
+    let route = pair
+        .ours
+        .hub
+        .routes()
+        .iter()
+        .find(|route| route.path == orphans);
+    let request = Request {
+        params: Vec::new(),
+        query: JsValue::from(&json!({})),
+        headers: Vec::new(),
+        body: None,
+        actor: Some("person".to_owned()),
+        cancel: Cancel::never(),
+    };
+    let error = pair.ours.hub.handle(route.unwrap(), request).await;
+    let error = error.map(|_| ()).unwrap_err();
+    assert_eq!(
+        json!([error.status, error.message]),
+        json!([403, "La colaboración está desactivada en Ajustes"])
+    );
+    pair.ours.stop().await;
 }

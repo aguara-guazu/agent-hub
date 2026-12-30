@@ -20,8 +20,13 @@ use crate::sql::one;
 pub const LOGIN_REQUIRED: &str = "La sesión de Claude Code venció. Iniciá sesión desde Inicio y \
                                   volvé a iniciar el agente.";
 const LONGEST_PROMPT: usize = 24_000;
+pub(super) const KIRO_LOGIN: [&str; 2] =
+    ["fleet_kiro_auth_required", "fleet_kiro_auth_required_load"];
+/// Written by earlier versions.
+pub(super) const UNREAD_INSTRUCTION: [&str; 4] =
+    ["pending", "in_progress", "rejected", "uncertain"];
 /// What Kiro left when it lost its session.
-const LOST_SESSION: [&str; 5] = [
+pub(super) const LOST_SESSION: [&str; 5] = [
     "auth_required_mid_turn",
     "auth_required_load",
     "load_failed",
@@ -155,6 +160,9 @@ pub struct Unstarted {
     pub needs_login: bool,
     pub reason: Option<Reason>,
     pub outcome: Option<Outcome>,
+    /// What the process itself told, for whoever writes it down.
+    pub code: Option<&'static str>,
+    pub recovery: Option<&'static str>,
 }
 
 impl<E: Into<crate::Error>> From<E> for Unstarted {
@@ -165,6 +173,8 @@ impl<E: Into<crate::Error>> From<E> for Unstarted {
             needs_login: false,
             reason: None,
             outcome: None,
+            code: None,
+            recovery: None,
         }
     }
 }
@@ -519,12 +529,9 @@ impl Runtime {
             let value = kept.text(key).unwrap_or_default();
             values.contains(&&*value)
         };
-        let codes = ["fleet_kiro_auth_required", "fleet_kiro_auth_required_load"];
-        let instruction = ["pending", "in_progress", "rejected", "uncertain"];
-        let lost = is_any("error_code", &codes)
+        let lost = is_any("error_code", &KIRO_LOGIN)
             || is_any("recovery_state", &LOST_SESSION)
-            // Written by earlier versions.
-            || is_any("recovery_instruction_state", &instruction);
+            || is_any("recovery_instruction_state", &UNREAD_INSTRUCTION);
         let conversation = failure.conversation;
         if cli == Some(Cli::Kiro) && lost {
             // What it has pending stays in the hub: it is not told again.
@@ -683,7 +690,11 @@ impl Runtime {
                 Some("recovery_instruction_failed") => Outcome::InstructionFailed,
                 _ => Outcome::Uncertain,
             };
-            return Err(tried(ContractError::new(503, message), outcome));
+            return Err(Unstarted {
+                code: status.known.error_code,
+                recovery: status.known.recovery_state,
+                ..tried(ContractError::new(503, message), outcome)
+            });
         }
         let kept = self.status(member).await.map_err(|error| match error {
             crate::Error::Refused(error) => uncertain(error),
