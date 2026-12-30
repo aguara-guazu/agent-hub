@@ -1,24 +1,9 @@
-use chrono::DateTime;
-use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_contracts::schema::{self, Schema};
-use hub_js::{JsString, JsValue};
+use hub_js::JsValue;
 
-use crate::{MAX_FRAME, NetError, digest, verify};
+use crate::NetError;
 
-const CLOCK_WINDOW_MS: i64 = 300_000;
 const HEX_64: &str = "^[a-f0-9]{64}$";
-const MAX_EVENT_CIPHERTEXT: usize = 48_000_000;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct VerifiedSharedEvent {
-    pub value: JsValue,
-    pub id: String,
-    pub project: String,
-    pub policy: String,
-    pub author: String,
-    pub created_at: String,
-    pub origin_seq: Option<i64>,
-}
 
 fn public_identity_schema() -> Schema {
     schema::object(vec![
@@ -30,7 +15,7 @@ fn public_identity_schema() -> Schema {
     .strict()
 }
 
-fn envelope_schema() -> Schema {
+pub(crate) fn envelope_schema() -> Schema {
     schema::object(vec![
         ("enc", schema::string().max(200)),
         ("ciphertext", schema::string().max(200_000)),
@@ -125,7 +110,7 @@ fn box_schema() -> Schema {
     .strict()
 }
 
-fn event_schema() -> Schema {
+pub(crate) fn event_schema() -> Schema {
     schema::object(vec![
         ("origin_seq", schema::number().int().min(1).optional()),
         ("id", schema::string().regex(HEX_64)),
@@ -138,113 +123,4 @@ fn event_schema() -> Schema {
         ("signature", schema::string().max(200)),
     ])
     .strict()
-}
-
-fn field<'a>(value: &'a JsValue, key: &str) -> Result<&'a JsValue, NetError> {
-    value
-        .get(key)
-        .ok_or_else(|| NetError::invalid("shared_event_invalid", format!("falta {key}")))
-}
-
-fn text(value: &JsValue) -> Result<String, NetError> {
-    value
-        .as_str_units()
-        .and_then(JsString::to_utf8)
-        .ok_or_else(|| NetError::invalid("shared_event_invalid", "se esperaba texto UTF-8"))
-}
-
-fn unsigned(value: &JsValue) -> Result<JsValue, NetError> {
-    let JsValue::Object(entries) = value else {
-        return Err(NetError::invalid(
-            "shared_event_invalid",
-            "se esperaba un objeto",
-        ));
-    };
-    Ok(JsValue::Object(
-        entries
-            .iter()
-            .filter(|(key, _)| !matches!(key.to_utf8().as_deref(), Some("id" | "signature")))
-            .cloned()
-            .collect(),
-    ))
-}
-
-pub fn verify_shared_event_at(
-    value: &JsValue,
-    wire_bytes: usize,
-    author: &InterhubPeerIdentity,
-    now_ms: i64,
-) -> Result<VerifiedSharedEvent, NetError> {
-    if wire_bytes > MAX_FRAME {
-        return Err(NetError::new(
-            413,
-            "shared_event_too_large",
-            "El aporte supera el límite de transferencia",
-        ));
-    }
-    event_schema()
-        .parse(Some(&value.to_serde()))
-        .map_err(|failure| {
-            let error = hub_contracts::ContractError::from(failure);
-            NetError::new(error.status, "shared_event_invalid", error.message)
-        })?;
-    let ciphertext = text(field(field(value, "body")?, "ciphertext")?)?;
-    if ciphertext.len() > MAX_EVENT_CIPHERTEXT {
-        return Err(NetError::new(
-            413,
-            "shared_event_too_large",
-            "El aporte supera el límite de transferencia",
-        ));
-    }
-    let unsigned = unsigned(value)?;
-    let id = text(field(value, "id")?)?;
-    let author_id = text(field(value, "author")?)?;
-    let proof = text(field(value, "signature")?)?;
-    let created_at = text(field(value, "created_at")?)?;
-    let created_ms = DateTime::parse_from_rfc3339(&created_at)
-        .map_err(|_| NetError::invalid("shared_event_invalid", "Fecha de aporte inválida"))?
-        .timestamp_millis();
-    if digest(&unsigned) != id
-        || author_id != author.id
-        || created_ms > now_ms.saturating_add(CLOCK_WINDOW_MS)
-        || !verify(&unsigned, &proof, author)
-    {
-        return Err(NetError::new(
-            403,
-            "shared_event_signature_invalid",
-            "Firma de aporte inválida",
-        ));
-    }
-    let origin_seq = match value.get("origin_seq") {
-        Some(JsValue::Number(number)) => Some(*number as i64),
-        Some(_) => {
-            return Err(NetError::invalid(
-                "shared_event_invalid",
-                "secuencia de origen inválida",
-            ));
-        }
-        None => None,
-    };
-    Ok(VerifiedSharedEvent {
-        value: value.clone(),
-        id,
-        project: text(field(value, "project")?)?,
-        policy: text(field(value, "policy")?)?,
-        author: author_id,
-        created_at,
-        origin_seq,
-    })
-}
-
-pub fn verify_shared_event(
-    value: &JsValue,
-    wire_bytes: usize,
-    author: &InterhubPeerIdentity,
-) -> Result<VerifiedSharedEvent, NetError> {
-    verify_shared_event_at(
-        value,
-        wire_bytes,
-        author,
-        chrono::Utc::now().timestamp_millis(),
-    )
 }
