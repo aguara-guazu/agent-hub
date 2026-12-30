@@ -6,7 +6,9 @@ mod events;
 mod invitation;
 mod join;
 mod join_protocol;
+mod limits;
 mod network;
+mod offers;
 mod payload;
 mod protocol;
 mod schema;
@@ -29,11 +31,19 @@ pub use join::{
 };
 pub use join_protocol::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, JoinAccepted,
-    JoinCoordinator, JoinLeader, JoinPeer, JoinResult,
+    JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep,
+};
+pub use limits::{
+    JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, check_frame, frame_limit,
 };
 pub use network::{
     HubNetwork, ManagedNetwork, ModuleState, NetFuture, NetworkConfig, NetworkDriver,
     NetworkFactory, NetworkTopic, PeeroxideFactory, TopicGroups,
+};
+pub use offers::{
+    OFFER_BACKOFF_MAX_MS, OFFER_REQUEST_TTL_MS, OfferAnswer, OfferCoordinator, OfferOutcome,
+    OfferPort, OfferStatus, OfferTarget, OutgoingOffer, ProjectOffer, offer_answered_retry_at_ms,
+    offer_retry_at_ms,
 };
 pub use payload::validate_payload;
 pub use protocol::{
@@ -42,6 +52,6 @@ pub use protocol::{
     verify_hello, verify_hello_at,
 };
 pub use schema::{validate_invitation, validate_policy};
-pub use session::{PeerSession, ReceivedFrame, authenticate_connection};
+pub use session::{PeerSession, ReceivedFrame, SendGate, authenticate_connection};
 pub use sync::{CommitEvent, CommitResult, StoredEvent, SyncEngine, SyncOutcome, SyncStore};
 pub use wire::{DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, encode_frame};

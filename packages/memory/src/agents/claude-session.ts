@@ -19,7 +19,12 @@ export interface ClaudeSessionView {
   agents: StoppedAgent[]
   /** Memory extraction uses the same login and stopped on it. */
   processing?: boolean
+  /** A resident assistant turn stopped on it; turns are never relaunched. */
+  assistant?: boolean
 }
+
+/** Origins that can be stopped by the expiry; a success of one says nothing about the others. */
+export type ClaudeSessionSource = "agents" | "processing" | "assistant"
 
 export interface ClaudeSessionNotice {
   key: string
@@ -44,6 +49,9 @@ interface Episode {
   state: Exclude<ClaudeSessionState, "ok">
   agents: Map<string, StoppedAgent>
   processing: boolean
+  assistant: boolean
+  /** Counts recoveries of the agents part, so a later expiry in the same episode is notified again. */
+  round: number
   /** False when `auth status` still reported a session at expiry time: a passive check cannot close the episode. */
   statusTrusted: Promise<boolean>
 }
@@ -72,7 +80,7 @@ export class ClaudeSession {
   view(): ClaudeSessionView {
     const episode = this.episode
     if (!episode) return { state: "ok", agents: [] }
-    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()], processing: episode.processing }
+    return { state: episode.state, episode: episode.id, since: episode.since, agents: [...episode.agents.values()], processing: episode.processing, assistant: episode.assistant }
   }
 
   /** Opens the episode or adds the agent to the open one. */
@@ -91,9 +99,30 @@ export class ClaudeSession {
     this.onChange()
   }
 
-  /** Protocol evidence of a working session: a Claude Code turn or extraction ended successfully. */
-  async confirm(): Promise<void> {
-    if (this.episode && !this.login) await this.close(this.episode)
+  requireAssistant(): void {
+    if (!this.enabled()) return
+    this.open().assistant = true
+    this.onChange()
+  }
+
+  /**
+   * Protocol evidence that one origin works again: a turn, extraction or assistant ended successfully.
+   * It clears only that origin; the episode closes when none is left.
+   */
+  async confirm(source: ClaudeSessionSource): Promise<void> {
+    const episode = this.episode
+    if (!episode || this.login) return
+    if (source === "agents" ? !episode.agents.size : !episode[source]) return
+    const recovered = source === "agents" ? [...episode.agents.values()] : []
+    const round = episode.round
+    if (source === "agents") {
+      episode.agents.clear()
+      episode.round++
+    } else episode[source] = false
+    if (!episode.agents.size && !episode.processing && !episode.assistant) this.episode = undefined
+    this.onChange()
+    if (source === "processing") await this.onRestored().catch(() => undefined)
+    await this.restored(episode, recovered, round)
   }
 
   /** Detects a renewal made outside the Hub. Runs on demand, never on a timer. */
@@ -127,7 +156,9 @@ export class ClaudeSession {
     void this.exit(child).then(async code => {
       clearTimeout(timer)
       if (this.login?.child !== child) return
-      const confirmed = !outcome && code === 0 && await this.loggedIn() === true
+      // A cancel or timeout can race a sign-in that already succeeded. A killed process leaves no exit code, so
+      // `auth status` decides alone only when it had reported the session as missing.
+      const confirmed = (code === 0 || await episode.statusTrusted) && await this.loggedIn() === true
       this.login = undefined
       if (this.episode !== episode) return
       if (confirmed) await this.close(episode)
@@ -159,7 +190,7 @@ export class ClaudeSession {
 
   private open(): Episode {
     return this.episode ??= {
-      id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(), processing: false,
+      id: randomUUID(), since: new Date().toISOString(), state: "required", agents: new Map(), processing: false, assistant: false, round: 0,
       statusTrusted: this.loggedIn().then(value => value === false),
     }
   }
@@ -174,13 +205,18 @@ export class ClaudeSession {
     this.episode = undefined
     this.onChange()
     await this.onRestored().catch(() => undefined)
-    for (const team of new Set([...episode.agents.values()].map(agent => agent.team_id))) await this.publish(episode, "restored", team)
+    await this.restored(episode, [...episode.agents.values()], episode.round)
   }
 
-  /** One notice per team, episode and state; the key makes repeated calls idempotent. */
-  private async publish(episode: Episode, state: ClaudeSessionNotice["state"], teamId: string): Promise<void> {
-    const members = [...episode.agents.values()].filter(agent => agent.team_id === teamId).map(agent => agent.name)
-    await this.notify({ key: `claude_session:${episode.id}:${teamId}:${state}`, state, team_id: teamId, observed_at: new Date().toISOString(), members })
+  private async restored(episode: Episode, agents: StoppedAgent[], round: number): Promise<void> {
+    for (const team of new Set(agents.map(agent => agent.team_id))) await this.publish(episode, "restored", team, agents, round)
+  }
+
+  /** One notice per team, episode, round and state; the key makes repeated calls idempotent. */
+  private async publish(episode: Episode, state: ClaudeSessionNotice["state"], teamId: string,
+    agents = [...episode.agents.values()], round = episode.round): Promise<void> {
+    const members = agents.filter(agent => agent.team_id === teamId).map(agent => agent.name)
+    await this.notify({ key: `claude_session:${episode.id}:${round}:${teamId}:${state}`, state, team_id: teamId, observed_at: new Date().toISOString(), members })
       .catch(() => undefined)
   }
 

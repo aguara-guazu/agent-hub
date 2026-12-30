@@ -69,6 +69,8 @@ const home = {
     stopped: "Stopped: {{agents}}. Sign in to start them again.",
     stoppedMemory: "Memory processing stopped. It resumes on its own once you sign in.",
     stoppedBoth: "Stopped: {{agents}} and memory processing. Memory resumes on its own; start the agents again.",
+    stoppedAssistant: "An assistant stopped. It doesn't restart on its own: ask for the task again once you sign in.",
+    alsoAssistant: "An assistant also stopped; it doesn't restart on its own.",
     waiting: "Finish signing in in your browser.",
     cancelled: "You cancelled the sign-in.",
     expired: "The sign-in timed out.",

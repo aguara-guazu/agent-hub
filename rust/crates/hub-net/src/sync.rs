@@ -5,13 +5,11 @@ use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_contracts::schema::{self, Schema};
 use hub_js::{JsString, JsValue, KeyOrder, canonical};
 
+use crate::limits::{HAVE_LIMIT, PAGE_LIMIT, PULL_LIMIT};
 use crate::{
     DecodedFrame, NetError, NetFuture, VerifiedEnvelope, authenticate_envelope, inspect_envelope,
 };
 
-const HAVE_LIMIT: usize = 128_000;
-const PULL_LIMIT: usize = 1_024;
-const PAGE_LIMIT: usize = 2_000_000;
 const PAGE_EVENTS: usize = 50;
 const PAGE_BYTES: usize = 1_000_000;
 
