@@ -996,6 +996,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-memory"
+version = "0.0.0"
+dependencies = [
+ "hub-contracts",
+ "hub-js",
+ "hub-store",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "hub-net"
 version = "0.0.0"
 dependencies = [

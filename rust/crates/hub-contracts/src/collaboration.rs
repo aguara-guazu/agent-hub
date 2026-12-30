@@ -124,3 +124,13 @@ pub struct ChatProposeArchiveResult {
     pub waiting_for: Vec<ChatAgentRef>,
     pub event_id: Option<String>,
 }
+
+/// Coordination tools behind the global collaboration switch. Memory stays available without it.
+pub fn is_collaboration_tool(name: &str) -> bool {
+    name.starts_with("chat_")
+        || name.starts_with("team_")
+        || matches!(
+            name,
+            "send_message" | "read_messages" | "ack_message" | "claim_work"
+        )
+}

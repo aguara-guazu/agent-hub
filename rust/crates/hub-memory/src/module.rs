@@ -1,0 +1,287 @@
+//! What a product module declares and answers.
+
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use hub_contracts::ContractError;
+use hub_contracts::modules::ModuleId;
+use hub_contracts::schema::Schema;
+use hub_js::JsValue;
+use serde_json::Value;
+
+use crate::caller::Caller;
+use crate::cancel::Cancel;
+
+pub type Reply<'a, T, E = ContractError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
+
+/// A folder of the service. Whether it is on is answered by [`crate::Registry`] alone, before any
+/// of these is called.
+pub trait Module: Send + Sync {
+    fn operations(&self) -> &'static [Operation] {
+        &[]
+    }
+
+    /// Prefixes whose unknown names this module answers itself.
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn routes(&self) -> &'static [Route] {
+        &[]
+    }
+
+    fn jobs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn call(&self, call: Call) -> Reply<'_, JsValue>;
+
+    /// Credential of a route with [`Access::Module`], checked before the switches.
+    fn authorize<'a>(&'a self, _route: &'static Route, _request: &'a Request) -> Reply<'a, ()> {
+        Box::pin(async { Err(ContractError::internal()) })
+    }
+
+    /// `route` is one of [`Module::routes`].
+    fn handle(&self, _route: &'static Route, _request: Request) -> Reply<'_, Response> {
+        Box::pin(async { Err(ContractError::internal()) })
+    }
+
+    fn run_job<'a>(&'a self, _job: &'a Job, _run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
+        Box::pin(async { Err(ContractError::internal().into()) })
+    }
+
+    /// Modules without which [`Module::schedule`] is not called.
+    fn schedule_requires(&self) -> &'static [ModuleId] {
+        &[ModuleId::Memory]
+    }
+
+    /// Queues what is due and returns the next instant of interest, in Unix milliseconds.
+    fn schedule(&self) -> Reply<'_, Option<i64>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// After a switch moved: starts or stops what runs in the background.
+    fn modules_changed(&self, _changed: ModuleId) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Description and input schema of a tool are in `tools.json`, as 1.0.3 lists them.
+#[derive(Clone, Copy)]
+pub struct Operation {
+    pub name: &'static str,
+    /// Validation of the input before the call. Without it the module validates `raw` itself.
+    pub input: Option<&'static LazyLock<Schema>>,
+    pub read: bool,
+    /// Accepts `project_state` and `archive_project_id`.
+    pub scoped: bool,
+    /// Can leave a queued job claimable.
+    pub wakes_jobs: bool,
+}
+
+impl Operation {
+    pub const fn read(name: &'static str) -> Self {
+        Self {
+            name,
+            input: None,
+            read: true,
+            scoped: false,
+            wakes_jobs: false,
+        }
+    }
+
+    pub const fn write(name: &'static str) -> Self {
+        Self {
+            read: false,
+            ..Self::read(name)
+        }
+    }
+
+    pub const fn input(self, schema: &'static LazyLock<Schema>) -> Self {
+        Self {
+            input: Some(schema),
+            ..self
+        }
+    }
+
+    pub const fn scoped(self) -> Self {
+        Self {
+            scoped: true,
+            ..self
+        }
+    }
+
+    pub const fn wakes_jobs(self) -> Self {
+        Self {
+            wakes_jobs: true,
+            ..self
+        }
+    }
+}
+
+/// The archived project a read may see. The visibility predicates of the queries receive it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope(pub Option<String>);
+
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub operation: String,
+    /// The arguments as they came, without the ones of the scope.
+    pub raw: Option<JsValue>,
+    /// `raw` validated with [`Operation::input`]; `Null` when the module validates.
+    pub input: Value,
+    pub caller: Caller,
+    pub scope: Scope,
+    pub cancel: Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// The session of the person.
+    Session,
+    /// The secret of the desktop updater.
+    Update,
+    /// A credential of the module, checked by [`Module::authorize`].
+    Module,
+    /// The handler checks a credential of its own, once the module is known to be on.
+    Handler,
+    /// The return of a browser authorization.
+    Open,
+}
+
+#[derive(Debug)]
+pub struct Route {
+    pub method: &'static str,
+    /// Template with `:name` parameters.
+    pub path: &'static str,
+    pub access: Access,
+    /// Bytes; `None` is the limit of the server.
+    pub body_limit: Option<usize>,
+}
+
+impl Route {
+    pub const fn new(method: &'static str, path: &'static str, access: Access) -> Self {
+        Self {
+            method,
+            path,
+            access,
+            body_limit: None,
+        }
+    }
+
+    pub const fn body_limit(self, bytes: usize) -> Self {
+        Self {
+            body_limit: Some(bytes),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub params: Vec<(String, String)>,
+    /// A repeated key is an array.
+    pub query: JsValue,
+    /// Lowercase names.
+    pub headers: Vec<(String, String)>,
+    pub body: Option<JsValue>,
+    /// Id of the person, set by [`Access::Session`].
+    pub actor: Option<String>,
+    pub cancel: Cancel,
+}
+
+impl Request {
+    pub fn param(&self, name: &str) -> Option<&str> {
+        find(&self.params, name)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find(&self.headers, name)
+    }
+}
+
+fn find<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let found = pairs.iter().find(|(key, _)| key == name);
+    found.map(|(_, value)| value.as_str())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    Empty,
+    Json(JsValue),
+    Bytes(Vec<u8>),
+    /// Sent as it is read.
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Body,
+}
+
+impl Response {
+    pub fn json(status: u16, value: JsValue) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Body::Json(value),
+        }
+    }
+
+    pub fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: String,
+    pub kind: String,
+    pub payload: JsValue,
+    /// Including the one in course.
+    pub attempts: u32,
+    pub max_attempts: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobEnd {
+    Completed,
+    /// The module left the job in the queue with a later date.
+    Waiting,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobFailure {
+    pub error: ContractError,
+    /// What the provider asked to wait.
+    pub retry_after: Option<Duration>,
+    /// For the log; `error` is what the person sees.
+    pub diagnostic: Option<String>,
+}
+
+impl From<ContractError> for JobFailure {
+    fn from(error: ContractError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+            diagnostic: None,
+        }
+    }
+}
+
+/// The queue as seen from a running job.
+pub trait JobRun: Send + Sync {
+    /// Merges `value` into the progress. Fails when the job is no longer of this process or one of
+    /// its modules was turned off, and then the job is to return.
+    fn progress(&self, value: JsValue) -> Reply<'_, ()>;
+    fn cancel(&self) -> &Cancel;
+}

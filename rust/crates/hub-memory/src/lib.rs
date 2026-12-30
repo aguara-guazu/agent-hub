@@ -1,0 +1,16 @@
+//! The memory service (`packages/memory`): one folder per product module, joined by [`Registry`].
+
+pub mod caller;
+pub mod cancel;
+pub mod context;
+pub mod module;
+pub mod registry;
+
+pub use caller::{AgentContext, Caller};
+pub use cancel::{Cancel, CancelHandle};
+pub use context::{Clock, Context, Signals, Switches, SystemClock};
+pub use module::{
+    Access, Body, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request,
+    Response, Route, Scope,
+};
+pub use registry::{Doors, Records, Registry, RouteId};
