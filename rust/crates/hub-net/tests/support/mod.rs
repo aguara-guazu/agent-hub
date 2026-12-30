@@ -247,3 +247,29 @@ pub fn command(fields: Vec<(&str, JsValue)>) -> JsValue {
 pub fn text(value: &str) -> JsValue {
     JsValue::String(value.into())
 }
+
+pub fn node_command(name: &str, fields: Vec<(&str, JsValue)>) -> JsValue {
+    let mut all = vec![("cmd", text(name))];
+    all.extend(fields);
+    command(all)
+}
+
+/// The whole 1.0.2 hub of `stack.mjs`, with its own data directory and `HOME`.
+pub async fn stack(fixture: &Fixture, bootstrap: u16) -> TestResult<JsonProcess> {
+    let data = fixture.path("data");
+    std::fs::create_dir_all(&data)?;
+    let mut command = Command::new("node");
+    command
+        .arg(fixture.path("node/stack.mjs"))
+        .arg(bootstrap.to_string())
+        .arg(&data)
+        .env("HOME", &data);
+    let mut process = JsonProcess::spawn(command).await?;
+    process.event("ready").await?;
+    Ok(process)
+}
+
+/// The Sharing switch of `stack.mjs`.
+pub fn toggle(on: bool) -> JsValue {
+    node_command("sharing", vec![("on", JsValue::Bool(on))])
+}

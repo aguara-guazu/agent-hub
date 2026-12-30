@@ -14,11 +14,13 @@ use tokio::task::JoinHandle;
 use crate::wire::Block;
 use crate::{
     DecodedFrame, FrameDecoder, Identity, MAX_PENDING_FRAMES, MAX_QUEUED_BYTES, NetError,
-    NetFuture, encode_frame, hello_now, verify_hello,
+    NetFuture, POSITIONS_V1, SyncPeer, encode_frame, hello_now, verify_hello,
 };
 
 const WRITE_CHUNK: usize = 1_048_576;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Projects a `hello` may list.
+const HELLO_PROJECTS: usize = 1_000;
 
 /// Asked before every chunk of a queued frame; `false` or an error drops the frame.
 pub type SendGate = Arc<dyn Fn() -> NetFuture<'static, bool> + Send + Sync>;
@@ -165,6 +167,8 @@ fn generic_send_allowed(value: &JsValue) -> Result<(), NetError> {
 pub struct PeerSession {
     pub identity: InterhubPeerIdentity,
     pub projects: Vec<String>,
+    /// Both hubs announced `POSITIONS_V1`.
+    pub positions: bool,
     pub local_noise: String,
     pub remote_noise: String,
     topics: PeerTopics,
@@ -207,6 +211,14 @@ impl PeerSession {
         result
             .await
             .map_err(|_| NetError::new(503, "peer_disconnected", "El peer se desconectó"))?
+    }
+
+    /// This connection as the sync engine sees it.
+    pub fn sync_peer(&self) -> SyncPeer {
+        SyncPeer {
+            identity: self.identity.clone(),
+            positions: self.positions,
+        }
     }
 
     pub fn topics(&self) -> Vec<[u8; 32]> {
@@ -325,6 +337,25 @@ impl Drop for Unauthenticated {
     }
 }
 
+/// The projects to announce, with `POSITIONS_V1` behind them when the list has room for it.
+fn announced_projects(projects: &[String]) -> (Vec<String>, bool) {
+    let capable = projects.len() < HELLO_PROJECTS && !projects.iter().any(|id| id == POSITIONS_V1);
+    let mut announced = projects.to_vec();
+    if capable {
+        announced.push(POSITIONS_V1.to_owned());
+    }
+    (announced, capable)
+}
+
+/// Whether the capability was agreed; the reserved id then leaves the peer's project list.
+fn negotiate_positions(capable: bool, remote: &mut Vec<String>) -> bool {
+    let agreed = capable && remote.iter().any(|id| id == POSITIONS_V1);
+    if agreed {
+        remote.retain(|id| id != POSITIONS_V1);
+    }
+    agreed
+}
+
 pub async fn authenticate_connection(
     connection: SwarmConnection,
     identity: &Identity,
@@ -338,10 +369,11 @@ pub async fn authenticate_connection(
     let mut unauthenticated = Unauthenticated(Some(stream_handle.clone()));
     let mut stream = connection.peer.stream;
 
-    let hello = hello_now(identity, &local_noise, projects)?;
+    let (announced, capable) = announced_projects(projects);
+    let hello = hello_now(identity, &local_noise, &announced)?;
     let hello_bytes = encode_frame(&hello)?;
     let mut decoder = FrameDecoder::default();
-    let authenticated = tokio::time::timeout(HELLO_TIMEOUT, async {
+    let mut authenticated = tokio::time::timeout(HELLO_TIMEOUT, async {
         for chunk in hello_bytes.chunks(WRITE_CHUNK) {
             stream.write(chunk).await.map_err(stream_error)?;
         }
@@ -404,9 +436,11 @@ pub async fn authenticate_connection(
         }
     });
 
+    let positions = negotiate_positions(capable, &mut authenticated.projects);
     Ok(PeerSession {
         identity: authenticated.identity,
         projects: authenticated.projects,
+        positions,
         local_noise: hex::encode(local_noise),
         remote_noise: hex::encode(remote_noise),
         topics,
@@ -533,6 +567,30 @@ mod tests {
             .lock()
             .map(|written| (written.bytes.len(), written.destroyed));
         assert!(matches!(written, Ok((WRITE_CHUNK, true))));
+    }
+
+    #[test]
+    fn positions_are_agreed_only_when_both_hubs_announce_them() {
+        let project = "00000000-0000-4000-8000-000000000001".to_owned();
+        let (announced, capable) = announced_projects(std::slice::from_ref(&project));
+        assert!(capable);
+        assert_eq!(announced, vec![project.clone(), POSITIONS_V1.to_owned()]);
+
+        let mut remote = vec![POSITIONS_V1.to_owned(), project.clone()];
+        assert!(negotiate_positions(capable, &mut remote));
+        assert_eq!(remote, vec![project.clone()]);
+
+        let mut older = vec![project.clone()];
+        assert!(!negotiate_positions(capable, &mut older));
+        assert_eq!(older, vec![project.clone()]);
+
+        let full = vec![project.clone(); HELLO_PROJECTS];
+        let (announced, capable) = announced_projects(&full);
+        assert!(!capable);
+        assert_eq!(announced.len(), HELLO_PROJECTS);
+        let mut remote = vec![POSITIONS_V1.to_owned()];
+        assert!(!negotiate_positions(capable, &mut remote));
+        assert_eq!(remote, vec![POSITIONS_V1.to_owned()]);
     }
 
     #[test]
