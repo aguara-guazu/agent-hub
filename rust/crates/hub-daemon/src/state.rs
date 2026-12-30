@@ -6,13 +6,15 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hub_gateway::platform::rename_retry;
 use hub_js::JsValue;
-use hub_mcp::oauth::pretty;
+use hub_js::pretty;
 use sha2::{Digest, Sha256};
 
 use crate::Error;
@@ -111,9 +113,25 @@ pub fn agent_ids(agents: &[JsValue]) -> Vec<String> {
     agents
         .iter()
         .filter_map(|agent| agent.get("id"))
+        .filter(|id| match id {
+            JsValue::Null | JsValue::Bool(false) => false,
+            JsValue::Number(found) => *found != 0.0 && !found.is_nan(),
+            JsValue::String(text) => !text.units().is_empty(),
+            _ => true,
+        })
         .map(coerce)
-        .filter(|id| !id.is_empty())
         .collect()
+}
+
+/// `os.tmpdir()`: without the variables it is `/tmp`, not the directory of the user.
+fn temporary_directory() -> PathBuf {
+    if cfg!(windows) {
+        return std::env::temp_dir();
+    }
+    ["TMPDIR", "TMP", "TEMP"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
 pub fn port_is_free(port: u16, host: &str) -> bool {
@@ -143,6 +161,15 @@ fn restrict(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Held across every read, change and rewrite of a state file, for all the instances of a process.
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static FILES: Mutex<()> = Mutex::new(());
+    // The guard protects no data in memory.
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A temporary file beside the target and a rename, private to the user.
 fn write_json(path: &Path, payload: &JsValue) -> io::Result<()> {
     let parent = path
@@ -155,7 +182,12 @@ fn write_json(path: &Path, payload: &JsValue) -> io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let temporary = parent.join(format!(".{name}.{}.{millis}.tmp", std::process::id()));
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{name}.{}.{millis}{write}.tmp",
+        std::process::id()
+    ));
     let written = (|| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -228,7 +260,7 @@ impl DaemonState {
     /// The ToolHive control socket of this state directory.
     pub fn toolhive_socket_path(&self) -> PathBuf {
         let digest = hex::encode(Sha256::digest(self.root.to_string_lossy().as_bytes()));
-        std::env::temp_dir().join(format!("agenthub-{}.sock", &digest[..10]))
+        temporary_directory().join(format!("agenthub-{}.sock", &digest[..10]))
     }
 
     pub fn snapshot_path(&self, agent_id: &str) -> PathBuf {
@@ -331,6 +363,7 @@ impl DaemonState {
     }
 
     pub fn record_managed(&self, entry: ManagedFiles) -> io::Result<()> {
+        let _files = exclusive();
         let current: BTreeMap<Vec<u16>, ManagedFiles> = self
             .load_managed()
             .into_iter()
@@ -354,6 +387,7 @@ impl DaemonState {
 
     /// The token that protects the local listener of an agent, created on first use.
     pub fn gateway_token(&self, agent_id: &str) -> io::Result<String> {
+        let _files = exclusive();
         let tokens = read_or_empty(&self.gateway_tokens_path());
         if let Some(found) = tokens.get(agent_id).and_then(JsValue::as_str_units) {
             let found = found.to_string_lossy();
@@ -361,10 +395,15 @@ impl DaemonState {
                 return Ok(found);
             }
         }
-        self.rotate_gateway_token(agent_id)
+        self.new_gateway_token(agent_id)
     }
 
     pub fn rotate_gateway_token(&self, agent_id: &str) -> io::Result<String> {
+        let _files = exclusive();
+        self.new_gateway_token(agent_id)
+    }
+
+    fn new_gateway_token(&self, agent_id: &str) -> io::Result<String> {
         let mut tokens = read_or_empty(&self.gateway_tokens_path());
         let token = random_token()?;
         set(&mut tokens, agent_id, text(&token));
@@ -373,6 +412,7 @@ impl DaemonState {
     }
 
     pub fn drop_gateway_token(&self, agent_id: &str) -> io::Result<()> {
+        let _files = exclusive();
         let mut tokens = read_or_empty(&self.gateway_tokens_path());
         let JsValue::Object(entries) = &mut tokens else {
             return Ok(());
@@ -388,6 +428,7 @@ impl DaemonState {
 
     /// The secret of the local hub, created on first use.
     pub fn hub_secret(&self) -> io::Result<String> {
+        let _files = exclusive();
         let mut payload = read_or_empty(&self.hub_path());
         if let Some(found) = payload.get("jwt_secret").and_then(JsValue::as_str_units) {
             let found = found.to_string_lossy();
@@ -418,6 +459,7 @@ impl DaemonState {
         base_port: i64,
         is_free: impl Fn(i64) -> bool,
     ) -> Result<i64, Error> {
+        let _files = exclusive();
         let mut assigned = self.ports();
         if let Some((_, port)) = assigned.iter().find(|(agent, _)| agent == agent_id) {
             return Ok(*port);

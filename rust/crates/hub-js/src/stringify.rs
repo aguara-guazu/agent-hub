@@ -30,6 +30,51 @@ pub fn canonical(value: &JsValue, order: KeyOrder) -> String {
     out
 }
 
+/// `JSON.stringify(value, null, 2)`.
+pub fn pretty(value: &JsValue) -> String {
+    let mut out = String::new();
+    write_indented(value, 0, &mut out);
+    out
+}
+
+fn write_indented(value: &JsValue, depth: usize, out: &mut String) {
+    let (open, close, empty) = match value {
+        JsValue::Array(items) => ('[', ']', items.is_empty()),
+        JsValue::Object(entries) => ('{', '}', entries.is_empty()),
+        scalar => return write_value(scalar, None, out),
+    };
+    out.push(open);
+    if !empty {
+        let indent = "  ".repeat(depth + 1);
+        let mut first = true;
+        let mut line = |out: &mut String| {
+            out.push_str(if first { "\n" } else { ",\n" });
+            out.push_str(&indent);
+            first = false;
+        };
+        match value {
+            JsValue::Array(items) => {
+                for item in items {
+                    line(out);
+                    write_indented(item, depth + 1, out);
+                }
+            }
+            JsValue::Object(entries) => {
+                for (key, item) in ordered(entries, None) {
+                    line(out);
+                    write_string(key, out);
+                    out.push_str(": ");
+                    write_indented(item, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    }
+    out.push(close);
+}
+
 fn array_index(key: &JsString) -> Option<u32> {
     let units = key.units();
     if units.is_empty() || units.len() > 10 || (units.len() > 1 && units[0] == u16::from(b'0')) {

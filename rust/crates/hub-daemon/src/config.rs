@@ -91,7 +91,29 @@ pub fn stable_gateway_runtime(env: &dyn Fn(&str) -> Option<String>) -> Option<Pa
     (path.is_absolute() && path.exists()).then_some(path)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// What a client is told to run. With the stable launcher it is the command 1.0.x wrote, so that
+/// updating and going back rewrite nothing; without it, this binary or its AppImage.
+pub fn gateway_launch(env: &dyn Fn(&str) -> Option<String>, executable: &Path) -> GatewayLaunch {
+    let image = env("APPIMAGE")
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty());
+    let stable = stable_gateway_runtime(env).filter(|_| image.is_none());
+    let variables = match stable {
+        Some(_) => vec![("ELECTRON_RUN_AS_NODE".to_owned(), "1".to_owned())],
+        None => Vec::new(),
+    };
+    let command = image.unwrap_or_else(|| {
+        let path = stable.as_deref().unwrap_or(executable);
+        path.to_string_lossy().into_owned()
+    });
+    GatewayLaunch {
+        command,
+        args: vec!["--agenthub-headless".to_owned()],
+        env: variables,
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct DaemonConfig {
     pub control_plane_url: String,
     pub state_dir: PathBuf,
@@ -108,6 +130,29 @@ pub struct DaemonConfig {
     pub hub_host: String,
     pub hub_port: i64,
     pub console_dist: String,
+}
+
+/// The token is left out.
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("control_plane_url", &self.control_plane_url)
+            .field("state_dir", &self.state_dir)
+            .field("home", &self.home)
+            .field("gateway_host", &self.gateway_host)
+            .field("gateway_base_port", &self.gateway_base_port)
+            .field("gateway_path", &self.gateway_path)
+            .field("gateway_transport", &self.gateway_transport)
+            .field("poll_seconds", &self.poll_seconds)
+            .field("roster_seconds", &self.roster_seconds)
+            .field("request_timeout", &self.request_timeout)
+            .field("token_from_env", &"<redacted>")
+            .field("local", &self.local)
+            .field("hub_host", &self.hub_host)
+            .field("hub_port", &self.hub_port)
+            .field("console_dist", &self.console_dist)
+            .finish()
+    }
 }
 
 impl DaemonConfig {
