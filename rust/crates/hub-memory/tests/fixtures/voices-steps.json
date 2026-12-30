@@ -1980,5 +1980,144 @@
   "/api/memory/recordings",
   {},
   null
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET audio_expires_at='2099-03-01T00:00:00.000Z',audio_deleted_at=NULL,audio_retry_at=NULL"
+ ],
+ [
+  "import",
+  "calendar:primary:e1",
+  {
+   "kind": "event",
+   "title": "calendar:primary:e1",
+   "provider": "google",
+   "account": "c1",
+   "external_id": "calendar:primary:e1",
+   "text": "calendar:primary:e1"
+  }
+ ],
+ [
+  "import",
+  "calendar:primary:e2",
+  {
+   "kind": "event",
+   "title": "calendar:primary:e2",
+   "provider": "google",
+   "account": "otra",
+   "external_id": "calendar:primary:e2",
+   "text": "calendar:primary:e2"
+  }
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET event='{\"connector_id\": \"c1\", \"calendar\": \"primary\", \"event_id\": \"e1\", \"title\": \"Sync\", \"platform\": \"Zoom\"}' WHERE id='10000000-0000-4000-8000-000000000001'"
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET event='{\"connector_id\": \"c1\", \"calendar\": \"primary\", \"event_id\": \"e2\", \"title\": \"Sync\", \"platform\": \"Zoom\"}' WHERE id='10000000-0000-4000-8000-000000000002'"
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET event='{\"connector_id\": \"c1\", \"calendar\": \"primary\", \"event_id\": \"e9\", \"title\": \"Sync\", \"platform\": \"Zoom\"}' WHERE id='10000000-0000-4000-8000-000000000003'"
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET audio_expires_at='2000-01-01T00:00:00.000Z' WHERE id='10000000-0000-4000-8000-000000000002'"
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET audio_retry_at='2098-01-01T00:00:00.000Z' WHERE id='10000000-0000-4000-8000-000000000003'"
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET state='queued',error=NULL,updated_at='2000-01-01T00:00:00.000Z' WHERE id='10000000-0000-4000-8000-000000000004'"
+ ],
+ [
+  "import",
+  "calendar:primary:e2",
+  {
+   "kind": "event",
+   "title": "calendar:primary:e2",
+   "provider": "manual",
+   "account": "c1",
+   "external_id": "calendar:primary:e2",
+   "text": "calendar:primary:e2"
+  }
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "import",
+  "calendar:primary:e3",
+  {
+   "kind": "event",
+   "title": "calendar:primary:e3",
+   "provider": "google",
+   "account": "c1",
+   "external_id": "calendar:primary:e3",
+   "text": "calendar:primary:e3"
+  }
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET event='{\"connector_id\": \"c1\", \"calendar\": \"primary\", \"event_id\": \"e3\", \"title\": \"Sync\", \"platform\": \"Zoom\"}' WHERE id='10000000-0000-4000-8000-000000000001'"
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "sql",
+  "UPDATE recordings SET entity_id=NULL WHERE id='10000000-0000-4000-8000-000000000002'"
+ ],
+ [
+  "import",
+  "calendar:primary:e2",
+  {
+   "kind": "event",
+   "title": "e2",
+   "provider": "google",
+   "account": "c1",
+   "external_id": "calendar:primary:e2",
+   "text": "e2"
+  }
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "switch",
+  false
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings",
+  {},
+  null
+ ],
+ [
+  "switch",
+  true
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "route",
+  "GET",
+  "/api/memory/recordings",
+  {},
+  null
  ]
 ]

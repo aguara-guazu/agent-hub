@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ai::NATIVE_EMBEDDING_MODEL;
+use crate::connectors::google_auth::GoogleAuth;
+use crate::connectors::http::Web;
 use crate::data::{js, object};
 use crate::engines::{Engines, LocalModel};
 use crate::error::Result;
@@ -23,6 +25,7 @@ use crate::store::Store;
 use crate::transcriptions::media::{self, Asked, MODELS};
 use crate::transcriptions::recordings::{self, RecordingSettings, SETTINGS_PATCH};
 use crate::transcriptions::settings::{MEDIA, MediaSettings};
+use crate::transcriptions::upcoming::Upcoming;
 use crate::transcriptions::{MediaIndex, voices};
 
 static PROCESS_FILES: LazyLock<Schema> = LazyLock::new(|| {
@@ -84,6 +87,7 @@ const ROUTES: &[Route] = &[
     Route::new("POST", "/api/memory/media/:module/:action", Access::Session),
     Route::new("GET", "/api/memory/recordings", Access::Session),
     Route::new("POST", "/api/memory/recordings", Access::Session).body_limit(262_144),
+    Route::new("GET", "/api/memory/recordings/upcoming", Access::Session),
     Route::new("GET", "/api/memory/recordings/settings", Access::Session),
     Route::new("PUT", "/api/memory/recordings/settings", Access::Session).body_limit(4096),
     Route::new("GET", "/api/memory/recordings/voices", Access::Session),
@@ -113,6 +117,7 @@ static ONE_RECORDING: LazyLock<Schema> = LazyLock::new(|| shape(vec![("id", id()
 pub struct Transcriptions {
     store: Store,
     engines: Arc<dyn Engines>,
+    upcoming: Option<Arc<Upcoming>>,
 }
 
 #[derive(Deserialize)]
@@ -149,7 +154,34 @@ fn typed<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, ContractErr
 
 impl Transcriptions {
     pub fn new(store: Store, engines: Arc<dyn Engines>) -> Self {
-        Self { store, engines }
+        Self {
+            store,
+            engines,
+            upcoming: None,
+        }
+    }
+
+    /// Lets the next meetings be read from the calendars of the connected accounts.
+    pub fn reading_calendars(mut self, google: Arc<GoogleAuth>, web: Arc<dyn Web>) -> Self {
+        let upcoming = Upcoming::new(self.store.clone(), google, web);
+        self.upcoming = Some(Arc::new(upcoming));
+        self
+    }
+
+    /// The meetings to offer for recording, with the settings that decide how.
+    async fn meetings(&self) -> Result<JsValue> {
+        let settings = self.recording_settings().await?;
+        let connections = self.store.context.switches.enabled(ModuleId::Connections);
+        let none = || JsValue::Array(Vec::new());
+        let (events, verified) = match &self.upcoming {
+            Some(upcoming) if settings.enabled && connections => upcoming.list().await,
+            _ => (none(), none()),
+        };
+        Ok(object([
+            ("settings", settings.to_js()),
+            ("events", events),
+            ("verifiedCalendars", verified),
+        ]))
     }
 
     /// Queues what [`media::queue`] finds due and tells everyone when there is something.
@@ -236,6 +268,9 @@ impl Transcriptions {
             }
             ("POST", "/api/memory/recordings") => {
                 Response::json(201, recordings::register(&self.store, body).await?)
+            }
+            ("GET", "/api/memory/recordings/upcoming") => {
+                Response::json(200, self.meetings().await?)
             }
             ("GET", "/api/memory/recordings/settings") => {
                 Response::json(200, self.recording_settings().await?.to_js())
@@ -330,6 +365,17 @@ impl Module for Transcriptions {
 
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
         Box::pin(async move { Ok(self.route(route, request).await?) })
+    }
+
+    fn schedule_requires(&self) -> &'static [ModuleId] {
+        &[ModuleId::Memory, ModuleId::Transcriptions]
+    }
+
+    fn schedule(&self) -> Reply<'_, Option<i64>> {
+        Box::pin(async {
+            self.queue(None, false, true).await?;
+            Ok(recordings::schedule(&self.store).await?)
+        })
     }
 }
 

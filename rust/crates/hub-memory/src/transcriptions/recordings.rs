@@ -15,7 +15,7 @@ use hub_contracts::parse;
 use hub_contracts::schema::{
     Schema, any, array, boolean, number, object, partial_record, preprocess, string,
 };
-use hub_js::JsValue;
+use hub_js::{JsValue, parse_date};
 use hub_store::Transaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::data::{js, object as value};
 use crate::error::{Error, Result};
 use crate::jobs::enqueue;
+use crate::projects::entities::link;
 use crate::sql::{self, one, read_blocking, write_blocking};
 use crate::store::Store;
 
@@ -320,6 +321,52 @@ pub async fn sweep(store: &Store) -> Result<u32> {
             Ok(removed)
         })
         .await
+}
+
+/// Links the meeting of a recording to its calendar event once the calendar sync has imported it.
+async fn link_events(store: &Store) -> Result<()> {
+    let pending = store
+        .read(|sql| {
+            Ok(sql.query(
+                "SELECT r.entity_id AS meeting,s.entity_id AS event FROM recordings r JOIN sources \
+                 s ON s.provider='google' AND s.account=r.event->>'connector_id' AND \
+                 s.external_id='calendar:'||(r.event->>'calendar')||':'||(r.event->>'event_id') \
+                 WHERE r.entity_id IS NOT NULL AND r.event IS NOT NULL AND NOT EXISTS(SELECT 1 \
+                 FROM links l WHERE l.from_id=r.entity_id AND l.type='calendar_event')",
+                &[],
+            )?)
+        })
+        .await?;
+    for row in &pending {
+        let input = json!({
+            "from_id": sql::text(row, "meeting"),
+            "to_id": sql::text(row, "event"),
+            "type": "calendar_event",
+        });
+        store
+            .change(move |sql| link(sql, Some(&input), "recording"))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Removes the audio that is due, links what waits for its calendar event and returns when the
+/// next audio expires, in Unix milliseconds.
+pub async fn schedule(store: &Store) -> Result<Option<i64>> {
+    sweep(store).await?;
+    link_events(store).await?;
+    let next = store.read(|sql| {
+        let query = format!(
+            "SELECT MIN({AUDIO_DUE_AT}) AS at FROM recordings WHERE {}",
+            audio_pending()
+        );
+        Ok(sql.query(&query, &[])?)
+    });
+    let rows = next.await?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.text("at"))
+        .and_then(parse_date))
 }
 
 fn queue(store: &Store, id: &str) -> Result<()> {

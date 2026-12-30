@@ -1845,5 +1845,104 @@
    "entity_id": "@talk.entity",
    "project_id": "@gama"
   }
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "pdf": true,
+   "ocr": true,
+   "transcription": true,
+   "vision": true,
+   "audio": true,
+   "automatic": true
+  }
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "engine",
+  "ocr",
+  "ready"
+ ],
+ [
+  "engine",
+  "decoder",
+  "ready"
+ ],
+ [
+  "engine",
+  "vision",
+  "ready"
+ ],
+ [
+  "engine",
+  "audio",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech",
+  "ready"
+ ],
+ [
+  "engine",
+  "speech_small",
+  "ready"
+ ],
+ [
+  "engine",
+  "diarization",
+  "ready"
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "switch",
+  false
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "jobs"
+ ],
+ [
+  "switch",
+  true
+ ],
+ [
+  "route",
+  "PUT",
+  "/api/memory/media",
+  {},
+  {
+   "ocr": true,
+   "transcription": true,
+   "vision": true,
+   "automatic": false
+  }
+ ],
+ [
+  "sql",
+  "DELETE FROM jobs"
+ ],
+ [
+  "schedule"
+ ],
+ [
+  "jobs"
  ]
 ]

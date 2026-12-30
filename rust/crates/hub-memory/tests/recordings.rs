@@ -5,7 +5,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{AllOn, context, fixtures, reference};
@@ -142,6 +142,20 @@ fn masked(value: &Value, root: &Path) -> Value {
     }
 }
 
+/// `$ROOT` is replaced in the values: a Windows path inside serialized JSON needs escaping.
+fn rooted(value: &Value, root: &str) -> Value {
+    match value {
+        Value::String(text) => json!(text.replace("$ROOT", root)),
+        Value::Array(items) => items.iter().map(|item| rooted(item, root)).collect(),
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, item)| (key.replace("$ROOT", root), rooted(item, root)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other.clone(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_steps_leave_the_same_recordings_as_1_0_3() {
     let base = std::env::temp_dir().join(format!("hub-recordings-{}", uuid::Uuid::new_v4()));
@@ -150,7 +164,12 @@ async fn the_same_steps_leave_the_same_recordings_as_1_0_3() {
         fs::create_dir_all(side.join("memory")).unwrap();
     }
     // The references compare real paths.
-    let (ours, theirs) = (ours.canonicalize().unwrap(), theirs.canonicalize().unwrap());
+    // Windows answers with the verbatim prefix, under which `/` does not separate names.
+    let real = |side: &Path| {
+        let real = side.canonicalize().unwrap();
+        PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"))
+    };
+    let (ours, theirs) = (real(&ours), real(&theirs));
     let file = fixtures().join("recordings-steps.json");
     let steps: Vec<Value> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     let expected = reference("recordings-reference.mjs", &[&theirs, &file]);
@@ -164,9 +183,9 @@ async fn the_same_steps_leave_the_same_recordings_as_1_0_3() {
     let mut different = Vec::new();
     for (at, step) in steps.iter().enumerate() {
         let name = step[0].as_str().unwrap();
-        let args = serde_json::to_string(&step.as_array().unwrap()[1..]).unwrap();
-        let args = args.replace("$ROOT", ours.to_str().unwrap());
-        let args: Vec<Value> = serde_json::from_str(&args).unwrap();
+        let root = ours.to_str().unwrap();
+        let args = step.as_array().unwrap()[1..].iter();
+        let args: Vec<Value> = args.map(|value| rooted(value, root)).collect();
         let answer = match run(&store, &ours, name, &args).await {
             Ok(answer) => answer,
             Err(Error::Refused(error)) => json!({ "refused": [error.status, error.message] }),
@@ -210,5 +229,7 @@ async fn the_same_steps_leave_the_same_recordings_as_1_0_3() {
         ));
     }
     assert!(different.is_empty(), "{}", different.join("\n"));
+    // Windows does not remove a file that is open.
+    store.context.db.close();
     fs::remove_dir_all(base).unwrap();
 }
