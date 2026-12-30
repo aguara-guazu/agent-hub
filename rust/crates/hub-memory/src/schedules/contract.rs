@@ -166,6 +166,11 @@ pub trait Template: Send + Sync {
     }
 
     fn render(&self, run: &RunContext, package: &RunPackage, synthesis: Option<&JsValue>) -> Draft;
+
+    /// Whether an answer has the form [`Template::synthesis`] asked for.
+    fn accepts(&self, _answer: &JsValue) -> bool {
+        true
+    }
 }
 
 pub type Templates = Vec<Arc<dyn Template>>;

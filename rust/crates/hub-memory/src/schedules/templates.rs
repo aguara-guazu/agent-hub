@@ -235,6 +235,11 @@ impl Template for CustomSynthesis {
         })
     }
 
+    fn accepts(&self, answer: &JsValue) -> bool {
+        let schema = object(vec![("summary", string().max(6000))]).strict();
+        validated(&schema, answer).is_some()
+    }
+
     fn render(&self, run: &RunContext, package: &RunPackage, synthesis: Option<&JsValue>) -> Draft {
         let summary = synthesis
             .and_then(|answer| answer.get("summary"))

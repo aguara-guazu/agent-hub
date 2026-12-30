@@ -1,9 +1,13 @@
 //! What runs at a given time.
 
 pub mod admin;
+pub mod archive;
 pub mod contract;
 pub mod operations;
+pub mod ports;
+pub mod runtime;
 pub mod store;
+pub mod synthesizer;
 pub mod templates;
 pub mod time;
 
