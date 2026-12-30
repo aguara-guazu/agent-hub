@@ -1,5 +1,6 @@
 //! The projects shared with other people.
 
+pub mod events;
 pub(crate) mod policy;
 pub mod projects;
 
