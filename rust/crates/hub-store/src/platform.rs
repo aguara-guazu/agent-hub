@@ -89,7 +89,7 @@ fn unsupported() -> io::Error {
     )
 }
 
-/// Bytes a caller without privileges can still write on the volume of `directory`.
+/// Bytes a caller without privileges can still write on the volume of `directory`, or of a file.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 pub(crate) fn available_space(directory: &Path) -> io::Result<u128> {
@@ -111,6 +111,12 @@ pub(crate) fn available_space(directory: &Path) -> io::Result<u128> {
 pub(crate) fn available_space(directory: &Path) -> io::Result<u128> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    // The call refuses files, unlike `statfs`.
+    let directory = if directory.is_file() {
+        directory.parent().unwrap_or(directory)
+    } else {
+        directory
+    };
     let path: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
     let mut available = 0;
     let none = std::ptr::null_mut();

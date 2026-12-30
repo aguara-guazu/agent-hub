@@ -132,7 +132,12 @@ fn creation_sanitizing_retention_and_confirmation() {
         }
     }
     let failed = store.journals().unwrap();
-    assert_eq!(failed.iter().filter(|j| j.state == "failed").count(), 3);
+    // The hard links refused above exist only on Unix.
+    let refused = if cfg!(unix) { 3 } else { 1 };
+    assert_eq!(
+        failed.iter().filter(|j| j.state == "failed").count(),
+        refused
+    );
     let backups = root.join("memory/backups");
     let leftovers: Vec<String> = fs::read_dir(&backups)
         .unwrap()
