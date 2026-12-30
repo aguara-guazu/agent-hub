@@ -64,6 +64,14 @@ async function command (line) {
       print({ id: request.id, ok: true })
       return
     }
+    if (request.cmd === 'send_deep') {
+      let value = null
+      for (let index = 0; index < request.depth; index++) value = { value }
+      const peer = [...peers.values()][0]
+      if (peer) await peer.send({ type: 'ih_deep', value })
+      print({ id: request.id, ok: true, sent: Boolean(peer) })
+      return
+    }
     if (request.cmd === 'try_join') {
       const peer = [...peers.values()].find(candidate => candidate.topics().includes(request.topic))
       if (peer) await peer.send({ type: 'ih_join', marker: request.marker })

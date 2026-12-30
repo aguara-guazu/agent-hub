@@ -319,6 +319,13 @@ fn add_topic(topic: [u8; 32], server: bool, client: bool) -> JsValue {
     ])
 }
 
+fn send_deep(depth: u32) -> JsValue {
+    command(vec![
+        ("cmd", text("send_deep")),
+        ("depth", JsValue::Number(f64::from(depth))),
+    ])
+}
+
 fn try_join(topic: [u8; 32], marker: &str) -> JsValue {
     command(vec![
         ("cmd", text("try_join")),
@@ -389,12 +396,25 @@ async fn run() -> TestResult {
 
     let node_server_topic = [0x71; 32];
     let node_server_join = [0x73; 32];
-    let mut node_server =
-        real_hub(&fixture, bootstrap, node_server_topic, true, false, "node-server").await?;
+    let mut node_server = real_hub(
+        &fixture,
+        bootstrap,
+        node_server_topic,
+        true,
+        false,
+        "node-server",
+    )
+    .await?;
     let mut rust_client = rust_network(bootstrap, node_server_topic, false, true).await?;
     let mut first = session(&mut rust_client).await?;
     node_server.event("connected").await?;
     expect_probe(&mut first).await?;
+    node_server.command(send_deep(999)).await?;
+    let deep = tokio::time::timeout(Duration::from_secs(60), first.next_frame())
+        .await??
+        .ok_or_else(|| std::io::Error::other("peer closed before deep frame"))?;
+    assert_eq!(text_field(&deep.value, "type").as_deref(), Some("ih_deep"));
+    drop(deep);
     assert!(
         first
             .send_join(&node_server_join, &join("blocked"))
@@ -470,8 +490,15 @@ async fn run() -> TestResult {
     let node_client_topic = [0x72; 32];
     let node_client_join = [0x74; 32];
     let mut rust_server = rust_network(bootstrap, node_client_topic, true, false).await?;
-    let mut node_client_one =
-        real_hub(&fixture, bootstrap, node_client_topic, false, true, "node-client-1").await?;
+    let mut node_client_one = real_hub(
+        &fixture,
+        bootstrap,
+        node_client_topic,
+        false,
+        true,
+        "node-client-1",
+    )
+    .await?;
     let mut third = session(&mut rust_server).await?;
     let first_connected = node_client_one.event("connected").await?;
     expect_probe(&mut third).await?;
@@ -501,8 +528,15 @@ async fn run() -> TestResult {
     }
     third.close().await;
 
-    let mut node_client_two =
-        real_hub(&fixture, bootstrap, node_client_topic, false, true, "node-client-2").await?;
+    let mut node_client_two = real_hub(
+        &fixture,
+        bootstrap,
+        node_client_topic,
+        false,
+        true,
+        "node-client-2",
+    )
+    .await?;
     let mut fourth = session(&mut rust_server).await?;
     let second_connected = node_client_two.event("connected").await?;
     expect_probe(&mut fourth).await?;
@@ -530,10 +564,17 @@ async fn run() -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_agent_hub_1_0_1_connects_both_ways_and_reconnects() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(210), run())
-        .await
-        .map_err(|_| std::io::Error::other("interop test timed out"))??;
-    Ok(())
+#[test]
+fn real_agent_hub_1_0_1_connects_both_ways_and_reconnects() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(hub_js::JSON_THREAD_STACK)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(210), run())
+            .await
+            .map_err(|_| std::io::Error::other("interop test timed out"))??;
+        Ok(())
+    })
 }
