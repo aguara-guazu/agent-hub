@@ -3,6 +3,7 @@
 pub mod admission;
 pub mod backups;
 mod integrity;
+mod legacy;
 pub mod revisions;
 pub mod setup;
 

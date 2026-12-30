@@ -133,18 +133,20 @@ pub(crate) fn is_original(name: &str) -> bool {
         .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(hexadecimal))
 }
 
+pub(crate) fn private_folder(path: &Path) -> Result<()> {
+    let mut folders = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folders, 0o700);
+    Ok(folders.recursive(true).create(path)?)
+}
+
 /// Written once per content. A transaction that fails leaves the file for the maintenance.
 fn keep_original(directory: &Path, name: &str, content: &str) -> Result<()> {
     let directory = originals(directory);
-    let mut folders = fs::DirBuilder::new();
+    private_folder(&directory)?;
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        folders.mode(0o700);
-        options.mode(0o600);
-    }
-    folders.recursive(true).create(&directory)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let created = options
         .write(true)
         .create_new(true)

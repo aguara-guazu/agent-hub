@@ -26,6 +26,7 @@ pub mod vector;
 mod wincred;
 
 pub use database::{Database, DatabaseOptions, Transaction};
+pub use durable::publish;
 pub use engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
 pub use error::{Error, Result};
 pub use functions::entity_text;
