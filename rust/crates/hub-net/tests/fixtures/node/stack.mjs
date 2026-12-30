@@ -57,6 +57,10 @@ const commands = {
   },
   project: async ({ project_id: projectId }) => ({ present: (await db.query('SELECT 1 FROM shared_projects WHERE id=$1', [projectId])).length === 1 }),
   peers: async () => ({ count: network.peers().length }),
+  log: async ({ channel_id: channel }) => ({ rows: await db.query('SELECT id,origin_hub_id FROM interhub_events WHERE channel_id=$1 ORDER BY seq', [channel]) }),
+  reset_cursors: async () => { services.reconcileTransport() },
+  reconcile: async () => ({ online: await network.reconcile() }),
+  forget: async ({ ids }) => { for (const id of ids) await db.query('DELETE FROM interhub_events WHERE id=$1', [id]) },
   sharing: async ({ on }) => {
     enabled = on
     if (on) await network.configure(settings)

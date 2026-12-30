@@ -21,6 +21,12 @@ pub struct DecodedFrame {
     pub bytes: usize,
 }
 
+/// The frames of one block, up to the first line that is not valid JSON.
+pub(crate) struct Block {
+    pub(crate) frames: Vec<DecodedFrame>,
+    pub(crate) invalid: Option<NetError>,
+}
+
 /// Splits a byte stream into newline terminated JSON frames. The cost of a block is linear in its
 /// size, and decoding stops at the first bound it crosses.
 #[derive(Default)]
@@ -41,40 +47,56 @@ impl FrameDecoder {
 
     /// Decodes a block for a connection with nothing pending.
     pub fn push_sized(&mut self, bytes: &[u8]) -> Result<Vec<DecodedFrame>, NetError> {
-        self.push_within(bytes, MAX_PENDING_FRAMES, MAX_QUEUED_BYTES)
+        let block = self.push_within(bytes, MAX_PENDING_FRAMES, MAX_QUEUED_BYTES)?;
+        block.invalid.map_or(Ok(block.frames), Err)
     }
 
-    /// `frames` and `queued_bytes` are what the connection can still accept. An error leaves the
-    /// decoder unusable: the connection has to be closed.
+    /// `frames` and `queued_bytes` are what the connection can still accept. The bounds are
+    /// checked over every line of the block before any is parsed, and a block over them yields
+    /// no frame. An error, or an invalid line, leaves the decoder unusable: the connection has
+    /// to be closed.
     pub(crate) fn push_within(
         &mut self,
         bytes: &[u8],
         frames: usize,
         queued_bytes: usize,
-    ) -> Result<Vec<DecodedFrame>, NetError> {
+    ) -> Result<Block, NetError> {
         self.buffer.extend_from_slice(bytes);
         if self.buffer.len() > MAX_FRAME {
             return Err(frame_too_large());
         }
-        let mut decoded = Vec::new();
+        let mut lines = Vec::new();
         let mut start = 0;
         let mut room = queued_bytes;
         while let Some(end) = self.newline() {
-            let line = &self.buffer[start..end];
-            if decoded.len() == frames || line.len() > room {
+            let length = end - start;
+            if lines.len() == frames || length > room {
                 return Err(NetError::new(
                     413,
                     "frame_queue_full",
                     "El peer acumuló demasiados datos sin procesar",
                 ));
             }
-            room -= line.len();
-            decoded.push(parse_line(line)?);
+            room -= length;
+            lines.push(start..end);
             start = end + 1;
             self.scanned = start;
         }
+        let mut block = Block {
+            frames: Vec::with_capacity(lines.len()),
+            invalid: None,
+        };
+        for line in lines {
+            match parse_line(&self.buffer[line]) {
+                Ok(frame) => block.frames.push(frame),
+                Err(error) => {
+                    block.invalid = Some(error);
+                    break;
+                }
+            }
+        }
         self.consume(start);
-        Ok(decoded)
+        Ok(block)
     }
 
     /// Takes only the first frame, bounded by `MAX_HELLO_BYTES`; what follows it stays buffered

@@ -1,6 +1,6 @@
 import readline from 'node:readline'
 import { SharedNetwork } from '../real-network.mjs'
-import { identity } from '../real-crypto.mjs'
+import { identity, publicIdentity, signature } from '../real-crypto.mjs'
 import { codeKey, joinProof, joinProofV2, sameProof } from '../real-interhub.mjs'
 
 const [bootstrapPort, topic, serverFlag, clientFlag, name = 'real-hub'] = process.argv.slice(2)
@@ -13,6 +13,17 @@ const wanted = [{ topic, server: serverFlag === '1', client: clientFlag === '1',
 const peers = new Map()
 let joinKey = null
 const pendingJoins = new Map()
+const rosterFor = joiner => {
+  const at = '1970-01-01T00:00:00.000Z'
+  const member = hub => ({ hub_id: hub.id, peer_identity: publicIdentity(hub), leader_session_id: null, leader_label: hub.name, joined_at: at })
+  const unsigned = {
+    version: 1,
+    channel: { id: '018f47f2-a600-7ba4-a43f-f4ac61844f4f', name: 'canal', description: null, creator_hub_id: who.id, created_at: at },
+    members: [member(who), member(joiner)],
+    issued_at: at,
+  }
+  return { ...unsigned, signature: signature(unsigned, who) }
+}
 const sharing = {
   identity: async () => who,
   markDirty () {},
@@ -45,7 +56,7 @@ network.attach({
       const v2 = sameProof(joinProofV2(joinKey, 'join2', transcript), frame.proof)
       const v1 = !v2 && sameProof(joinProof(joinKey, 'join', transcript), frame.proof)
       if (!v1 && !v2) { await peer.send({ type: 'ih_join_result', request: frame.request, ok: false }); return }
-      const roster = { version: 1, test: true }, project = { status: 'none' }
+      const roster = rosterFor(peer.identity), project = { status: 'none' }
       await peer.send(v2
         ? { type: 'ih_join_result', request: frame.request, version: 2, ok: true, proof: joinProofV2(joinKey, 'accept2', transcript, roster, project), roster, project }
         : { type: 'ih_join_result', request: frame.request, ok: true, proof: joinProof(joinKey, 'accept', transcript, roster), roster })

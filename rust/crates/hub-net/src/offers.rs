@@ -11,7 +11,7 @@ use hub_contracts::schema::{self, Schema};
 use hub_js::{JsString, JsValue, parse_date};
 
 use crate::limits::check_frame;
-use crate::{NetError, NetFuture, SendGate, digest, validate_invitation};
+use crate::{MemberPort, NetError, NetFuture, SendGate, digest, member_gate, validate_invitation};
 
 /// Time an unanswered offer can still be matched with its result.
 pub const OFFER_REQUEST_TTL_MS: i64 = 600_000;
@@ -109,12 +109,7 @@ pub struct OutgoingOffer {
     pub frame: JsValue,
 }
 
-pub trait OfferPort: Send + Sync + 'static {
-    fn local_hub_id(&self) -> NetFuture<'_, String>;
-    /// Current membership in a live inter-hub channel; never cached by the caller.
-    fn is_member<'a>(&'a self, channel_id: &'a str, hub_id: &'a str) -> NetFuture<'a, bool>;
-    fn channel_creator<'a>(&'a self, channel_id: &'a str) -> NetFuture<'a, Option<String>>;
-
+pub trait OfferPort: MemberPort {
     /// Creator side: members that qualify for an offer at `now_ms`.
     fn pending_offers(&self, now_ms: i64) -> NetFuture<'_, Vec<OfferTarget>>;
     /// Creator side: claims the attempt atomically (see `offer_retry_at_ms`) and builds the
@@ -220,17 +215,7 @@ impl<P: OfferPort> OfferCoordinator<P> {
 
     /// Gate for the queued offer: it is dropped if either side stopped being a member.
     pub fn gate(&self, channel_id: &str, hub_id: &str) -> SendGate {
-        let port = Arc::clone(&self.port);
-        let (channel_id, hub_id) = (channel_id.to_owned(), hub_id.to_owned());
-        Arc::new(move || {
-            let port = Arc::clone(&port);
-            let (channel_id, hub_id) = (channel_id.clone(), hub_id.clone());
-            Box::pin(async move {
-                let local = port.local_hub_id().await?;
-                Ok(port.is_member(&channel_id, &local).await?
-                    && port.is_member(&channel_id, &hub_id).await?)
-            })
-        })
+        member_gate(Arc::clone(&self.port), channel_id, hub_id)
     }
 
     /// Joiner side. Only the creator of a channel this hub belongs to may offer its project, and

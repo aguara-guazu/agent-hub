@@ -39,6 +39,10 @@ const sequences = {
   "empty page after access is removed": [have(2), page([], 0, 0), have(2)],
   "cursor advances without events": [have(3), page([at(1)], 3, 3)],
   "restored peer with a lower head": [have(5), page([at(1), at(2), at(3)], 3, 5), page([], 3, 2), have(2)],
+  "exchange while downloading": [have(2), "exchange", have(2), page([at(1), at(2)], 2, 2), "tick"],
+  "exchange forgets what the peer said": [have(3), page([at(1)], 1, 3), "exchange", "tick", page([at(2), at(3)], 3, 3)],
+  "cursors emptied after a restore": [have(2), page([at(1), at(2)], 2, 2), "exchange", have(2), "reset", "exchange", have(2), page([at(1), at(2)], 2, 2)],
+  "exchange announces the same head again": ["announce", "announce", "exchange", "announce"],
   "history of a removed hub for a newcomer": [have(5), page([at(1, event(X)), at(2), at(3, event(X)), at(4, event(B)), at(5, event(X))], 5, 5), "reconnect", have(5)],
 }
 
@@ -50,7 +54,7 @@ const positionsOf = (rows) => {
 }
 const operation = () => {
   const head = random(9)
-  switch (random(10)) {
+  switch (random(12)) {
     case 0: case 1: return have(head)
     case 2: return have(head, positionsOf(Array.from({ length: random(3) }, () => pick(a))))
     case 3: case 4: case 5: {
@@ -61,6 +65,8 @@ const operation = () => {
     case 6: return pull(random(6))
     case 7: return "announce"
     case 8: return "tick"
+    case 9: return "exchange"
+    case 10: return "reset"
     default: return "reconnect"
   }
 }
@@ -106,6 +112,8 @@ async function reference({ positions, local, voided, steps }) {
     try {
       if (step === "reconnect") peer = connect()
       else if (step === "announce") await T.announce(peer)
+      else if (step === "exchange") await T.exchange(peer)
+      else if (step === "reset") T.resetCursors()
       else if (step === "tick") {
         await T.announce(peer)
         for (const channel of T.state(peer).remote.keys()) await T.pull(peer, channel)

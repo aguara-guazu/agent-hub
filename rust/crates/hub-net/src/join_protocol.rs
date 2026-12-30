@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
-use hub_contracts::schema;
 use hub_js::{JsString, JsValue};
 
 use crate::limits::{JOIN_LIMIT, frame_limit};
+use crate::roster::verify_roster;
+use crate::schema::{is_uuid, validate_roster, validate_transfer};
 use crate::{
-    JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, JoinTranscript, NetError, NetFuture,
-    join_proof_v1, join_proof_v2, same_proof,
+    JOIN_ATTEMPTS_PER_CONNECTION, JOIN_ATTEMPTS_PER_MINUTE, JoinTranscript, MemberPort, NetError,
+    NetFuture, SendGate, join_proof_v1, join_proof_v2, member_gate, same_proof,
 };
 
 pub const INVALID_JOIN_MESSAGE: &str = "Código inválido o revocado, o el hub que creó el canal no respondió a tiempo. Verificá el código y que ese hub esté abierto, y reintentá.";
@@ -109,9 +110,20 @@ impl AdmissionAttempt {
 
 #[derive(Clone, Debug)]
 pub struct AdmissionGrant {
+    /// The channel the hub was admitted to.
+    pub channel_id: String,
     pub key: Secret,
     pub roster: JsValue,
+    /// Read only for a version 2 request; `None` offers no project.
     pub project: Option<JsValue>,
+}
+
+/// The `ih_join_result` of a request.
+pub struct JoinReply {
+    pub frame: JsValue,
+    /// For an acceptance: the frame carries the channel and is dropped if the hub is removed
+    /// before it leaves the queue.
+    pub gate: Option<SendGate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,13 +134,26 @@ pub struct JoinAccepted {
     pub legacy: bool,
 }
 
+/// Outcome of an `ih_join_result`. Only a malformed or oversized frame is an error, which closes
+/// the connection; none of these outcomes does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JoinResult {
-    Accepted { legacy: bool },
-    Refused { retry_legacy: bool },
+    Accepted {
+        legacy: bool,
+    },
+    /// The join goes on. `ask_again` marks a version 1 shaped refusal of a version 2 request,
+    /// which the same peer is asked again right away, in version 1 once `retry_legacy` is set.
+    Refused {
+        ask_again: bool,
+        retry_legacy: bool,
+    },
+    /// Late, from another peer, of a dropped join or with a wrong proof: the join keeps waiting.
+    Ignored,
+    /// The answer was good and this hub could not complete the join, which ends with this error.
+    Failed(NetError),
 }
 
-pub trait AdmissionPort: Send + Sync + 'static {
+pub trait AdmissionPort: MemberPort {
     fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>>;
     fn complete(&self, accepted: JoinAccepted) -> NetFuture<'_, ()>;
 }
@@ -215,7 +240,8 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         Ok(waiting)
     }
 
-    /// Forgets the requests whose answer time passed and returns the peers to ask again.
+    /// Forgets the requests whose answer time passed and returns the peers to ask again. Until
+    /// then a late answer still counts, as in 1.0.2.
     pub fn drop_unanswered(&self, now_ms: i64) -> Result<Vec<String>, NetError> {
         let mut peers = Vec::new();
         self.lock(&self.pending)?.retain(|_, request| {
@@ -323,7 +349,7 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         frame: &JsValue,
         bytes: usize,
         now_ms: i64,
-    ) -> Result<JsValue, NetError> {
+    ) -> Result<JoinReply, NetError> {
         if bytes > JOIN_LIMIT {
             return Err(NetError::new(
                 413,
@@ -361,7 +387,10 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         };
         validate_leader(&leader)?;
         if self.over_limit(&peer.identity.id, now_ms)? {
-            return Ok(refusal(&request));
+            return Ok(JoinReply {
+                frame: refusal(&request),
+                gate: None,
+            });
         }
         let transcript = JoinTranscript {
             request: request.clone(),
@@ -397,9 +426,17 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
                 .await
                 .unwrap_or(None);
         }
+        let mut gate = None;
         let response = if let Some(grant) = grant {
+            gate = Some(member_gate(
+                Arc::clone(&self.port),
+                &grant.channel_id,
+                &peer.identity.id,
+            ));
             if protocol == 2 {
-                let project = grant.project.unwrap_or(JsValue::Null);
+                let project = grant
+                    .project
+                    .unwrap_or_else(|| object(vec![("status", text("none"))]));
                 let proof = join_proof_v2(
                     &grant.key,
                     "accept2",
@@ -429,7 +466,10 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         } else {
             refusal(&request)
         };
-        Ok(response)
+        Ok(JoinReply {
+            frame: response,
+            gate,
+        })
     }
 
     pub async fn handle_result(
@@ -440,37 +480,6 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
         now_ms: i64,
     ) -> Result<JoinResult, NetError> {
         require_type(frame, "ih_join_result")?;
-        let request = string_field(frame, "request")?;
-        let pending = self
-            .lock(&self.pending)?
-            .get(&request)
-            .cloned()
-            .ok_or_else(|| {
-                NetError::invalid("join_result_unexpected", "Respuesta de ingreso inesperada")
-            })?;
-        if pending.peer_id != peer.identity.id {
-            return Err(NetError::new(
-                403,
-                "join_peer_mismatch",
-                "La respuesta llegó desde otro peer",
-            ));
-        }
-        let Some(refusals) = pending.join.upgrade() else {
-            self.lock(&self.pending)?.remove(&request);
-            return Err(NetError::invalid(
-                "join_result_unexpected",
-                "Respuesta de ingreso inesperada",
-            ));
-        };
-        if now_ms > pending.deadline {
-            self.lock(&self.pending)?.remove(&request);
-            return Err(NetError::new(
-                408,
-                "join_timeout",
-                "El ingreso venció antes de la respuesta",
-            ));
-        }
-        let version = optional_number(frame, "version")?;
         if frame_limit(frame).is_none_or(|limit| bytes > limit) {
             return Err(NetError::new(
                 413,
@@ -478,80 +487,136 @@ impl<P: AdmissionPort> JoinCoordinator<P> {
                 "Mensaje inter-hub inválido",
             ));
         }
-        let ok = bool_field(frame, "ok")?;
-        if ok {
-            if pending.protocol == 2 {
-                strict_keys(
-                    frame,
-                    &[
-                        "type", "request", "version", "ok", "proof", "roster", "project",
-                    ],
-                )?;
-            } else {
-                strict_keys(frame, &["type", "request", "ok", "proof", "roster"])?;
-            }
-        } else if version == Some(2) {
-            strict_keys(frame, &["type", "request", "version", "ok"])?;
-        } else {
-            strict_keys(frame, &["type", "request", "ok"])?;
-        }
-        self.lock(&self.pending)?.remove(&request);
-        if !ok {
+        let answer = JoinAnswer::parse(frame)?;
+        let Some(pending) = self
+            .lock(&self.pending)?
+            .get(&answer.request)
+            .filter(|pending| pending.peer_id == peer.identity.id)
+            .cloned()
+        else {
+            return Ok(JoinResult::Ignored);
+        };
+        self.lock(&self.pending)?.remove(&answer.request);
+        let Some(refusals) = pending.join.upgrade() else {
+            return Ok(JoinResult::Ignored);
+        };
+        let Some((proof, roster)) = answer.grant else {
+            let ask_again = pending.protocol == 2 && !answer.version_two;
             let mut retry_legacy = false;
-            if pending.protocol == 2 && version.is_none() {
+            if ask_again {
                 let mut refusals = self.lock(&refusals)?;
                 let count = refusals.entry(peer.identity.id.clone()).or_insert(0);
                 *count = count.saturating_add(1);
                 retry_legacy = *count >= 2;
             }
-            return Ok(JoinResult::Refused { retry_legacy });
+            return Ok(JoinResult::Refused {
+                ask_again,
+                retry_legacy,
+            });
+        };
+        if answer.version_two != (pending.protocol == 2) {
+            return Ok(JoinResult::Ignored);
         }
-        let roster = field(frame, "roster")?.clone();
-        let proof = string_field(frame, "proof")?;
-        let (legacy, project, expected) = if pending.protocol == 2 {
-            if version != Some(2) {
-                return Err(NetError::invalid(
-                    "join_result_invalid",
-                    "Versión de ingreso inválida",
-                ));
-            }
-            let project = field(frame, "project")?.clone();
-            let expected = join_proof_v2(
+        let expected = match &answer.project {
+            Some(project) => join_proof_v2(
                 &pending.key,
                 "accept2",
                 &pending.transcript,
                 Some(&roster),
-                Some(&project),
-            )?;
-            (false, Some(project), expected)
-        } else {
-            if version.is_some() {
-                return Err(NetError::invalid(
-                    "join_result_invalid",
-                    "Versión de ingreso inválida",
-                ));
-            }
-            let expected =
-                join_proof_v1(&pending.key, "accept", &pending.transcript, Some(&roster))?;
-            (true, None, expected)
+                Some(project),
+            )?,
+            None => join_proof_v1(&pending.key, "accept", &pending.transcript, Some(&roster))?,
         };
         if !same_proof(&expected, &proof) {
-            return Err(NetError::new(
-                403,
-                "join_result_invalid",
-                "Respuesta del hub creador inválida",
-            ));
+            return Ok(JoinResult::Ignored);
         }
-        self.port
+        let legacy = !answer.version_two;
+        if let Err(error) = verify_roster(&roster, &peer.identity, &peer.local_hub_id, now_ms) {
+            return Ok(JoinResult::Failed(error));
+        }
+        let completed = self
+            .port
             .complete(JoinAccepted {
                 peer: peer.identity.clone(),
                 roster,
-                project,
+                project: answer.project,
                 legacy,
             })
-            .await?;
-        Ok(JoinResult::Accepted { legacy })
+            .await;
+        Ok(match completed {
+            Ok(()) => JoinResult::Accepted { legacy },
+            Err(error) => JoinResult::Failed(error),
+        })
     }
+}
+
+/// An `ih_join_result` with the shape 1.0.x accepts, before it is matched with a request.
+struct JoinAnswer {
+    request: String,
+    version_two: bool,
+    /// Proof and roster of an acceptance; `None` for a refusal.
+    grant: Option<(String, JsValue)>,
+    project: Option<JsValue>,
+}
+
+impl JoinAnswer {
+    fn parse(frame: &JsValue) -> Result<Self, NetError> {
+        let request = string_field(frame, "request")?;
+        validate_request_id(&request)?;
+        let version_two = matches!(frame.get("version"), Some(JsValue::Number(2.0)));
+        let ok = bool_field(frame, "ok")?;
+        let mut keys = vec!["type", "request", "ok"];
+        if version_two {
+            keys.push("version");
+        }
+        if ok {
+            keys.extend(["proof", "roster"]);
+            if version_two {
+                keys.push("project");
+            }
+        }
+        strict_keys(frame, &keys)?;
+        let mut answer = Self {
+            request,
+            version_two,
+            grant: None,
+            project: None,
+        };
+        if ok {
+            let proof = string_field(frame, "proof")?;
+            if proof.len() != 64
+                || !proof
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(NetError::invalid("join_invalid", "proof inválido"));
+            }
+            let roster = field(frame, "roster")?;
+            validate_roster(roster)?;
+            answer.grant = Some((proof, roster.clone()));
+            if version_two {
+                let project = field(frame, "project")?;
+                validate_transfer(project)?;
+                answer.project = Some(with_default_proofs(project.clone()));
+            }
+        }
+        Ok(answer)
+    }
+}
+
+/// `invitationSchema` of 1.0.x fills in `proofs`, and the answer is proven over the filled form.
+fn with_default_proofs(mut project: JsValue) -> JsValue {
+    if let JsValue::Object(entries) = &mut project {
+        for (key, value) in entries.iter_mut() {
+            if key.to_utf8().as_deref() == Some("packet")
+                && value.get("proofs").is_none()
+                && let JsValue::Object(packet) = value
+            {
+                packet.push(("proofs".into(), JsValue::Array(Vec::new())));
+            }
+        }
+    }
+    project
 }
 
 fn refusal(request: &str) -> JsValue {
@@ -605,19 +670,6 @@ fn bool_field(value: &JsValue, name: &str) -> Result<bool, NetError> {
     }
 }
 
-fn optional_number(value: &JsValue, name: &str) -> Result<Option<u8>, NetError> {
-    match value.get(name) {
-        None => Ok(None),
-        Some(JsValue::Number(number)) if *number >= 0.0 && *number <= u8::MAX as f64 => {
-            Ok(Some(*number as u8))
-        }
-        _ => Err(NetError::invalid(
-            "join_invalid",
-            format!("{name} inválido"),
-        )),
-    }
-}
-
 fn require_type(value: &JsValue, expected: &str) -> Result<(), NetError> {
     if string_field(value, "type")? == expected {
         Ok(())
@@ -644,8 +696,7 @@ fn strict_keys(value: &JsValue, allowed: &[&str]) -> Result<(), NetError> {
 }
 
 fn validate_request_id(value: &str) -> Result<(), NetError> {
-    let uuid = serde_json::Value::String(value.to_owned());
-    if schema::string().uuid().parse(Some(&uuid)).is_ok() {
+    if is_uuid(value) {
         Ok(())
     } else {
         Err(NetError::invalid("join_invalid", "request inválido"))

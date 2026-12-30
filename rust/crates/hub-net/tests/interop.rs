@@ -11,16 +11,20 @@ use hub_net::{
     OutgoingJoin, PeerSession, authenticate_connection, code_key, identity,
 };
 
+#[macro_use]
 mod support;
 
 use support::*;
 
+const CHANNEL: &str = "018f47f2-a600-7ba4-a43f-f4ac61844f4f";
 const LARGE_BYTES: usize = 1_100_000;
 
 struct Admission {
     key: Secret,
     completed: Mutex<usize>,
 }
+
+every_hub_is_a_member!(Admission);
 
 impl AdmissionPort for Admission {
     fn admit(&self, attempt: AdmissionAttempt) -> NetFuture<'_, Option<AdmissionGrant>> {
@@ -29,6 +33,7 @@ impl AdmissionPort for Admission {
                 return Ok(None);
             }
             Ok(Some(AdmissionGrant {
+                channel_id: CHANNEL.to_owned(),
                 key: self.key.clone(),
                 roster: command(vec![("version", JsValue::Number(1.0))]),
                 project: (attempt.protocol == 2).then(|| command(vec![("status", text("none"))])),
@@ -420,7 +425,10 @@ async fn run() -> TestResult {
             2_000,
         )
         .await?;
-    third.send(&join_response).await?;
+    let gate = join_response
+        .gate
+        .ok_or_else(|| std::io::Error::other("no gate"))?;
+    third.send_gated(&join_response.frame, gate).await?;
     node_client_one.event("join_complete").await?;
     node_client_one.kill().await;
     let closed = tokio::time::timeout(Duration::from_secs(30), third.next_frame()).await?;
@@ -477,8 +485,11 @@ async fn run() -> TestResult {
             3_000,
         )
         .await?;
-    assert!(join_response.get("version").is_none());
-    fourth.send(&join_response).await?;
+    assert!(join_response.frame.get("version").is_none());
+    let gate = join_response
+        .gate
+        .ok_or_else(|| std::io::Error::other("no gate"))?;
+    fourth.send_gated(&join_response.frame, gate).await?;
     node_client_two.event("join_complete").await?;
     fourth.send(&probe("rust-server-2")).await?;
     node_client_two.frame("rust-server-2").await?;

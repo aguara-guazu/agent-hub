@@ -12,8 +12,8 @@ use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::{JsValue, stringify};
 use hub_net::{
-    CommitEvent, CommitResult, DecodedFrame, Identity, MemberRecord, NetError, NetFuture,
-    PositionRow, StoredEvent, SyncEngine, SyncPeer, SyncStore, identity, sign,
+    CommitEvent, CommitResult, DecodedFrame, Identity, MemberPort, MemberRecord, NetError,
+    NetFuture, PositionRow, StoredEvent, SyncEngine, SyncPeer, SyncStore, identity, sign,
 };
 use serde_json::Value;
 
@@ -76,7 +76,7 @@ impl MemoryStore {
     }
 }
 
-impl SyncStore for MemoryStore {
+impl MemberPort for MemoryStore {
     fn local_hub_id(&self) -> NetFuture<'_, String> {
         Box::pin(async { Ok(self.local.clone()) })
     }
@@ -108,6 +108,12 @@ impl SyncStore for MemoryStore {
         })
     }
 
+    fn channel_creator<'a>(&'a self, _channel: &'a str) -> NetFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+impl SyncStore for MemoryStore {
     fn last_sequence<'a>(&'a self, _channel: &'a str) -> NetFuture<'a, u64> {
         Box::pin(async { Ok(self.head()) })
     }
@@ -257,6 +263,11 @@ async fn replay(world: &JsValue, case: &JsValue) -> Value {
                 Ok(Vec::new())
             }
             Some(name) if name == "announce" => engine.announce(connection, &peer).await,
+            Some(name) if name == "exchange" => engine.exchange(connection, &peer).await,
+            Some(name) if name == "reset" => {
+                engine.reset_cursors();
+                Ok(Vec::new())
+            }
             Some(_) => engine.tick(connection, &peer).await,
             None => engine
                 .handle(connection, &peer, frame(step.clone()))

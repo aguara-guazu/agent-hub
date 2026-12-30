@@ -236,6 +236,71 @@ async fn an_unauthenticated_peer_gets_one_small_frame() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_frames_before_an_invalid_line_are_handed_out_before_closing() -> TestResult {
+    let fixture = build_fixture().await?;
+    let (_dht, port) = bootstrap(&fixture).await?;
+    let (first, one, second, mut raw) = pair(port, 0x65).await?;
+    let who = hub("Dg4O", "Listener")?;
+    let other = hub("Dw8P", "Garbled")?;
+    let mut burst = encode_frame(&hello_now(&other, &second.public_key(), &[])?)?;
+    burst.extend(encode_frame(&small(0))?);
+    burst.extend_from_slice(b"{\n");
+    burst.extend(encode_frame(&small(1))?);
+    let (accepted, written) = tokio::join!(
+        authenticate_connection(one, &who, first.public_key(), &[]),
+        write_raw(&mut raw, &burst)
+    );
+    written?;
+    let mut session = accepted?;
+    let frame = tokio::time::timeout(WAIT, session.next_frame())
+        .await??
+        .ok_or_else(|| std::io::Error::other("closed early"))?;
+    assert_eq!(text_field(&frame.value, "marker"), Some("0".to_owned()));
+    assert!(!session.closed());
+    let after = tokio::time::timeout(WAIT, session.next_frame()).await?;
+    assert!(matches!(after, Err(error) if error.code == "frame_invalid"));
+    assert!(session.closed());
+    session.close().await;
+    first.shutdown().await?;
+    second.shutdown().await?;
+    Ok(())
+}
+
+/// A peer that stops acknowledging does not keep its stream past the `hello` deadline.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_releases_its_stream_at_the_hello_deadline() -> TestResult {
+    let fixture = build_fixture().await?;
+    let (_dht, port) = bootstrap(&fixture).await?;
+    let mut node = {
+        let mut process = tokio::process::Command::new("node");
+        process
+            .arg(fixture.path("node/mute.mjs"))
+            .arg(port.to_string())
+            .arg(hex::encode([0x66; 32]));
+        JsonProcess::spawn(process).await?
+    };
+    let ready = node.event("ready").await?;
+    let pid = number_field(&ready, "pid").ok_or_else(|| std::io::Error::other("no pid"))?;
+    let mut running = network(port, 0x66, false).await?;
+    let found = connection(&mut running, 0x66, false).await?;
+    node.event("connected").await?;
+    let stream = found.peer.stream.get_ref().handle();
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &(pid as u32).to_string()])
+        .status()?;
+    assert!(stopped.success());
+
+    let who = hub("Dg4O", "Listener")?;
+    let refused = authenticate_connection(found, &who, running.public_key(), &[]).await;
+    assert!(matches!(refused, Err(error) if error.code == "hello_timeout"));
+    tokio::time::timeout(Duration::from_secs(1), stream.released()).await?;
+    node.kill().await;
+    running.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_pages_cross_between_rust_and_a_real_1_0_x_hub() -> TestResult {
     const PAGES: usize = 4;
     const SIZE: usize = 8_000_000;
