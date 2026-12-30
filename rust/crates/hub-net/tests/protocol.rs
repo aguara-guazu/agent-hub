@@ -3,10 +3,7 @@ use std::io;
 
 use hub_contracts::Secret;
 use hub_js::{JsValue, stringify};
-use hub_net::{
-    MAX_ENVELOPE_BYTES, digest, hello_at, identity, sign, verify_envelope_at, verify_hello_at,
-    verify_shared_event_at,
-};
+use hub_net::{MAX_ENVELOPE_BYTES, hello_at, identity, sign, verify_envelope_at, verify_hello_at};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const NOW_MS: i64 = 1_798_574_400_000;
@@ -141,58 +138,5 @@ fn envelope_validation_runs_size_shape_then_original_value_signature() -> TestRe
     .ok_or_else(|| io::Error::other("tampered envelope was accepted"))?;
     assert_eq!(signature_error.status, 403);
     assert_eq!(signature_error.code, "signature_invalid");
-    Ok(())
-}
-
-#[test]
-fn shared_event_schema_digest_and_signature_match_original_value() -> TestResult {
-    let identity = test_identity()?;
-    let unsigned = object(vec![
-        ("project", string("018f47f2-a662-7ba4-a43f-f4ac61844f4f")),
-        ("policy", string("policy-hash")),
-        ("author", string(&identity.public().id)),
-        ("created_at", string(NOW)),
-        ("nonce", string("018f47f2-a661-7b7d-a847-327e7928e912")),
-        (
-            "body",
-            object(vec![
-                ("nonce", string("AAAAAAAAAAAAAAAA")),
-                ("ciphertext", string("ciphertext")),
-                ("tag", string("AAAAAAAAAAAAAAAAAAAAAA")),
-            ]),
-        ),
-    ]);
-    let event_id = digest(&unsigned);
-    let proof = sign(&unsigned, &identity)?;
-    let JsValue::Object(mut fields) = unsigned else {
-        return Err(std::io::Error::other("shared event is not an object").into());
-    };
-    fields.push(("id".into(), string(&event_id)));
-    fields.push(("signature".into(), string(&proof)));
-    let event = JsValue::Object(fields);
-
-    let verified =
-        verify_shared_event_at(&event, stringify(&event).len(), identity.public(), NOW_MS)?;
-    assert_eq!(verified.id, event_id);
-    assert_eq!(verified.project, "018f47f2-a662-7ba4-a43f-f4ac61844f4f");
-
-    let JsValue::Object(mut tampered) = event else {
-        return Err(std::io::Error::other("verified event is not an object").into());
-    };
-    for (key, value) in &mut tampered {
-        if key.to_utf8().as_deref() == Some("policy") {
-            *value = string("changed");
-        }
-    }
-    let tampered = JsValue::Object(tampered);
-    assert!(
-        verify_shared_event_at(
-            &tampered,
-            stringify(&tampered).len(),
-            identity.public(),
-            NOW_MS,
-        )
-        .is_err()
-    );
     Ok(())
 }

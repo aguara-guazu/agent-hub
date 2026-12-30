@@ -816,6 +816,40 @@ async fn replaced_during(world: &World, code: Option<&str>, change: impl FnOnce(
 }
 
 #[tokio::test]
+async fn tokens_never_land_on_what_another_writer_saved_meanwhile() {
+    let world = world("kept").await;
+    for replaced in ["client", "authorization"] {
+        let _ = std::fs::remove_dir_all(&world.dir);
+        world
+            .configure(json!({ "tokenError": null, "delayMs": 0 }))
+            .await;
+        authorized(&world).await;
+        let interactive = world.provider(true);
+        std::fs::remove_file(world.dir.join("server-1.json")).unwrap();
+        interactive.authorize(None, None, None).await.unwrap();
+        let code = world.code(&interactive.authorization_url().unwrap()).await;
+        world.configure(json!({ "delayMs": 400 })).await;
+        replaced_during(&world, Some(&code), |record| {
+            if replaced == "client" {
+                record["client_information"]["client_id"] = "NEW".into();
+            } else {
+                record["state"] = "of-another".into();
+                record["code_verifier"] = "of-another".into();
+            }
+        })
+        .await;
+        let record = world.file();
+        if replaced == "client" {
+            assert!(record.get("tokens").is_none(), "{record}");
+        } else {
+            assert!(record.get("tokens").is_some(), "{record}");
+            assert_eq!(record["state"], "of-another");
+            assert_eq!(record["code_verifier"], "of-another");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_refusal_never_deletes_credentials_another_process_saved() {
     let world = world("replaced").await;
     for error in ["invalid_client", "unauthorized_client", "invalid_grant"] {

@@ -131,13 +131,17 @@ fn asks_for_task(params: Option<&JsValue>) -> bool {
         .and_then(|params| params.get("task"))
         .is_some_and(|task| {
             matches!(task, JsValue::Object(_))
-                && matches!(task.get("ttl"), None | Some(JsValue::Number(_)))
+                && match task.get("ttl") {
+                    None => true,
+                    Some(JsValue::Number(ttl)) => ttl.is_finite(),
+                    Some(_) => false,
+                }
         })
 }
 
 impl Handler for Dispatch {
     fn request(&self, method: &str, params: Option<JsValue>) -> Option<HandlerFuture> {
-        let handled = matches!(method, "initialize" | "tools/list" | "tools/call");
+        let handled = matches!(method, "initialize" | "ping" | "tools/list" | "tools/call");
         if handled && asks_for_task(params.as_ref()) {
             return Some(ready(Err(RpcError::new(
                 error_code::INTERNAL_ERROR,

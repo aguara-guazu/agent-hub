@@ -76,6 +76,11 @@ fn cases() -> Vec<Value> {
         cases.push(post(request(json!(5), "tools/call", params)));
     }
     cases.push(post(request(json!(6), "tools/list", json!({ "task": {} }))));
+    cases.push(post(request(json!(7), "ping", json!({ "task": {} }))));
+    // A string body travels as written: `1e400` has no JSON value of its own.
+    cases.push(post(Value::String(
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{"task":{"ttl":1e400}}}"#.into(),
+    )));
     cases
 }
 
@@ -105,7 +110,10 @@ async fn answers_as_the_stateless_transport_of_1_0_1() {
             accept: header("accept"),
             content_type: header("content-type"),
             protocol_version: header("mcp-protocol-version"),
-            body: (!case["body"].is_null()).then(|| JsValue::from(&case["body"])),
+            body: (!case["body"].is_null()).then(|| match case["body"].as_str() {
+                Some(written) => hub_js::parse(written).unwrap(),
+                None => JsValue::from(&case["body"]),
+            }),
         };
         let actual = match handle(info, Arc::new(Echo), request).await {
             HttpResponse::Complete {

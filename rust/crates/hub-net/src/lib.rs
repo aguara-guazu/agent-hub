@@ -2,10 +2,12 @@
 
 mod crypto;
 mod error;
+mod events;
 mod invitation;
 mod join;
 mod join_protocol;
 mod network;
+mod payload;
 mod protocol;
 mod schema;
 mod session;
@@ -17,6 +19,7 @@ pub use crypto::{
     sign, unseal, validate_identity, verify,
 };
 pub use error::NetError;
+pub use events::{EventContext, OpenedEvent, open_shared_event};
 pub use invitation::{
     INVITATION_PREFIX, MAX_INVITATION_BYTES, decode_invitation, encode_invitation,
 };
@@ -32,15 +35,13 @@ pub use network::{
     HubNetwork, ManagedNetwork, ModuleState, NetFuture, NetworkConfig, NetworkDriver,
     NetworkFactory, NetworkTopic, PeeroxideFactory, TopicGroups,
 };
+pub use payload::validate_payload;
 pub use protocol::{
     AuthenticatedHello, EnvelopeShape, VerifiedEnvelope, authenticate_envelope, hello_at,
     hello_now, inspect_envelope, inspect_envelope_at, verify_envelope, verify_envelope_at,
     verify_hello, verify_hello_at,
 };
-pub use schema::{
-    VerifiedSharedEvent, validate_invitation, validate_policy, verify_shared_event,
-    verify_shared_event_at,
-};
+pub use schema::{validate_invitation, validate_policy};
 pub use session::{PeerSession, ReceivedFrame, authenticate_connection};
 pub use sync::{CommitEvent, CommitResult, StoredEvent, SyncEngine, SyncOutcome, SyncStore};
 pub use wire::{DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, encode_frame};

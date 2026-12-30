@@ -151,15 +151,24 @@ fn bind_client(record: &mut JsValue, issuer: &str) {
 }
 
 /// The tokens of a successful request, with the client bound to the server that issued them.
-fn keep_tokens(record: &mut JsValue, tokens: JsValue) {
+/// `before` is the record the request was built from. Writers without the lock, such as 1.0.1, may
+/// have changed it since: tokens of a replaced client are not stored (`false`), and an
+/// authorization started meanwhile stays pending.
+fn keep_tokens(record: &mut JsValue, tokens: JsValue, before: &JsValue) -> bool {
+    if sent_of(record).client != sent_of(before).client {
+        return false;
+    }
     if let Some(issuer) = string(&tokens, ISSUER_FIELD) {
         bind_client(record, &issuer);
     }
     set(record, "tokens", tokens);
     set(record, "tokens_saved_at", text(&now()));
-    for key in ["code_verifier", "state", PENDING_FIELD] {
-        remove(record, key);
+    if string(record, "state") == string(before, "state") {
+        for key in ["code_verifier", "state", PENDING_FIELD] {
+            remove(record, key);
+        }
     }
+    true
 }
 
 struct Answer {
@@ -958,7 +967,13 @@ impl Provider {
                         set(&mut tokens, &key.to_string_lossy(), value);
                     }
                 }
-                Ok(locked.update(|record| keep_tokens(record, tokens)).await?)
+                // With another client saved, the caller goes on with what that writer left.
+                locked
+                    .update(|stored| {
+                        keep_tokens(stored, tokens, &record);
+                    })
+                    .await?;
+                Ok(())
             }
             // A process without the lock, such as 1.0.1, rotated the token meanwhile.
             Err(_) if sent_of(&locked.read()?).refresh_token != sent.refresh_token => Ok(()),
@@ -1012,7 +1027,19 @@ impl Provider {
             .token_request(server, params, information, resource)
             .await
         {
-            Ok(tokens) => Ok(locked.update(|record| keep_tokens(record, tokens)).await?),
+            Ok(tokens) => {
+                let mut kept = false;
+                locked
+                    .update(|stored| kept = keep_tokens(stored, tokens, &record))
+                    .await?;
+                if !kept {
+                    return Err(OAuthError::Failed(
+                        "el cliente OAuth cambió mientras se pedía el token; volvé a conectar la cuenta"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
             Err(error) => {
                 if discard {
                     Self::discard_refused(&mut locked, &sent, &error).await?;
