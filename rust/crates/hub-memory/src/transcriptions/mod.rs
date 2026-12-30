@@ -11,6 +11,7 @@ pub mod operations;
 pub mod recordings;
 pub mod settings;
 pub mod transcript;
+pub mod voices;
 
 /// What the module offers to whoever renews the vectors, and to whoever starts a work session.
 pub trait MediaIndex: Send + Sync {

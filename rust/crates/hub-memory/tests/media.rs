@@ -6,12 +6,13 @@ mod common;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{AllOn, context, fixtures, reference};
 use hub_contracts::ContractError;
+use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, stringify};
 use hub_memory::cancel::Cancel;
 use hub_memory::engines::{Engines, LocalModel, OllamaModel, Program};
@@ -21,7 +22,7 @@ use hub_memory::store::Store;
 use hub_memory::transcriptions::MediaIndex;
 use hub_memory::transcriptions::media::MODELS;
 use hub_memory::transcriptions::operations::Transcriptions;
-use hub_memory::{Caller, Doors, Records, Registry, Scope, Signals};
+use hub_memory::{Caller, Doors, Records, Registry, Scope, Signals, Switches};
 use serde_json::{Value, json};
 
 /// How often a change was told and a read was scoped.
@@ -94,6 +95,18 @@ impl Engines for Fake {
     }
 }
 
+/// The switch of the transcriptions, the only one a step turns.
+struct Turned(AtomicBool);
+
+impl Switches for Turned {
+    fn enabled(&self, module: ModuleId) -> bool {
+        module != ModuleId::Transcriptions || self.0.load(Ordering::Relaxed)
+    }
+    fn collaboration(&self) -> bool {
+        true
+    }
+}
+
 struct Open(Arc<Counted>);
 
 impl Records for Open {
@@ -118,8 +131,20 @@ impl Doors for Open {
     }
 }
 
+/// A cut can leave half of a pair, which `serde_json` refuses: it is compared as written.
+fn parsed(text: &str) -> Value {
+    let halves = regress::Regex::new(r"\\u(d[89a-f][0-9a-f]{2})").unwrap();
+    let mut text = text.to_owned();
+    let found: Vec<_> = halves.find_iter(&text).map(|found| found.range()).collect();
+    for range in found.into_iter().rev() {
+        let shown = format!("<{}>", &text[range.start + 2..range.end]);
+        text.replace_range(range, &shown);
+    }
+    serde_json::from_str(&text).unwrap()
+}
+
 fn plain(value: &JsValue) -> Value {
-    serde_json::from_str(&stringify(value)).unwrap()
+    parsed(&stringify(value))
 }
 
 fn refused(error: &ContractError) -> Value {
@@ -128,7 +153,10 @@ fn refused(error: &ContractError) -> Value {
 
 fn filled(value: &Value, ids: &HashMap<String, String>) -> Value {
     match value {
-        Value::String(text) => json!(ids.get(text).unwrap_or(text)),
+        Value::String(text) => match ids.get(text) {
+            Some(id) => json!(id),
+            None => json!(text.replace("$ROOT", ids.get("$ROOT").map_or("", String::as_str))),
+        },
         Value::Array(items) => items.iter().map(|item| filled(item, ids)).collect(),
         Value::Object(entries) => entries
             .iter()
@@ -146,13 +174,16 @@ struct Side {
     registry: Registry,
     ids: HashMap<String, String>,
     counted: Arc<Counted>,
+    switches: Arc<Turned>,
+    root: PathBuf,
 }
 
 impl Side {
-    fn new(memory: &Path) -> Self {
+    fn new(root: &Path) -> Self {
         let counted = Arc::new(Counted::default());
         let signals = Arc::new(Quiet(counted.clone()));
-        let store = Store::new(context(memory, Arc::new(AllOn), signals));
+        let switches = Arc::new(Turned(AtomicBool::new(true)));
+        let store = Store::new(context(&root.join("memory"), switches.clone(), signals));
         let engines = Arc::new(Fake::default());
         let module = Transcriptions::new(store.clone(), engines.clone());
         let woken = counted.clone();
@@ -170,8 +201,10 @@ impl Side {
             engines,
             module,
             registry,
-            ids: HashMap::new(),
+            ids: HashMap::from([("$ROOT".into(), root.to_str().unwrap().into())]),
             counted,
+            switches,
+            root: root.to_owned(),
         }
     }
 
@@ -185,6 +218,35 @@ impl Side {
     async fn run(&mut self, name: &str, args: &[Value]) -> Value {
         let text = |index: usize| args[index].as_str().unwrap().to_owned();
         match name {
+            "switch" => {
+                self.switches
+                    .0
+                    .store(args[0].as_bool().unwrap(), Ordering::Relaxed);
+                Value::Null
+            }
+            "directory" => {
+                let path = self.root.join("in").join(text(0));
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join("meta.json"), text(1)).unwrap();
+                for (file, content) in args[2].as_object().unwrap() {
+                    fs::write(path.join(file), content.as_str().unwrap()).unwrap();
+                }
+                Value::Null
+            }
+            "ready" => {
+                let entity = self.ids[&format!("@{}.entity", text(1))].clone();
+                let (id, speakers) = (text(0), args[2].to_string());
+                write(&self.store.context.db, move |sql| {
+                    sql.query(
+                        "UPDATE recordings SET state='ready',entity_id=$2,speakers=$3 WHERE id=$1",
+                        &[id.into(), entity.into(), speakers.into()],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                Value::Null
+            }
             "engine" => {
                 let model = MODELS
                     .iter()
@@ -297,7 +359,7 @@ impl Side {
                 .collect(),
             query: JsValue::Object(Vec::new()),
             headers: Vec::new(),
-            body: (!body.is_null()).then(|| JsValue::from(body)),
+            body: (!body.is_null()).then(|| JsValue::from(&filled(body, &self.ids))),
             actor: None,
             cancel: Cancel::never(),
         };
@@ -348,21 +410,20 @@ fn sorted(value: Value) -> Value {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_same_steps_queue_and_answer_as_1_0_3() {
+async fn compare(steps_file: &str) {
     let base = std::env::temp_dir().join(format!("hub-media-{}", uuid::Uuid::new_v4()));
     let (ours, theirs) = (base.join("ours"), base.join("theirs"));
     for side in [&ours, &theirs] {
         fs::create_dir_all(side.join("memory")).unwrap();
     }
-    let file = fixtures().join("media-steps.json");
+    let file = fixtures().join(steps_file);
     let steps: Vec<Value> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     let expected = reference("media-reference.mjs", &[&theirs, &file]);
-    let expected: Value = serde_json::from_slice(&expected).unwrap();
+    let expected = parsed(&String::from_utf8(expected).unwrap());
     let their_ids: HashMap<String, String> =
         serde_json::from_value(expected["ids"].clone()).unwrap();
 
-    let mut side = Side::new(&ours.join("memory"));
+    let mut side = Side::new(&ours);
     let mut different = Vec::new();
     // Transcripts are read within a scope; files and assignments leave jobs to be taken.
     let (mut scoped, mut woken) = (0, 0);
@@ -389,6 +450,16 @@ async fn the_same_steps_queue_and_answer_as_1_0_3() {
     assert_eq!(counted.scoped.load(Ordering::Relaxed), scoped);
     assert_eq!(counted.woken.load(Ordering::Relaxed), woken);
     for (name, query) in [
+        ("recordings", "SELECT * FROM recordings ORDER BY id"),
+        (
+            "identities",
+            "SELECT provider,account,external_id,person_id,display_name,email,verified FROM \
+             identities ORDER BY external_id",
+        ),
+        (
+            "people",
+            "SELECT id,title,data FROM entities WHERE kind='person' ORDER BY title",
+        ),
         (
             "jobs",
             "SELECT kind,payload,dedupe_key,state FROM jobs ORDER BY dedupe_key,state",
@@ -429,4 +500,14 @@ async fn the_same_steps_queue_and_answer_as_1_0_3() {
     }
     assert!(different.is_empty(), "{}", different.join("\n"));
     fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_steps_queue_and_answer_as_1_0_3() {
+    compare("media-steps.json").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_steps_name_the_voices_as_1_0_3() {
+    compare("voices-steps.json").await;
 }
