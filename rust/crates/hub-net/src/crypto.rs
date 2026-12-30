@@ -11,6 +11,7 @@ use hub_contracts::Secret;
 use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::{JsValue, KeyOrder, canonical};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::NetError;
 
@@ -54,16 +55,22 @@ fn decode(value: &str, code: &'static str) -> Result<Vec<u8>, NetError> {
         .map_err(|_| NetError::invalid(code, "codificación base64url inválida"))
 }
 
-fn seed_bytes(seed: &Secret) -> Result<[u8; 32], NetError> {
-    decode(seed.expose(), "identity_invalid")?
-        .try_into()
-        .map_err(|_| NetError::invalid("identity_invalid", "la semilla debe tener 32 bytes"))
+fn decode_secret(value: &Secret, code: &'static str) -> Result<Zeroizing<Vec<u8>>, NetError> {
+    Ok(Zeroizing::new(decode(value.expose(), code)?))
 }
 
-fn derived(seed: &[u8; 32], purpose: &str) -> Result<[u8; 32], NetError> {
+fn seed_bytes(seed: &Secret) -> Result<Zeroizing<[u8; 32]>, NetError> {
+    let bytes: [u8; 32] = decode_secret(seed, "identity_invalid")?
+        .as_slice()
+        .try_into()
+        .map_err(|_| NetError::invalid("identity_invalid", "la semilla debe tener 32 bytes"))?;
+    Ok(Zeroizing::new(bytes))
+}
+
+fn derived(seed: &[u8; 32], purpose: &str) -> Result<Zeroizing<[u8; 32]>, NetError> {
     let hkdf = Hkdf::<Sha256>::new(Some(&info("keys")), seed);
-    let mut output = [0_u8; 32];
-    hkdf.expand(&info(purpose), &mut output)
+    let mut output = Zeroizing::new([0_u8; 32]);
+    hkdf.expand(&info(purpose), output.as_mut())
         .map_err(|_| NetError::invalid("identity_invalid", "no se pudo derivar la clave"))?;
     Ok(output)
 }
@@ -92,19 +99,21 @@ pub fn identity(seed: Option<Secret>, name: impl Into<String>) -> Result<Identit
     let seed = match seed {
         Some(seed) => seed,
         None => {
-            let mut bytes = [0_u8; 32];
-            getrandom::fill(&mut bytes).map_err(|_| {
+            let mut bytes = Zeroizing::new([0_u8; 32]);
+            getrandom::fill(bytes.as_mut()).map_err(|_| {
                 NetError::new(500, "random_unavailable", "no se pudo generar aleatoriedad")
             })?;
-            Secret::new(encode(bytes))
+            Secret::new(encode(bytes.as_ref()))
         }
     };
     let seed_bytes = seed_bytes(&seed)?;
-    let signing_key = SigningKey::from_bytes(&derived(&seed_bytes, "signing")?);
+    let signing_seed = derived(&seed_bytes, "signing")?;
+    let signing_key = SigningKey::from_bytes(&signing_seed);
     let mut signing_der = ED25519_SPKI_PREFIX.to_vec();
     signing_der.extend_from_slice(signing_key.verifying_key().as_bytes());
     let signing = encode(signing_der);
-    let (_, encryption_key) = Kem::derive_keypair(&derived(&seed_bytes, "encryption")?);
+    let encryption_seed = derived(&seed_bytes, "encryption")?;
+    let (_, encryption_key) = Kem::derive_keypair(encryption_seed.as_ref());
     let encryption = encode(encryption_key.to_bytes());
     let public = InterhubPeerIdentity {
         id: identity_digest(&signing, &encryption),
@@ -143,7 +152,8 @@ pub fn validate_identity(identity: &InterhubPeerIdentity) -> Result<(), NetError
 
 pub fn sign(value: &JsValue, identity: &Identity) -> Result<String, NetError> {
     let seed = seed_bytes(&identity.seed)?;
-    let key = SigningKey::from_bytes(&derived(&seed, "signing")?);
+    let signing_seed = derived(&seed, "signing")?;
+    let key = SigningKey::from_bytes(&signing_seed);
     Ok(encode(
         key.sign(canonical(value, KeyOrder::CodeUnits).as_bytes())
             .to_bytes(),
@@ -181,15 +191,15 @@ pub fn verify(value: &JsValue, proof: &str, identity: &InterhubPeerIdentity) -> 
 }
 
 pub fn random_key() -> Result<Secret, NetError> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(bytes.as_mut())
         .map_err(|_| NetError::new(500, "random_unavailable", "no se pudo generar aleatoriedad"))?;
-    Ok(Secret::new(encode(bytes)))
+    Ok(Secret::new(encode(bytes.as_ref())))
 }
 
 pub fn encrypt(value: &JsValue, key: &Secret, purpose: &str) -> Result<BoxValue, NetError> {
-    let key = decode(key.expose(), "box_invalid")?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let key = decode_secret(key, "box_invalid")?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
         .map_err(|_| NetError::invalid("box_invalid", "clave AES inválida"))?;
     let mut nonce_bytes = [0_u8; 12];
     getrandom::fill(&mut nonce_bytes)
@@ -208,8 +218,8 @@ pub fn encrypt(value: &JsValue, key: &Secret, purpose: &str) -> Result<BoxValue,
 }
 
 pub fn decrypt(box_value: &BoxValue, key: &Secret, purpose: &str) -> Result<JsValue, NetError> {
-    let key = decode(key.expose(), "box_invalid")?;
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let key = decode_secret(key, "box_invalid")?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
         .map_err(|_| NetError::invalid("box_invalid", "clave AES inválida"))?;
     let nonce: [u8; 12] = decode(&box_value.nonce, "box_invalid")?
         .try_into()
@@ -217,7 +227,7 @@ pub fn decrypt(box_value: &BoxValue, key: &Secret, purpose: &str) -> Result<JsVa
     let tag: [u8; 16] = decode(&box_value.tag, "box_invalid")?
         .try_into()
         .map_err(|_| NetError::invalid("box_invalid", "tag AES inválido"))?;
-    let mut ciphertext = decode(&box_value.ciphertext, "box_invalid")?;
+    let mut ciphertext = Zeroizing::new(decode(&box_value.ciphertext, "box_invalid")?);
     let nonce = Nonce::try_from(nonce.as_slice())
         .map_err(|_| NetError::invalid("box_invalid", "nonce AES inválido"))?;
     let tag = Tag::try_from(tag.as_slice())
@@ -230,9 +240,12 @@ pub fn decrypt(box_value: &BoxValue, key: &Secret, purpose: &str) -> Result<JsVa
             &tag,
         )
         .map_err(|_| NetError::invalid("box_invalid", "sobre AES inválido"))?;
-    let text = String::from_utf8(ciphertext)
-        .map_err(|_| NetError::invalid("box_invalid", "JSON cifrado inválido"))?;
-    hub_js::parse(&text).map_err(|_| NetError::invalid("box_invalid", "JSON cifrado inválido"))
+    let text = Zeroizing::new(
+        String::from_utf8(ciphertext.as_slice().to_vec())
+            .map_err(|_| NetError::invalid("box_invalid", "JSON cifrado inválido"))?,
+    );
+    hub_js::parse(text.as_str())
+        .map_err(|_| NetError::invalid("box_invalid", "JSON cifrado inválido"))
 }
 
 pub fn seal(
@@ -263,22 +276,28 @@ pub fn unseal(
     purpose: &str,
 ) -> Result<JsValue, NetError> {
     let seed = seed_bytes(&identity.seed)?;
-    let (private, _) = Kem::derive_keypair(&derived(&seed, "encryption")?);
+    let encryption_seed = derived(&seed, "encryption")?;
+    let (private, _) = Kem::derive_keypair(encryption_seed.as_ref());
     let enc =
         <Kem as KemTrait>::EncappedKey::from_bytes(&decode(&envelope.enc, "envelope_invalid")?)
             .map_err(|_| NetError::invalid("envelope_invalid", "enc HPKE inválido"))?;
     let mut receiver =
         setup_receiver::<Aead, Kdf, Kem>(&OpModeR::Base, &private, &enc, &info(purpose))
             .map_err(|_| NetError::invalid("envelope_invalid", "no se pudo iniciar HPKE"))?;
-    let plaintext = receiver
-        .open(&decode(&envelope.ciphertext, "envelope_invalid")?, &[])
-        .map_err(|_| NetError::invalid("envelope_invalid", "sobre HPKE inválido"))?;
-    let text = String::from_utf8(plaintext)
-        .map_err(|_| NetError::invalid("envelope_invalid", "JSON HPKE inválido"))?;
-    hub_js::parse(&text).map_err(|_| NetError::invalid("envelope_invalid", "JSON HPKE inválido"))
+    let plaintext = Zeroizing::new(
+        receiver
+            .open(&decode(&envelope.ciphertext, "envelope_invalid")?, &[])
+            .map_err(|_| NetError::invalid("envelope_invalid", "sobre HPKE inválido"))?,
+    );
+    let text = Zeroizing::new(
+        String::from_utf8(plaintext.as_slice().to_vec())
+            .map_err(|_| NetError::invalid("envelope_invalid", "JSON HPKE inválido"))?,
+    );
+    hub_js::parse(text.as_str())
+        .map_err(|_| NetError::invalid("envelope_invalid", "JSON HPKE inválido"))
 }
 
-pub fn recovery(phrase: Option<&str>) -> Result<(String, Identity), NetError> {
+pub fn recovery(phrase: Option<&str>) -> Result<(Secret, Identity), NetError> {
     let mnemonic = match phrase {
         Some(words) => {
             let normalized = words
@@ -291,22 +310,23 @@ pub fn recovery(phrase: Option<&str>) -> Result<(String, Identity), NetError> {
             })?
         }
         None => {
-            let mut entropy = [0_u8; 32];
-            getrandom::fill(&mut entropy).map_err(|_| {
+            let mut entropy = Zeroizing::new([0_u8; 32]);
+            getrandom::fill(entropy.as_mut()).map_err(|_| {
                 NetError::new(500, "random_unavailable", "no se pudo generar aleatoriedad")
             })?;
-            bip39::Mnemonic::from_entropy_in(bip39::Language::English, &entropy).map_err(|_| {
-                NetError::invalid("recovery_invalid", "frase de recuperación inválida")
-            })?
+            bip39::Mnemonic::from_entropy_in(bip39::Language::English, entropy.as_ref()).map_err(
+                |_| NetError::invalid("recovery_invalid", "frase de recuperación inválida"),
+            )?
         }
     };
-    let entropy = mnemonic.to_entropy();
-    let seed: [u8; 32] = entropy.try_into().map_err(|_| {
+    let entropy = Zeroizing::new(mnemonic.to_entropy());
+    let seed: [u8; 32] = entropy.as_slice().try_into().map_err(|_| {
         NetError::invalid("recovery_invalid", "la recuperación requiere 24 palabras")
     })?;
-    let words = mnemonic.to_string();
+    let seed = Zeroizing::new(seed);
+    let words = Secret::new(mnemonic.to_string());
     Ok((
         words,
-        identity(Some(Secret::new(encode(seed))), "Recuperación")?,
+        identity(Some(Secret::new(encode(seed.as_ref()))), "Recuperación")?,
     ))
 }

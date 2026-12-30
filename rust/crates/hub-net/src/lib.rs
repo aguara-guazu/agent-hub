@@ -3,6 +3,11 @@
 mod crypto;
 mod error;
 mod join;
+mod network;
+mod protocol;
+mod schema;
+mod session;
+mod sync;
 mod wire;
 
 pub use crypto::{
@@ -14,4 +19,16 @@ pub use join::{
     JoinTranscript, channel_topic, code_key, join_proof_v1, join_proof_v2, rendezvous_topic,
     same_proof,
 };
-pub use wire::{FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, encode_frame};
+pub use network::{
+    HubNetwork, ManagedNetwork, ModuleState, NetFuture, NetworkConfig, NetworkDriver,
+    NetworkFactory, NetworkTopic, PeeroxideFactory, TopicGroups,
+};
+pub use protocol::{
+    AuthenticatedHello, EnvelopeShape, VerifiedEnvelope, authenticate_envelope, hello_at,
+    hello_now, inspect_envelope, inspect_envelope_at, verify_envelope, verify_envelope_at,
+    verify_hello, verify_hello_at,
+};
+pub use schema::{VerifiedSharedEvent, verify_shared_event, verify_shared_event_at};
+pub use session::{PeerSession, ReceivedFrame, authenticate_connection};
+pub use sync::{CommitEvent, CommitResult, StoredEvent, SyncEngine, SyncOutcome, SyncStore};
+pub use wire::{DecodedFrame, FrameDecoder, MAX_ENVELOPE_BYTES, MAX_FRAME, encode_frame};

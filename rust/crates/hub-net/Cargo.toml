@@ -10,6 +10,7 @@ publish.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 bip39.workspace = true
+chrono.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
@@ -18,7 +19,12 @@ hmac.workspace = true
 hpke.workspace = true
 hub-contracts.workspace = true
 hub-js.workspace = true
+libudx.workspace = true
+peeroxide.workspace = true
+peeroxide-dht.workspace = true
 sha2.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true
