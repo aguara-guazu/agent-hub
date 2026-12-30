@@ -8,8 +8,8 @@ import { pathToFileURL } from "node:url"
 const dist = (file) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/daemon/dist/${file}`).href)
 
 async function serve() {
-  let agents, log, down, modules, usage
-  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false }
+  let agents, log, down, modules, usage, roster
+  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false; roster = null }
   reset()
   const snapshot = (agent) => ({
     agent_instance_id: agent.id, cli_kind: agent.cli_kind, snapshot_hash: `h-${agent.cli_kind}`,
@@ -32,6 +32,8 @@ async function serve() {
     }
     if (url.pathname === "/__usage") { usage = true; return send({}) }
     if (url.pathname === "/__agents_off") { modules = { agents: false }; return send({}) }
+    // A bootstrap whose `agents` is not a list: absent or null.
+    if (url.pathname === "/__roster") { roster = url.searchParams.get("as"); return send({}) }
     if (url.pathname === "/__down") { down = true; return send({}) }
     if (url.pathname === "/__log") { const taken = log; log = []; return send(taken) }
     log.push({ method: request.method, url: request.url, authorization: request.headers.authorization ?? "", body: body ? JSON.parse(body) : null })
@@ -42,7 +44,10 @@ async function serve() {
       agents.push(...JSON.parse(body).agents.map((item) => ({ ...item, id: `id-${item.cli_kind}`, enabled: true })))
       return send(agents)
     }
-    if (route === "/sync/bootstrap") return send({ machine_id: "m", agents, modules })
+    if (route === "/sync/bootstrap") {
+      const listed = { absent: {}, null: { agents: null } }[roster ?? "list"] ?? { agents }
+      return send({ machine_id: "m", ...listed, modules })
+    }
     if (route === "/sync/external-skills") return send({ created: ["x"], updated: [], removed: [], skipped: [] })
     if (route === "/sync/report") return send({})
     if (route === "/memory/usage/installed") return send({ binding: {} })

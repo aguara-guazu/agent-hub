@@ -373,6 +373,27 @@ async fn a_disconnected_client_gets_its_files_back() {
         assert!(home.join(".claude/skills/alpha").exists());
     }
 
+    // An answer without the list of agents disconnects nobody.
+    let kept = std::fs::read_to_string(stage.state.join("agents.json")).unwrap();
+    for listed in ["absent", "null"] {
+        hub(&origin, &format!("/__roster?as={listed}"));
+        let report = app.sync_once(true, 0).await.unwrap();
+        assert!(
+            !report.bootstrap_error.is_empty() && report.cleanup.is_none(),
+            "{listed}"
+        );
+        assert!(originals.iter().all(|name| connected(name)), "{listed}");
+        let roster = std::fs::read_to_string(stage.state.join("agents.json")).unwrap();
+        assert_eq!(roster, kept, "{listed}");
+    }
+    hub(&origin, "/__roster?as=list");
+    let report = app.sync_once(true, 0).await.unwrap();
+    assert!(
+        report.bootstrap_error.is_empty(),
+        "{}",
+        report.bootstrap_error
+    );
+
     // Without an answer of the hub the roster on disk cleans nothing.
     let roster = stage.state.join("agents.json");
     let cached = std::fs::read_to_string(&roster).unwrap();
