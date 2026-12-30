@@ -10,13 +10,20 @@ const { MemoryDatabase } = await load("database.js")
 const { MemoryStore } = await load("store.js")
 const { MemoryOperations } = await load("operations.js")
 const { findExtractionCli } = await load("cli-extraction.js")
+const { findOpenCode } = await load("opencode.js")
+const { findOllama, preferredExtraction } = await load("defaults.js")
 
 const [, , memory, given] = process.argv
-const { texts, home, files, problems, rows, events, lines, filled, calls } = JSON.parse(readFileSync(given, "utf8"))
+const { texts, home, files, problems, rows, events, lines, filled, calls, computers = [] } = JSON.parse(readFileSync(given, "utf8"))
 const answer = {
   secrets: texts.map((text) => redactSecrets(text)), diagnostics: texts.map((text) => redactDiagnostics(text)), reports: texts.map((text) => redactReport(text, home)),
   files: files.map((name) => SECRET_FILE.test(name)), problems: problems.map((problem) => buildReport({ ...problem, home })),
   clis: ["claude_code", "codex_cli", "kiro"].map((cli) => findExtractionCli(cli) ?? null),
+  computers: computers.map(([folder, env]) => {
+    const programs = [...["claude_code", "codex_cli", "kiro"].map((cli) => findExtractionCli(cli, env, folder)), findOpenCode(env, folder), findOllama(env, folder)]
+    const [claude_code, codex_cli, kiro, opencode, ollama] = programs
+    return [programs.map((path) => path ?? null), preferredExtraction({ claude_code, codex_cli, kiro, opencode, ollama })]
+  }),
 }
 const db = new MemoryDatabase(join(memory, "memory-v1.sqlite"))
 await db.migrate()

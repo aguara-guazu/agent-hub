@@ -1,0 +1,4 @@
+# The key that signs a backup in the tests, so that none of them reaches the credential store of whoever
+# runs them. It does not apply to a built program.
+[env]
+AGENTHUB_BACKUP_AUTH_KEY = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"

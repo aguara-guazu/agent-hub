@@ -15,7 +15,7 @@ use hub_js::{JsString, JsValue, iso_string, parse_date, stringify};
 use regress::Regex;
 use serde_json::Value;
 
-use crate::clis::Cli;
+use crate::clis::{Cli, Programs};
 use crate::context::{Context, Host};
 use crate::data::{Data, head, js, new_id};
 use crate::error::Result;
@@ -292,11 +292,12 @@ pub(super) async fn report(context: &Context, drafts: &Drafts, input: &Value) ->
         quotable(&title, home)
     });
     let mut environment = vec![("Versión", version.clone()), ("Sistema", system.clone())];
+    let programs = Programs::here(home);
     for (cli, name) in Cli::ALL
         .iter()
         .zip(["Claude Code", "Codex CLI", "Kiro CLI"])
     {
-        let found = cli.find(home).is_some();
+        let found = programs.cli(*cli).is_some();
         let state = if found { "instalada" } else { "no instalada" };
         environment.push((name, state.to_owned()));
     }

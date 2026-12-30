@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use common::{AllOn, context, fixtures, repository};
 use hub_js::{JsValue, utf16_len};
-use hub_memory::clis::Cli;
+use hub_memory::clis::{Cli, Programs};
 use hub_memory::log::{Log, tail};
 use hub_memory::report::{Problem, build};
 use hub_memory::store::Store;
@@ -405,7 +405,7 @@ async fn the_draft_of_an_issue_says_what_the_one_of_1_0_3_says() {
         context.db.query(row, vec![]).await.unwrap();
     }
     for (cli, path) in Cli::ALL.iter().zip(expected["clis"].as_array().unwrap()) {
-        let found = cli.find(&context.host.home);
+        let found = Programs::here(&context.host.home).cli(*cli);
         assert_eq!(json!(found), *path);
     }
     let store = Store::new(context.clone());
@@ -496,6 +496,117 @@ async fn the_draft_of_an_issue_says_what_the_one_of_1_0_3_says() {
     }
 }
 
+/// Every place in turn: with the programs of all the places after it, it has to win.
+#[test]
+fn the_programs_are_found_where_1_0_3_finds_them() {
+    let base = folder("programs");
+    let exe = std::env::consts::EXE_SUFFIX;
+    let places = [
+        "path-1",
+        "path-2",
+        "home/.opencode/bin",
+        "home/.local/bin",
+        "home/.bun/bin",
+        "home/.volta/bin",
+        "data/npm",
+        "home/scoop/apps/opencode/current",
+        "home/.nvm/versions/node/v20.0.0/bin",
+        "home/.nvm/versions/node/v9.0.0/bin",
+        "local/Programs/Ollama",
+        "elsewhere",
+    ];
+    let mut names: Vec<String> = ["claude", "codex", "kiro-cli", "opencode", "ollama"]
+        .map(|name| format!("{name}{exe}"))
+        .into();
+    names.extend(
+        [
+            "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            "node_modules/@anthropic-ai/claude-code/cli.js",
+            "node_modules/@openai/codex/bin/codex.js",
+            "node_modules/opencode-windows-arm64/bin/opencode.exe",
+            "node_modules/opencode-windows-x64/bin/opencode.exe",
+            "node_modules/opencode-ai/node_modules/opencode-windows-arm64/bin/opencode.exe",
+            "node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe",
+        ]
+        .map(str::to_owned),
+    );
+    let program = |path: PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+    };
+    // Computer `n` lacks the first `n` places; and one more for each name, without the ones before.
+    let mut computers = Vec::new();
+    for at in 0..places.len() {
+        let computer = base.join(format!("place-{at}"));
+        for place in &places[at..] {
+            names
+                .iter()
+                .for_each(|name| program(computer.join(place).join(name)));
+        }
+        computers.push(computer);
+    }
+    for at in 0..names.len() {
+        let computer = base.join(format!("name-{at}"));
+        names[at..]
+            .iter()
+            .for_each(|name| program(computer.join("path-2").join(name)));
+        computers.push(computer);
+    }
+    // A folder with the name of a program is not one.
+    let computer = base.join("folder");
+    std::fs::create_dir_all(computer.join("path-1").join(&names[3])).unwrap();
+    computers.push(computer);
+
+    let mut given = Vec::new();
+    let mut ours = Vec::new();
+    for computer in &computers {
+        let paths = [computer.join("path-1"), "".into(), computer.join("path-2")];
+        for full in [true, false] {
+            let data = |name: &str| full.then(|| computer.join(name));
+            let programs = Programs {
+                home: computer.join("home"),
+                path: std::env::join_paths(&paths).unwrap(),
+                app_data: data("data"),
+                local_app_data: data("local"),
+            };
+            let variable = |path: &Option<PathBuf>| json!(path.as_deref().unwrap_or(Path::new("")));
+            given.push(json!([programs.home, { "PATH": programs.path.to_str(),
+                "APPDATA": variable(&programs.app_data),
+                "LOCALAPPDATA": variable(&programs.local_app_data) }]));
+            let clis = Cli::ALL.map(|cli| programs.cli(cli));
+            let found = clis
+                .into_iter()
+                .chain([programs.opencode(), programs.ollama()]);
+            let found: Vec<Option<PathBuf>> = found.collect();
+            ours.push(json!([found, programs.preferred_engine()]));
+        }
+    }
+    let mut asked = case();
+    for key in [
+        "texts", "problems", "files", "events", "lines", "filled", "rows",
+    ] {
+        asked[key] = json!([]);
+    }
+    asked["calls"] = json!([]);
+    asked["computers"] = json!(given);
+    let expected = reference(&base, &asked);
+    // Without the separators each one adds.
+    let plain = |found: &Value| found.to_string().replace("\\\\", "/");
+    for ((given, ours), theirs) in given
+        .iter()
+        .zip(&ours)
+        .zip(expected["computers"].as_array().unwrap())
+    {
+        assert_eq!(plain(ours), plain(theirs), "{given}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_cli_that_cannot_run_is_not_offered() {
@@ -504,12 +615,14 @@ fn a_cli_that_cannot_run_is_not_offered() {
     let program = home.join(".local/bin/kiro-cli");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
     std::fs::write(&program, "").unwrap();
-    let ours = || Cli::Kiro.find(&home) == Some(program.clone());
+    let ours = || Programs::here(&home).cli(Cli::Kiro) == Some(program.clone());
     std::fs::set_permissions(&program, PermissionsExt::from_mode(0o644)).unwrap();
     assert!(!ours());
     std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
     // One in the PATH of whoever runs the tests goes first.
-    let elsewhere = Cli::Kiro.find(Path::new("/synthetic/home")).is_some();
+    let elsewhere = Programs::here(Path::new("/synthetic/home"))
+        .cli(Cli::Kiro)
+        .is_some();
     assert!(ours() || elsewhere);
     std::fs::remove_dir_all(home).unwrap();
 }
