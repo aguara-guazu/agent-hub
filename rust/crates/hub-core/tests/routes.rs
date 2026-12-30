@@ -571,7 +571,16 @@ impl Drop for Servers {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_servers_answer_the_same() {
     let servers = Servers::start("servers-given");
-    compare(&[servers.world("servers")]).await;
+    let (mut world, pair) = servers.world("servers");
+    // 1.0.3 starts them on Windows through `cmd.exe`, that is what says there that they are not
+    // programs.
+    if let JsValue::Array(asked) = &mut world.asked
+        && cfg!(windows)
+    {
+        let through = ["no-command", "no_command", "no-permission", "no_permission"];
+        asked.retain(|step| !through.iter().any(|name| stringify(step).contains(name)));
+    }
+    compare(&[(world, pair)]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

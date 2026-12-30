@@ -121,10 +121,13 @@ fn spec(server: &Server) -> UpstreamSpec {
 }
 
 fn unreachable(server: &Server, error: &Unreachable) -> String {
+    let missing = || format!("no se encontro el comando '{}'", server.command);
     match error {
         Unreachable::Secret(error) => format!("SecretError: {error}"),
         Unreachable::Start(error) => match error.kind() {
-            ErrorKind::NotFound => format!("no se encontro el comando '{}'", server.command),
+            ErrorKind::NotFound => missing(),
+            // What Windows says of a working directory that is not there.
+            ErrorKind::NotADirectory if cfg!(windows) => missing(),
             ErrorKind::PermissionDenied => {
                 format!("sin permiso para ejecutar '{}'", server.command)
             }
