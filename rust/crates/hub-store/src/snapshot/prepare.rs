@@ -556,3 +556,60 @@ impl SnapshotStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::snapshot::journal::FAIL_SYNC;
+    use crate::snapshot::{CreateOptions, RecoveryAction, SnapshotOptions};
+    use crate::{Database, DatabaseOptions};
+
+    #[test]
+    fn a_journal_published_but_not_synced_asks_for_the_restart_that_applies_it() {
+        // SAFETY: no other unit test of this crate reads or writes this variable.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var(
+                "AGENTHUB_BACKUP_AUTH_KEY",
+                "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+            );
+        }
+        let base = std::env::temp_dir().join(format!("hub-sync-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(base.join("memory/originals")).unwrap();
+        let root = fs::canonicalize(base).unwrap();
+        let kept = root.join("memory/originals/kept.txt");
+        fs::write(&kept, "at backup").unwrap();
+        Database::open(
+            &root.join("memory/memory-v1.sqlite"),
+            DatabaseOptions::default(),
+        )
+        .unwrap()
+        .close();
+        let store = SnapshotStore::new(
+            &root.join("memory"),
+            &root.join("vault"),
+            SnapshotOptions {
+                hub_database: Some(root.join("hub.db")),
+                ..SnapshotOptions::default()
+            },
+        );
+        let receipt = store.create(CreateOptions::default()).unwrap();
+        fs::write(&kept, "changed").unwrap();
+        let options = PrepareOptions {
+            precondition: Some(Box::new(|| {
+                FAIL_SYNC.set(true);
+                Ok(())
+            })),
+            ..PrepareOptions::default()
+        };
+        let error = store.prepare_restore(&receipt.path, options).unwrap_err();
+        assert_eq!(error.to_string(), "restart_required");
+        assert!(!FAIL_SYNC.get());
+        let done = store.recover_at_startup().unwrap();
+        assert_eq!(done.action, RecoveryAction::Restored);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "at backup");
+        fs::remove_dir_all(root).unwrap();
+    }
+}

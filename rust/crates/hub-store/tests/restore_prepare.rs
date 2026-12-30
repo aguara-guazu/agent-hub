@@ -110,4 +110,42 @@ fn a_failed_preparation_reports_its_error() {
             fs::remove_dir_all(&root).unwrap();
         }
     }
+    final_prepared_without_its_images_stays_pending();
+}
+
+/// A `final_prepared` journal without hashes or staging is a recovery still pending.
+fn final_prepared_without_its_images_stays_pending() {
+    let base = std::env::temp_dir().join(format!("hub-final-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(base.join("memory")).unwrap();
+    let root = fs::canonicalize(base).unwrap();
+    let directory = root.join("memory");
+    Database::open(
+        &directory.join("memory-v1.sqlite"),
+        DatabaseOptions::default(),
+    )
+    .unwrap()
+    .close();
+    let store = SnapshotStore::new(
+        &directory,
+        &root.join("vault"),
+        SnapshotOptions {
+            hub_database: Some(root.join("hub.db")),
+            ..SnapshotOptions::default()
+        },
+    );
+    let receipt = store.create(CreateOptions::default()).unwrap();
+    store
+        .prepare_restore(&receipt.path, PrepareOptions::default())
+        .unwrap();
+    let journal = read_journals(&directory).unwrap().remove(0);
+    let text = fs::read_to_string(&journal.path).unwrap();
+    let advanced = text.replace(
+        r#""state":"restore_prepared""#,
+        r#""state":"final_prepared""#,
+    );
+    assert_ne!(advanced, text);
+    fs::write(&journal.path, advanced).unwrap();
+    let error = store.recover_at_startup().unwrap_err().to_string();
+    assert_eq!(error, "snapshot_recovery_pending:snapshot_restore_pending");
+    fs::remove_dir_all(&root).unwrap();
 }
