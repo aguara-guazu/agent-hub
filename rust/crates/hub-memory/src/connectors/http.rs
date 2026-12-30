@@ -1,12 +1,15 @@
 //! Requests to Google, Notion, Slack and Jira.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use hub_contracts::ContractError;
 use hub_js::JsValue;
+use hub_store::Secret;
 use regress::Regex;
+use url::Url;
 
 use crate::cancel::Cancel;
 use crate::data::{string, truthy};
@@ -31,18 +34,25 @@ static CONSOLE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static SERVICE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9.-]{1,100}\.googleapis\.com$").ok());
 
+/// What a request sends, with its `Content-Type`.
+#[derive(Clone)]
+pub enum WebBody {
+    Json(JsValue),
+    /// `application/x-www-form-urlencoded`.
+    Form(Vec<(&'static str, String)>),
+}
+
 /// A request carries credentials: a redirection fails instead of taking them elsewhere.
 #[derive(Clone)]
 pub struct WebRequest {
     pub method: &'static str,
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
-    /// Sent as JSON, with its `Content-Type`.
-    pub body: Option<JsValue>,
+    pub body: Option<WebBody>,
     pub timeout: Duration,
 }
 
-/// The headers hold credentials.
+/// The headers and the body hold credentials.
 impl fmt::Debug for WebRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.method, self.url)
@@ -81,6 +91,19 @@ impl WebAnswer {
 pub trait Web: Send + Sync {
     /// Fails without an answer: no network, too long, a redirection.
     fn send(&self, request: WebRequest) -> Reply<'_, WebAnswer, JobFailure>;
+}
+
+/// A bearer that is renewed. It is asked for on every attempt, also after waiting for quota.
+pub trait Bearer: Send + Sync {
+    /// `rejected` is the token the provider has just refused.
+    fn token<'a>(&'a self, rejected: Option<&'a str>) -> Reply<'a, Secret<String>, JobFailure>;
+}
+
+/// The headers that identify a request.
+#[derive(Clone, Copy)]
+pub enum Login<'a> {
+    Headers(&'a [(&'static str, String)]),
+    Bearer(&'a dyn Bearer),
 }
 
 /// The cause a machine can read, of Google (`error.errors[].reason`, `error.details[].reason`,
@@ -174,6 +197,34 @@ pub fn refusal(answer: &WebAnswer) -> JobFailure {
     }
 }
 
+/// A request that did not end well. `status` is absent when there was no refusal to read.
+pub struct Failed {
+    pub status: Option<u16>,
+    pub failure: JobFailure,
+}
+
+impl From<JobFailure> for Failed {
+    fn from(failure: JobFailure) -> Self {
+        Self {
+            status: None,
+            failure,
+        }
+    }
+}
+
+/// `encodeURIComponent`.
+pub fn encode_component(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 /// Talks JSON with a provider and waits when it asks to.
 #[derive(Clone)]
 pub struct ProviderHttp {
@@ -194,31 +245,148 @@ impl ProviderHttp {
         headers: &[(&'static str, String)],
         body: Option<&JsValue>,
     ) -> Result<JsValue, JobFailure> {
-        for attempt in 0.. {
+        self.request(url, Login::Headers(headers), body).await
+    }
+
+    /// [`ProviderHttp::json`] with either kind of login. A `GET` refused with 401 is made once
+    /// more with a renewed bearer, apart from the attempts for quota.
+    pub async fn request(
+        &self,
+        url: &str,
+        login: Login<'_>,
+        body: Option<&JsValue>,
+    ) -> Result<JsValue, JobFailure> {
+        let answer = self.exchange(url, login, body).await;
+        answer.map_err(|failed| failed.failure)
+    }
+
+    /// [`ProviderHttp::request`] keeping the HTTP status of a refusal.
+    pub async fn exchange(
+        &self,
+        url: &str,
+        login: Login<'_>,
+        body: Option<&JsValue>,
+    ) -> Result<JsValue, Failed> {
+        let mut attempt = 0;
+        let mut rejected: Option<Secret<String>> = None;
+        let mut renewed = false;
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(JobFailure::default().into());
+            }
+            let (headers, token) = match login {
+                Login::Headers(headers) => (headers.to_vec(), None),
+                Login::Bearer(bearer) => {
+                    let refused = rejected.take();
+                    let refused = refused.as_ref().map(|token| token.expose().as_str());
+                    let token = bearer.token(refused).await?;
+                    let value = format!("Bearer {}", token.expose());
+                    (vec![("Authorization", value)], Some(token))
+                }
+            };
             let request = WebRequest {
                 method: if body.is_some() { "POST" } else { "GET" },
                 url: url.to_owned(),
-                headers: headers.to_vec(),
-                body: body.cloned(),
+                headers,
+                body: body.cloned().map(WebBody::Json),
                 timeout: PATIENCE,
             };
             let answer = self.cancel.or(self.web.send(request)).await;
             let answer = answer.ok_or_else(JobFailure::default)??;
             if answer.ok() {
-                return answer.json();
+                return Ok(answer.json()?);
+            }
+            if answer.status == 401 && body.is_none() && !renewed && token.is_some() {
+                rejected = token;
+                renewed = true;
+                continue;
             }
             let failure = refusal(&answer);
             let again = failure.error.as_ref().is_some_and(|error| error.transient);
             if !again || attempt >= MAX_WAITS {
-                return Err(failure);
+                let status = Some(answer.status);
+                return Err(Failed { status, failure });
             }
             let own = Duration::from_secs(1 << attempt);
             let wait = failure.retry_after.unwrap_or_default().max(own);
             let wait = tokio::time::sleep(wait + jitter());
             self.cancel.or(wait).await.ok_or_else(JobFailure::default)?;
+            attempt += 1;
         }
-        Err(JobFailure::default())
     }
+}
+
+/// The rows under `field` of a listing that continues with `nextPageToken`.
+pub struct Pages<'a> {
+    http: &'a ProviderHttp,
+    initial: String,
+    login: Login<'a>,
+    field: &'static str,
+    token: String,
+    seen: HashSet<String>,
+    done: bool,
+}
+
+impl<'a> Pages<'a> {
+    pub fn new(
+        http: &'a ProviderHttp,
+        initial: impl Into<String>,
+        login: Login<'a>,
+        field: &'static str,
+    ) -> Self {
+        Self {
+            http,
+            initial: initial.into(),
+            login,
+            field,
+            token: String::new(),
+            seen: HashSet::new(),
+            done: false,
+        }
+    }
+
+    /// The rows of the next page; `None` after the last one. A repeated cursor fails only once the
+    /// rows that came with it were handed over.
+    pub async fn next(&mut self) -> Result<Option<Vec<JsValue>>, JobFailure> {
+        if self.done {
+            return Ok(None);
+        }
+        if !self.token.is_empty() && !self.seen.insert(self.token.clone()) {
+            let message = "La fuente repitió un cursor de paginación";
+            return Err(ContractError::new(502, message).into());
+        }
+        let url = page_url(&self.initial, &self.token)?;
+        let page = self.http.request(&url, self.login, None).await?;
+        self.token = string(page.get("nextPageToken")).unwrap_or_default();
+        self.done = self.token.is_empty();
+        Ok(Some(match page.get(self.field) {
+            Some(JsValue::Array(rows)) => rows.clone(),
+            _ => Vec::new(),
+        }))
+    }
+}
+
+/// `url.searchParams.set('pageToken', token)`.
+fn page_url(initial: &str, token: &str) -> Result<String, JobFailure> {
+    let mut url = Url::parse(initial).map_err(|_| ContractError::internal())?;
+    if !token.is_empty() {
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        let mut placed = false;
+        let mut query = url.query_pairs_mut();
+        query.clear();
+        for (key, value) in &pairs {
+            if key != "pageToken" {
+                query.append_pair(key, value);
+            } else if !placed {
+                query.append_pair(key, token);
+                placed = true;
+            }
+        }
+        if !placed {
+            query.append_pair("pageToken", token);
+        }
+    }
+    Ok(url.into())
 }
 
 /// Up to half a second, so that several do not come back at once.

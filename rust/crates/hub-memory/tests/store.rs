@@ -17,7 +17,7 @@ use hub_js::{JsValue, stringify};
 use hub_memory::ai::{
     AiConfig, Embeddings, Extracted, Extraction, Infer, NATIVE_EMBEDDING_MODEL, PdfPage, Usage,
 };
-use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
+use hub_memory::connectors::http::{Web, WebAnswer, WebBody, WebRequest};
 use hub_memory::data::{canonical, hash, js, object};
 use hub_memory::projects::operations::{Neighbors, Projects};
 use hub_memory::projects::tasks::jira::{self, Jira, JiraPages, JiraReader, JiraRequest};
@@ -128,7 +128,10 @@ impl Web for Outside {
             "method": request.method,
             "url": request.url,
             "login": login.map(|(_, value)| value),
-            "body": request.body.map(|body| body.to_serde()),
+            "body": request.body.map(|body| match body {
+                WebBody::Json(body) => body.to_serde(),
+                WebBody::Form(fields) => json!(fields),
+            }),
         }));
         let answer = self.take("web");
         Box::pin(async move {
