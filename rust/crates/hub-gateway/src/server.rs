@@ -62,6 +62,8 @@ const SKILL_TOOL_SERVER: &str = "hub";
 const JIRA_MIRROR_TIMEOUT: Duration = Duration::from_millis(10_000);
 /// How long closing may wait for the notes of the session.
 const SESSION_END_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long closing waits for the core to accept a connection before leaving the delivery queued.
+const CORE_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const ROOTS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Brings the policy of the agent up to date from the core.
@@ -427,6 +429,24 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether the memory server accepts connections. With the hub off, a delivery would only
+    /// hold the client until the deadline.
+    async fn core_listens(&self) -> bool {
+        let view = self.store.current();
+        let Some(addresses) = view
+            .upstreams()
+            .find(|spec| is_memory_url(&spec.url))
+            .and_then(|spec| url::Url::parse(&spec.url).ok()?.socket_addrs(|| None).ok())
+        else {
+            return false;
+        };
+        let connect = tokio::net::TcpStream::connect(addresses.as_slice());
+        matches!(
+            tokio::time::timeout(CORE_PROBE_TIMEOUT, connect).await,
+            Ok(Ok(_))
+        )
+    }
+
     async fn end_memory_session(&self) {
         if let Some(outbox) = &self.options.outbox {
             let sessions: Vec<_> = lock(&self.memory_sessions).drain(..).collect();
@@ -444,7 +464,10 @@ impl Inner {
                     reread: None,
                 });
             }
-            let _ = tokio::time::timeout(SESSION_END_TIMEOUT, self.flush_memory()).await;
+            // Queued first: what is not sent now goes out from the core or another gateway.
+            if self.core_listens().await {
+                let _ = tokio::time::timeout(SESSION_END_TIMEOUT, self.flush_memory()).await;
+            }
             return;
         }
         let view = self.store.current();
