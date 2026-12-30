@@ -286,6 +286,71 @@ fn drop_quotes(html: &str) -> String {
     })
 }
 
+/// Levels of quotes a mail loses one pass at a time, as 1.0.3 takes them.
+const QUOTE_PASSES: usize = 16;
+
+/// Runs [`drop_quotes`] while it changes something, at most [`QUOTE_PASSES`] times. Tells whether it
+/// ran out of passes.
+fn drop_quote_levels(value: &mut String) -> bool {
+    for _ in 0..QUOTE_PASSES {
+        let next = drop_quotes(value);
+        if next == *value {
+            return false;
+        }
+        *value = next;
+    }
+    true
+}
+
+/// Quoted history, level by level. A mail with more levels loses the well nested ones at once, and
+/// quotes that only form out of the remains of others stop being looked for after some passes:
+/// their tags are dropped with the rest and their text stays.
+fn drop_history(mut value: String) -> String {
+    if drop_quote_levels(&mut value) {
+        value = drop_nested_quotes(&value);
+        drop_quote_levels(&mut value);
+    }
+    value
+}
+
+/// Every well nested quote at once.
+fn drop_nested_quotes(html: &str) -> String {
+    const OPEN: &str = "<blockquote";
+    const CLOSE: &str = "</blockquote>";
+    let lower = html.to_ascii_lowercase();
+    let mut tag_end = Ahead::new(&lower, ">");
+    // The opening tags still unclosed, as their start and where their content begins.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut quotes: Vec<(usize, usize)> = Vec::new();
+    for (at, _) in lower.match_indices('<') {
+        let rest = &lower[at..];
+        if rest.starts_with(OPEN) && ends_name(&lower, at + OPEN.len()) {
+            // One written inside an opening tag belongs to that tag.
+            if open.last().is_some_and(|&(_, body)| at < body) {
+                continue;
+            }
+            if let Some(end) = tag_end.at(at + OPEN.len()) {
+                open.push((at, end + 1));
+            }
+        } else if rest.starts_with(CLOSE)
+            && open.last().is_some_and(|&(_, body)| at >= body)
+            && let Some((start, _)) = open.pop()
+        {
+            while quotes.last().is_some_and(|&(inner, _)| inner > start) {
+                quotes.pop();
+            }
+            quotes.push((start, at + CLOSE.len()));
+        }
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut from = 0;
+    for (start, end) in quotes {
+        out.push_str(&html[from..start]);
+        from = end;
+    }
+    out + &html[from..]
+}
+
 /// Where `<div[^>]+class="?[^">]*gmail_quote` starts.
 fn gmail_quote(html: &str) -> Option<usize> {
     let lower = html.to_ascii_lowercase();
@@ -343,13 +408,7 @@ pub(super) fn html_to_text(html: &str) -> String {
     if let Some(start) = gmail_quote(&value) {
         value.truncate(start);
     }
-    loop {
-        let next = drop_quotes(&value);
-        if next == value {
-            break;
-        }
-        value = next;
-    }
+    let value = drop_history(value);
     let value = swap(&value, &LINE_BREAK, "\n");
     let value = swap(&value, &BLOCK_END, "\n");
     let value = mark_items(&value);
