@@ -967,6 +967,14 @@ fn both_servers_reach_the_programs_of_the_agents() {
             "mentions": ["{{code_id}}"],
         });
         let listed = json!({ "operation": "chat_channels", "input": {} });
+        let welcomed = |when: &str| {
+            let name = when.split(' ').next().unwrap();
+            let set = "UPDATE chat_sessions SET bootstrap_attempts=5 WHERE id=new.id";
+            json!([
+                format!("SQL CREATE TRIGGER welcomed_{name} AFTER {when} BEGIN {set}; END"),
+                null
+            ])
+        };
         ask(vec![
             json!(["POST /api/machines/enroll", machine, { "as": "owner", "save": given }]),
             json!(["POST /api/machines/{{machine}}/agents", { "agents": agents }, { "as": "daemon", "save": places }]),
@@ -974,13 +982,14 @@ fn both_servers_reach_the_programs_of_the_agents() {
             nick("clau"),
             called(&work.0, "clau", "chat_create_channel", channel, json!({})),
             json!(["POST /api/memory/call", listed, { "as": "owner", "save": { "channel": "/items/0/id" } }]),
+            // Only one text goes: without this, which one depends on the moment.
+            welcomed("INSERT ON chat_sessions"),
+            welcomed("UPDATE OF bootstrap_attempts ON chat_sessions WHEN new.bootstrap_attempts=0"),
             hooked(&work.0, "code", "SessionStart", process),
             nick("code"),
             hooked(&work.0, "code", "Stop", stopped),
-            // Only one text goes: without this, which one depends on the moment.
             json!([
-                "SQL UPDATE chat_sessions SET channel_id='{{channel}}',bootstrap_attempts=5 WHERE \
-                 nickname='Nick code'",
+                "SQL UPDATE chat_sessions SET channel_id='{{channel}}' WHERE nickname='Nick code'",
                 null
             ]),
             called(&work.0, "clau", "chat_send", mention, json!({})),
@@ -1007,7 +1016,7 @@ fn both_servers_reach_the_programs_of_the_agents() {
         }
         let last = seen.pop().unwrap();
         // How many times it was asked depends on the moment.
-        seen.truncate(12);
+        seen.truncate(14);
         seen.extend([last, told]);
         plain(seen, false)
     };
