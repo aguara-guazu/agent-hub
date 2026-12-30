@@ -440,8 +440,9 @@ impl Stage {
                 manifest().join("../../..").canonicalize().unwrap(),
             )
             .env("HOME", home)
-            // `ps` identifies the session of the hook.
+            // `ps` identifies the session of the hook and writes its start time in local time.
             .env("PATH", format!("{}:/bin", self.bin.display()))
+            .envs(std::env::var_os("TZ").map(|zone| ("TZ", zone)))
             .output()
             .unwrap();
         assert!(
