@@ -872,10 +872,25 @@ impl<'a> Engine<'a> {
         Ok(changed)
     }
 
-    fn cleanup_artifacts(&self, generation: &str) -> Result<()> {
+    /// Removes what the restore of `journal` set apart, and the copy it staged of an archive that
+    /// came from outside the profile.
+    fn cleanup_artifacts(&self, journal: &JsValue) -> Result<()> {
         let backups = self.backups();
-        for prefix in [".restore", ".rollback", ".final"] {
-            let path = backups.join(format!("{prefix}-{generation}"));
+        let generation = generation_of(journal);
+        let mut paths = [".restore", ".rollback", ".final"]
+            .map(|prefix| backups.join(format!("{prefix}-{generation}")))
+            .to_vec();
+        if let Some(snapshot) = field(journal, "snapshot").map(PathBuf::from) {
+            let staged = snapshot
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".restore-source-"));
+            if staged
+                && hub_js::path::resolve(parent(&snapshot))? == hub_js::path::resolve(&backups)?
+            {
+                paths.push(snapshot);
+            }
+        }
+        for path in paths {
             if exists(&path) {
                 self.remove_durable(&path)?;
             }
@@ -896,7 +911,7 @@ impl<'a> Engine<'a> {
         if unfinished {
             return Err(rejected("snapshot_restore_cleanup_pending:warnings"));
         }
-        self.cleanup_artifacts(&generation)?;
+        self.cleanup_artifacts(journal)?;
         match state_of(journal).as_str() {
             "restore_complete" => {
                 set_state(journal, "closed", None);
