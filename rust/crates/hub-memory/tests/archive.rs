@@ -5,15 +5,16 @@
 use std::path::Path;
 use std::process::Command;
 
-use hub_contracts::ContractError;
 use hub_js::{JsValue, stringify};
 use hub_memory::projects::archive::read_scope;
 use hub_memory::projects::entities::check_targets;
-use hub_memory::{Call, Caller, Cancel, Scope};
+use hub_memory::sql::read;
+use hub_memory::{Call, Caller, Cancel, Error, Scope};
 use hub_store::{Database, DatabaseOptions};
 use serde_json::{Value, json};
 
-fn refusal(error: ContractError) -> Value {
+fn refusal(error: Error) -> Value {
+    let error = hub_contracts::ContractError::from(error);
     json!([error.status, error.message])
 }
 
@@ -68,7 +69,7 @@ async fn reads_and_writes_on_archived_projects_match_1_0_3() {
             scope: Scope::default(),
             cancel: Cancel::never(),
         };
-        let answer = match read_scope(&db, call).await {
+        let answer = match read(&db, move |sql| read_scope(sql, call)).await {
             Ok(call) => json!({
                 "args": call.raw.unwrap().to_serde(),
                 "seen": seen(&db, &call.scope).await,
@@ -80,7 +81,8 @@ async fn reads_and_writes_on_archived_projects_match_1_0_3() {
         assert_eq!(stringify(&JsValue::from(&answer)), expected, "{case}");
     }
     for case in recorded["writes"].as_array().unwrap() {
-        let answer = match check_targets(&db, Some(&JsValue::from(&case[0]))).await {
+        let raw = JsValue::from(&case[0]);
+        let answer = match read(&db, move |sql| check_targets(sql, Some(&raw))).await {
             Ok(()) => "writable".into(),
             Err(error) => refusal(error),
         };

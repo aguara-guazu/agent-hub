@@ -1002,8 +1002,14 @@ dependencies = [
  "hub-contracts",
  "hub-js",
  "hub-store",
+ "icu_normalizer",
+ "regress",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

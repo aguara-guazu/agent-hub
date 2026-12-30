@@ -10,8 +10,14 @@ publish.workspace = true
 hub-contracts.workspace = true
 hub-js.workspace = true
 hub-store.workspace = true
+icu_normalizer.workspace = true
+regress.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "sync"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

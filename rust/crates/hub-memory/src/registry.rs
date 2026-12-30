@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::caller::{AgentContext, MCP_ACTOR};
 use crate::context::Switches;
+use crate::data::truthy;
 use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
-use crate::sql::truthy;
 
 /// Name, description and input schema of every tool, in the order of 1.0.3.
 static TOOLS: LazyLock<Vec<JsValue>> = LazyLock::new(|| match parse(include_str!("tools.json")) {

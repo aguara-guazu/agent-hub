@@ -510,6 +510,11 @@ fn drive_from_posix(path: &str) -> Option<String> {
     ))
 }
 
+/// Member of `\s` in a JavaScript pattern.
+pub fn is_space(c: char) -> bool {
+    js::is_space(c)
+}
+
 /// Text input trimmed the way `String.prototype.trim` does.
 pub fn trimmed(text: &str) -> &str {
     js::trim(text)

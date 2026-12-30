@@ -1,0 +1,50 @@
+// Runs the steps of argv[3] with the store of 1.0.3 over the memory of argv[2]; prints every answer and the final database.
+// Ids and times are replaced by their order of appearance, so that two runs can be compared.
+import { readFileSync, readdirSync } from "node:fs"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const load = (path) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/memory/dist/${path}`).href)
+const { MemoryDatabase } = await load("database.js")
+const { MemoryStore, canonical } = await load("store.js")
+const { MemoryError } = await load("contracts.js")
+const { setProjectArchive, withArchivedProject } = await load("projects/archive.js")
+const { mergePeople, settleIdentityProposals } = await load("projects/people.js")
+
+const [, , directory, steps] = process.argv
+const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
+await db.migrate()
+const store = new MemoryStore(db, directory)
+const answers = []
+/** "@3.id" is that field of the answer of step 3; "@title:Ana" is the entity with that title. */
+const lookup = async (reference) => {
+  if (reference.startsWith("@title:")) return (await db.query("SELECT id FROM entities WHERE title=$1 ORDER BY rid LIMIT 1", [reference.slice(7)]))[0]?.id
+  if (reference.startsWith("@sql:")) return Object.values((await db.query(reference.slice(5)))[0] ?? {})[0]
+  return reference.slice(1).split(".").reduce((value, key) => value?.[key], answers)
+}
+const fill = async (value) => {
+  if (typeof value === "string" && value.startsWith("@")) return await lookup(value)
+  if (Array.isArray(value)) return Promise.all(value.map(fill))
+  if (value && typeof value === "object") return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([key, item]) => [key, await fill(item)])))
+  return value
+}
+const run = {
+  create: ([raw]) => store.create(raw, "tester"), update: ([id, raw]) => store.update(id, raw, "tester"), ingest: ([raw, indexOnly]) => store.ingest(raw, "tester", indexOnly),
+  list: ([input, project]) => (project ? withArchivedProject(project, () => store.list(input)) : store.list(input)),
+  detail: ([id, open, project]) => (project ? withArchivedProject(project, () => store.detail(id, open)) : store.detail(id, open)),
+  fragments: ([id, input]) => store.fragments(id, input), link: ([raw]) => store.link(raw, "tester"), unlink: ([id]) => store.unlink(id, "tester"),
+  assign: ([id, projects, person]) => store.assignFragment(id, projects, person, "tester"), add: ([id, raw]) => store.addRecord(id, raw), change: ([id, raw]) => store.updateRecord(id, raw),
+  records: ([id, limit, offset, filter]) => store.records(id, limit, offset, filter), archive: ([id, raw]) => setProjectArchive(store, id, raw), original: ([id]) => store.original(id),
+  merge: ([from, into]) => db.transaction((sql) => mergePeople(sql, from, into, "tester", "manual")).then(() => null), settle: () => db.transaction((sql) => settleIdentityProposals(sql)),
+  sql: ([query]) => db.query(query).then(() => null),
+}
+for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
+  try { answers.push((await run[name](await fill(args))) ?? null) } catch (error) { answers.push({ refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] }) }
+}
+const tables = {}
+for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs"])
+  tables[table] = await db.query(`SELECT * FROM ${table} ORDER BY rowid`)
+let originals = []
+try { originals = readdirSync(join(directory, "originals")).sort().map((name) => [name, canonical(JSON.parse(readFileSync(join(directory, "originals", name), "utf8"))) === readFileSync(join(directory, "originals", name), "utf8")]) } catch {}
+await db.close()
+process.stdout.write(JSON.stringify({ answers, tables, originals }), () => process.exit(0))

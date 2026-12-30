@@ -1,0 +1,452 @@
+//! The same operations with this store and with the one of 1.0.3, each on a memory of its own, and
+//! then each one over the memory the other left. Needs `node` and the compiled packages.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use hub_contracts::ContractError;
+use hub_contracts::modules::ModuleId;
+use hub_js::{JsValue, stringify};
+use hub_memory::data::{canonical, hash};
+use hub_memory::projects::{entities, listing, people, records, sources};
+use hub_memory::sql::{jsons, write};
+use hub_memory::store::Store;
+use hub_memory::{Context, Error, Scope, Signals, Switches, SystemClock};
+use hub_store::vault::Vault;
+use hub_store::{Database, DatabaseOptions};
+use regress::Regex;
+use serde_json::{Value, json};
+
+const TABLES: [&str; 16] = [
+    "entities",
+    "sources",
+    "versions",
+    "fragments",
+    "fragment_projects",
+    "links",
+    "link_evidence",
+    "evidence",
+    "identities",
+    "changes",
+    "jobs",
+    "collection_records",
+    "record_evidence",
+    "project_archive_state",
+    "shared_source_sync",
+    "rule_runs",
+];
+
+#[derive(Default)]
+struct Notices(AtomicUsize);
+
+impl Signals for Notices {
+    fn changed(&self, _: &'static str) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_jobs(&self) {}
+    fn sharing_dirty(&self) {}
+}
+
+struct AllOn;
+
+impl Switches for AllOn {
+    fn enabled(&self, _: ModuleId) -> bool {
+        true
+    }
+    fn collaboration(&self) -> bool {
+        true
+    }
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn reference(memory: &Path, steps: &Path) -> Value {
+    let output = Command::new("node")
+        .arg(fixtures().join("store-reference.mjs"))
+        .args([memory, steps])
+        .env("REPOSITORY", fixtures().join("../../../../.."))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn open(memory: &Path) -> (Store, Arc<Notices>) {
+    let file = memory.join("memory-v1.sqlite");
+    let notices = Arc::new(Notices::default());
+    let context = Context {
+        db: Database::open(&file, DatabaseOptions::default()).unwrap(),
+        directory: memory.to_owned(),
+        vault: Arc::new(Vault::new(memory)),
+        clock: Arc::new(SystemClock),
+        signals: notices.clone(),
+        switches: Arc::new(AllOn),
+    };
+    (Store::new(context), notices)
+}
+
+/// Replaces the references of the fixture; the reference program explains their form.
+async fn fill(db: &Database, answers: &[Value], value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.starts_with('@') => {
+            let first = async |query: &str, params| {
+                let rows = db.query(query.to_owned(), params).await.unwrap();
+                let row = rows.first().map(|row| row.cells()[0].clone());
+                match row {
+                    Some(hub_store::Cell::Text(text)) => Value::String(text),
+                    other => panic!("{text}: {other:?}"),
+                }
+            };
+            if let Some(title) = text.strip_prefix("@title:") {
+                let query = "SELECT id FROM entities WHERE title=$1 ORDER BY rid LIMIT 1";
+                return first(query, vec![title.into()]).await;
+            }
+            if let Some(query) = text.strip_prefix("@sql:") {
+                return first(query, vec![]).await;
+            }
+            let (step, field) = text[1..].split_once('.').unwrap();
+            answers[step.parse::<usize>().unwrap()][field].clone()
+        }
+        Value::Array(items) => {
+            let mut filled = Vec::new();
+            for item in items {
+                filled.push(Box::pin(fill(db, answers, item)).await);
+            }
+            Value::Array(filled)
+        }
+        Value::Object(entries) => {
+            let mut filled = serde_json::Map::new();
+            for (key, item) in entries {
+                filled.insert(key.clone(), Box::pin(fill(db, answers, item)).await);
+            }
+            Value::Object(filled)
+        }
+        other => other.clone(),
+    }
+}
+
+async fn run(store: &Store, step: &str, args: Vec<Value>) -> Result<JsValue, Error> {
+    let arg = |at: usize| args.get(at).cloned();
+    let text = |at: usize| arg(at).and_then(|value| value.as_str().map(str::to_owned));
+    let (raw, id) = (arg(1), text(0).unwrap_or_default());
+    let owned = |id: &str| id.to_owned();
+    let scope = |at: usize| Scope(text(at));
+    let null = |()| JsValue::Null;
+    match step {
+        "create" => {
+            let created = store.create(arg(0).as_ref(), "tester").await?;
+            Ok(created.json())
+        }
+        "update" => {
+            let updated = store.update(&id, raw.as_ref(), "tester").await?;
+            Ok(updated.json())
+        }
+        "ingest" => {
+            let index_only = raw == Some(Value::Bool(true));
+            let imported = store.ingest(arg(0).as_ref(), "tester", index_only).await?;
+            Ok(imported.json())
+        }
+        "list" => {
+            let input = serde_json::from_value(args[0].clone()).unwrap();
+            let scope = scope(1);
+            store
+                .read(move |sql| listing::list(sql, &input, &scope))
+                .await
+        }
+        "detail" => {
+            let scope = (raw == Some(Value::Bool(true))).then(|| scope(2));
+            store
+                .read(move |sql| listing::detail(sql, &id, scope.as_ref()))
+                .await
+        }
+        "fragments" => {
+            let input = serde_json::from_value(raw.unwrap()).unwrap();
+            store
+                .read(move |sql| listing::fragments(sql, &id, &input, &Scope::default()))
+                .await
+        }
+        "link" => {
+            let raw = arg(0);
+            store
+                .change(move |sql| entities::link(sql, raw.as_ref(), "tester"))
+                .await
+        }
+        "unlink" => {
+            store
+                .change(move |sql| entities::unlink(sql, &id, "tester"))
+                .await
+        }
+        "assign" => {
+            let projects: Vec<String> = serde_json::from_value(raw.unwrap()).unwrap();
+            let speaker = arg(2).map(|person| person.as_str().map(owned));
+            store
+                .change(move |sql| {
+                    let speaker = speaker.as_ref().map(Option::as_deref);
+                    sources::assign_fragment(sql, &id, &projects, speaker, "tester")
+                })
+                .await
+        }
+        "add" => {
+            store
+                .change(move |sql| records::add(sql, &id, raw.as_ref(), "manual"))
+                .await
+        }
+        "change" => {
+            store
+                .change(move |sql| records::update(sql, &id, raw.as_ref(), "user"))
+                .await
+        }
+        "records" => {
+            let number = |at: usize| args[at].as_i64().unwrap();
+            let (limit, offset, filter) = (number(1), number(2), JsValue::from(&args[3]));
+            store
+                .read(move |sql| records::list(sql, &id, limit, offset, filter))
+                .await
+        }
+        "archive" => match args[0].as_str() {
+            Some(id) => Ok(store.set_archived(id, raw.as_ref()).await?.0),
+            // The only step with an id that is not a text.
+            None => Err(entities_error(&args[0])),
+        },
+        "original" => {
+            let directory = store.context.directory.clone();
+            store
+                .read(move |sql| sources::original(sql, &directory, &id))
+                .await
+        }
+        "merge" => {
+            let into = text(1).unwrap();
+            store
+                .change(move |sql| people::merge_people(sql, &id, &into, "tester", "manual"))
+                .await
+                .map(null)
+        }
+        "settle" => {
+            let settled = store.change(people::settle_identity_proposals).await?;
+            Ok(JsValue::Number(settled as f64))
+        }
+        "sql" => {
+            let work =
+                move |sql: &hub_store::Transaction<'_>| Ok(sql.query(&id, &[]).map(|_| ())?);
+            write(&store.context.db, work).await.map(null)
+        }
+        other => panic!("{other}"),
+    }
+}
+
+fn entities_error(id: &Value) -> Error {
+    hub_contracts::memory::ID
+        .parse(Some(id))
+        .unwrap_err()
+        .into()
+}
+
+/// Several queries read the projects in the order of their ids, which are random.
+fn in_order(value: &mut Value, names: &mut Names) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| in_order(item, names)),
+        Value::Object(entries) => {
+            for (key, item) in entries {
+                in_order(item, names);
+                if let (true, Value::Array(projects)) = (key == "project_ids", item) {
+                    projects.sort_by_key(|project| names.replace(project));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ids, digests and times by their order of appearance. The times of the fixture are of 2025.
+struct Names {
+    pattern: Regex,
+    seen: HashMap<String, usize>,
+}
+
+impl Names {
+    fn new() -> Self {
+        let pattern = "[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\
+                       20(?!25)\\d\\d-\\d\\d-\\d\\dT[\\d:.]+Z";
+        Self {
+            pattern: Regex::new(pattern).unwrap(),
+            seen: HashMap::new(),
+        }
+    }
+
+    fn answer(&mut self, value: &Value) -> String {
+        let mut value = value.clone();
+        in_order(&mut value, self);
+        self.replace(&value)
+    }
+
+    fn replace(&mut self, value: &Value) -> String {
+        let text = stringify(&JsValue::from(value));
+        let mut replaced = String::new();
+        let mut last = 0;
+        for found in self.pattern.find_iter(&text) {
+            let name = &text[found.range()];
+            replaced += &text[last..found.start()];
+            replaced += &if name.contains('T') {
+                "<time>".to_owned()
+            } else {
+                let next = self.seen.len();
+                format!("<{}>", self.seen.entry(name.to_owned()).or_insert(next))
+            };
+            last = found.end();
+        }
+        replaced + &text[last..]
+    }
+}
+
+/// Both from a little before their first difference.
+fn apart(ours: &str, theirs: &str) -> String {
+    let both = ours.chars().zip(theirs.chars());
+    let start = both.take_while(|(a, b)| a == b).count().saturating_sub(80);
+    let part = |text: &str| text.chars().skip(start).take(400).collect::<String>();
+    format!("  here  {}\n  1.0.3 {}", part(ours), part(theirs))
+}
+
+async fn tables(db: &Database) -> Value {
+    let mut tables = serde_json::Map::new();
+    for table in TABLES {
+        let query = format!("SELECT * FROM {table} ORDER BY rowid");
+        let rows = db.query(query, vec![]).await.unwrap();
+        tables.insert(table.to_owned(), jsons(&rows).unwrap().to_serde());
+    }
+    Value::Object(tables)
+}
+
+/// Every original is named after what it holds, and its version records the key of its content.
+async fn check_originals(store: &Store) {
+    let query = "SELECT content_hash,original_path,metadata->>'content_key' AS key FROM versions";
+    let rows = store.context.db.query(query, vec![]).await.unwrap();
+    assert!(rows.len() > 10);
+    for row in rows {
+        let path = row.text("original_path").unwrap();
+        let file = sources::originals(&store.context.directory).join(path);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let original = hub_js::parse(&text).unwrap();
+        assert_eq!(canonical(&original), text);
+        assert_eq!(hash(&original), row.text("content_hash").unwrap());
+        let part = |key: &str| (key.into(), original.get(key).unwrap().clone());
+        let key = hash(&JsValue::Object(vec![part("kind"), part("fragments")]));
+        assert_eq!(key, row.text("key").unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+}
+
+async fn steps(store: &Store, notices: &Notices, steps: &[Value]) -> Vec<Value> {
+    let mut answers = Vec::new();
+    for step in steps {
+        let step = step.as_array().unwrap();
+        let mut args = Vec::new();
+        for arg in &step[1..] {
+            args.push(fill(&store.context.db, &answers, arg).await);
+        }
+        let before = notices.0.load(Ordering::SeqCst);
+        let answer = run(store, step[0].as_str().unwrap(), args).await;
+        answers.push(match answer {
+            Ok(answer) => answer.to_serde(),
+            Err(error) => {
+                assert_eq!(notices.0.load(Ordering::SeqCst), before, "{step:?}");
+                match ContractError::from(error) {
+                    error if error.status < 500 => {
+                        json!({ "refused": [error.status, error.message] })
+                    }
+                    _ => json!({ "refused": [500, "error interno"] }),
+                }
+            }
+        });
+    }
+    answers
+}
+
+#[tokio::test]
+async fn the_same_operations_leave_the_same_memory_as_1_0_3() {
+    let directory = std::env::temp_dir().join(format!("hub-memory-store-{}", std::process::id()));
+    let (theirs, ours) = (directory.join("theirs"), directory.join("ours"));
+    for memory in [&theirs, &ours] {
+        std::fs::create_dir_all(memory).unwrap();
+    }
+    let file = fixtures().join("store-steps.json");
+    let fixture: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let expected = reference(&theirs, &file);
+    let (store, notices) = open(&ours);
+    let answers = steps(&store, &notices, &fixture).await;
+
+    let (mut left, mut right) = (Names::new(), Names::new());
+    let mut different = Vec::new();
+    for (at, step) in fixture.iter().enumerate() {
+        let (ours, theirs) = (
+            left.answer(&answers[at]),
+            right.answer(&expected["answers"][at]),
+        );
+        if ours != theirs {
+            different.push(format!("{at} {step}\n{}", apart(&ours, &theirs)));
+        }
+    }
+    let database = tables(&store.context.db).await;
+    for table in TABLES {
+        let rows = |tables: &Value| tables[table].as_array().unwrap().clone();
+        let (ours, theirs) = (rows(&database), rows(&expected["tables"]));
+        if ours.len() != theirs.len() {
+            different.push(format!("{table}: {} and {} rows", ours.len(), theirs.len()));
+        }
+        let mut ours: Vec<String> = ours.iter().map(|row| left.replace(row)).collect();
+        let mut theirs: Vec<String> = theirs.iter().map(|row| right.replace(row)).collect();
+        if table == "fragment_projects" {
+            ours.sort();
+            theirs.sort();
+        }
+        for (ours, theirs) in ours.iter().zip(&theirs) {
+            if ours != theirs {
+                different.push(format!("{table}\n{}", apart(ours, theirs)));
+            }
+        }
+    }
+    assert!(different.is_empty(), "{}", different.join("\n"));
+    check_originals(&store).await;
+    store.context.db.close();
+
+    // The content each one stored is the current one for the other, which adds no version.
+    let known = |step: &&Value| {
+        let text = step.to_string();
+        let repeated = ["@", "google", "slack"]
+            .iter()
+            .any(|part| text.contains(part));
+        step[0] == "ingest" && !repeated
+    };
+    let again: Vec<Value> = fixture.iter().filter(known).cloned().collect();
+    let file = directory.join("again.json");
+    std::fs::write(&file, serde_json::to_vec(&again).unwrap()).unwrap();
+    let (store, notices) = open(&theirs);
+    check_originals(&store).await;
+    let here = steps(&store, &notices, &again).await;
+    store.context.db.close();
+    let there = reference(&ours, &file);
+    let mut unchanged = 0;
+    for (ours, theirs) in here.iter().zip(there["answers"].as_array().unwrap()) {
+        assert_eq!(ours["refused"], theirs["refused"]);
+        if ours["refused"].is_null() {
+            assert_eq!(
+                (&ours["duplicate"], &theirs["duplicate"]),
+                (&true.into(), &true.into())
+            );
+            unchanged += 1;
+        }
+    }
+    assert!(unchanged >= 8, "{unchanged}");
+    std::fs::remove_dir_all(directory).unwrap();
+}

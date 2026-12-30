@@ -2,15 +2,22 @@
 
 pub mod caller;
 pub mod cancel;
+pub mod connectors;
 pub mod context;
+pub mod data;
+pub mod error;
 pub mod module;
 pub mod projects;
+pub mod queue;
 pub mod registry;
 pub mod sql;
+pub mod store;
+pub mod transcriptions;
 
 pub use caller::{AgentContext, Caller};
 pub use cancel::{Cancel, CancelHandle};
 pub use context::{Clock, Context, Signals, Switches, SystemClock};
+pub use error::Error;
 pub use module::{
     Access, Body, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request,
     Response, Route, Scope,
