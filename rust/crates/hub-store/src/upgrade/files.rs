@@ -1,5 +1,6 @@
 //! Files as the receipt of the upgrade identifies them.
 
+use crate::log::At;
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -66,21 +67,6 @@ impl Entry {
     /// `dev/ino/`, how every stamp of this file starts.
     pub fn place(&self) -> String {
         format!("{}/{}/", self.stat.dev, self.stat.ino)
-    }
-}
-
-/// Names in the log the file that failed: the person only gets the reason.
-pub(super) trait At<T> {
-    fn at(self, path: &Path) -> Result<T>;
-}
-
-impl<T, E: Into<Error>> At<T> for Result<T, E> {
-    fn at(self, path: &Path) -> Result<T> {
-        self.map_err(|cause| {
-            let cause = cause.into();
-            crate::log::report(&format!("upgrade, {}", path.display()), &cause);
-            cause
-        })
     }
 }
 

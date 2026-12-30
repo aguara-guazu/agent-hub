@@ -1,6 +1,7 @@
 //! Journals of captures and restores, `backups/journal-<generation>.json`.
 
 use super::format::is_snapshot_id;
+use crate::log::At;
 use crate::{Error, Result, durable};
 use hub_js::{JsValue, parse, stringify};
 use std::fs;
@@ -92,7 +93,7 @@ pub fn read_journals(directory: &Path) -> Result<Vec<Journal>> {
     let entries = match fs::read_dir(&backups) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error).at(&backups),
     };
     let mut names = Vec::new();
     for entry in entries {

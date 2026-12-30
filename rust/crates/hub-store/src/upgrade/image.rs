@@ -7,8 +7,9 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::files::{At, fail, look, sibling};
+use super::files::{fail, look, sibling};
 use crate::Result;
+use crate::log::At;
 
 const HEADER: usize = 32;
 const FRAME_HEADER: usize = 24;
@@ -222,6 +223,8 @@ pub(super) fn files_digest(file: &Path, progress: &mut dyn FnMut(u64)) -> Result
 /// Copies a file to a name that is free, sharing its blocks where the file system can.
 #[cfg(unix)]
 pub(super) fn copy(from: &Path, to: &Path, _: &mut dyn FnMut(u64)) -> Result<()> {
+    // What fails of a copy does not say which of the two it was.
+    File::open(from).at(from)?;
     std::fs::copy(from, to).at(to)?;
     Ok(())
 }

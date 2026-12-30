@@ -5,7 +5,8 @@ use std::path::Path;
 
 use hub_js::{JsValue, parse, stringify};
 
-use super::files::{At, COMPONENTS, fail, look, stamp};
+use super::files::{COMPONENTS, fail, look, stamp};
+use crate::log::At;
 use crate::paths::{MEMORY_FILE, sibling};
 use crate::snapshot::{ProvisionalBackup, is_snapshot_id, now};
 use crate::{Result, durable};

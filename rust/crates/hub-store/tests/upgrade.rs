@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,7 @@ use hub_store::upgrade::{
     Action, clean_legacy_backup_temporaries, needs_startup_upgrade, previous_data,
     publication_pending, upgrade_memory,
 };
-use hub_store::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
+use hub_store::{DEFAULT_BUSY_TIMEOUT, Engine, Role, set_log_sink};
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
 use serde_json::{Value, json};
@@ -338,6 +338,15 @@ fn child_process() {
     let argument = std::env::var("HUB_CHILD_ARGUMENT").unwrap();
     let directory = root.join("memory");
     let said = Arc::new(Mutex::new(Vec::new()));
+    set_log_sink(|detail| {
+        let file = PathBuf::from(std::env::var_os("HUB_CHILD_ROOT").unwrap()).join("log.txt");
+        let mut file = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap();
+        writeln!(file, "{detail}").unwrap();
+    });
     let done = match operation.as_str() {
         "upgrade" => {
             let options = SnapshotOptions {
@@ -769,6 +778,56 @@ fn only_the_temporaries_of_older_backups_go() {
         assert_eq!(backups.join(temporary).exists(), is_unknown);
         assert!(kept.iter().all(|name| backups.join(name).exists()));
         assert_eq!(profile.result(hub, "temporaries", ""), 0, "{hub:?}");
+    }
+}
+
+/// Root reads everything, so there it tells nothing.
+#[test]
+#[cfg(unix)]
+fn the_log_names_the_file_that_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for name in [
+        "memory.sqlite",
+        "memory.sqlite-wal",
+        "originals",
+        "originals/kept.txt",
+        "backups",
+        "backups is a file",
+    ] {
+        let profile = Profile::new(SCHEMAS[2]);
+        let path = profile.file(name.split(' ').next().unwrap());
+        match name {
+            "backups" => fs::create_dir(&path).unwrap(),
+            "backups is a file" => fs::write(&path, "").unwrap(),
+            _ => {}
+        }
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        if name != "backups is a file" {
+            allow(&path, 0);
+        }
+        if fs::read_dir(&path).is_ok() || fs::read(&path).is_ok_and(|text| !text.is_empty()) {
+            allow(&path, mode);
+            return;
+        }
+        let failure = profile.result(Hub::Rust, "upgrade", "");
+        allow(&path, mode);
+        assert_ne!(failure, Value::Null, "{name}");
+        let said = fs::read_to_string(profile.root.join("log.txt")).unwrap_or_default();
+        let named: Vec<_> = said
+            .lines()
+            .filter(|line| line.contains(": io: ") && !line.starts_with("upgrade: "))
+            .collect();
+        assert!(!named.is_empty(), "{name}: {failure} {said}");
+        for line in named {
+            assert!(
+                Path::new(line).starts_with(&path)
+                    || line.starts_with(&format!("{}: ", path.display())),
+                "{name}: {line}"
+            );
+        }
     }
 }
 

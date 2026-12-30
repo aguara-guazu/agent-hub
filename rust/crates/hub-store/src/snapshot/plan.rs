@@ -3,6 +3,7 @@
 use super::store::{object, text};
 use super::warnings::field;
 use crate::locks::is_reserved_recordings_lock_name;
+use crate::log::At;
 use crate::{Error, Result};
 use hub_js::{JsString, JsValue, locale_compare, stringify};
 use sha2::{Digest, Sha256};
@@ -64,7 +65,7 @@ impl Component {
 /// SHA-256 of a regular file. A database is only hashed while the exclusive data locks are held
 /// and every provider is suspended, so closing the descriptor drops no lock of this process.
 pub(super) fn hash_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = File::open(path).at(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::rejected("restore_rollback_saved_invalid"));
     }
@@ -142,7 +143,7 @@ impl Inventory {
     pub fn read(root: &Path) -> Result<Self> {
         fn walk(directory: &Path, prefix: &str, files: &mut Vec<FileEntry>) -> Result<()> {
             let unexpected = || Error::rejected("snapshot_restore_unexpected_entry");
-            for entry in fs::read_dir(directory)? {
+            for entry in fs::read_dir(directory).at(directory)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_reserved_recordings_lock_name(&name) {

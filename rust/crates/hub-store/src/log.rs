@@ -1,6 +1,6 @@
 //! Raw detail of failures that leave the crate as a code.
 
-use crate::Error;
+use crate::{Error, Result};
 use hub_js::JsValue;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -49,4 +49,19 @@ pub(crate) fn report(context: &str, error: &Error) {
         Error::Space { .. } => "insufficient space".to_owned(),
     };
     sink(&format!("{context}: {detail}"));
+}
+
+/// Names in the log the file that failed: the person only gets the reason.
+pub(crate) trait At<T> {
+    fn at(self, path: &Path) -> Result<T>;
+}
+
+impl<T, E: Into<Error>> At<T> for Result<T, E> {
+    fn at(self, path: &Path) -> Result<T> {
+        self.map_err(|cause| {
+            let cause = cause.into();
+            report(&path.display().to_string(), &cause);
+            cause
+        })
+    }
 }

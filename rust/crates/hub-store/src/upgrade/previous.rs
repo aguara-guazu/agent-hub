@@ -9,11 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hub_js::{JsValue, iso_string, parse_date, stringify};
 use sha2::{Digest, Sha256};
 
-use super::files::{AUXILIARIES, At, fail, is_there, look, origin, stamp};
+use super::files::{AUXILIARIES, fail, is_there, look, origin, stamp};
 use super::offline::is_importing;
 use super::receipt::{Receipt, object, text};
 use super::{LOCK, needs_origin_check, note, previous_file, require_offline};
 use crate::locks::{LockOptions, acquire_file_lock};
+use crate::log::At;
 use crate::paths::{MEMORY_FILE, PREVIOUS_MEMORY_FILE, sibling};
 use crate::restore::restore_state_block;
 use crate::snapshot::with_upgrade_backups;

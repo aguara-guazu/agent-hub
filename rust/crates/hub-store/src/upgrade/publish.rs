@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use hub_js::JsValue;
 
-use super::files::{AUXILIARIES, At, COMPONENTS, fail, is_there, look, origin, stamp};
+use super::files::{AUXILIARIES, COMPONENTS, fail, is_there, look, origin, stamp};
 use super::receipt::{Archive, Receipt};
 use super::{Meter, Upgrade, previous_file, require_offline, stage_folder};
 use crate::durable::{self, crash_point, sync_directory};
 use crate::locks::{LockOptions, acquire_file_locks};
+use crate::log::At;
 use crate::paths::{MEMORY_FILE, sibling};
 use crate::restore::restore_state_block;
 use crate::snapshot::{
