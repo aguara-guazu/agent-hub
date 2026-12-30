@@ -9,9 +9,13 @@ use crate::{Error, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hub_js::JsValue;
+#[cfg(not(windows))]
 use std::io::{Read, Write};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
+#[cfg(not(windows))]
 use std::thread;
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
 const SERVICE: &str = "agenthub-backup-auth";
@@ -19,6 +23,7 @@ const ACCOUNT: &str = "backup-auth";
 const PREVIOUS_ACCOUNT: &str = "backup-auth-previous";
 const LEGACY_VAULT_KEY: &str = "backup-auth-key";
 const LOCAL_KEY: &str = "backup-auth-linux";
+#[cfg(not(windows))]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -121,12 +126,14 @@ fn decode_previous(value: &str) -> Option<Vec<BackupAuthKey>> {
         .collect()
 }
 
+#[cfg(not(windows))]
 struct Output {
     status: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
+#[cfg(not(windows))]
 /// Runs a credential tool with a deadline; `None` when it could not run to an end.
 fn run(program: &str, arguments: &[&str], input: Option<&str>) -> Option<Output> {
     let mut child = Command::new(program)
@@ -167,6 +174,23 @@ fn run(program: &str, arguments: &[&str], input: Option<&str>) -> Option<Output>
 }
 
 /// `Ok(None)` when the entry does not exist.
+#[cfg(windows)]
+fn store_read(account: &str) -> Result<Option<Secret<String>>> {
+    crate::wincred::read(&format!("{SERVICE}/{account}"))
+        .map_err(|_| failure("backup_auth_key_unavailable"))
+}
+
+#[cfg(windows)]
+fn store_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
+    let failed = || failure("backup_keychain_write_failed");
+    if exclusive && store_read(account)?.is_some() {
+        return Err(failed());
+    }
+    crate::wincred::write(&format!("{SERVICE}/{account}"), account, value).map_err(|_| failed())
+}
+
+/// `Ok(None)` when the entry does not exist.
+#[cfg(not(windows))]
 fn store_read(account: &str) -> Result<Option<Secret<String>>> {
     let output = if cfg!(target_os = "macos") {
         let arguments = ["find-generic-password", "-s", SERVICE, "-a", account, "-w"];
@@ -195,6 +219,7 @@ fn store_read(account: &str) -> Result<Option<Secret<String>>> {
     if absent { Ok(None) } else { Err(unavailable()) }
 }
 
+#[cfg(not(windows))]
 fn store_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
     let failed = || failure("backup_keychain_write_failed");
     if exclusive && store_read(account)?.is_some() {
