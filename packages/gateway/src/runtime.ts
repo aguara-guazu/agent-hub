@@ -30,6 +30,7 @@ import { AUTH_NONE, AUTH_OAUTH, FileOAuthProvider, OAUTH_AUTH_REQUIRED_MESSAGE, 
 import { childEnv, killTree } from './platform.js'
 import { isMemorySpec } from './memory-bridge.js'
 import { createResilientLoopbackFetch, isCoreUnavailable, RESILIENT_FETCH_MAX_WAIT_MS } from './resilient-fetch.js'
+import { createServerBoundFetch } from './upstream-fetch.js'
 
 export const TRANSPORT_STDIO = 'stdio'
 export const TRANSPORT_HTTP = 'http'
@@ -391,7 +392,7 @@ export class RemoteHttpRuntime implements Runtime {
     const resilient = isMemorySpec(spec)
     const transport = new StreamableHTTPClientTransport(url, {
       requestInit: { headers },
-      ...(resilient ? { fetch: createResilientLoopbackFetch() } : {}),
+      fetch: resilient ? createResilientLoopbackFetch() : createServerBoundFetch(url, headers),
       ...(authProvider ? { authProvider } : {}),
     })
     try {

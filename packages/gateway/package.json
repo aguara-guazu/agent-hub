@@ -1,6 +1,6 @@
 {
   "name": "@agenthub/gateway",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
   "bin": {
@@ -18,10 +18,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@agenthub/shared": "1.0.2",
+    "@agenthub/shared": "1.0.3",
     "@modelcontextprotocol/sdk": "1.30.0"
   },
   "devDependencies": {
-    "@agenthub/testdata": "1.0.2"
+    "@agenthub/testdata": "1.0.3"
   }
 }
