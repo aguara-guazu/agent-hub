@@ -11,12 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::{context, fixtures, repository};
+use hub_contracts::assistants::PROFILE;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, parse, parse_date, stringify};
 use hub_memory::assistants::agenda::{self, ReadCalendar, proximity};
+use hub_memory::assistants::jira::AssistantJira;
+use hub_memory::assistants::signals::{Gh, project_signals, pull_requests};
 use hub_memory::assistants::slack::{Channel, Slack, SlackRead, Watched, inspect_thread};
 use hub_memory::connectors::calendar_window::CalendarWindow;
 use hub_memory::connectors::http::{Web, WebAnswer, WebBody, WebRequest};
+use hub_memory::projects::tasks::jira::{JiraPages, JiraReader, JiraRequest};
 use hub_memory::sql::write;
 use hub_memory::store::Store;
 use hub_memory::{Cancel, Clock, Error, JobFailure, Reply};
@@ -30,6 +34,9 @@ struct World {
     answers: Mutex<VecDeque<Value>>,
     requests: Mutex<Vec<Value>>,
     calendar: Mutex<Value>,
+    off: Mutex<Value>,
+    script: Mutex<Value>,
+    database: Mutex<Option<hub_store::Database>>,
 }
 
 impl Clock for World {
@@ -39,8 +46,10 @@ impl Clock for World {
 }
 
 impl hub_memory::Switches for World {
-    fn enabled(&self, _: ModuleId) -> bool {
-        true
+    fn enabled(&self, module: ModuleId) -> bool {
+        let name = serde_json::to_value(module).unwrap();
+        let off = self.off.lock().unwrap();
+        !off.as_array().is_some_and(|off| off.contains(&name))
     }
     fn collaboration(&self) -> bool {
         true
@@ -105,10 +114,91 @@ impl ReadCalendar for World {
     }
 }
 
+impl JiraReader for World {
+    fn read<'a>(
+        &'a self,
+        request: JiraRequest,
+        pages: &'a dyn JiraPages,
+    ) -> Reply<'a, (), JobFailure> {
+        let mut asked = json!({ "key": request.key, "site": request.site });
+        if !request.issues.is_empty() {
+            asked["issueKeys"] = json!(request.issues);
+        }
+        if let Some(company) = request.company {
+            asked["company"] = json!(company);
+        }
+        self.requests.lock().unwrap().push(sorted(&asked));
+        let script = self.script.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(query) = script["sql"].as_str() {
+                let (query, db) = (query.to_owned(), self.database.lock().unwrap().clone());
+                write(&db.unwrap(), move |sql| {
+                    Ok(sql.query(&query, &[]).map(drop)?)
+                })
+                .await
+                .unwrap();
+            }
+            if let Some(message) = script["fail"].as_str() {
+                let error = hub_contracts::ContractError::new(502, message);
+                return Err(error.into());
+            }
+            for page in script["pages"].as_array().into_iter().flatten() {
+                let issues = page["issues"].as_array().unwrap();
+                let issues = issues.iter().map(JsValue::from).collect();
+                pages.page(issues, page["site"].as_str().unwrap()).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct Scripted<'a> {
+    world: &'a World,
+    asked: &'a Value,
+}
+
+impl Gh for Scripted<'_> {
+    fn run<'a>(&'a self, args: &'a [&'a str]) -> Reply<'a, String, Error> {
+        self.world.requests.lock().unwrap().push(json!(args));
+        let answer = if args[0] == "api" {
+            self.asked["login"].as_str().unwrap().to_owned()
+        } else if args.contains(&"--author") {
+            self.asked["own"].to_string()
+        } else {
+            self.asked["review"].to_string()
+        };
+        Box::pin(async { Ok(answer) })
+    }
+}
+
+/// The same value with the keys of every object in order.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => items.iter().map(sorted).collect(),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let entry = |key: &String| (key.clone(), sorted(&map[key]));
+            Value::Object(keys.into_iter().map(entry).collect())
+        }
+        value => value.clone(),
+    }
+}
+
+fn ordered(value: &JsValue) -> JsValue {
+    JsValue::from(&sorted(&value.to_serde()))
+}
+
+fn jira_of(store: &Store, world: &Arc<World>, script: &Value) -> AssistantJira {
+    *world.script.lock().unwrap() = script.clone();
+    let reader = (!script.is_null()).then(|| world.clone() as Arc<dyn JiraReader>);
+    AssistantJira::new(store.clone(), reader)
+}
+
 fn read_of(read: SlackRead) -> JsValue {
     let field = |key: &str, value: JsValue| (key.into(), value);
     let signal = match &read.signal {
-        Some(signal) => JsValue::from(&serde_json::to_value(signal).unwrap()),
+        Some(signal) => signal.to_js(),
         None => JsValue::Null,
     };
     JsValue::Object(vec![
@@ -184,6 +274,58 @@ async fn run(
             Some(a) => json!({ "team": a.team, "owner": a.owner }),
             None => Value::Null,
         }));
+    } else if let Some(off) = step.get("off") {
+        *world.off.lock().unwrap() = off.clone();
+    } else if let Some(asked) = step.get("issues") {
+        let jira = jira_of(store, world, &asked["reader"]);
+        let project = text(&asked["project"]);
+        let issues = jira.project_issues(&project, &Cancel::never()).await?;
+        let Some(issues) = issues else {
+            return Ok(JsValue::Null);
+        };
+        let issue = |live: &hub_memory::assistants::jira::LiveIssue| {
+            let i = &live.issue;
+            sorted(&json!({
+                "key": i.key, "summary": i.summary, "status": i.status, "category": i.category,
+                "issue_type": i.issue_type, "priority": i.priority, "assignee": i.assignee,
+                "assignee_account_id": i.assignee_account_id, "due_at": i.due_at, "updated": i.updated,
+                "description": i.description, "site": i.site, "url": i.url,
+                "links": i.links.iter().map(JsValue::to_serde).collect::<Vec<_>>(),
+                "remote": live.remote,
+            }))
+        };
+        return Ok(said(issues.iter().map(issue).collect()));
+    } else if let Some(asked) = step.get("evidence") {
+        let jira = jira_of(store, world, &asked["reader"]);
+        let row = (!asked["row"].is_null()).then(|| JsValue::from(&asked["row"]));
+        let (project, question) = (text(&asked["project"]), text(&asked["question"]));
+        let found = jira
+            .evidence(&project, row.as_ref(), &question, &Cancel::never())
+            .await?;
+        return Ok(ordered(&found.to_js()));
+    } else if let Some(asked) = step.get("signals") {
+        let project = text(&asked["project"]);
+        let config = PROFILE.parse(Some(&asked["config"]))?;
+        let at = parse_date(&text(&asked["at"])).unwrap();
+        let issues = if asked["reader"].is_null() {
+            Vec::new()
+        } else {
+            let jira = jira_of(store, world, &asked["reader"]);
+            jira.project_issues(&project, &Cancel::never())
+                .await?
+                .unwrap_or_default()
+        };
+        let signals = write(db, move |sql| {
+            project_signals(sql, &project, &config, at, &issues)
+        })
+        .await?;
+        let signals = JsValue::Array(signals.iter().map(|s| s.to_js()).collect());
+        return Ok(ordered(&signals));
+    } else if let Some(asked) = step.get("prs") {
+        let gh = Scripted { world, asked };
+        let signals = pull_requests(&text(&asked["repo"]), &gh, &Cancel::never()).await?;
+        let signals = JsValue::Array(signals.iter().map(|s| s.to_js()).collect());
+        return Ok(ordered(&signals));
     } else {
         let asked = &step["agenda"];
         *world.calendar.lock().unwrap() = asked["calendar"].clone();
@@ -219,6 +361,7 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
     context.clock = world.clone();
     let db = context.db.clone();
     let store = Store::new(context);
+    *world.database.lock().unwrap() = Some(db.clone());
     let slack = Arc::new(Slack::new(store.clone(), world.clone()));
     let mut access = None;
     let mut answers = Vec::new();
@@ -613,4 +756,253 @@ async fn slack_matches() {
 #[tokio::test(flavor = "multi_thread")]
 async fn agenda_matches() {
     compare(&agenda_steps(), "America/Santiago").await;
+}
+
+fn jira_steps() -> Vec<Value> {
+    let site = "https://acme.atlassian.net";
+    let company = "cccccccc-1111-4111-8111-111111111111";
+    let third = "33333333-1111-4111-8111-111111111111";
+    let issue = |key: &str, extra: Value| {
+        with(
+            json!({ "key": key, "fields": { "summary": format!("Tarea {key}"), "status": { "name": "To Do", "statusCategory": { "key": "new" } } } }),
+            extra,
+        )
+    };
+    let fields = |key: &str, summary: &str, status: (&str, &str), extra: Value| json!({ "key": key, "fields": with(json!({ "summary": summary, "status": { "name": status.0, "statusCategory": { "key": status.1 } } }), extra) });
+    let link = |side: &str, verb: &str, key: &str, category: &str| {
+        let mut link = json!({ "type": {} });
+        link["type"][if side == "outwardIssue" {
+            "outward"
+        } else {
+            "inward"
+        }] = json!(verb);
+        link[side] = json!({ "key": key, "fields": { "status": { "statusCategory": { "key": category } } } });
+        link
+    };
+    let mine = |account: &str| json!({ "accountId": account, "displayName": "Persona" });
+    let board = json!([
+        fields(
+            "OPS-1",
+            "Base de datos caída",
+            ("Blocked", "indeterminate"),
+            json!({ "assignee": mine("me"), "duedate": "2026-09-01", "priority": { "name": "Highest" }, "updated": "2026-08-20T10:00:00.000+0000", "description": "Acme reporta la demo frenada. ".repeat(80), "issuelinks": [link("inwardIssue", "is blocked by", "OPS-2", "new"), link("outwardIssue", "blocks", "OPS-9", "done")] })
+        ),
+        fields(
+            "OPS-2",
+            "Preparar demo",
+            ("To Do", "new"),
+            json!({ "assignee": mine("other"), "issuelinks": [link("outwardIssue", "Bloquea", "OPS-3", "new"), link("outwardIssue", "relates to", "OPS-3", "new")] })
+        ),
+        fields(
+            "OPS-3",
+            "Informe",
+            ("In Progress", "indeterminate"),
+            json!({ "assignee": mine("me"), "duedate": "2026-09-06", "priority": { "name": "Alta" }, "updated": "2026-09-05T10:00:00.000Z", "issuelinks": [link("inwardIssue", "está bloqueada por", "OPS-4", "new"), link("inwardIssue", "is blocked by", "OPS-50", "done")] })
+        ),
+        fields(
+            "OPS-4",
+            "Cerrada",
+            ("Done", "done"),
+            json!({ "assignee": mine("me"), "duedate": "2026-09-01" })
+        ),
+        fields(
+            "OPS-5",
+            "Sin motivos",
+            ("To Do", "new"),
+            json!({ "assignee": mine("me"), "duedate": "2026-10-01", "updated": "2026-09-05T10:00:00.000Z" })
+        ),
+        fields(
+            "OPS-6",
+            "Vieja ajena",
+            ("To Do", "new"),
+            json!({ "updated": "2026-09-01T15:00:00.000Z" })
+        ),
+    ]);
+    let pages = |issues: Value| json!({ "pages": [{ "issues": issues, "site": site }] });
+    let config = |scope: &str| json!({ "active": true, "timezone": "America/Argentina/Buenos_Aires", "jira_owner": "me", "jira_assignee_scope": scope });
+    let ask = |project: &str, row: Value, question: &str, reader: Value| json!({ "evidence": { "project": project, "row": row, "question": question, "reader": reader } });
+    let jira_row = |source: Value, key: &str| json!({ "kind": "jira", "title": "Asunto", "source": source, "source_key": key });
+    let slack_row = |channel: &str, text: &str| json!({ "kind": "slack", "title": "Hilo", "source": { "channel_name": channel, "text": text }, "source_key": "slack/x" });
+    let mut steps = vec![
+        entity(
+            PROJECT,
+            "project",
+            "Norte",
+            json!({ "jira_project_key": "OPS", "jira_site_url": site }),
+        ),
+        entity(company, "company", "Acme Corp", json!({})),
+        entity(OTHER, "project", "Ventas", json!({ "company_id": company })),
+        entity(
+            third,
+            "project",
+            "Otro",
+            json!({ "jira_project_key": "PAY", "jira_site_url": site, "cliente": "  " }),
+        ),
+        sql(format!(
+            "INSERT INTO tasks(id,project_id,kind,title,status,external_key,external_site,created_by,updated_by) VALUES('t1','{PROJECT}','jira','x','todo','OPS-1','{site}','t','t'),('t3','{PROJECT}','jira','x','todo','OPS-3','','t','t'),('t9','{PROJECT}','jira','x','todo','OPS-77','https://otro.atlassian.net','t','t')"
+        )),
+        sql(format!(
+            "INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,revision,updated_at,notify_after) VALUES('c2','{PROJECT}','jira/guardado','jira','OPS-2 · x',1,'r','open','{{\"url\":\"{site}/browse/OPS-2\"}}','[]','f',1,'2026-09-01T00:00:00.000Z','2026-09-01T00:00:00.000Z'),('c6','{PROJECT}','jira/viejo','jira','OPS-6',1,'r','open','{{}}','[]','f',1,'2026-09-01T00:00:00.000Z','2026-09-01T00:00:00.000Z')"
+        )),
+        entity(
+            "m1",
+            "event",
+            "Comité",
+            json!({ "occurred_at": "2026-09-06T15:30:00.000Z" }),
+        ),
+        entity(
+            "m2",
+            "event",
+            "Mañana",
+            json!({ "occurred_at": "2026-09-07T12:05:09.000Z" }),
+        ),
+        entity(
+            "m3",
+            "event",
+            "Libre",
+            json!({ "occurred_at": "2026-09-06T17:00:00.000Z", "transparency": "transparent" }),
+        ),
+        entity(
+            "m4",
+            "event",
+            "Todo el día",
+            json!({ "occurred_at": "2026-09-06T18:00:00.000Z", "scheduled_start": { "date": "2026-09-06" } }),
+        ),
+    ];
+    for (id, url) in [
+        ("m1", "'https://cal/x'"),
+        ("m2", "NULL"),
+        ("m3", "NULL"),
+        ("m4", "NULL"),
+    ] {
+        steps.push(sql(format!("INSERT INTO sources(id,entity_id,provider,account,external_id,url) VALUES('s{id}','{id}','manual','a','{id}',{url})")));
+        steps.push(sql(format!(
+            "INSERT INTO links(id,from_id,to_id,type) VALUES('l{id}','{id}','{PROJECT}','project')"
+        )));
+    }
+    steps.push(sql(
+        "UPDATE entities SET updated_at='2026-09-01T00:00:00.000Z' WHERE kind='event'".to_owned(),
+    ));
+    for scope in ["mine", "project"] {
+        for at in ["2026-09-06T15:00:00.000Z", "2026-09-07T03:30:00.000Z"] {
+            steps.push(json!({ "signals": { "project": PROJECT, "config": config(scope), "at": at, "reader": pages(board.clone()) } }));
+        }
+    }
+    steps.push(json!({ "signals": { "project": PROJECT, "config": config("mine"), "at": "2026-09-06T15:00:00.000Z", "reader": null } }));
+    let issues = |project: &str, reader: Value| json!({ "issues": { "project": project, "reader": reader } });
+    steps.extend([
+        issues(PROJECT, pages(board.clone())),
+        issues(OTHER, pages(board.clone())),
+        issues("99999999-1111-4111-8111-111111111111", json!({})),
+        issues(PROJECT, Value::Null),
+        issues(PROJECT, json!({ "fail": "Jira no responde" })),
+        issues(PROJECT, json!({})),
+        issues(PROJECT, json!({ "pages": [{ "issues": [], "site": "http://acme.atlassian.net" }] })),
+        issues(PROJECT, json!({ "pages": [{ "issues": [], "site": "https://otro.atlassian.net" }] })),
+        issues(PROJECT, json!({ "pages": [{ "issues": [], "site": site }] })),
+        issues(PROJECT, pages(json!([{ "key": "OPS-1" }]))),
+        issues(PROJECT, pages(json!([issue("PAY-1", json!({}))]))),
+        issues(PROJECT, pages(json!([issue("OPS-1", json!({})), issue("OPS-1", json!({}))]))),
+        issues(PROJECT, pages(json!([{ "key": "OPS-1", "fields": { "summary": "x", "status": "s", "project": { "key": "PAY" } } }]))),
+        issues(PROJECT, with(pages(json!([])), json!({ "sql": format!("UPDATE entities SET data=json_set(data,'$.jira_project_key','NEW') WHERE id='{PROJECT}'") }))),
+        sql(format!("UPDATE entities SET data=json_set(data,'$.jira_project_key','OPS') WHERE id='{PROJECT}'")),
+    ]);
+    for off in ["assistants", "memory", "connections", "mcp", "agents"] {
+        steps.push(json!({ "off": [off] }));
+        steps.push(issues(PROJECT, pages(board.clone())));
+    }
+    steps.push(json!({ "off": [] }));
+    // Restrictions: a connector, an issue of the memory and the project itself.
+    steps.push(entity(
+        "i1",
+        "issue",
+        "OPS-3",
+        json!({ "key": "OPS-3", "remote_processing": false }),
+    ));
+    steps.push(sql(format!(
+        "INSERT INTO links(id,from_id,to_id,type) VALUES('li1','i1','{PROJECT}','project')"
+    )));
+    steps.push(issues(PROJECT, pages(board.clone())));
+    steps.push(ask(
+        PROJECT,
+        Value::Null,
+        "cómo va OPS-3",
+        pages(board.clone()),
+    ));
+    steps.push(ask(
+        PROJECT,
+        Value::Null,
+        "cómo va OPS-1",
+        pages(board.clone()),
+    ));
+    let questions = [
+        "hola",
+        "¿cómo vienen las tareas?",
+        "estado del backlog",
+        "estado de la demo en jira",
+        "OPS-1, ops-3 y PAY-4",
+        "¿PAY-4?",
+        "qué pasa con OPS-404",
+        "OPS-4 y OPS-404",
+        "tickets del cliente «Globex»",
+        "OPS-1 del cliente «Globex»",
+        "tickets para el Cliente Globex Latam, por favor",
+    ];
+    for question in questions {
+        for project in [PROJECT, OTHER] {
+            steps.push(ask(project, Value::Null, question, pages(board.clone())));
+        }
+    }
+    let rows = [
+        jira_row(json!({ "url": format!("{site}/browse/OPS-1") }), "jira/t1"),
+        jira_row(
+            json!({ "url": "https://otro.atlassian.net/browse/OPS-1" }),
+            "jira/t1",
+        ),
+        jira_row(json!({ "issue_key": "OPS-4" }), "jira/x"),
+        jira_row(json!({ "task_id": "t3" }), "jira/x"),
+        jira_row(json!({}), "jira/t9"),
+        jira_row(json!({}), "jira/nada"),
+        jira_row(json!({ "issue_key": "PAY-9" }), "jira/x"),
+        slack_row("ext-globex", "necesito el estado"),
+        slack_row("norte", "novedades de Norte"),
+        slack_row("general", "OPS-1"),
+        json!({ "kind": "meeting", "title": "Reunión sobre tareas", "source": {}, "source_key": "m" }),
+    ];
+    for row in rows {
+        for project in [PROJECT, OTHER] {
+            steps.push(ask(project, row.clone(), "¿y esto?", pages(board.clone())));
+        }
+    }
+    steps.extend([
+        ask(PROJECT, Value::Null, "OPS-1", json!({ "fail": "x".repeat(400) })),
+        ask(PROJECT, Value::Null, "OPS-3", json!({ "fail": "sin red" })),
+        ask(PROJECT, Value::Null, "OPS-1", Value::Null),
+        ask("99999999-1111-4111-8111-111111111111", Value::Null, "OPS-1", json!({})),
+        sql(format!("INSERT INTO connectors(id,provider,name,config,project_ids,enabled) VALUES('j','jira','j','{{\"site_url\":\"{site}/\",\"remote_processing\":false}}','[]',1)")),
+        ask(PROJECT, Value::Null, "OPS-1", pages(board.clone())),
+        ask(PROJECT, Value::Null, "OPS-1", json!({ "fail": "sin red" })),
+        sql("DELETE FROM connectors".to_owned()),
+        sql(format!("UPDATE entities SET data=json_set(data,'$.remote_processing',json('false')) WHERE id='{PROJECT}'")),
+        issues(PROJECT, pages(board.clone())),
+        ask(PROJECT, Value::Null, "OPS-1", json!({ "fail": "sin red" })),
+    ]);
+    let check = |conclusion: &str| json!({ "conclusion": conclusion, "state": "" });
+    let pr = |number: u32,
+              author: &str,
+              reviewers: Value,
+              decision: &str,
+              checks: Value,
+              draft: bool| {
+        json!({ "number": number, "title": format!("PR {number}"), "url": format!("https://github.com/a/b/pull/{number}"), "author": { "login": author }, "updatedAt": "2026-09-05T00:00:00Z", "headRefName": "rama", "headRefOid": "abc", "reviewRequests": reviewers, "reviewDecision": decision, "statusCheckRollup": checks, "isDraft": draft })
+    };
+    steps.push(json!({ "prs": { "repo": "a/b", "login": "Yo\n",
+        "own": [pr(1, "yo", json!([]), "CHANGES_REQUESTED", json!([check("FAILURE")]), false), pr(2, "YO", json!([]), "", json!([{ "state": "ERROR" }]), true), pr(3, "yo", json!([]), "", json!([check("SUCCESS")]), false), pr(4, "yo", json!([]), "CHANGES_REQUESTED", json!([]), false)],
+        "review": [pr(5, "otro", json!([{ "login": "YO" }]), "", json!([]), false), pr(6, "otro", json!([{ "login": "yo" }]), "", json!([]), true), pr(7, "otro", json!([{ "name": "equipo" }]), "", json!([check("FAILURE")]), false), pr(1, "yo", json!([{ "login": "yo" }]), "", json!([check("TIMED_OUT")]), false)] } }));
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jira_signals_and_pull_requests_match() {
+    compare(&jira_steps(), "America/Argentina/Buenos_Aires").await;
 }

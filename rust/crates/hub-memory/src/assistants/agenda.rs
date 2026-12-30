@@ -1,13 +1,12 @@
 //! The meetings ahead: whether the owner is busy and which projects they bring closer.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use hub_js::{JsValue, iso_string, parse_date, stringify};
 use hub_store::{Param, Transaction};
-use icu_normalizer::DecomposingNormalizerBorrowed;
-use regress::Regex;
 
+use super::words;
 use crate::Error;
 use crate::connectors::calendar_window::{
     CalendarAvailability, CalendarWindow, occupies_calendar, personal_calendar,
@@ -68,24 +67,8 @@ impl ReadCalendar for CalendarAvailability {
 }
 
 /// The words of a title, padded so that one name is found inside another.
-fn words(value: &str) -> String {
-    static SEPARATORS: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::with_flags(r"^[\p{L}\p{N}]$", "u").ok());
-    static MARKS: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::with_flags(r"^\p{M}$", "u").ok());
-    let is = |pattern: &Option<Regex>, c: char| {
-        let mut buffer = [0; 4];
-        let text = c.encode_utf8(&mut buffer);
-        pattern.as_ref().is_some_and(|p| p.find(text).is_some())
-    };
-    let decomposed = DecomposingNormalizerBorrowed::new_nfkd().normalize(value);
-    let plain: String = decomposed.chars().filter(|c| !is(&MARKS, *c)).collect();
-    let lower = plain.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c| !is(&SEPARATORS, c))
-        .filter(|word| !word.is_empty())
-        .collect();
-    format!(" {} ", words.join(" "))
+fn padded(value: &str) -> String {
+    format!(" {} ", words(value))
 }
 
 struct Slot {
@@ -248,9 +231,9 @@ pub async fn notification_agenda(
         };
         let mut ids = slot.projects;
         if ids.is_empty() {
-            let name = words(&slot.title);
+            let name = padded(&slot.title);
             let named = memory.projects.iter().filter(|(_, title)| {
-                super::trimmed(title).encode_utf16().count() >= 3 && name.contains(&words(title))
+                super::trimmed(title).encode_utf16().count() >= 3 && name.contains(&padded(title))
             });
             let named: Vec<&String> = named.map(|(id, _)| id).collect();
             if let [only] = named.as_slice() {

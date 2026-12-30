@@ -5,19 +5,19 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use hub_contracts::ContractError;
-use hub_contracts::assistants::{Signal, SignalKind};
 use hub_js::{JsValue, iso_string, stringify};
 use hub_store::Secret;
 use regress::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::form_urlencoded::Serializer;
 
 use super::portfolio::{SlackAccount, Within, channel_within_project};
+use super::signal::{Kind, Signal};
 use super::trimmed;
 use crate::cancel::Cancel;
 use crate::connectors::http::{Web, WebAnswer, WebBody, WebRequest};
-use crate::data::{head, string, truthy};
+use crate::data::{Data, head, string, truthy};
 use crate::decisions::exclusions::is_excluded_any;
 use crate::error::{Error, Result};
 use crate::module::Reply;
@@ -234,7 +234,7 @@ pub fn inspect_thread(
     }
     let score = 3 + u8::from(mention) * 3 + u8::from(question) + u8::from(pressing) * 3;
     let at = iso_string((stamp_of(first) * 1000.0).trunc() as i64).unwrap_or_default();
-    let mut source = Map::new();
+    let mut source = Data::default();
     for (key, value) in [
         ("root", json!(root)),
         ("ts", json!(ts)),
@@ -246,11 +246,11 @@ pub fn inspect_thread(
         ("question", json!(question)),
         ("url", json!(url)),
     ] {
-        source.insert(key.to_owned(), value);
+        source.set(key, value);
     }
     let signal = Signal {
         key: ["slack", &watch.team, &watch.channel, root].join("/"),
-        kind: SignalKind::Slack,
+        kind: Kind::Slack,
         title: clipped(&text, 180),
         text,
         at,
@@ -676,11 +676,11 @@ impl Access {
                 self.name = Some(found.filter(|n| !n.is_empty()).unwrap_or(channel.clone()));
             }
             let source = &mut signal.source;
-            source.insert("channel_name".to_owned(), json!(self.name));
+            source.set("channel_name", json!(self.name));
             if let Some(user) = &self.identity.user {
-                source.insert("sender".to_owned(), json!(user));
+                source.set("sender", json!(user));
             }
-            source.insert("as_bot".to_owned(), json!(self.identity.bot.is_some()));
+            source.set("as_bot", self.identity.bot.is_some());
             let part = |value: &Option<String>| match value {
                 Some(value) => JsValue::String(value.as_str().into()),
                 None => JsValue::Null,

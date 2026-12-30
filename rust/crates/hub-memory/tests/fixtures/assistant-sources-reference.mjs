@@ -17,6 +17,9 @@ const load = (path) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/
 const { MemoryDatabase } = await load("database.js")
 const { inspectThread, channelAccess, connectedSlackIdentity, readSlackName } = await load("assistants/slack.js")
 const { notificationAgenda, proximity } = await load("assistants/agenda.js")
+const { AssistantJira } = await load("assistants/jira.js")
+const { projectSignals, pullRequests } = await load("assistants/signals.js")
+const { profile } = await load("assistants/contracts.js")
 
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
@@ -35,6 +38,22 @@ async function fetcher(url, init) {
 const identity = connectedSlackIdentity(vault, fetcher)
 let open = true
 let access
+
+const sorted = (value) =>
+  Array.isArray(value) ? value.map(sorted)
+  : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().filter((key) => value[key] !== undefined).map((key) => [key, sorted(value[key])]))
+  : value
+
+let off = []
+let script
+const reader = async (query, take) => {
+  const { signal: _, ...asked } = query
+  requests.push(sorted(asked))
+  if (script.sql) await db.query(script.sql)
+  if (script.fail) throw Object.assign(new Error(script.fail), { statusCode: 502 })
+  for (const page of script.pages ?? []) await take(page.issues, page.site)
+}
+const jira = () => new AssistantJira(db, (module) => !off.includes(module), script === null ? undefined : reader)
 
 async function run(step) {
   if (step.clock) return void (now = Real.parse(step.clock))
@@ -55,6 +74,33 @@ async function run(step) {
   if (step.send) return await access.send(step.send.ts, step.send.text, step.send.request)
   if (step.name) return await readSlackName(vault, step.name.id, step.name.channel, fetcher)
   if (step.identity) return await identity(step.identity)
+  if (step.off) return void (off = step.off)
+  const signal = new AbortController().signal
+  if (step.issues) {
+    script = step.issues.reader
+    const issues = await jira().projectIssues(step.issues.project, signal)
+    return sorted(issues?.map(({ absent: _, ...issue }) => issue) ?? null)
+  }
+  if (step.evidence) {
+    script = step.evidence.reader
+    const { project, row, question } = step.evidence
+    return sorted(await jira().evidence(project, row, question, signal))
+  }
+  if (step.signals) {
+    script = step.signals.reader
+    const { project, config, at } = step.signals
+    const issues = script ? await jira().projectIssues(project, signal) : []
+    return sorted(await projectSignals(db, project, profile.parse(config), new Date(at), issues ?? []))
+  }
+  if (step.prs) {
+    const { repo, login, own, review } = step.prs
+    const gh = async (args) => {
+      requests.push(args)
+      if (args[0] === "api") return login
+      return JSON.stringify(args.includes("--author") ? own : review)
+    }
+    return sorted(await pullRequests(repo, signal, gh))
+  }
   const { at, connections, calendar, evaluated } = step.agenda
   const live = calendar === null ? undefined : async () => {
     if (calendar === "error") throw new Error("unreadable")
