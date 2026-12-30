@@ -6,6 +6,7 @@ use hub_store::Transaction;
 use crate::error::Result;
 use crate::module::Reply;
 
+pub mod recordings;
 pub mod settings;
 pub mod transcript;
 
