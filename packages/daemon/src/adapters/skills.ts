@@ -210,7 +210,7 @@ function planRemovals(
             driftItem(
               path,
               regionLabel(TREE_REGION),
-              `salió del snapshot, pero la carpeta tiene contenido que no puso el hub (${foreign.join(', ')}); se borra sólo ${SKILL_FILENAME}`,
+              `salió del snapshot, pero la carpeta tiene contenido que no puso el hub (${foreign.slice(0, 5).join(', ')}${foreign.length > 5 ? ` y ${foreign.length - 5} más` : ''}); se borra sólo ${SKILL_FILENAME}`,
             ),
           )
           path = storeFile(home, slug)

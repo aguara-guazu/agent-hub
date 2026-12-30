@@ -30,6 +30,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -40,6 +41,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import * as toml from '@iarna/toml'
 import { renameRetrySync } from '@agenthub/gateway/platform'
+import { SKILL_FILENAME } from '@agenthub/shared'
 
 export const HUB_DIRNAME = '.agenthub'
 export const MANIFEST_VERSION = 1
@@ -634,6 +636,16 @@ function removePath(path: string): void {
   }
 }
 
+/** Una carpeta del store se borra sin recursión: conserva lo que haya aparecido después de planificar. */
+function removeStoreSkill(path: string): void {
+  rmSync(join(path, SKILL_FILENAME), { force: true })
+  try {
+    rmdirSync(path)
+  } catch (exc) {
+    if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((exc as NodeJS.ErrnoException).code ?? '')) throw exc
+  }
+}
+
 /** Codex y Gemini comparten `~/.agents/skills`: el mismo cambio llega dos veces. */
 function dedup(changes: readonly FileChange[]): FileChange[] {
   const seen = new Set<string>()
@@ -776,7 +788,8 @@ function perform(change: FileChange, result: ApplyResult): void {
     return
   }
 
-  removePath(change.path)
+  if (dirname(change.path) === join(hubDir(change.home), 'skills') && !isSymlink(change.path)) removeStoreSkill(change.path)
+  else removePath(change.path)
   result.removed.push(change.path)
 }
 
