@@ -319,14 +319,15 @@ fn callback(hub: Arc<Hub>, request: Request) -> Answer {
             unauthorized(&hub, &server, error)?;
             return say(502, [texts.unfinished, &detail]);
         }
-        // An account that was closed, or a server that changed meanwhile, keeps nothing.
+        let checked = retry::check(&hub, &server).await?;
+        // Who closes the account or changes the server waits for the exchange, and then undoes it.
         let Some(now) = hub.store.work(|sql| sql.server(&server.id))? else {
             return say(404, texts.gone);
         };
         if stale(&now) || !hub.oauth.has_tokens(&server.id).unwrap_or(false) {
             return say(409, texts.stale);
         }
-        let (template, value) = match retry::check(&hub, &server).await? {
+        let (template, value) = match checked {
             Ok(1) => (texts.one, "1".to_owned()),
             Ok(tools) => (texts.many, tools.to_string()),
             Err(error) => (texts.unanswered, error),
