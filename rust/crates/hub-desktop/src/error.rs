@@ -12,6 +12,10 @@ pub enum Error {
     /// Why the start of the core gave no session.
     Startup(String),
     Command(String),
+    /// `state.json` is there and is not valid: updating stops and the file is kept as evidence.
+    UpdateStateCorrupt,
+    /// Why a step of an update cannot go on.
+    Update(String),
     Io(io::Error),
 }
 
@@ -23,9 +27,13 @@ impl fmt::Display for Error {
                 "La copia del runtime en {} no pasa la verificación",
                 path.display()
             ),
-            Self::RuntimeState(message) | Self::Startup(message) | Self::Command(message) => {
-                formatter.write_str(message)
+            Self::UpdateStateCorrupt => {
+                formatter.write_str("el estado de las actualizaciones está dañado")
             }
+            Self::RuntimeState(message)
+            | Self::Startup(message)
+            | Self::Command(message)
+            | Self::Update(message) => formatter.write_str(message),
             Self::Io(error) => error.fmt(formatter),
         }
     }

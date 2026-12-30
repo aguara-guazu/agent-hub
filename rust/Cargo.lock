@@ -1155,11 +1155,13 @@ name = "hub-desktop"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "getrandom 0.3.4",
  "hmac 0.12.1",
  "hub-contracts",
  "hub-gateway",
  "hub-js",
+ "libc",
  "objc2-foundation",
  "objc2-service-management",
  "reqwest",

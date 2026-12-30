@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+ed25519-dalek.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 hub-contracts.workspace = true
@@ -21,6 +22,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 uuid.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 objc2-foundation.workspace = true
 objc2-service-management.workspace = true
 
