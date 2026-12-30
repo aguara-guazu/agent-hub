@@ -348,6 +348,25 @@ impl Chat {
         crate::sql::write(db, move |sql| work(&setting.room(sql))).await
     }
 
+    /// The registered session behind a tool that another module answers, marked as active.
+    pub async fn asker(&self, agent: &AgentContext, key: Option<&str>) -> Result<Row> {
+        let (agent, key) = (agent.clone(), key.map(str::to_owned));
+        let timing = self.timing;
+        self.write(move |room| {
+            let who = room.registered(Asker {
+                agent: &agent,
+                key: key.as_deref(),
+            })?;
+            if who.text("closed_at").is_some() {
+                return Err(refused(403, "La sesión de colaboración está cerrada"));
+            }
+            let session = who.text("id").unwrap_or_default();
+            archive::mark_activity(room.sql, session, timing, room.now)?;
+            Ok(who)
+        })
+        .await
+    }
+
     pub async fn call(
         &self,
         operation: &str,
