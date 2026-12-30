@@ -85,6 +85,7 @@ await cp(new URL('./node/schema.mjs', import.meta.url), path.join(output, 'node/
 await cp(new URL('./node/surrogate.mjs', import.meta.url), path.join(output, 'node/surrogate.mjs'))
 await cp(new URL('./node/events.mjs', import.meta.url), path.join(output, 'node/events.mjs'))
 await cp(new URL('./node/stack.mjs', import.meta.url), path.join(output, 'node/stack.mjs'))
+await cp(new URL('./node/mute.mjs', import.meta.url), path.join(output, 'node/mute.mjs'))
 
 const readSource = name => readFile(path.join(source, 'packages/memory/src', name), 'utf8')
 const transportSource = await readSource('interhub/transport.ts')
