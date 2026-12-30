@@ -133,6 +133,8 @@ fn text_of(data: &[u8], charset: &str) -> String {
 
 /// An attachment as the message lists it; `data` only for the ones that are imported.
 struct MailFile {
+    /// Credentials removed from the name.
+    redacted: usize,
     filename: String,
     mime_type: String,
     size: f64,
@@ -181,7 +183,80 @@ struct Page {
     next: Option<String>,
 }
 
+/// Times a mail is taken up again before it is left as it is, so that one that always fails does
+/// not stop the mailbox for good.
+const ATTEMPTS: u32 = 5;
+
 impl Import<'_> {
+    /// The setting of a stored mail that still lacks its attachments or relations; its value is how
+    /// many times it was started.
+    fn pending_key(&self, id: &str) -> String {
+        format!("gmail_pending:{}:{id}", self.connector.id)
+    }
+
+    async fn mark_pending(&self, id: &str) -> Result<(), Failed> {
+        let key = self.pending_key(id);
+        write(&self.store.context.db, move |sql| {
+            sql.query(
+                "INSERT INTO settings(key,value) VALUES($1,'1') ON CONFLICT(key) DO UPDATE SET \
+                 value=CAST(settings.value AS INTEGER)+1",
+                &[key.into()],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn clear_pending(&self, id: &str) -> Result<(), Failed> {
+        let key = self.pending_key(id);
+        write(&self.store.context.db, move |sql| {
+            sql.query("DELETE FROM settings WHERE key=$1", &[key.into()])?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Mails left halfway that are still to be finished.
+    async fn pending(&self) -> Result<Vec<String>, Failed> {
+        let prefix = self.pending_key("");
+        let query = "SELECT substr(key,length($1)+1) AS id FROM settings WHERE instr(key,$1)=1 \
+                     AND CAST(value AS INTEGER)<$2 ORDER BY key";
+        let params = [prefix.into(), Param::Number(ATTEMPTS.into())];
+        let rows = self
+            .store
+            .read(move |sql| jsons(&sql.query(query, &params)?))
+            .await?;
+        Ok(items(Some(&rows))
+            .iter()
+            .map(|row| shown(row.get("id")))
+            .collect())
+    }
+
+    /// Finishes what a cut left halfway and no listing names again. A mail the person removed
+    /// meanwhile stays removed.
+    async fn finish_pending(&self, mailbox: &str) -> Result<u32, Failed> {
+        let mut finished = 0;
+        for id in self.pending().await? {
+            self.run.check()?;
+            let account = self.connector.id.clone();
+            let external = format!("gmail:{id}");
+            let query = "SELECT id FROM sources WHERE provider='google' AND account=$1 AND \
+                         external_id=$2";
+            let stored = self
+                .store
+                .read(move |sql| jsons(&sql.query(query, &[account.into(), external.into()])?))
+                .await?;
+            if !items(Some(&stored)).is_empty() && self.import_message(&id, mailbox).await? {
+                finished += 1;
+            } else {
+                self.clear_pending(&id).await?;
+            }
+        }
+        Ok(finished)
+    }
+
     async fn mail(&self, url: &str) -> Result<JsValue, Failed> {
         let bearer = self.bearer();
         self.http.exchange(url, Login::Bearer(&bearer), None).await
@@ -271,6 +346,7 @@ impl Import<'_> {
             state.put("history_id".into(), history.unwrap_or(JsValue::Null));
             state.remove("backfill");
         }
+        imported += self.finish_pending(&mailbox).await?;
         let now = self.at(self.store.context.clock.now_ms())?;
         state.set("polled_at", now);
         self.checkpoint(&state).await?;
@@ -395,6 +471,9 @@ impl Import<'_> {
             .iter()
             .map(|row| shown(row.get("external_id")))
             .collect();
+        for id in self.pending().await? {
+            known.remove(&format!("gmail:{id}"));
+        }
         let mut imported = 0;
         for id in ids {
             self.run.check()?;
@@ -405,6 +484,8 @@ impl Import<'_> {
             let refs = vec![("message", id.clone())];
             if !self.control(mailbox, refs).await? && self.import_message(id, mailbox).await? {
                 imported += 1;
+            } else {
+                self.clear_pending(id).await?;
             }
             known.insert(external);
         }
@@ -459,7 +540,8 @@ impl Import<'_> {
         let from = listed_of("From").into_iter().next();
         let (to, cc) = (listed_of("To"), listed_of("Cc"));
         let subject = header("Subject").unwrap_or_default();
-        let subject = head(hub_contracts::memory::trimmed(&subject), 500).to_string_lossy();
+        let (subject, in_subject) = redact::mail(hub_contracts::memory::trimmed(&subject));
+        let subject = head(&subject, 500).to_string_lossy();
         let subject = match subject.is_empty() {
             true => "(sin asunto)".to_owned(),
             false => subject,
@@ -480,7 +562,9 @@ impl Import<'_> {
                 .is_some_and(|from| matches(&AUTOMATED_SENDER, &from.email));
         let (plain, mut files) = self.read_parts(id, &payload).await?;
         let body = head(&plain, MAX_BODY).to_string_lossy();
-        let (body, redacted) = redact::secrets(&body);
+        let (body, in_body) = redact::mail(&body);
+        let in_names: usize = files.iter().map(|file| file.redacted).sum();
+        let redacted = in_subject + in_body + in_names;
 
         let sender = from.as_ref().filter(|_| !automated);
         let listed: Vec<&Address> = sender.into_iter().chain(&to).chain(&cc).collect();
@@ -593,6 +677,7 @@ impl Import<'_> {
             ("attachments", attachments),
         ]);
         input.put("original".into(), original);
+        self.mark_pending(id).await?;
         let (entity, _) = self.keep(input, false).await?;
 
         // Recipients do not speak in the message; their identities make them take part.
@@ -618,6 +703,7 @@ impl Import<'_> {
                 self.relate(&stored, &entity, "email_attachment").await?;
             }
         }
+        self.clear_pending(id).await?;
         Ok(true)
     }
 
@@ -789,7 +875,9 @@ impl Import<'_> {
                 char => char,
             })
             .collect();
+        let (safe, redacted) = redact::file_name(&safe);
         let mut file = MailFile {
+            redacted,
             filename: head(&safe, 255).to_string_lossy(),
             mime_type: mime_type.to_owned(),
             size,
@@ -804,7 +892,15 @@ impl Import<'_> {
             || matches(&PDF_NAME, filename)
             || matches(&TEXT_ATTACHMENT, filename)
         {
-            let content = self.part_data(message, part).await?;
+            let content = match self.part_data(message, part).await {
+                Ok(content) => content,
+                // Gmail no longer has it: the mail is kept and says so.
+                Err(failed) if failed.status == Some(404) => {
+                    file.status = "skipped_missing";
+                    return Ok(file);
+                }
+                Err(failed) => return Err(failed),
+            };
             let detected = mime(&content, filename);
             if detected == "application/pdf" || detected == "text/plain" {
                 file.mime_type = detected.to_owned();
@@ -830,7 +926,7 @@ impl Import<'_> {
         if text {
             let read = file_text(&content, &file.filename);
             let read = read.unwrap_or_else(|| String::from_utf8_lossy(&content).into_owned());
-            let (clean, count) = redact::secrets(&read);
+            let (clean, count) = redact::mail(&read);
             content = clean.into_bytes();
             redacted = count;
         }

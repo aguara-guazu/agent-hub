@@ -19,6 +19,10 @@ struct Patterns {
     assigned: Regex,
     email: Regex,
     secret_file: Regex,
+    /// A quoted key of JSON with its quoted value, which `labelled` does not reach.
+    json_value: Regex,
+    /// A private key whose closing line is missing: its header and the lines of base64 after it.
+    open_key: Regex,
 }
 
 /// Without its patterns a text is replaced whole.
@@ -57,6 +61,12 @@ fn patterns() -> Result<Patterns, regress::Error> {
         )?,
         secret_file: any_case(
             r"\.(pem|key|p12|pfx|ppk|jks|keystore|kdbx|ovpn|gpg|asc|env|tfvars|tfstate)$|^\.env(\..+)?$|^id_(rsa|dsa|ecdsa|ed25519)$",
+        )?,
+        json_value: any_case(
+            r#"(["'](?:password|passwd|pwd|contraseña|contrasena|clave|passphrase|secret|client[_ -]?secret|aws_secret_access_key|secret_access_key|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|id[_ -]?token|token)["']\s*:\s*)(["'])((?:\\.|(?!\2)[^\\\n])+)\2"#,
+        )?,
+        open_key: exact(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s*(?:Proc-Type|DEK-Info|Version|Comment|Charset):[^\n]*)*(?:\s*[A-Za-z0-9+/=]{16,})(?:\s+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]+(?![^\S\n]*\S)))*",
         )?,
     })
 }
@@ -157,6 +167,42 @@ pub fn secrets(text: &str) -> (String, usize) {
         Some(format!("{}{}{REDACTED}", group(1), group(2)))
     });
     (result, count)
+}
+
+/// [`secrets`] for what arrives by mail, which also carries JSON and keys cut short.
+pub fn mail(text: &str) -> (String, usize) {
+    let (mut result, mut count) = secrets(text);
+    let Some(patterns) = PATTERNS.as_ref() else {
+        return (result, count);
+    };
+    result = replace(&result, &patterns.open_key, |_| {
+        count += 1;
+        Some(REDACTED.to_owned())
+    });
+    let json = result.clone();
+    result = replace(&json, &patterns.json_value, |found| {
+        if group(&json, found, 3) == REDACTED {
+            return None;
+        }
+        count += 1;
+        let quote = group(&json, found, 2);
+        Some(format!(
+            "{}{quote}{REDACTED}{quote}",
+            group(&json, found, 1)
+        ))
+    });
+    (result, count)
+}
+
+/// [`mail`] for the name of a file, which keeps its extension.
+pub fn file_name(name: &str) -> (String, usize) {
+    let extension = name.rfind('.').filter(|at| {
+        let tail = &name[at + 1..];
+        (1..=5).contains(&tail.len()) && tail.chars().all(|char| char.is_ascii_alphanumeric())
+    });
+    let (stem, extension) = name.split_at(extension.unwrap_or(name.len()));
+    let (stem, count) = mail(stem);
+    (stem + extension, count)
 }
 
 /// [`secrets`] for logs, where a credential can also be short or be in JSON or in a header.

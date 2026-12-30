@@ -665,3 +665,192 @@ async fn the_same_steps_leave_the_same_sources_as_1_0_3() {
     world.store.context.db.close();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// Cases where this crate departs from 1.0.3 on purpose, so there is nothing to compare them with:
+/// a mail cut halfway, an attachment Gmail no longer has, secrets outside the usual places, and the
+/// malformed mail the import has to survive.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
+    let root = std::env::temp_dir().join(format!("hub-mail-{}", uuid::Uuid::new_v4()));
+    let memory = root.join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    let world = open(&memory);
+    let added = run(
+        &world,
+        "call",
+        &[
+            json!("save_connector"),
+            json!({ "provider": "google", "name": "Correo", "enabled": true,
+                    "config": { "calendar_enabled": false, "meet_enabled": false } }),
+        ],
+    )
+    .await;
+    let connector = added["id"].clone();
+    let token = json!({ "refresh_token": "synthetic-refresh", "access_token": "mail",
+        "scope": "https://www.googleapis.com/auth/gmail.readonly", "expires_at": 4_102_444_800_000_u64 });
+    run(&world, "secret", &[connector.clone(), token]).await;
+
+    let data = |text: &str| url_safe(text.as_bytes());
+    let ok = |body: Value| json!({ "status": 200, "body": body });
+    let attached = |name: &str, id: &str| {
+        json!({ "mimeType": "text/plain", "filename": name, "headers": [],
+                "body": { "attachmentId": id, "size": 40 } })
+    };
+    let message = |id: &str, subject: &str, mime: &str, body: &str, files: Vec<Value>| {
+        let mut parts = vec![json!({ "mimeType": mime, "filename": "", "headers": [],
+                                     "body": { "data": data(body), "size": body.len() } })];
+        parts.extend(files);
+        ok(
+            json!({ "id": id, "labelIds": ["INBOX"], "internalDate": "1746090000000",
+                   "payload": { "mimeType": "multipart/mixed", "filename": "", "body": {},
+                                "headers": [{ "name": "From", "value": "bob@example.test" },
+                                            { "name": "Subject", "value": subject }],
+                                "parts": parts } }),
+        )
+    };
+    let profile = ok(json!({ "emailAddress": "ana@example.test", "historyId": "1" }));
+    let listed = |id: &str| ok(json!({ "messages": [{ "id": id }] }));
+
+    let secrets = [
+        "Sub1ect!secret",
+        "N4me!secret",
+        "J50n!secret",
+        "abcd1234abcd1234abcd",
+        "ab1🔑x",
+    ];
+    let body = format!(
+        "{{\"password\": \"{}\"}}\nclave: {}\n-----BEGIN RSA PRIVATE KEY-----\n{}\nfin",
+        secrets[2], secrets[4], secrets[3]
+    );
+    let first = message(
+        "m1",
+        &format!("token: {}", secrets[0]),
+        "text/plain",
+        &body,
+        vec![
+            attached(&format!("clave={}.txt", secrets[1]), "a1"),
+            attached("gone.txt", "a2"),
+        ],
+    );
+    let says = [
+        profile.clone(),
+        profile,
+        listed("m1"),
+        first,
+        ok(json!({ "data": data(&format!("{{'api_key': '{}'}}", secrets[2])) })),
+        json!({ "status": 404, "body": {} }),
+    ];
+    run(&world, "outside", &[json!({ "web": says })]).await;
+    let done = run(
+        &world,
+        "job",
+        &[connector.clone(), json!({ "kind": "gmail" })],
+    )
+    .await;
+    assert!(done.get("refused").is_none(), "{done}");
+    let stored = dump(&world).await;
+    assert!(stored.contains("skipped_missing"), "{stored}");
+    for secret in secrets {
+        assert!(!stored.contains(secret), "{secret} in {stored}");
+    }
+
+    // The mail is stored and the job dies before its attachment is.
+    let cut = "CREATE TRIGGER cut BEFORE INSERT ON entities WHEN NEW.kind='document' \
+               BEGIN SELECT RAISE(ABORT,'cut'); END";
+    run(&world, "sql", &[json!(cut)]).await;
+    let nested = format!(
+        "{}a < b <div {}<p>hola</p>{}",
+        "<blockquote>".repeat(3000),
+        "a < b ".repeat(3000),
+        "</blockquote>".repeat(3000)
+    );
+    let second = || {
+        message(
+            "m2",
+            "Plan",
+            "text/html",
+            &format!("<p>arriba</p>{nested}"),
+            vec![attached("kept.txt", "a3")],
+        )
+    };
+    let history = ok(
+        json!({ "history": [{ "messagesAdded": [{ "message": { "id": "m2" } }] }],
+                             "historyId": "2" }),
+    );
+    let content = ok(json!({ "data": data("contenido del adjunto") }));
+    let says = [history, second(), content.clone()];
+    run(&world, "outside", &[json!({ "web": says })]).await;
+    let cut = run(
+        &world,
+        "job",
+        &[connector.clone(), json!({ "kind": "gmail" })],
+    )
+    .await;
+    assert!(cut.get("refused").is_some(), "{cut}");
+    assert!(dump(&world).await.contains("gmail_pending:"));
+
+    // No listing names the mail again: it is taken up by itself.
+    run(&world, "sql", &[json!("DROP TRIGGER cut")]).await;
+    let says = [
+        ok(json!({ "history": [], "historyId": "3" })),
+        second(),
+        content,
+    ];
+    run(&world, "outside", &[json!({ "web": says })]).await;
+    let done = run(&world, "job", &[connector, json!({ "kind": "gmail" })]).await;
+    assert!(done.get("refused").is_none(), "{done}");
+    let stored = dump(&world).await;
+    assert!(stored.contains("contenido del adjunto"), "{stored}");
+    assert!(stored.contains("arriba"), "{stored}");
+    assert!(!stored.contains("gmail_pending:"), "{stored}");
+    let links = rows(
+        &world,
+        "SELECT count(*) AS total FROM links WHERE type='email_attachment'",
+    )
+    .await;
+    assert_eq!(links[0]["total"], 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn url_safe(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+async fn rows(world: &World, query: &'static str) -> Vec<Value> {
+    let found = world
+        .store
+        .read(move |sql| jsons(&sql.query(query, &[])?))
+        .await
+        .unwrap();
+    found.to_serde().as_array().unwrap().clone()
+}
+
+/// Everything a secret could have been kept in.
+async fn dump(world: &World) -> String {
+    let mut all = String::new();
+    for query in [
+        "SELECT * FROM entities",
+        "SELECT * FROM sources",
+        "SELECT * FROM versions",
+        "SELECT * FROM fragments",
+        "SELECT * FROM settings WHERE key LIKE 'gmail%'",
+    ] {
+        all += &Value::from(rows(world, query).await).to_string();
+    }
+    let originals = world.store.context.directory.join("originals");
+    for entry in std::fs::read_dir(originals).unwrap() {
+        let original = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        all += &original;
+        // The content of an attachment is kept in base64.
+        let parsed: Value = serde_json::from_str(&original).unwrap();
+        if let Some(data) = parsed["original"]["data_base64"].as_str() {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            all += &String::from_utf8_lossy(&bytes);
+        }
+    }
+    all
+}
