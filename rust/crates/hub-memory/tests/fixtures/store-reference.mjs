@@ -11,7 +11,8 @@ const { MemoryError } = await load("contracts.js")
 const { setProjectArchive, withArchivedProject } = await load("projects/archive.js")
 const { mergePeople, settleIdentityProposals } = await load("projects/people.js")
 const { MemoryOperations } = await load("operations.js")
-const { defaultAI } = await load("config.js")
+const { defaultAI, Vault } = await load("config.js")
+const { refreshProjectTasks } = await load("projects/tasks.js")
 const { tidyMemory } = await load("projects/memory-maintenance.js")
 
 const [, , directory, steps] = process.argv
@@ -20,7 +21,32 @@ await db.migrate()
 /** Whether the last step said that something changed, and woke the job queue. */
 let told = [false, false]
 const store = new MemoryStore(db, directory, () => { told = [true, true] })
-const operations = new MemoryOperations(store, {})
+const vault = new Vault(directory)
+/** Everybody outside answers what the last step `outside` says; `asked` is what they were asked. */
+let says = {}, asked = []
+const take = (key) => (says[key]?.length ? says[key].shift() : undefined)
+const fetcher = async (url, { method, headers, body }) => {
+  asked.push({ method, url, login: headers.Authorization ?? null, body: body ? JSON.parse(body) : null })
+  const answer = take("web")
+  if (!answer) throw new Error("no answer")
+  const content = typeof answer.body === "string" ? answer.body : JSON.stringify(answer.body ?? null)
+  return new Response(answer.status === 204 ? null : content, { status: answer.status, headers: answer.headers })
+}
+const jiraMcp = async ({ key, site, agentId, updatedMinutes }, onPage) => {
+  asked.push({ key, site, agent: agentId ?? null, minutes: updatedMinutes ?? null })
+  for (let page = take("pages"); page; page = take("pages")) {
+    if (!page.site) throw new Error("no answer")
+    await onPage(page.issues, page.site)
+  }
+}
+const operations = new MemoryOperations(store, {}, undefined, vault, fetcher, jiraMcp)
+operations.networkGate = () => says.closed !== true
+operations.sharing.message = async (project, text, _until, _member, _agent, _reply, agent) => {
+  asked.push({ project, text, session: agent.session_id })
+  if (text.includes("refused")) throw new MemoryError(403, "no")
+}
+// The other modules are compared where they are.
+operations.projects.mediaCapabilities = async () => ({})
 operations.jobsChanged = () => { told[1] = true }
 const answers = [], notices = []
 /** "@3.id" is that field of the answer of step 3; "@title:Ana" is the entity with that title; "@fixture:a" is a file next to this one.
@@ -51,6 +77,10 @@ const run = {
   merge: ([from, into]) => db.transaction((sql) => mergePeople(sql, from, into, "tester", "manual")).then(() => null), settle: () => db.transaction((sql) => settleIdentityProposals(sql)),
   call: ([operation, raw, actor, agent]) => operations.call(operation, raw, actor, agent),
   sql: ([query]) => db.query(query).then(() => null), rows: ([query]) => db.query(query),
+  outside: ([next]) => { says = structuredClone(next); return null },
+  asked: () => { const all = asked; asked = []; return all },
+  secret: ([id, value]) => { vault.save(id, value); return null },
+  refresh: ([id, sinceMinutes]) => refreshProjectTasks(store, vault, id, "assistant", { fetcher, jiraMcp, sinceMinutes: sinceMinutes ?? undefined }),
   // What happens when the job tells its progress for the `at`-th time.
   tidy: async ([payload, during]) => {
     const seen = [], stop = new AbortController(), settings = (await db.query("SELECT value FROM settings WHERE key='ai'"))[0]?.value
@@ -70,7 +100,7 @@ for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
   notices.push(told)
 }
 const tables = {}
-for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history", "rules"])
+for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history", "rules", "tasks", "task_events", "task_evidence", "agent_notes"])
   tables[table] = await db.query(`SELECT * FROM ${table} ORDER BY rowid`)
 let originals = []
 try { originals = readdirSync(join(directory, "originals")).sort().map((name) => [name, canonical(JSON.parse(readFileSync(join(directory, "originals", name), "utf8"))) === readFileSync(join(directory, "originals", name), "utf8")]) } catch {}

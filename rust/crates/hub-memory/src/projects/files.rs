@@ -250,12 +250,18 @@ fn read_local(path: &Path) -> Result<Vec<u8>> {
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let regular = |found: &fs::Metadata| {
+        let size = usize::try_from(found.len()).unwrap_or(usize::MAX);
+        let valid = found.is_file() && size > 0 && size <= MAX_BYTES;
+        let message = "Se requiere un archivo regular de hasta 25 MB";
+        check(valid, message, 422).map(|()| size)
+    };
+    // Windows does not open a directory. Another file may take the place of this one before it is
+    // opened.
+    regular(&fs::metadata(path)?)?;
     let file = options.open(path)?;
     let found = file.metadata()?;
-    let size = usize::try_from(found.len()).unwrap_or(usize::MAX);
-    let valid = found.is_file() && size > 0 && size <= MAX_BYTES;
-    let message = "Se requiere un archivo regular de hasta 25 MB";
-    check(valid, message, 422)?;
+    let size = regular(&found)?;
     let mut data = Vec::with_capacity(size + 1);
     // Another process may make it grow in the meantime.
     file.take(found.len() + 1).read_to_end(&mut data)?;

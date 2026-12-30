@@ -14,9 +14,12 @@ use std::time::Duration;
 use common::{AllOn, Nobody, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_js::{JsValue, stringify};
-use hub_memory::data::{canonical, hash};
-use hub_memory::projects::operations::Projects;
+use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
+use hub_memory::data::{canonical, hash, js};
+use hub_memory::projects::operations::{Neighbors, Projects};
+use hub_memory::projects::tasks::jira::{self, Jira, JiraPages, JiraReader, JiraRequest};
 use hub_memory::projects::{entities, listing, people, records, sources};
+use hub_memory::sharing::Forum;
 use hub_memory::skills::Skills;
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
@@ -25,11 +28,11 @@ use hub_memory::{
     AgentContext, Call, Caller, Cancel, Error, Job, JobFailure, JobRun, Module, Registry, Reply,
     Scope, Signals,
 };
-use hub_store::Database;
+use hub_store::{Database, Secret};
 use regress::Regex;
 use serde_json::{Value, json};
 
-const TABLES: [&str; 20] = [
+const TABLES: [&str; 24] = [
     "entities",
     "sources",
     "versions",
@@ -50,6 +53,10 @@ const TABLES: [&str; 20] = [
     "chat_channels",
     "job_history",
     "rules",
+    "tasks",
+    "task_events",
+    "task_evidence",
+    "agent_notes",
 ];
 
 /// Whether something changed, and whether the job queue was woken.
@@ -87,7 +94,105 @@ fn reference(memory: &Path, steps: &Path) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Everybody outside: the servers of Jira, the account of the person there and the other people
+/// of a project. They answer what the last step `outside` says, and remember what they were asked.
+#[derive(Default)]
+struct Outside {
+    says: Mutex<Value>,
+    asked: Mutex<Vec<Value>>,
+}
+
+impl Outside {
+    fn take(&self, key: &str) -> Option<Value> {
+        let mut says = self.says.lock().unwrap();
+        let answers = says.get_mut(key)?.as_array_mut()?;
+        (!answers.is_empty()).then(|| answers.remove(0))
+    }
+
+    fn remember(&self, asked: Value) {
+        self.asked.lock().unwrap().push(asked);
+    }
+}
+
+impl Web for Outside {
+    fn send(&self, request: WebRequest) -> Reply<'_, WebAnswer, JobFailure> {
+        let login = request
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "Authorization");
+        self.remember(json!({
+            "method": request.method,
+            "url": request.url,
+            "login": login.map(|(_, value)| value),
+            "body": request.body.map(|body| body.to_serde()),
+        }));
+        let answer = self.take("web");
+        Box::pin(async move {
+            let answer = answer.ok_or_else(JobFailure::default)?;
+            let headers = answer["headers"].as_object().into_iter().flatten();
+            let text = |value: &Value| value.as_str().unwrap().to_owned();
+            Ok(WebAnswer {
+                status: u16::try_from(answer["status"].as_u64().unwrap()).unwrap(),
+                headers: headers
+                    .map(|(key, value)| (key.clone(), text(value)))
+                    .collect(),
+                body: match &answer["body"] {
+                    Value::String(body) => body.clone().into_bytes(),
+                    body => body.to_string().into_bytes(),
+                },
+            })
+        })
+    }
+}
+
+impl JiraReader for Outside {
+    fn read<'a>(
+        &'a self,
+        request: JiraRequest,
+        pages: &'a dyn JiraPages,
+    ) -> Reply<'a, (), JobFailure> {
+        self.remember(json!({
+            "key": request.key,
+            "site": request.site,
+            "agent": request.agent,
+            "minutes": request.updated_minutes,
+        }));
+        Box::pin(async move {
+            while let Some(page) = self.take("pages") {
+                let site = page["site"].as_str().ok_or_else(JobFailure::default)?;
+                let issues = page["issues"].as_array().unwrap().iter();
+                pages
+                    .page(issues.map(JsValue::from).collect(), site)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Forum for Outside {
+    fn open(&self) -> bool {
+        self.says.lock().unwrap()["closed"] != true
+    }
+    fn tell<'a>(
+        &'a self,
+        project: &'a str,
+        text: String,
+        agent: &'a AgentContext,
+    ) -> Reply<'a, ()> {
+        let refused = text.contains("refused");
+        self.remember(json!({ "project": project, "text": text, "session": agent.session_id }));
+        Box::pin(async move {
+            match refused {
+                true => Err(ContractError::new(403, "no")),
+                false => Ok(()),
+            }
+        })
+    }
+}
+
 struct World {
+    outside: Arc<Outside>,
     store: Store,
     notices: Arc<Notices>,
     projects: Arc<Projects>,
@@ -132,7 +237,16 @@ impl JobRun for Heard {
 fn open(memory: &Path) -> World {
     let notices = Arc::new(Notices::default());
     let store = Store::new(context(memory, Arc::new(AllOn), notices.clone()));
-    let projects = Arc::new(Projects::new(store.clone(), neighbors(Arc::new(Nobody))));
+    let outside = Arc::new(Outside::default());
+    let neighbors = Neighbors {
+        forum: outside.clone(),
+        jira: Jira {
+            web: outside.clone(),
+            reader: outside.clone(),
+        },
+        ..neighbors(Arc::new(Nobody))
+    };
+    let projects = Arc::new(Projects::new(store.clone(), neighbors));
     let modules: Vec<Arc<dyn Module>> = vec![
         projects.clone(),
         Arc::new(System::new(store.clone(), None)),
@@ -142,6 +256,7 @@ fn open(memory: &Path) -> World {
     let signals = notices.clone();
     let wake = move || signals.wake_jobs();
     World {
+        outside,
         registry: Registry::new(modules, records, Arc::new(AllOn), wake).unwrap(),
         store,
         notices,
@@ -208,7 +323,7 @@ fn agent(value: &Value) -> AgentContext {
         client: text("client").unwrap(),
         session_id: text("session_id").unwrap(),
         cwd: text("cwd"),
-        orca_workspace_id: None,
+        orca_workspace_id: text("orca_workspace_id"),
     }
 }
 
@@ -336,6 +451,33 @@ async fn run(world: &World, step: &str, args: Vec<Value>) -> Result<JsValue, Err
             let work = move |sql: &hub_store::Transaction<'_>| jsons(&sql.query(&id, &[])?);
             store.read(work).await
         }
+        "outside" => {
+            *world.outside.says.lock().unwrap() = args[0].clone();
+            Ok(JsValue::Null)
+        }
+        "asked" => {
+            let asked = std::mem::take(&mut *world.outside.asked.lock().unwrap());
+            Ok(JsValue::from(&Value::Array(asked)))
+        }
+        "secret" => {
+            let secret = Secret::new(JsValue::from(&args[1]));
+            Ok(store
+                .context
+                .vault
+                .save(&id, &secret)
+                .map(|()| JsValue::Null)?)
+        }
+        "refresh" => {
+            let jira = Jira {
+                web: world.outside.clone(),
+                reader: world.outside.clone(),
+            };
+            let minutes = args[1]
+                .as_u64()
+                .map(|minutes| u32::try_from(minutes).unwrap());
+            let done = jira::refresh(store, &jira, &id, "assistant", minutes).await;
+            Ok(js(done?))
+        }
         "tidy" => {
             let job = Job {
                 id: String::new(),
@@ -415,7 +557,7 @@ struct Names {
 impl Names {
     fn new() -> Self {
         let pattern = "[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\
-                       20(?!25)\\d\\d-\\d\\d-\\d\\dT[\\d:.]+Z";
+                       20(?!25)\\d\\d-\\d\\d-\\d\\dT[\\d:.]+(?:Z|-03:00)";
         Self {
             pattern: Regex::new(pattern).unwrap(),
             seen: HashMap::new(),
@@ -505,7 +647,7 @@ async fn steps(world: &World, steps: &[Value]) -> (Vec<Value>, Vec<[bool; 2]>) {
         answers.push(match answer {
             Ok(answer) => answer.to_serde(),
             Err(error) => match ContractError::from(error) {
-                error if error.status < 500 => {
+                error if error.status != 500 => {
                     json!({ "refused": [error.status, error.message] })
                 }
                 _ => json!({ "refused": [500, "error interno"] }),
@@ -517,7 +659,11 @@ async fn steps(world: &World, steps: &[Value]) -> (Vec<Value>, Vec<[bool; 2]>) {
 }
 
 /// The changes of which 1.0.3 says nothing.
-const UNTOLD: [&str; 21] = [
+const UNTOLD: [&str; 25] = [
+    "save_task",
+    "sync_tasks",
+    "write_note",
+    "finish_notes",
     "add",
     "add_record",
     "assign",
@@ -612,6 +758,12 @@ async fn the_same_calls_leave_the_same_memory_as_1_0_3() {
 #[tokio::test]
 async fn the_same_work_on_the_projects_leaves_the_same_memory_as_1_0_3() {
     let (directory, _) = compare("projects").await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn the_same_tasks_and_notes_leave_the_same_memory_as_1_0_3() {
+    let (directory, _) = compare("work").await;
     std::fs::remove_dir_all(directory).unwrap();
 }
 

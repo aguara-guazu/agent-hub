@@ -39,7 +39,8 @@ const run = {
   claim: async () => { const job = await runner.claim(); return job ? [job.id, job.kind, job.attempts, job.max_attempts, job.payload] : null },
   next: async () => [await runner.nextJobAt(), await runner.nextLeaseAt()],
   schedule: async () => ({ seconds: seconds(await runner.schedule()) }),
-  once: async ([what]) => { during = what; texts = []; stop = new AbortController(); return [await runner.once(stop.signal), texts] },
+  // On Windows the clock of SQLite, which dates a new job, may be ahead of the one that takes it.
+  once: async ([what]) => { if (process.platform === "win32") await new Promise((resolve) => setTimeout(resolve, 20)); during = what; texts = []; stop = new AbortController(); return [await runner.once(stop.signal), texts] },
   retain: async () => ({ seconds: seconds(await retainCompletedJobs(db)) }),
   compact: async () => ({ seconds: seconds(await compactChanges(db)) }),
   // Takes jobs next to another process until none is left.

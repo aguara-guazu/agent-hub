@@ -280,6 +280,9 @@ async fn step(world: &World, name: &str, args: &[Value]) -> Value {
         }
         "schedule" => from_now(runner.schedule().await.unwrap()),
         "once" => {
+            if cfg!(windows) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let (handle, stop) = Cancel::pair();
             *world.during.lock().unwrap() = During {
                 what: args[0].clone(),

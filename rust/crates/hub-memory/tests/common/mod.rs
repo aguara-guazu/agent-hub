@@ -5,14 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hub_contracts::modules::ModuleId;
+use hub_js::JsValue;
 use hub_memory::ai::{AiConfig, Embeddings, Infer, PdfPage};
+use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
 use hub_memory::log::Log;
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::{Neighbors, Tracking};
+use hub_memory::projects::tasks::jira::{Jira, JiraPages, JiraReader, JiraRequest};
+use hub_memory::schedules::Agenda;
+use hub_memory::sharing::Forum;
 use hub_memory::transcriptions::MediaIndex;
-use hub_memory::{Cancel, Context, Error, Host, JobFailure, Reply, Signals, Switches, SystemClock};
+use hub_memory::{
+    AgentContext, Cancel, Context, Error, Host, JobFailure, Reply, Signals, Switches, SystemClock,
+};
 use hub_store::vault::Vault;
-use hub_store::{Database, DatabaseOptions};
+use hub_store::{Database, DatabaseOptions, Transaction};
 
 pub struct AllOn;
 
@@ -40,6 +47,36 @@ impl Farewell for Nobody {
 impl MediaIndex for Nobody {
     fn rebuild<'a>(&'a self, _: &'a str) -> Reply<'a, usize> {
         Box::pin(async { Ok(0) })
+    }
+    fn capabilities(&self, _: &Transaction<'_>) -> Result<JsValue, Error> {
+        Ok(JsValue::Object(Vec::new()))
+    }
+}
+
+impl Agenda for Nobody {
+    fn attention(&self, _: &Transaction<'_>, _: Option<&str>) -> Result<Option<JsValue>, Error> {
+        Ok(None)
+    }
+}
+
+impl Forum for Nobody {
+    fn open(&self) -> bool {
+        true
+    }
+    fn tell<'a>(&'a self, _: &'a str, _: String, _: &'a AgentContext) -> Reply<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl JiraReader for Nobody {
+    fn read<'a>(&'a self, _: JiraRequest, _: &'a dyn JiraPages) -> Reply<'a, (), JobFailure> {
+        Box::pin(async { Err(JobFailure::default()) })
+    }
+}
+
+impl Web for Nobody {
+    fn send(&self, _: WebRequest) -> Reply<'_, WebAnswer, JobFailure> {
+        Box::pin(async { Err(JobFailure::default()) })
     }
 }
 
@@ -77,6 +114,12 @@ pub fn neighbors(infer: Arc<dyn Infer>) -> Neighbors {
         infer,
         media: Arc::new(Nobody),
         tracking: Arc::new(Nobody),
+        agenda: Arc::new(Nobody),
+        forum: Arc::new(Nobody),
+        jira: Jira {
+            web: Arc::new(Nobody),
+            reader: Arc::new(Nobody),
+        },
     }
 }
 

@@ -15,26 +15,29 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::ai::{Infer, QueryVectors};
-use crate::data::{js, new_id, object as value};
+use crate::data::{Data, js, new_id, object as value};
 use crate::error::Result;
 use crate::jobs::enqueue;
 use crate::module::{
     Access, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request, Response,
     Route,
 };
-use crate::presence::{project_for_agent, shared_without_folder};
+use crate::presence::{is_shared, project_for_agent, shared_without_folder};
 use crate::projects::deletion::Farewell;
 use crate::projects::entities::{check_projects, link, require_entity, unlink};
 use crate::projects::people::merge_people;
 use crate::projects::rules::Again;
+use crate::projects::tasks::jira::Jira;
 use crate::projects::{
-    evidence, files, index, listing, memories, records, reviews, rules, search, sources,
-    suggestions,
+    context, evidence, files, index, listing, memories, notes, records, reviews, rules, search,
+    sources, suggestions, tasks,
 };
+use crate::schedules::Agenda;
+use crate::sharing::Forum;
 use crate::sql::{json, text, write};
 use crate::store::Store;
 use crate::transcriptions::MediaIndex;
-use crate::{AgentContext, Caller};
+use crate::{AgentContext, Caller, Context, Scope};
 
 /// Sources whose project can be inferred.
 const INFERRED_KINDS: [&str; 2] = ["meeting", "document"];
@@ -157,6 +160,15 @@ const OPERATIONS: &[Operation] = &[
         .input(&SUGGESTIONS)
         .scoped(),
     Operation::write("review_project_suggestion").input(&suggestions::REVIEW),
+    Operation::read("context").input(&context::INPUT).scoped(),
+    Operation::read("list_tasks").input(&tasks::LIST).scoped(),
+    Operation::read("get_task").input(&ONLY_ID).scoped(),
+    Operation::write("save_task").input(&tasks::SAVE),
+    Operation::write("sync_tasks").input(&tasks::SYNC),
+    Operation::read("task_stats").input(&tasks::STATS).scoped(),
+    Operation::read("list_notes").input(&notes::LIST).scoped(),
+    Operation::write("write_note").input(&notes::WRITE),
+    Operation::write("finish_notes").input(&notes::FINISH),
 ];
 
 const ROUTES: &[Route] = &[
@@ -178,6 +190,9 @@ pub struct Neighbors {
     pub infer: Arc<dyn Infer>,
     pub media: Arc<dyn MediaIndex>,
     pub tracking: Arc<dyn Tracking>,
+    pub agenda: Arc<dyn Agenda>,
+    pub forum: Arc<dyn Forum>,
+    pub jira: Jira,
 }
 
 /// Whoever follows the active projects.
@@ -236,7 +251,7 @@ impl Projects {
                 );
                 check(false, &message, 409)?;
             }
-            let homeless = shared_without_folder(sql)?;
+            let homeless = shared_without_folder(sql, &Scope::default())?;
             let names = homeless
                 .iter()
                 .map(|(id, title)| format!("«{title}» ({id})"));
@@ -354,7 +369,96 @@ impl Projects {
         ]))
     }
 
+    async fn context(&self, call: Call) -> Result<JsValue> {
+        let Context {
+            db,
+            switches,
+            clock,
+            ..
+        } = &self.store.context;
+        let (agenda, media) = (self.neighbors.agenda.clone(), self.neighbors.media.clone());
+        let schedules = switches.enabled(ModuleId::Schedules);
+        let recordings = switches.enabled(ModuleId::Transcriptions);
+        let forum = self.has_forum() && switches.collaboration();
+        let extras = move |sql: &hub_store::Transaction<'_>, project: Option<&str>| {
+            let schedules = match schedules {
+                true => agenda.attention(sql, project)?,
+                false => None,
+            };
+            let media = match recordings {
+                true => Some(media.capabilities(sql)?),
+                false => None,
+            };
+            Ok(context::Extras {
+                schedules,
+                media,
+                forum,
+            })
+        };
+        let now = clock.now_ms();
+        let work = move |sql: &hub_store::Transaction<'_>| {
+            let agent = call.caller.agent.as_ref();
+            context::context(sql, &call.input, agent, &call.scope, now, extras)
+        };
+        write(db, work).await
+    }
+
+    fn has_forum(&self) -> bool {
+        self.store.context.switches.enabled(ModuleId::Sharing) && self.neighbors.forum.open()
+    }
+
+    /// The other people of a shared project read there what the agents are doing.
+    async fn tell(&self, project: &str, said: String, agent: &AgentContext) -> Result<()> {
+        if !self.has_forum() {
+            return Ok(());
+        }
+        let id = project.to_owned();
+        if self.store.read(move |sql| is_shared(sql, &id)).await? {
+            self.neighbors.forum.tell(project, said, agent).await?;
+        }
+        Ok(())
+    }
+
+    async fn write_note(&self, call: Call) -> Result<JsValue> {
+        let agent = call.caller.agent.clone();
+        let mut note = Data::new(Some(
+            &notes::save_note(&self.store, call.input, call.caller).await?,
+        ));
+        if let (Some(agent), Some(project)) = (agent, note.string("project_id")) {
+            let of = |key: &str| note.string(key).unwrap_or_default();
+            let said = format!("[{}] {}", of("state"), of("text"));
+            if self.tell(&project, said, &agent).await.is_err() {
+                note.set("sharing_status", "local_only");
+                let detail = "La nota quedó local; revisá los permisos del proyecto para \
+                              publicarla.";
+                note.set("sharing_detail", detail);
+            }
+        }
+        Ok(note.into_value())
+    }
+
+    async fn finish_notes(&self, call: Call) -> Result<JsValue> {
+        let agent = call.caller.agent.as_ref();
+        let state = call.input["state"].as_str().unwrap_or_default();
+        let summary = call.input["summary"].as_str();
+        let said = format!("[{state}] {}", summary.unwrap_or("Trabajo finalizado."));
+        let (answer, projects) = notes::finish(&self.store, call.input, agent).await?;
+        for project in projects {
+            if let Some(agent) = agent {
+                // The notes are closed here all the same.
+                let _ = self.tell(&project, said.clone(), agent).await;
+            }
+        }
+        Ok(answer)
+    }
+
     async fn run(&self, call: Call) -> Result<JsValue> {
+        match call.operation.as_str() {
+            "context" => return self.context(call).await,
+            "write_note" => return self.write_note(call).await,
+            "finish_notes" => return self.finish_notes(call).await,
+            _ => {}
+        }
         let Call {
             operation,
             input,
@@ -540,6 +644,34 @@ impl Projects {
                 store
                     .change(move |sql| suggestions::review(sql, &input, &author))
                     .await
+            }
+            "list_tasks" => {
+                store
+                    .read(move |sql| tasks::list(sql, &input, &scope))
+                    .await
+            }
+            "get_task" => {
+                let id = named("id");
+                store.read(move |sql| tasks::detail(sql, &id)).await
+            }
+            "save_task" => Ok(tasks::save(store, &self.neighbors.jira, input, author).await?),
+            "sync_tasks" => {
+                let agent = caller.agent.as_ref().map(|agent| agent.agent_id.as_str());
+                let jira = &self.neighbors.jira;
+                Ok(tasks::jira::sync(store, jira, &input, &author, agent).await?)
+            }
+            "task_stats" => {
+                let now = store.context.clock.now_ms();
+                store
+                    .read(move |sql| tasks::stats::stats(sql, &input, &scope, now))
+                    .await
+            }
+            // Those that went quiet are closed first.
+            "list_notes" => {
+                write(&store.context.db, move |sql| {
+                    notes::list(sql, &input, &scope)
+                })
+                .await
             }
             _ => Err(ContractError::internal().into()),
         }

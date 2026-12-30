@@ -316,6 +316,21 @@ pub fn health(sql: &Transaction<'_>, project: Option<&str>, now: i64) -> Result<
     ]))
 }
 
+/// What a session needs to know of the housekeeping.
+pub fn maintenance(sql: &Transaction<'_>, project: Option<&str>, now: i64) -> Result<JsValue> {
+    let review = review(sql, project, now)?;
+    let last = review.last.get("finished_at").cloned();
+    let active = review.active.map(|job| {
+        let of = |key: &str| js(text(&job, key));
+        value([("id", of("id")), ("state", of("state"))])
+    });
+    Ok(value([
+        ("due", js(review.due)),
+        ("last_run", last.unwrap_or(JsValue::Null)),
+        ("active", active.unwrap_or(JsValue::Null)),
+    ]))
+}
+
 pub fn request_tidy(
     sql: &Transaction<'_>,
     input: &Value,

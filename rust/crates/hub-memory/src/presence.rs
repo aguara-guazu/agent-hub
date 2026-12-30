@@ -139,12 +139,15 @@ pub fn project_for_agent(
 }
 
 /// Id and title of every shared project that no folder of this computer belongs to.
-pub fn shared_without_folder(sql: &Transaction<'_>) -> Result<Vec<(String, String)>> {
+pub fn shared_without_folder(
+    sql: &Transaction<'_>,
+    scope: &Scope,
+) -> Result<Vec<(String, String)>> {
     let query = format!(
         "SELECT e.id,e.title FROM shared_projects shared JOIN entities e ON e.id=shared.id WHERE \
          {} AND e.data->>'merged_into' IS NULL AND \
          COALESCE(json_array_length(e.data,'$.folders'),0)=0 ORDER BY e.updated_at DESC,e.id",
-        Scope::default().project("e.id")
+        scope.project("e.id")
     );
     let rows = sql.query(&query, &[])?;
     let project = |row| (text(row, "id"), text(row, "title"));

@@ -312,6 +312,17 @@ impl From<ContractError> for JobFailure {
     }
 }
 
+/// For an operation that a person or an agent waits for: nobody tries again on its own.
+impl From<JobFailure> for Error {
+    fn from(failure: JobFailure) -> Self {
+        let unknown = failure.diagnostic.unwrap_or_default();
+        match failure.error {
+            Some(error) => Self::Refused(*error),
+            None => Self::Store(hub_store::Error::rejected(unknown)),
+        }
+    }
+}
+
 impl From<Error> for JobFailure {
     fn from(error: Error) -> Self {
         match error {
