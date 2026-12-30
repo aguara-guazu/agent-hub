@@ -13,7 +13,7 @@ use crate::transport::Channels;
 
 /// The tools a server exposes.
 pub trait Tools: Send + Sync + 'static {
-    /// The `tools` array of a `tools/list` result.
+    /// The result of `tools/list`: an object with `tools`.
     fn list(&self) -> HandlerFuture;
 
     /// `params` of a `tools/call`, with a string `name`. The result must satisfy the SDK schema.
@@ -24,6 +24,8 @@ pub struct ServerInfo {
     pub name: String,
     pub version: String,
     pub instructions: Option<String>,
+    /// Whether it promises `notifications/tools/list_changed`.
+    pub announces_changes: bool,
 }
 
 #[derive(Default)]
@@ -101,15 +103,16 @@ impl Dispatch {
             .client_capabilities
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(capabilities.clone());
+        let tools = match self.info.announces_changes {
+            true => object([("listChanged", JsValue::Bool(true))]),
+            false => object([]),
+        };
         let mut result = vec![
             (
                 "protocolVersion".into(),
                 string(negotiate(&requested.to_string_lossy())),
             ),
-            (
-                "capabilities".into(),
-                object([("tools", object([("listChanged", JsValue::Bool(true))]))]),
-            ),
+            ("capabilities".into(), object([("tools", tools)])),
             (
                 "serverInfo".into(),
                 object([

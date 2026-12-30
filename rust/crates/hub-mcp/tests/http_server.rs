@@ -104,6 +104,7 @@ async fn answers_as_the_stateless_transport_of_1_0_1() {
             name: "fixture".into(),
             version: "1".into(),
             instructions: Some("note".into()),
+            announces_changes: true,
         };
         let request = HttpRequest {
             method: case["method"].as_str().unwrap(),

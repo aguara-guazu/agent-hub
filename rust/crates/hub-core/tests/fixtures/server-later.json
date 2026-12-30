@@ -1,0 +1,16 @@
+[
+  ["GET /health", null],
+  ["GET /api/auth/me", null, {"as": "owner"}],
+  ["GET /api/modules", null, {"as": "owner"}],
+  ["GET /api/automations", null, {"as": "owner"}],
+  ["GET /api/automations/jira-server", null, {"as": "owner"}],
+  ["GET /api/collaboration", null, {"as": "owner"}],
+  ["GET /api/catalog/servers", null, {"as": "owner"}],
+  ["PUT /api/modules/skills", {"enabled": true}, {"as": "owner"}],
+  ["GET /api/catalog/skills", null, {"as": "owner"}],
+  ["GET /api/local/overview", null, {"as": "owner"}],
+  ["POST /api/memory/call", {"operation": "list_entities", "input": {"kind": "project"}}, {"as": "owner", "save": {"project": "/items/0/id"}}],
+  ["POST /api/memory/call", {"operation": "get_entity", "input": {"id": "{{project}}"}}, {"as": "owner"}],
+  ["POST /api/memory/call", {"operation": "list_notes", "input": {"project_id": "{{project}}"}}, {"as": "owner"}],
+  ["POST /api/memory/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_notes", "arguments": {"project_id": "{{project}}"}}}, {"headers": {"Authorization": "{{memory}}", "Accept": "application/json, text/event-stream"}}]
+]

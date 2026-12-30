@@ -1,6 +1,10 @@
 //! Google, Notion, Slack and Jira.
 
+pub mod calendar_window;
+mod google;
 pub mod google_auth;
+mod google_document;
+mod google_people;
 pub mod google_setup;
 pub mod http;
 mod jira;
@@ -10,6 +14,7 @@ mod notion;
 mod operations;
 mod routes;
 mod slack;
+mod values;
 
 use std::sync::Arc;
 

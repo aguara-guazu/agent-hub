@@ -13,6 +13,7 @@ const { MemoryOperations } = await load("operations.js")
 const { Vault } = await load("config.js")
 const { GoogleAuth, googleBearer } = await load("connectors/google-auth.js")
 const { ProviderHttp, pages } = await load("connectors/http.js")
+const { calendarAvailability } = await load("connectors/calendar-window.js")
 const { registerConnections } = await load("connectors/routes.js")
 const { runConnectorJob, scheduleImports } = await load("connectors/jobs.js")
 
@@ -26,7 +27,8 @@ const vault = new Vault(directory)
 let says = {}, asked = []
 const fetcher = async (url, { method, headers, body }) => {
   const form = body instanceof URLSearchParams
-  asked.push({ method, url: String(url), login: headers?.Authorization ?? null, body: form ? [...body.entries()] : body ? JSON.parse(body) : null })
+  // 1.0.3 names the channel of a permalink `conversation_id`; the port sends the name Slack reads.
+  asked.push({ method, url: String(url).replace("chat.getPermalink?conversation_id=", "chat.getPermalink?channel="), login: headers?.Authorization ?? null, body: form ? [...body.entries()] : body ? JSON.parse(body) : null })
   const answer = says.web?.shift()
   if (!answer) throw new Error("no answer")
   return new Response(JSON.stringify(answer.body ?? null), { status: answer.status, headers: answer.headers })
@@ -40,6 +42,7 @@ app.setErrorHandler((error, _request, reply) => reply.code(error instanceof Memo
 registerConnections(app, { get: async () => ({ db, store }), vault, google }, async () => {}, () => enabled)
 
 const refused = (error) => ({ refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] })
+const calendars = calendarAvailability(db, google, fetcher)
 const answers = [], notices = []
 /** "@3.id" is that field of the answer of step 3, "@state:3" the state of its authorization URL, "@fixture:a" a file next to this one. */
 const fill = (value) => {
@@ -69,15 +72,17 @@ const run = {
   },
   // The worker notes the failure of a sync on its connector.
   job: async ([connector, extra]) => {
-    const job = { kind: "sync", payload: { connector_id: connector, ...extra } }, progress = []
+    const { kind = "sync", ...rest } = extra ?? {}
+    const job = { kind, payload: { connector_id: connector, ...rest } }, progress = []
     try {
       await runConnectorJob({ store, vault, google, fetcher }, job, new AbortController().signal, async (value) => { progress.push(value) })
       return { progress }
     } catch (error) {
-      if (error instanceof MemoryError) await db.query("UPDATE connectors SET last_error=$2 WHERE id=$1", [connector, job.payload.since ? `Período histórico: ${error.message}` : error.message])
+      if (error instanceof MemoryError && kind === "sync") await db.query("UPDATE connectors SET last_error=$2 WHERE id=$1", [connector, job.payload.since ? `Período histórico: ${error.message}` : error.message])
       return { ...refused(error), progress }
     }
   },
+  window: ([now]) => calendars(new Date(now)),
   schedule: async () => {
     const next = await scheduleImports(store, google)
     return next === null ? null : Math.floor((Math.max(next - Date.now(), 0) + 30000) / 60000)
@@ -95,7 +100,8 @@ for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
   notices.push(told)
 }
 const tables = {}
-for (const table of ["connectors", "jobs", "settings", "entities", "sources", "fragments", "tasks"]) tables[table] = await db.query(`SELECT * FROM ${table} WHERE ${table === "settings" ? "key='jira'" : "1"} ORDER BY rowid`)
+tables.links = await db.query("SELECT f.title AS source,t.title AS target,l.type,l.data FROM links l JOIN entities f ON f.id=l.from_id JOIN entities t ON t.id=l.to_id ORDER BY 1,2,3")
+for (const table of ["identities", "connectors", "jobs", "settings", "entities", "sources", "fragments", "tasks"]) tables[table] = await db.query(`SELECT * FROM ${table} WHERE ${table === "settings" ? "key='jira'" : "1"} ORDER BY rowid`)
 const secrets = readdirSync(join(directory, "secrets")).filter((name) => name.endsWith(".json")).map((name) => readFileSync(join(directory, "secrets", name), "utf8")).sort()
 await app.close()
 await db.close()

@@ -12,10 +12,11 @@ use crate::events::Scope;
 use crate::hub::Hub;
 use crate::input::{body, email, flag, invalid, maybe, only, optional, refuse, required, slug};
 use crate::store::{Membership, NewUser, Sql, User};
-use crate::{password, views};
+use crate::{password, session, views};
 
 pub const ENDPOINTS: &[Endpoint] = &[
     quick("POST", "/api/auth/login", login),
+    quick("POST", "/api/auth/desktop-session", desktop_session),
     quick("GET", "/api/auth/me", me),
     quick("GET", "/api/auth/providers", providers),
     quick("GET", "/api/identity/users", users),
@@ -54,6 +55,20 @@ fn login(hub: &Hub, request: &Request) -> Result<Response> {
         Some(user) => hub.store.work(|sql| opened(hub, sql, &user)),
         None => refuse(401, "email o contrasena invalidos"),
     }
+}
+
+/// The app that started this hub enters without asking the person for anything.
+fn desktop_session(hub: &Hub, request: &Request) -> Result<Response> {
+    let Some(expected) = &hub.config.bootstrap_token else {
+        return refuse(404, "ruta inexistente");
+    };
+    if !session::same_secret(session::bearer(request)?, expected.expose()) {
+        return refuse(401, "bootstrap de escritorio invalido");
+    }
+    hub.store.work(|sql| match sql.user(&hub.owner)? {
+        Some(owner) => opened(hub, sql, &owner),
+        None => refuse(401, "usuario inexistente o inactivo"),
+    })
 }
 
 fn me(hub: &Hub, request: &Request) -> Result<Response> {

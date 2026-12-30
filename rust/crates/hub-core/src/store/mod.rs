@@ -346,6 +346,10 @@ impl Sql<'_> {
         self.on(module.definition().setting)
     }
 
+    pub fn set_switch(&self, key: &str, on: bool) -> Result<()> {
+        self.set_setting(key, if on { "1" } else { "0" })
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.run(
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) \

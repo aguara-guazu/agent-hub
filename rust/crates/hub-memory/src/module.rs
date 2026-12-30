@@ -11,7 +11,7 @@ use hub_contracts::schema::Schema;
 use hub_js::JsValue;
 use serde_json::Value;
 
-use crate::caller::Caller;
+use crate::caller::{AgentContext, Caller};
 use crate::cancel::Cancel;
 use crate::error::Error;
 
@@ -86,6 +86,17 @@ pub trait Module: Send + Sync {
 
     fn resume(&self) -> Reply<'_, ()> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// What an agent has to know besides the `result` of an operation it called with `raw`.
+    fn notice<'a>(
+        &'a self,
+        _operation: &'a str,
+        _raw: Option<&'a JsValue>,
+        _result: &'a JsValue,
+        _agent: Option<&'a AgentContext>,
+    ) -> Reply<'a, Option<JsValue>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// After a switch moved: starts or stops what runs in the background.

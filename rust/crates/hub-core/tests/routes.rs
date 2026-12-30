@@ -1,15 +1,18 @@
 //! The same requests to this hub and to 1.0.3, that needs `node` and the compiled packages.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use common::{Folder, item, items, memory, plain, saved, steps};
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 use hmac::{Hmac, Mac};
@@ -24,49 +27,11 @@ use hub_mcp::network;
 use hub_memory::data::{js, object, string};
 use hub_memory::log::Log;
 use hub_memory::{Body, Cancel, Request, Response};
-use regress::Regex;
 use rusqlite::types::ValueRef;
 use sha2::Sha256;
 
 const SECRET: &str = "a secret of the tests, long enough";
 const REDIRECT: &str = "http://127.0.0.1:1/api/oauth/callback";
-
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new(name: &str) -> Self {
-        let folder = format!("hub-core-{name}-{}", std::process::id());
-        let folder = std::env::temp_dir().join(folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        Self(folder)
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A list of steps: `[what, body, {as, save, archive}]`.
-fn steps(name: &str) -> JsValue {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    parse(&std::fs::read_to_string(file.join(name)).unwrap()).unwrap()
-}
-
-fn item(value: &JsValue, index: usize) -> &JsValue {
-    match value {
-        JsValue::Array(items) => items.get(index).unwrap_or(&JsValue::Null),
-        _ => &JsValue::Null,
-    }
-}
-
-fn items(value: &JsValue) -> &[JsValue] {
-    match value {
-        JsValue::Array(items) => items,
-        _ => &[],
-    }
-}
 
 fn token(payload: JsValue, algorithm: &str, secret: &str) -> String {
     let header = object([("alg", js(algorithm))]);
@@ -106,7 +71,7 @@ struct Ours {
 
 impl Ours {
     fn open(folder: &Path, hostname: &str, user_name: &str) -> Self {
-        let hub = Hub::open(Config {
+        let config = Config {
             database: folder.join("hub.db"),
             session_secret: SECRET.to_owned(),
             session_seconds: 3600,
@@ -120,8 +85,11 @@ impl Ours {
                 Box::new(EnvBackend::from_process()),
                 Box::new(FileSecretBackend),
             ])),
+            bootstrap_token: None,
+            update_secret: None,
             log: Arc::new(Log::new(&folder.join("hub.log"))),
-        });
+        };
+        let hub = Hub::open(config, memory(folder, REDIRECT));
         let hub = hub.map_err(|error| error.to_string()).unwrap();
         let mut saved = strangers();
         saved.insert("owner".to_owned(), hub.signer.sign(&hub.owner).unwrap());
@@ -287,28 +255,6 @@ impl Ours {
     }
 }
 
-fn at(value: &JsValue, pointer: &str) -> String {
-    let found = pointer
-        .split('/')
-        .skip(1)
-        .fold(value, |value, key| match key.parse() {
-            Ok(index) => item(value, index),
-            Err(_) => value.get(key).unwrap_or(&JsValue::Null),
-        });
-    string(Some(found)).unwrap_or_default()
-}
-
-/// What `save` asks to keep of an answer, by its name.
-fn saved(answer: &JsValue, more: &JsValue) -> Vec<(String, String)> {
-    let Some(JsValue::Object(names)) = more.get("save") else {
-        return Vec::new();
-    };
-    let pointer = |pointer| string(Some(pointer)).unwrap();
-    let names = names.iter();
-    let names = names.map(|(name, at_)| (name.to_string_lossy(), at(answer, &pointer(at_))));
-    names.collect()
-}
-
 /// The content of a file goes in base64 and with its headers, as in the reference program.
 fn seen(answer: Response) -> JsValue {
     let header = |name: &str| {
@@ -409,41 +355,6 @@ fn matched(what: &str) -> (&'static Endpoint, Request) {
         cancel: Cancel::never(),
     };
     (endpoint, request)
-}
-
-/// Without what is different in every run: the instants, and the ids and hashes by their order of
-/// appearance when they are not `shared`.
-fn plain(answers: &[JsValue], shared: bool) -> Vec<String> {
-    static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)",
-            r"|(?<id>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})",
-            r"|(?<hash>\b[0-9a-f]{64}\b)|(?<token>ahd_[\w-]{43}|(?<=code_challenge=)[\w-]{43}|(?<=\bstate\W{1,3})[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
-        ))
-        .unwrap()
-    });
-    let mut known: HashMap<String, usize> = HashMap::new();
-    let clean = |answer: &JsValue| {
-        let text = stringify(&unzipped(answer));
-        let (mut clean, mut end) = (String::new(), 0);
-        for found in VARIABLE.find_iter(&text) {
-            if shared && !text[..found.start()].ends_with(r#""generated_at":""#) {
-                continue;
-            }
-            clean.push_str(&text[end..found.start()]);
-            end = found.end();
-            if found.named_group("time").is_some() {
-                clean.push_str("TIME");
-                continue;
-            }
-            let next = known.len();
-            let value = text[found.range()].to_owned();
-            let number = known.entry(value).or_insert(next);
-            clean.push_str(&format!("VALUE{number}"));
-        }
-        clean + &text[end..]
-    };
-    answers.iter().map(clean).collect()
 }
 
 struct World {
@@ -556,16 +467,15 @@ async fn compare(worlds: &[(World, Pair)]) -> Vec<Vec<u16>> {
             _ => 0,
         };
         statuses.push(ours.iter().map(status).collect());
-        let mut ours = plain(&ours, world.shared);
+        let text = |answer: &JsValue| stringify(&unzipped(answer));
+        let mut ours = plain(ours.iter().map(text), world.shared);
         for said in &mut ours {
             *said = CLEARER
                 .iter()
                 .fold(said.clone(), |said, more| said.replace(more, ""));
         }
-        let theirs = plain(
-            items(item(theirs.get("answers").unwrap(), index)),
-            world.shared,
-        );
+        let theirs = items(item(theirs.get("answers").unwrap(), index));
+        let theirs = plain(theirs.iter().map(text), world.shared);
         assert_eq!(ours.len(), theirs.len());
         for (step, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
             if ours != theirs {

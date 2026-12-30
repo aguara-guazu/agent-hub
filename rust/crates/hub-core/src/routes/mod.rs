@@ -48,6 +48,12 @@ pub struct Endpoint {
     pub handler: Handler,
 }
 
+impl Endpoint {
+    pub fn takes_archives(&self) -> bool {
+        matches!(self.handler, Handler::Archive(_))
+    }
+}
+
 const fn quick(
     method: &'static str,
     path: &'static str,

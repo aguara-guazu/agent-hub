@@ -5,8 +5,9 @@ use hub_js::{JsValue, parse_date};
 use hub_store::{Param, Row, Transaction};
 
 use crate::connectors::Connections;
-use crate::connectors::google_auth::GMAIL_SCOPE;
+use crate::connectors::google_auth::{GMAIL_SCOPE, GoogleAuth};
 use crate::connectors::http::ProviderHttp;
+use crate::connectors::values::given;
 use crate::data::{Data, js, object, string, truthy};
 use crate::error::Result;
 use crate::jobs::enqueue;
@@ -14,7 +15,7 @@ use crate::module::{Job, JobFailure, JobRun};
 use crate::sql::{flag, json, one, text, write};
 use crate::store::Store;
 
-pub(super) const KINDS: &[&str] = &["sync"];
+pub(super) const KINDS: &[&str] = &["sync", "google_document", "google_repair"];
 
 /// Mail is polled apart from the full Google sync, which reads calendar windows and Meet records
 /// again on every run.
@@ -50,6 +51,7 @@ pub(super) struct Import<'a> {
     /// The secrets of the source, as the vault holds them.
     pub credentials: Data,
     pub http: ProviderHttp,
+    pub google: &'a GoogleAuth,
     pub run: &'a dyn JobRun,
 }
 
@@ -191,7 +193,7 @@ impl Connections {
         Ok(next)
     }
 
-    /// Runs a `sync` job and notes on the source how it ended.
+    /// Runs a job of a source; how a `sync` failed is noted on the source.
     pub(super) async fn run_import(
         &self,
         job: &Job,
@@ -199,8 +201,9 @@ impl Connections {
     ) -> std::result::Result<(), JobFailure> {
         let id = string(job.payload.get("connector_id")).unwrap_or_default();
         let historical = truthy(job.payload.get("since"));
-        let done = self.import(&id, historical, run).await;
+        let done = self.import(job, &id, run).await;
         if let Err(failure) = &done
+            && job.kind == "sync"
             && let Some(error) = &failure.error
         {
             let message = &error.message;
@@ -221,8 +224,8 @@ impl Connections {
 
     async fn import(
         &self,
+        job: &Job,
         id: &str,
-        historical: bool,
         run: &dyn JobRun,
     ) -> std::result::Result<(), JobFailure> {
         let wanted = id.to_owned();
@@ -238,10 +241,6 @@ impl Connections {
         if !enabled {
             return Err(ContractError::new(409, "El conector está pausado").into());
         }
-        // Google and the historical ranges are not imported by this module yet.
-        if historical || connector.provider == "google" {
-            return Err(ContractError::internal().into());
-        }
         let credentials = self.store.context.vault.read(&connector.id);
         let credentials = credentials.map_err(crate::error::Error::Store)?;
         let credentials = Data::new(credentials.as_ref().map(|secret| secret.expose()));
@@ -250,9 +249,30 @@ impl Connections {
             connector,
             credentials,
             http: ProviderHttp::new(self.web.clone(), run.cancel().clone()),
+            google: &self.google,
             run,
         };
+        let asked = |name: &str| string(job.payload.get(name));
+        match job.kind.as_str() {
+            "google_repair" => return import.google_repair().await,
+            "google_document" => {
+                let related = given(job.payload.get("meeting_entity_id"))
+                    .or_else(|| job.payload.get("event_entity_id"));
+                let document = asked("document_id").unwrap_or_default();
+                let related = string(related);
+                return import
+                    .google_document(&document, related.as_deref(), None)
+                    .await;
+            }
+            _ => {}
+        }
+        if truthy(job.payload.get("since")) {
+            let since = asked("since").unwrap_or_default();
+            let until = asked("until").unwrap_or_default();
+            return import.google_range(&since, &until).await;
+        }
         match import.connector.provider.as_str() {
+            "google" => import.google().await?,
             "notion" => import.notion().await?,
             "slack" => import.slack().await?,
             "jira" => import.jira().await?,

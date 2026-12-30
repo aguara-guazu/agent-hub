@@ -853,6 +853,7 @@ impl GatewayServer {
             name: SERVER_NAME.to_owned(),
             version: SERVER_VERSION.to_owned(),
             instructions: Some(format!("{INSTRUCTIONS}{suffix}")),
+            announces_changes: true,
         };
         let tools = Arc::new(GatewayTools(Arc::clone(&self.inner)));
         let server = Server::start(channels, info, tools);
