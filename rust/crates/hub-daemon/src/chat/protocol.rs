@@ -190,8 +190,22 @@ struct Shared {
 enum Signal {
     #[default]
     None,
+    /// Raised on Windows only: Unix sends `SIGINT` to the process directly.
+    Interrupt,
     Terminate,
     Kill,
+}
+
+impl Signal {
+    /// The name 1.0.x reports for a process it ended itself.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Interrupt => Some("SIGINT"),
+            Self::Terminate => Some("SIGTERM"),
+            Self::Kill => Some("SIGKILL"),
+        }
+    }
 }
 
 impl Shared {
@@ -316,6 +330,9 @@ async fn supervise(
     ended: watch::Sender<bool>,
 ) {
     let mut signal = shared.signal.subscribe();
+    // Windows has no signals: a killed process exits with code 1, and 1.0.x reports the signal
+    // that was asked for instead.
+    let mut sent = None;
     let status = loop {
         let wanted = *signal.borrow_and_update();
         match wanted {
@@ -323,7 +340,11 @@ async fn supervise(
             #[cfg(unix)]
             Signal::Terminate => send_signal(shared.pid, rustix::process::Signal::TERM),
             _ => {
-                let _ = child.start_kill();
+                // A process that already ended keeps its own exit code.
+                let running = matches!(child.try_wait(), Ok(None));
+                if child.start_kill().is_ok() && running {
+                    sent = wanted.name();
+                }
             }
         }
         tokio::select! {
@@ -335,7 +356,10 @@ async fn supervise(
             }
         }
     };
-    let reason = status.map_or_else(|failure| failure.to_string(), exit_reason);
+    let reason = match (status, sent) {
+        (Ok(_), Some(name)) if cfg!(windows) => name.to_owned(),
+        (status, _) => status.map_or_else(|failure| failure.to_string(), exit_reason),
+    };
     // What the process wrote before ending may answer the requests in course.
     let drained = async {
         for reader in readers {
@@ -806,8 +830,9 @@ impl ChatProtocol {
             Format::Antigravity => {
                 #[cfg(unix)]
                 send_signal(self.shared.pid, rustix::process::Signal::INT);
-                #[cfg(windows)]
-                self.shared.raise(Signal::Kill);
+                if cfg!(windows) {
+                    self.shared.raise(Signal::Interrupt);
+                }
                 Ok(())
             }
         }
