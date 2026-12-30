@@ -23,7 +23,7 @@ libudx.workspace = true
 peeroxide.workspace = true
 peeroxide-dht.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 zeroize.workspace = true
 
 [lints]
