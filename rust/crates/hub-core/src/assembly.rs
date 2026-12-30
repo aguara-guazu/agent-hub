@@ -16,6 +16,7 @@ use hub_memory::connectors::http::Web;
 use hub_memory::data::{js, object};
 use hub_memory::engines::{Engines, LocalModel, OllamaModel, Program};
 use hub_memory::error::Result;
+use hub_memory::interhub::Interhub;
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::{Neighbors, Projects, Tracking};
 use hub_memory::projects::tasks::jira::Jira;
@@ -95,12 +96,17 @@ impl Engines for Absent {
     }
 }
 
-impl Farewell for Absent {
+/// What else knows of a project that is deleted.
+struct Others {
+    channels: Arc<Interhub>,
+}
+
+impl Farewell for Others {
     fn before(&self, _: &str) -> Reply<'_, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn release(&self, _: &Transaction<'_>, _: &str) -> Result<()> {
-        Ok(())
+    fn release(&self, sql: &Transaction<'_>, project: &str) -> Result<()> {
+        self.channels.release_project(sql, project)
     }
 }
 
@@ -123,8 +129,18 @@ fn modules(
     redirect_url: &str,
 ) -> Vec<Arc<dyn Module>> {
     let (store, web) = (&wiring.store, &outside.web);
+    let book = Book {
+        store: upstream.switches().clone(),
+        owner: upstream.owner().to_owned(),
+    };
+    let chat = chat(store, &book);
+    let channels = Interhub::new(store.clone(), chat.clone());
     let changes = wiring.sharing.clone();
-    let sharing = Arc::new(Sharing::connected(store.clone(), changes, None));
+    let sharing = Sharing::connected(store.clone(), changes, Some(channels.clone()));
+    if let Some(network) = sharing.network() {
+        channels.attach(network.clone());
+    }
+    let sharing = Arc::new(sharing);
     let google = Arc::new(GoogleAuth::new(
         store.context.vault.clone(),
         web.clone(),
@@ -137,7 +153,7 @@ fn modules(
     let projects = Projects::new(
         store.clone(),
         Neighbors {
-            farewell: Arc::new(Absent),
+            farewell: Arc::new(Others { channels }),
             infer: outside.infer.clone(),
             media: transcriptions.clone(),
             tracking: Arc::new(Absent),
@@ -150,10 +166,6 @@ fn modules(
             },
         },
     );
-    let book = Book {
-        store: upstream.switches().clone(),
-        owner: upstream.owner().to_owned(),
-    };
     let mut modules: Vec<Arc<dyn Module>> = vec![
         Arc::new(Skills),
         Arc::new(projects),
@@ -162,20 +174,24 @@ fn modules(
         Arc::new(System::new(store.clone(), None)),
         sharing,
     ];
-    modules.extend(agents(store, outside, book));
+    modules.extend(agents(chat, outside, book));
     modules
 }
 
-fn agents(store: &Store, outside: &Outside, book: Book) -> [Arc<dyn Module>; 2] {
-    let (quotas, allowed) = (book.clone(), book.clone());
-    let quotas = Arc::new(move |agent: &str| quotas.offers(agent, &["usage_status"]));
+fn chat(store: &Store, book: &Book) -> Chat {
+    let book = book.clone();
+    let quotas = Arc::new(move |agent: &str| book.offers(agent, &["usage_status"]));
+    Chat::new(store.clone(), Timing::default(), quotas)
+}
+
+fn agents(chat: Chat, outside: &Outside, book: Book) -> [Arc<dyn Module>; 2] {
+    let allowed = book.clone();
     let reach = Reach {
         programs: outside.programs.clone(),
         workers: None,
         neighbours: None,
         allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
     };
-    let chat = Chat::new(store.clone(), Timing::default(), quotas);
     let book = Arc::new(book);
     [
         Arc::new(Usage::new(chat.clone(), book.clone())),
