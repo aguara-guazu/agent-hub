@@ -27,13 +27,8 @@ patterns! {
     FROM_LINE = r"^\s*(from|de):\s.+$", "i";
     SENT_LINE = r"^\s*(sent|enviado|date|fecha):\s", "i";
     QUOTE_LINE = r"^\s*>", "";
-    HIDDEN = r"<(head|style|script)\b[\s\S]*?<\/\1>", "i";
-    GMAIL_QUOTE = r#"<div[^>]+class="?[^">]*gmail_quote"#, "i";
-    BLOCKQUOTE = r"<blockquote\b[^>]*>(?:(?!<blockquote\b)[\s\S])*?<\/blockquote>", "i";
     LINE_BREAK = r"<br\s*\/?>", "i";
     BLOCK_END = r"<\/(p|div|li|tr|h[1-6]|table|ul|ol)>", "i";
-    ITEM = r"<li\b[^>]*>", "i";
-    TAG = r"<[^>]+>", "";
     ENTITY = r"&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]+);", "i";
 }
 
@@ -192,14 +187,164 @@ fn numbered(entity: &str) -> Option<String> {
         .then(|| char::from_u32(code).unwrap_or('\u{fffd}').to_string())
 }
 
+// The markup is read by hand: a backtracking pattern takes quadratic time on a mail full of tags
+// that never close, and anyone who writes to the mailbox chooses its content.
+
+/// Where the next `needle` starts at or after `from`. The answer is kept while it lies ahead.
+struct Ahead<'a> {
+    text: &'a str,
+    needle: &'a str,
+    found: Option<usize>,
+    searched: bool,
+}
+
+impl<'a> Ahead<'a> {
+    fn new(text: &'a str, needle: &'a str) -> Self {
+        Self {
+            text,
+            needle,
+            found: None,
+            searched: false,
+        }
+    }
+
+    fn at(&mut self, from: usize) -> Option<usize> {
+        let stale = self.found.is_some_and(|found| found < from);
+        if !self.searched || stale {
+            self.searched = true;
+            self.found = self.text[from..].find(self.needle).map(|at| at + from);
+        }
+        self.found
+    }
+}
+
+/// Whether what follows a tag name at `at` ends it, as `\b` tells.
+fn ends_name(text: &str, at: usize) -> bool {
+    let next = text.as_bytes().get(at);
+    next.is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+}
+
+/// `text` with every range `cut` answers from a `<` replaced by `with`. `cut` receives the text in
+/// lowercase and the position of the `<`, in increasing order, and tells where the match ends.
+fn cut_tags(text: &str, with: &str, mut cut: impl FnMut(&str, usize) -> Option<usize>) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, _) in lower.match_indices('<') {
+        if at < from {
+            continue;
+        }
+        if let Some(end) = cut(&lower, at) {
+            out.push_str(&text[from..at]);
+            out.push_str(with);
+            from = end;
+        }
+    }
+    out + &text[from..]
+}
+
+/// `<(head|style|script)\b[\s\S]*?<\/\1>`.
+fn drop_hidden(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut blocks = [
+        ("<head", Ahead::new(&lower, "</head>")),
+        ("<style", Ahead::new(&lower, "</style>")),
+        ("<script", Ahead::new(&lower, "</script>")),
+    ];
+    cut_tags(html, "", |text, at| {
+        blocks.iter_mut().find_map(|(open, close)| {
+            let after = at + open.len();
+            if !text[at..].starts_with(*open) || !ends_name(text, after) {
+                return None;
+            }
+            close.at(after).map(|found| found + close.needle.len())
+        })
+    })
+}
+
+/// `<blockquote\b[^>]*>(?:(?!<blockquote\b)[\s\S])*?<\/blockquote>`: the innermost quotes.
+fn drop_quotes(html: &str) -> String {
+    const OPEN: &str = "<blockquote";
+    const CLOSE: &str = "</blockquote>";
+    let lower = html.to_ascii_lowercase();
+    let opens: Vec<usize> = lower
+        .match_indices(OPEN)
+        .map(|(at, _)| at)
+        .filter(|at| ends_name(&lower, at + OPEN.len()))
+        .collect();
+    let mut tag_end = Ahead::new(&lower, ">");
+    let mut close = Ahead::new(&lower, CLOSE);
+    cut_tags(html, "", |_, at| {
+        let index = opens.binary_search(&at).ok()?;
+        let body = tag_end.at(at + OPEN.len())? + 1;
+        let end = close.at(body)?;
+        let later = &opens[index + 1..];
+        let nested = later.get(later.partition_point(|open| *open < body));
+        nested
+            .is_none_or(|open| *open > end)
+            .then_some(end + CLOSE.len())
+    })
+}
+
+/// Where `<div[^>]+class="?[^">]*gmail_quote` starts.
+fn gmail_quote(html: &str) -> Option<usize> {
+    let lower = html.to_ascii_lowercase();
+    let mut searched = 0;
+    for (at, open) in lower.match_indices("<div") {
+        // An earlier `<div` of the same tag covers everything a later one could match.
+        if at < searched {
+            continue;
+        }
+        let start = at + open.len();
+        let end = lower[start..]
+            .find('>')
+            .map_or(lower.len(), |end| end + start);
+        searched = end;
+        let tag = &lower.as_bytes()[start..end];
+        let (mut quote, mut value) = (None, None);
+        for index in 0..tag.len() {
+            if index > 0 && tag[..index].ends_with(b"class=") && index > "class=".len() {
+                value = Some(index);
+            }
+            let in_value = value.is_some_and(|value| quote.is_none_or(|quote| value >= quote));
+            if in_value && tag[index..].starts_with(b"gmail_quote") {
+                return Some(at);
+            }
+            if tag[index] == b'"' {
+                quote = Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// `<li\b[^>]*>` as the mark of an item.
+fn mark_items(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut tag_end = Ahead::new(&lower, ">");
+    cut_tags(html, "- ", |text, at| {
+        let item = text[at..].starts_with("<li") && ends_name(text, at + 3);
+        item.then(|| tag_end.at(at + 3).map(|end| end + 1))?
+    })
+}
+
+/// `<[^>]+>`.
+fn drop_tags(html: &str) -> String {
+    let mut tag_end = Ahead::new(html, ">");
+    cut_tags(html, "", |_, at| {
+        let end = tag_end.at(at + 1)?;
+        (end > at + 1).then_some(end + 1)
+    })
+}
+
 /// Drops head, style, script and quote blocks, keeps block boundaries as line breaks.
 pub(super) fn html_to_text(html: &str) -> String {
-    let mut value = swap(html, &HIDDEN, "");
-    if let Some(found) = GMAIL_QUOTE.as_ref().and_then(|quote| quote.find(&value)) {
-        value.truncate(found.start());
+    let mut value = drop_hidden(html);
+    if let Some(start) = gmail_quote(&value) {
+        value.truncate(start);
     }
     loop {
-        let next = swap(&value, &BLOCKQUOTE, "");
+        let next = drop_quotes(&value);
         if next == value {
             break;
         }
@@ -207,8 +352,8 @@ pub(super) fn html_to_text(html: &str) -> String {
     }
     let value = swap(&value, &LINE_BREAK, "\n");
     let value = swap(&value, &BLOCK_END, "\n");
-    let value = swap(&value, &ITEM, "- ");
-    let value = swap(&value, &TAG, "");
+    let value = mark_items(&value);
+    let value = drop_tags(&value);
     let value = match ENTITY.as_ref() {
         Some(entity) => replace(&value, entity, |found| {
             let name = found.group(1).map(|range| &value[range])?;
