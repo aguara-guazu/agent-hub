@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stat {
@@ -13,6 +14,14 @@ pub(crate) struct Stat {
     pub dev: u64,
     pub ino: u64,
     pub links: u64,
+}
+
+/// Nanoseconds since the epoch, negative before it, as `BigIntStats` reports times.
+pub(crate) fn nanoseconds(time: SystemTime) -> String {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos().to_string(),
+        Err(before) => format!("-{}", before.duration().as_nanos()),
+    }
 }
 
 #[cfg(unix)]
@@ -141,4 +150,12 @@ pub(crate) fn owned_by_caller(info: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: `getuid` takes no arguments and cannot fail.
     info.uid() == unsafe { libc::getuid() }
+}
+
+/// The user whose files this process can touch.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) fn effective_user() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
 }

@@ -319,7 +319,7 @@ fn copy_file(from: &Path, to: &Path, deadline: Deadline, meter: &CopyMeter<'_>) 
     }
 }
 
-pub(super) fn private_directory(path: &Path, recursive: bool) -> Result<()> {
+pub(crate) fn private_directory(path: &Path, recursive: bool) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
     #[cfg(unix)]

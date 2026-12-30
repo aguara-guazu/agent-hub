@@ -32,7 +32,7 @@ fn size(path: &Path, visited: &dyn Fn()) -> Result<u128> {
 }
 
 /// Refuses when the volume of `directory` cannot hold the copies of a backup.
-pub(super) fn require_backup_space(
+pub(crate) fn require_backup_space(
     directory: &Path,
     databases: &[PathBuf],
     roots: &[PathBuf],

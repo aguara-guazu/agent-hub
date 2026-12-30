@@ -5,6 +5,7 @@
 
 use crate::engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
 use crate::locks::{LockOptions, acquire_file_locks};
+use crate::paths::sibling;
 use crate::value::{Cell, Param, Row};
 use crate::{Error, Result};
 use flate2::Compression;
@@ -15,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
@@ -75,12 +76,6 @@ fn fresh_schema() -> Option<String> {
     };
     let hash = hex::encode(Sha256::digest(MIGRATIONS_JSON.as_bytes()));
     (text("hash")? == hash).then(|| text("sql")).flatten()
-}
-
-fn sibling(file: &Path, suffix: &str) -> PathBuf {
-    let mut name = file.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 /// On Windows the separators, the drive and the verbatim prefix travel escaped, so `SQLite`

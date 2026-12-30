@@ -10,6 +10,13 @@ use std::path::{Path, PathBuf};
 pub const MEMORY_FILE: &str = "memory-v1.sqlite";
 pub const PREVIOUS_MEMORY_FILE: &str = "memory.sqlite";
 
+/// The file beside `file` that has its name and `suffix`.
+pub(crate) fn sibling(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileIdentity {
     pub path: PathBuf,

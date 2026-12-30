@@ -23,11 +23,15 @@ pub fn set_event_sink(sink: EventSink) {
     let _ = EVENTS.set(sink);
 }
 
+pub(crate) fn event(directory: &Path, component: &str, event: &str, fields: &[(&str, JsValue)]) {
+    if let Some(sink) = EVENTS.get() {
+        sink(directory, component, event, fields);
+    }
+}
+
 /// An event of the `backup` component.
 pub(crate) fn backup_event(directory: &Path, event: &str, fields: &[(&str, JsValue)]) {
-    if let Some(sink) = EVENTS.get() {
-        sink(directory, "backup", event, fields);
-    }
+    self::event(directory, "backup", event, fields);
 }
 
 /// Engine messages name schema objects; system errors are reduced to their kind so that no path
