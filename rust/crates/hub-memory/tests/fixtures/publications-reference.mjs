@@ -3,7 +3,7 @@
 //          <dir>/case-N/memory the memory each case starts from.
 //   accept <file> receives the documents of <file> as the maintainer and prints what is left.
 import { createHash, randomUUID } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -59,14 +59,14 @@ if (target === "accept") {
   for (const item of documents) received.push(await world.sharing.receive(item, via))
   const applied = await world.sharing.applyPending()
   const titles = async (query) => (await world.db.query(query)).map((row) => row.title).sort()
-  process.stdout.write(JSON.stringify({ received, applied,
+  const answer = JSON.stringify({ received, applied,
     sources: await titles("SELECT e.title FROM sources s JOIN entities e ON e.id=s.entity_id"),
     facts: await titles("SELECT title FROM entities WHERE kind='fact'"),
     collections: await titles("SELECT title FROM entities WHERE kind='collection'"),
     tasks: await titles("SELECT title FROM tasks"),
-    files: (await world.db.query("SELECT count(*) AS n FROM entities WHERE data->>'$.attachment.sha256' IS NOT NULL"))[0].n }))
+    files: (await world.db.query("SELECT count(*) AS n FROM entities WHERE data->>'$.attachment.sha256' IS NOT NULL"))[0].n })
   await world.db.close()
-  rmSync(scratch, { recursive: true, force: true })
+  await new Promise((done) => process.stdout.write(answer, done))
   process.exit(0)
 }
 
@@ -366,5 +366,4 @@ for (const [index, item] of cases.entries()) {
 await owner.db.close()
 await maintainer.db.close()
 writeFileSync(join(target, "cases.json"), JSON.stringify({ project: PROJECT, team, queries, fixed: [PROJECT, ...everything.map((item) => item.id)], cases }))
-rmSync(scratch, { recursive: true, force: true })
 process.exit(0)

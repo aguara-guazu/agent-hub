@@ -3,7 +3,7 @@
 //                 empty migrated memory into <dir>/empty.
 //   accept <file> runs the steps of <file> and prints what 1.0.3 answers to them.
 import { randomUUID } from "node:crypto"
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -114,8 +114,7 @@ if (mode === "accept") {
   const cases = JSON.parse(readFileSync(target, "utf8"))
   const answers = []
   for (const item of cases) answers.push(await replay(item))
-  process.stdout.write(JSON.stringify(answers))
-  rmSync(scratch, { recursive: true, force: true })
+  await new Promise((done) => process.stdout.write(JSON.stringify(answers), done))
   process.exit(0)
 }
 
@@ -259,5 +258,4 @@ for (const item of cases) {
 }
 await owner.db.close()
 writeFileSync(join(target, "cases.json"), JSON.stringify({ project: PROJECT, team, people: [A, B, R, D, S], cases }))
-rmSync(scratch, { recursive: true, force: true })
 process.exit(0)

@@ -390,18 +390,19 @@ fn backups() -> Vec<World> {
         folder.sql(&["INSERT INTO entities(id,kind,title) VALUES\
              ('00000000-0000-4000-8000-0000000000a1','project','A')"]);
     };
-    let mut worlds = vec![world("backups", all, filled)];
-    if cfg!(unix) {
+    let worlds = vec![world("backups", all, filled)];
+    #[cfg(unix)]
+    let worlds = {
+        use std::os::unix::fs::PermissionsExt;
         let closed = vec![copy(), from("DIRECTORY/cerrado.ahb"), from("LAST_PATH")];
-        worlds.push(world("closed", closed, |folder| {
+        let closed = world("closed", closed, |folder| {
             let file = folder.0.join("cerrado.ahb");
             std::fs::write(&file, "AHUBSNAP1\n").unwrap();
-            let mut access = std::fs::metadata(&file).unwrap().permissions();
-            #[cfg(unix)]
-            std::os::unix::fs::PermissionsExt::set_mode(&mut access, 0);
-            std::fs::set_permissions(&file, access).unwrap();
-        }));
-    }
+            let nobody = std::fs::Permissions::from_mode(0);
+            std::fs::set_permissions(&file, nobody).unwrap();
+        });
+        worlds.into_iter().chain([closed]).collect()
+    };
     worlds
 }
 
@@ -1945,7 +1946,9 @@ async fn a_damaged_file_is_told_and_not_read_forever() {
     let failed = async || {
         let memory = memory(&folder);
         memory.open().await.unwrap().start();
-        for _ in 0..200 {
+        // The clock of the test runs ahead of the thread that reads the file.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let status = memory.status().await.unwrap().to_serde();
             if status.get("code").is_some() {
