@@ -18,6 +18,7 @@ mod platform;
 mod process;
 pub mod restore;
 mod secret;
+pub mod sequences;
 pub mod snapshot;
 mod value;
 pub mod vault;

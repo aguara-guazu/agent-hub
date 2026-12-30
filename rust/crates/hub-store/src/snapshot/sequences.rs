@@ -1,56 +1,9 @@
-//! The sequence floor a restored memory must respect, as `sharing/sequences.ts` keeps it.
+//! Raises the sequences of a restored memory to the floor of [`crate::sequences`].
 
-use crate::vault::Vault;
+use crate::sequences::{Log, MAX_SAFE};
 use crate::{Error, Result};
-use hub_js::JsValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
-use std::time::Duration;
-
-const LOGS: [&str; 2] = ["shared_events", "interhub_events"];
-const MAX_SAFE: i64 = (1 << 53) - 1;
-
-fn safe(value: f64) -> Option<i64> {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    (value.fract() == 0.0 && value.abs() <= MAX_SAFE as f64).then_some(value as i64)
-}
-
-/// Floor of each event log, recorded outside the restore set.
-pub(super) fn sequence_floor(vault: &Vault) -> Result<[i64; 2]> {
-    let legacy = vault.read("p2p-sequence-floor")?;
-    let mut database = Connection::open(vault.directory().join("p2p-reservations.sqlite"))?;
-    database.busy_timeout(Duration::from_secs(5))?;
-    database.execute_batch(
-        "PRAGMA synchronous=FULL;
-         CREATE TABLE IF NOT EXISTS floors(kind TEXT PRIMARY KEY,seq INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS pending(kind TEXT,seq INTEGER,PRIMARY KEY(kind,seq));
-         CREATE TABLE IF NOT EXISTS voided(kind TEXT,seq INTEGER,PRIMARY KEY(kind,seq));",
-    )?;
-    let transaction =
-        database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let mut floor = [0; 2];
-    for (slot, kind) in floor.iter_mut().zip(LOGS) {
-        let recorded = legacy
-            .as_ref()
-            .and_then(|value| value.expose().get("local_seq")?.get(kind));
-        let seq = match recorded {
-            None | Some(JsValue::Null) => Some(0),
-            Some(JsValue::Number(x)) => safe(*x).filter(|seq| *seq >= 0),
-            Some(_) => None,
-        }
-        .ok_or_else(|| Error::rejected("invalid_sequence_floor"))?;
-        transaction.execute(
-            "INSERT INTO floors VALUES(?1,?2) ON CONFLICT(kind) DO UPDATE \
-             SET seq=max(seq,excluded.seq) WHERE seq<excluded.seq",
-            params![kind, seq],
-        )?;
-        *slot = transaction.query_row("SELECT seq FROM floors WHERE kind=?1", [kind], |row| {
-            row.get(0)
-        })?;
-    }
-    transaction.commit()?;
-    Ok(floor)
-}
 
 fn has_table(database: &Connection, name: &str) -> Result<bool> {
     Ok(database
@@ -76,7 +29,7 @@ fn raise(database: &Connection, floor: [i64; 2]) -> Result<()> {
         return Ok(());
     }
     let tracked = has_table(database, "p2p_sequence_state")?;
-    for (portable, table) in floor.into_iter().zip(LOGS) {
+    for (portable, table) in floor.into_iter().zip(Log::ALL.map(Log::table)) {
         let stored: i64 = if tracked {
             database
                 .query_row(
