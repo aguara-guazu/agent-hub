@@ -23,6 +23,7 @@ flate2.workspace = true
 half.workspace = true
 hex.workspace = true
 hmac.workspace = true
+libsqlite3-sys.workspace = true
 md-5.workspace = true
 regress.workspace = true
 rusqlite.workspace = true
