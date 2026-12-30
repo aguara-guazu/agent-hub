@@ -1,13 +1,34 @@
 //! What the brief and the close share. Dates are those of the zone of the computer.
 
 pub mod brief;
+pub mod close;
+pub mod project;
 
 use hub_js::{JsValue, parse_date, utf16_len};
+use serde_json::{Value, json};
 
-use super::contract::AttentionLine;
+use super::contract::{AttentionLine, RunPackage, Section};
 use super::time::{local_day, local_instant, local_iso};
 use crate::data::{hash, string};
 use crate::module::Reply;
+
+const SYNTHESIS_INPUT: usize = 60_000;
+
+fn section(id: &str, title: &str, data: &Value, as_of: &str, model_visible: bool) -> Section {
+    Section {
+        id: id.into(),
+        title: title.into(),
+        data: JsValue::from(data),
+        sources: vec![JsValue::from(&json!({ "as_of": as_of }))],
+        model_visible,
+    }
+}
+
+/// The data of a section, `null` when the package lacks it.
+fn data_of(package: &RunPackage, id: &str) -> Value {
+    let found = package.sections.iter().find(|section| section.id == id);
+    found.map_or(Value::Null, |section| section.data.to_serde())
+}
 
 const ACTION_KINDS: [&str; 4] = [
     "jira_worklog",

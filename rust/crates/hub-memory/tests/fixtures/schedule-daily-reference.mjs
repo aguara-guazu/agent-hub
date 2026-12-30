@@ -18,6 +18,8 @@ const { MemoryDatabase } = await load("database.js")
 const { MemoryStore } = await load("store.js")
 const { ScheduleStore } = await load("schedules/schedule-store.js")
 const { dailyTemplates } = await load("daily-templates.js")
+const { statusSynthesisSchema } = await load("projects/project-status.js")
+const { closeSynthesisSchema } = await load("daily-close.js")
 
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
@@ -33,6 +35,32 @@ for (const step of JSON.parse(readFileSync(steps, "utf8"))) {
   let answer = null
   if (step.clock) now = Real.parse(step.clock)
   else if (step.sql) await db.query(step.sql)
+  else if (step.dump) answer = await db.query(step.dump)
+  else if (step.status || step.close) {
+    const { id, account, activated, pushes, assignees, automation, workday_hours, answer: told, model, ...ctx } = step.status ?? step.close
+    const entry = template(id)
+    const failing = (value) => async () => {
+      if (value === null) throw new Error("unreadable")
+      return value
+    }
+    const attention = step.close && automation !== false ? { activated_projects: failing(activated), push_candidates: failing(pushes) } : {}
+    const assigneeOf = async (key) => {
+      const seen = assignees?.[key] ?? [null, false]
+      if (seen === "error") throw new Error("unreadable")
+      return { account_id: seen[0], verified: seen[1] }
+    }
+    const deps = { store: memory, now: () => new Date(), statusProjects: () => store.statusProjects(), attention, options: { workday_hours },
+      ...(account === undefined ? {} : { jira: { ownerAccountId: async () => account, assigneeOf } }) }
+    const collected = await entry.collect({ ...ctx, params: {}, instructions: "" }, deps)
+    const wanted = entry.synthesize.when(collected) ? { system: entry.synthesize.system, output: entry.synthesize.output, max_input_chars: entry.synthesize.max_input_chars } : null
+    const accepted = told !== null && (step.status ? statusSynthesisSchema : closeSynthesisSchema).safeParse(told).success
+    const draft = entry.render(ctx, collected, told, model ? { model } : {})
+    for (const writer of draft.writers ?? []) await writer.write(db)
+    const versions = []
+    for (const snapshot of draft.snapshots ?? []) versions.push([snapshot.project_id, await snapshot.write(db)])
+    answer = { project_ids: collected.project_ids, remote_allowed: collected.remote_allowed, sections: collected.sections, synthesis: wanted, accepted,
+      draft: { kind: draft.kind, title: draft.title, body_md: draft.body_md, items: draft.items, proposed_effects: draft.proposed_effects ?? [] }, versions }
+  }
   else {
     const { id, account, pending, carryover, ...ctx } = step.brief
     const entry = template(id)

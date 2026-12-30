@@ -165,7 +165,14 @@ pub trait Template: Send + Sync {
         None
     }
 
-    fn render(&self, run: &RunContext, package: &RunPackage, synthesis: Option<&JsValue>) -> Draft;
+    /// `model` is the one that answered `synthesis`.
+    fn render(
+        &self,
+        run: &RunContext,
+        package: &RunPackage,
+        synthesis: Option<&JsValue>,
+        model: Option<&str>,
+    ) -> Draft;
 
     /// Whether an answer has the form [`Template::synthesis`] asked for.
     fn accepts(&self, _answer: &JsValue) -> bool {

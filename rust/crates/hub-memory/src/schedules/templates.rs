@@ -95,7 +95,13 @@ impl Template for Reminder {
         Box::pin(async { Ok(package) })
     }
 
-    fn render(&self, run: &RunContext, package: &RunPackage, _: Option<&JsValue>) -> Draft {
+    fn render(
+        &self,
+        run: &RunContext,
+        package: &RunPackage,
+        _: Option<&JsValue>,
+        _: Option<&str>,
+    ) -> Draft {
         let message = package
             .sections
             .first()
@@ -240,7 +246,13 @@ impl Template for CustomSynthesis {
         validated(&schema, answer).is_some()
     }
 
-    fn render(&self, run: &RunContext, package: &RunPackage, synthesis: Option<&JsValue>) -> Draft {
+    fn render(
+        &self,
+        run: &RunContext,
+        package: &RunPackage,
+        synthesis: Option<&JsValue>,
+        _: Option<&str>,
+    ) -> Draft {
         let summary = synthesis
             .and_then(|answer| answer.get("summary"))
             .filter(|summary| truthy(Some(summary)));
