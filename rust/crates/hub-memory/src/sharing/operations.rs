@@ -1,6 +1,7 @@
 //! The tools of the shared projects, and what they offer to the rest of the memory.
 
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
@@ -524,12 +525,16 @@ impl Module for Sharing {
     fn close(&self) -> Reply<'_, ()> {
         Box::pin(async move {
             if let Some(services) = &self.services {
-                services.close().await;
+                // The peers notice by themselves that nobody answers.
+                let _ = tokio::time::timeout(CLOSE_LIMIT, services.close()).await;
             }
             Ok(())
         })
     }
 }
+
+/// How long the peers are waited for when the hub closes.
+const CLOSE_LIMIT: Duration = Duration::from_secs(3);
 
 impl Forum for Sharing {
     fn open(&self) -> bool {

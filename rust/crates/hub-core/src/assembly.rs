@@ -131,7 +131,8 @@ fn modules(
     redirect_url: &str,
 ) -> Vec<Arc<dyn Module>> {
     let (store, web) = (&wiring.store, &outside.web);
-    let sharing = Arc::new(Sharing::new(store.clone()));
+    let changes = wiring.sharing.clone();
+    let sharing = Arc::new(Sharing::connected(store.clone(), changes, None));
     let google = Arc::new(GoogleAuth::new(
         store.context.vault.clone(),
         web.clone(),
