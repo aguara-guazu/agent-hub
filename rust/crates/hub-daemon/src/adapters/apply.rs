@@ -97,13 +97,26 @@ fn write(
         let intended = content_digest(&change.path, &content, &change.region)?;
         let mode = files::mode_of(&target).unwrap_or(change.mode);
         let backup = files::backup(&change.home, &change.path, &target)?;
+        let previous = manifest.intended(&change.path, &change.region);
         if let Some(digest) = &intended {
             manifest.intend(&change.path, &change.region, digest)?;
         }
-        let replaced = files::replace(&target, content.as_bytes(), mode, || {
+        // Content of the hub alone is written as planned; an edited file keeps its format.
+        let content = match (&before, edit) {
+            (
+                Some(found),
+                Edit::JsonValue(_) | Edit::JsonList(_) | Edit::JsonHooks(_) | Edit::Toml(_),
+            ) => files::keep_format(found, &content),
+            _ => content.into_bytes(),
+        };
+        let replaced = files::replace(&target, &content, mode, || {
             bytes(&change.path).is_ok_and(|now| now == before)
-        })?;
-        if replaced {
+        });
+        if !matches!(replaced, Ok(true)) {
+            manifest.withdraw(&change.path, &change.region, previous);
+        }
+        if replaced? {
+            files::remember(&change.home, &change.path, before.as_deref(), &content)?;
             if let Some(backup) = backup {
                 applied.backups.push((shown(&change.path), shown(&backup)));
             }
@@ -115,6 +128,15 @@ fn write(
 }
 
 fn link(change: &FileChange, target: &Path, manifest: &mut Manifest) -> Result<(), Failure> {
+    let previous = manifest.intended(&change.path, &change.region);
+    let linked = create_link(change, target, manifest);
+    if linked.is_err() {
+        manifest.withdraw(&change.path, &change.region, previous);
+    }
+    linked
+}
+
+fn create_link(change: &FileChange, target: &Path, manifest: &mut Manifest) -> Result<(), Failure> {
     let intended = object([("symlink", text(&target.to_string_lossy()))]);
     if let Some(digest) = digest(Some(&intended)) {
         manifest.intend(&change.path, &change.region, &digest)?;
@@ -156,7 +178,11 @@ fn link(change: &FileChange, target: &Path, manifest: &mut Manifest) -> Result<(
 
 /// Removes what the change points at. A directory with something the hub did not write keeps it:
 /// only the files recorded one by one are removed.
-fn delete(change: &FileChange, manifest: &Manifest, applied: &mut Applied) -> Result<(), Failure> {
+pub(crate) fn delete(
+    change: &FileChange,
+    manifest: &Manifest,
+    applied: &mut Applied,
+) -> Result<bool, io::Error> {
     let path = &change.path;
     let whole = is_symlink(path)
         || !path.is_dir()
@@ -166,11 +192,22 @@ fn delete(change: &FileChange, manifest: &Manifest, applied: &mut Applied) -> Re
     if whole {
         files::remove_path(path)?;
         applied.removed.push(shown(path));
-        return Ok(());
+        return Ok(true);
     }
     let mut kept = false;
+    let mut in_course = false;
     let mut own_files = Vec::new();
     for (_, file) in files_under(path)? {
+        let leftover = files::temporary_target(&file)
+            .is_some_and(|target| manifest.knows(&target, &change.region));
+        if leftover {
+            if is_stale(&file) {
+                fs::remove_file(&file)?;
+            } else {
+                in_course = true;
+            }
+            continue;
+        }
         let found = fs::read(&file).map(|bytes| object([("file", text(&sha256(&bytes)))]));
         let found = found.ok().and_then(|value| digest(Some(&value)));
         let own = !is_symlink(&file)
@@ -183,17 +220,26 @@ fn delete(change: &FileChange, manifest: &Manifest, applied: &mut Applied) -> Re
             kept = true;
         }
     }
-    if !kept && fs::remove_dir(path).is_ok() {
+    if !kept && !in_course && fs::remove_dir(path).is_ok() {
         applied.removed.push(shown(path));
-        return Ok(());
+        return Ok(true);
     }
     applied.removed.extend(own_files);
+    if !kept && in_course {
+        return Ok(false);
+    }
     applied.drift.push(DriftItem::new(
         path,
         change.region.label(),
         "tiene contenido que el hub no escribió; se quita solo lo propio",
     ));
-    Ok(())
+    Ok(true)
+}
+
+pub(crate) fn is_stale(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .and_then(|info| info.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= STALE_TEMPORARY))
 }
 
 fn carry_out(
@@ -214,7 +260,11 @@ fn carry_out(
             link(change, target, manifest)?;
             applied.written.push(shown(&change.path));
         }
-        Action::Delete => delete(change, manifest, applied)?,
+        Action::Delete => {
+            if !delete(change, manifest, applied)? {
+                return Ok(());
+            }
+        }
     }
     if change.action == Action::Delete {
         manifest.forget_under(&change.path);

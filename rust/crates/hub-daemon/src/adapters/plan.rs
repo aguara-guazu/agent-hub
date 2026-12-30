@@ -461,14 +461,12 @@ impl Planner<'_> {
         }
     }
 
-    /// Links `path` to `target`. `adopt` records an identical link that another tool left, so
-    /// that the hub removes it when the skill is turned off. `copy` is the digest of a copy made
+    /// Links `path` to `target`. An identical link already there is of the person. `copy` is the digest of a copy made
     /// where links are not allowed, when `target` does not exist yet.
     pub fn symlink(
         &self,
         path: &Path,
         target: &Path,
-        adopt: bool,
         copy: Option<JsValue>,
         summary: &str,
     ) -> Plan {
@@ -496,12 +494,19 @@ impl Planner<'_> {
             summary => summary.to_owned(),
         };
         if current_digest == desired || same_target {
-            if !adopt || self.manifest.digest_for(path, &region).is_some() {
+            // Only the record of a write in course proves that the hub made the link.
+            let recorded = self.manifest.digest_for(path, &region).is_some();
+            let interrupted = current_digest.is_some()
+                && self
+                    .manifest
+                    .expected(path, &region, current_digest.as_deref())
+                    == current_digest;
+            if recorded || !interrupted {
                 return Plan::default();
             }
             let mut change = self.change(path, region, Action::Adopt);
             change.expected_digest = current_digest;
-            change.summary = format!("{summary} (enlace existente adoptado)");
+            change.summary = format!("{summary} (enlace de una escritura interrumpida registrado)");
             return Plan {
                 changes: vec![change],
                 drift: Vec::new(),

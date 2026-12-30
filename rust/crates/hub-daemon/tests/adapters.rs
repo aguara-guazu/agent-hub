@@ -64,7 +64,10 @@ fn tree(root: &Path) -> Value {
                 let target = std::fs::read_link(&path).unwrap();
                 found.insert(name, json!({ "link": target }));
             } else if info.is_dir() {
-                pending.push(path);
+                // The write history is only of the Rust daemon.
+                if name != ".agenthub/history" {
+                    pending.push(path);
+                }
             } else {
                 let mode = info.permissions().mode() & 0o777;
                 let content = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
@@ -245,12 +248,16 @@ fn scenario(kind: &str) -> Vec<Value> {
 }
 
 /// The TOML writers lay the file out differently, so it is compared as `@iarna` reads it: by the
-/// digests of the manifest, which both record alike.
+/// digests of the manifest, which both record alike. The byte order mark and the final line break
+/// are left out: the Rust daemon keeps those of the person.
 fn comparable(mut outcome: Value) -> Value {
     if let Some(tree) = outcome["tree"].as_object_mut() {
         for (path, entry) in tree.iter_mut() {
             if path.ends_with("config.toml") || path.contains("config.toml.") {
                 entry["text"] = Value::Null;
+            } else if let Some(text) = entry["text"].as_str() {
+                let text = text.trim_start_matches('\u{feff}').trim_end_matches('\n');
+                entry["text"] = json!(text);
             }
         }
     }

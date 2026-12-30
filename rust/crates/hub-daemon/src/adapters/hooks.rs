@@ -193,27 +193,10 @@ impl Hooks<'_> {
 
     /// The script that starts a client inside a chat session of the hub.
     fn launcher(&self) -> Plan {
-        let name = match self.planner.cli_kind {
-            "claude_code" => "claude",
-            "opencode" => "opencode",
-            "codex_cli" => "codex",
-            "gemini_cli" => "gemini",
-            "antigravity" => "agy",
-            "kiro" => "kiro",
-            _ => return Plan::default(),
-        };
-        if !self.chat {
+        let path = launcher_path(self.planner.cli_kind, self.planner.home, self.windows);
+        let Some(path) = path.filter(|_| self.chat) else {
             return Plan::default();
-        }
-        let (directory, suffix) = match self.windows {
-            true => (".agenthub/bin", ".ps1"),
-            false => (".local/bin", ""),
         };
-        let path = self
-            .planner
-            .home
-            .join(directory)
-            .join(format!("agenthub-{name}{suffix}"));
         let mut args = replaced(self.endpoint, "chat");
         args.push("--".into());
         let content = match self.windows {
@@ -428,6 +411,53 @@ impl Hooks<'_> {
             Err(reason) => blocked(&path, "hooks", reason),
         }
     }
+}
+
+/// The files where one client may hold hooks, a plugin or a launcher of the hub.
+pub(crate) fn hook_paths(
+    system: &System<'_>,
+    cli_kind: &str,
+    home: &Path,
+    windows: bool,
+) -> Vec<PathBuf> {
+    let mut paths = match cli_kind {
+        "claude_code" => vec![home.join(".claude/settings.json")],
+        "codex_cli" => vec![home.join(".codex/hooks.json")],
+        "gemini_cli" => vec![home.join(".gemini/settings.json")],
+        "kiro" => vec![home.join(".kiro/hooks/agenthub-memory.json")],
+        "antigravity" => vec![
+            home.join(".gemini/config/hooks.json"),
+            home.join(".gemini/antigravity-cli/settings.json"),
+        ],
+        "opencode" => vec![
+            config_path(system, "opencode", home)
+                .with_file_name("plugins")
+                .join("agenthub-memory.js"),
+        ],
+        _ => Vec::new(),
+    };
+    paths.extend(launcher_path(cli_kind, home, windows));
+    paths
+}
+
+fn launcher_path(cli_kind: &str, home: &Path, windows: bool) -> Option<PathBuf> {
+    let name = match cli_kind {
+        "claude_code" => "claude",
+        "opencode" => "opencode",
+        "codex_cli" => "codex",
+        "gemini_cli" => "gemini",
+        "antigravity" => "agy",
+        "kiro" => "kiro",
+        _ => return None,
+    };
+    let (directory, suffix) = match windows {
+        true => (".agenthub/bin", ".ps1"),
+        false => (".local/bin", ""),
+    };
+    Some(
+        home.join(directory)
+            .join(format!("agenthub-{name}{suffix}")),
+    )
 }
 
 /// Plans the hooks and the launcher of the client of a snapshot. `windows` selects the shell the
