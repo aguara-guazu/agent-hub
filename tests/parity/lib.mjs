@@ -59,6 +59,7 @@ export const RULES = [
   `The text ${JSON.stringify(SURROGATE_PROBE)} and its well-formed form are the same: accepted difference of phase 1.`,
   "The millisecond in the name of a file under backups/quarantine is masked.",
   "A `-shm` file set aside in backups/quarantine, and the restore warning about it, are dropped: whether it is there depends on timing.",
+  "The runtime and entry script, or the binary, that starts each hub's daemon becomes <launcher>; its arguments stay literal.",
   "A base64url string that decodes to a path inside the sandbox is compared decoded.",
   "In the assistant steps only, `last_scan`, `last_error` and the `model` summary (`gap`, `projects`) are masked: a 45 s wall-clock timer writes them.",
   "In the extras steps only, the milliseconds left of a drain lease and the instant of a CLI status are masked.",
@@ -96,10 +97,24 @@ export function jsonFormat(text, parsed) {
   return text.replace(/"(?:[^"\\]|\\.)*"/g, '"s"').replace(/-?\d+(\.\d+)?([eE][+-]?\d+)?/g, "0")
 }
 
+const literal = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+/** The quotes a path may carry inside a shell line or a configuration file. */
+const QUOTE = `(?:\\\\?["'])?`
+
+/**
+ * How one hub is started: a runtime with its entry script, or a binary. Only those paths become `<launcher>`; the
+ * arguments that follow stay literal.
+ */
+function launcherPattern({ runtime, entry }) {
+  const word = path => `${QUOTE}${literal(path)}${QUOTE}`
+  return new RegExp(entry ? `${word(runtime)}(\\s+${word(entry)}(?![\\w./-]))?` : `${QUOTE}${literal(runtime)}(?![\\w./-])${QUOTE}`, "g")
+}
+
 export class Normalizer {
   /** `frozen` reuses the aliases of another instance and names unknown identifiers by kind only. */
-  constructor({ root = "", port = 0, frozen } = {}) {
-    Object.assign(this, { root, port, frozen: Boolean(frozen) })
+  constructor({ root = "", port = 0, frozen, launcher = frozen?.launchers } = {}) {
+    // A profile written by one implementation and opened by the other names both.
+    Object.assign(this, { root, port, launchers: [launcher ?? []].flat(), frozen: Boolean(frozen) })
     this.aliases = frozen?.aliases ?? new Map()
   }
 
@@ -114,6 +129,13 @@ export class Normalizer {
   text(value) {
     // One accepted difference: this probe, once validated, may come back with U+FFFD for its lone surrogate.
     let result = value.replaceAll(SURROGATE_PROBE, SURROGATE_PROBE.toWellFormed())
+    // A plan shows a configuration file as a diff, so a marker may sit between two elements.
+    const gap = "(?:\\s|[+-](?=\\s))*"
+    for (const launcher of this.launchers) {
+      // The entry script listed apart from its runtime, as in the arguments of a configuration file.
+      if (launcher.entry) result = result.replace(new RegExp(`(\\[${gap})(["'])${literal(launcher.entry)}\\2,${gap}`, "g"), "$1")
+      result = result.replace(launcherPattern(launcher), "<launcher>")
+    }
     if (this.root) result = result.replaceAll(this.root, "<sandbox>")
     if (this.port) result = result.replace(new RegExp(`(127\\.0\\.0\\.1|localhost)(:|%3A)${this.port}(?!\\d)`, "g"), "$1$2<port>")
     for (const [kind, pattern] of TOKENS) result = result.replace(pattern, match => this.alias(kind, match))
@@ -146,7 +168,7 @@ export class Normalizer {
       }
       return this.text(value)
     }
-    if (Array.isArray(value)) return value.filter(item => !sidecarWarning(item)).map(item => this.value(item, field))
+    if (Array.isArray(value)) return value.filter(item => !sidecarWarning(item) && !this.launchers.some(launcher => item === launcher.entry)).map(item => this.value(item, field))
     if (!value || typeof value !== "object") return value
     const keys = Object.keys(value)
     // Keys that are identifiers cannot be ordered by their random value.

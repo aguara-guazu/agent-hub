@@ -72,8 +72,8 @@ async function read(hub, written, { routes, masks }) {
   return { seen, outcome, files: await stateFiles(hub.root) }
 }
 
-function normalized(hub, { seen }) {
-  const normalizer = new Normalizer(hub)
+function normalized(hub, { seen }, launcher) {
+  const normalizer = new Normalizer({ root: hub.root, port: hub.port, launcher })
   const results = seen.map(({ label, value, response }) => ({ label, value: response ? normalizer.response(response) : normalizer.value(value) }))
   return { results, normalizer }
 }
@@ -95,7 +95,7 @@ export async function crossPhase(s, options) {
       await copy(aside, writer.root)
       const hub = new Hub({ label: `${commands === writer.commands ? writer.label : other.label} on ${writer.label} data`, root: writer.root, port: writer.port, commands, env: writer.extraEnv })
       const found = await read(hub, written, options)
-      const view = normalized(hub, found)
+      const view = normalized(hub, found, [writer.launcher, other.launcher])
       view.files = aliasedFiles(found.files, hub, view.normalizer)
       view.databases = {}
       for (const name of await databases(hub.root)) {
