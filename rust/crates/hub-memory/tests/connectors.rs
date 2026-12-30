@@ -21,15 +21,23 @@ use hub_memory::connectors::http::{Login, Pages, ProviderHttp, Web, WebAnswer, W
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::{
-    Body, Call, Caller, Cancel, Clock, Doors, JobFailure, Module, Registry, Reply, Request, Scope,
-    Signals, Switches, SystemClock,
+    Body, Call, Caller, Cancel, Clock, Doors, Job, JobFailure, JobRun, Module, Registry, Reply,
+    Request, Scope, Signals, Switches, SystemClock,
 };
 use hub_store::Secret;
 use regress::Regex;
 use serde_json::{Map, Value, json};
 
 const REDIRECT: &str = "http://127.0.0.1:4100/api/memory/google/callback";
-const TABLES: [&str; 4] = ["connectors", "jobs", "settings", "entities"];
+const TABLES: [&str; 7] = [
+    "connectors",
+    "jobs",
+    "settings",
+    "entities",
+    "sources",
+    "fragments",
+    "tasks",
+];
 
 #[derive(Default)]
 struct Notices {
@@ -132,7 +140,27 @@ impl Web for Outside {
     }
 }
 
+/// A job in course that only remembers what it was told.
+struct Running {
+    cancel: Cancel,
+    progress: Mutex<Vec<Value>>,
+}
+
+impl JobRun for Running {
+    fn progress(&self, value: JsValue) -> Reply<'_, (), JobFailure> {
+        self.progress.lock().unwrap().push(value.to_serde());
+        Box::pin(async { Ok(()) })
+    }
+    fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+    fn check(&self) -> Result<(), JobFailure> {
+        Ok(())
+    }
+}
+
 struct World {
+    connections: Arc<Connections>,
     store: Store,
     google: Arc<GoogleAuth>,
     outside: Arc<Outside>,
@@ -152,13 +180,18 @@ fn open(memory: &Path) -> World {
         store.context.clock.clone(),
         REDIRECT.to_owned(),
     ));
-    let connections = Arc::new(Connections::new(store.clone(), google.clone()));
-    let modules: Vec<Arc<dyn Module>> = vec![connections];
+    let connections = Arc::new(Connections::new(
+        store.clone(),
+        google.clone(),
+        outside.clone(),
+    ));
+    let modules: Vec<Arc<dyn Module>> = vec![connections.clone()];
     let signals = notices.clone();
     let wake = move || signals.wake_jobs();
     let records = Arc::new(store.clone());
     World {
         registry: Registry::new(modules, records, switch.clone(), wake).unwrap(),
+        connections,
         store,
         google,
         outside,
@@ -351,6 +384,34 @@ async fn run(world: &World, step: &str, args: &[Value]) -> Value {
                 }
             }
         }
+        "job" => {
+            let mut payload = json!({ "connector_id": args[0] });
+            if let Some(extra) = args.get(1).and_then(Value::as_object) {
+                payload.as_object_mut().unwrap().extend(extra.clone());
+            }
+            let job = Job {
+                id: "job".to_owned(),
+                kind: "sync".to_owned(),
+                payload: JsValue::from(&payload),
+                attempts: 1,
+                max_attempts: 5,
+            };
+            let running = Running {
+                cancel: Cancel::never(),
+                progress: Mutex::default(),
+            };
+            let done = world.connections.run_job(&job, &running).await;
+            let mut told = match done {
+                Ok(_) => json!({}),
+                Err(failure) => failed(failure),
+            };
+            told["progress"] = running.progress.into_inner().unwrap().into();
+            told
+        }
+        "schedule" => {
+            let next = world.connections.schedule().await.unwrap();
+            minutes_ahead(next)
+        }
         "enabled" => {
             world.switch.0.store(args[0] == true, Ordering::SeqCst);
             Value::Null
@@ -381,10 +442,18 @@ async fn run(world: &World, step: &str, args: &[Value]) -> Value {
     }
 }
 
+/// The next instant of interest in minutes from now; one that already passed is zero.
+fn minutes_ahead(next: Option<i64>) -> Value {
+    let now = SystemClock.now_ms();
+    next.map_or(Value::Null, |at| {
+        ((at - now).max(0) + 30_000).div_euclid(60_000).into()
+    })
+}
+
 /// Ids, times and random values by their order of appearance. The times of the fixture are of 2025.
 struct Names {
     ids: Regex,
-    masked: [(Regex, &'static str); 4],
+    masked: [(Regex, &'static str); 5],
     seen: HashMap<String, usize>,
 }
 
@@ -405,6 +474,11 @@ impl Names {
                 ),
                 // The expiry of a token counts from the clock of each run.
                 (regex("(?<=expires_at\\\\?\":)1[6-9]\\d{11}"), "<expiry>"),
+                // Seconds since the epoch of the present, as Slack takes them.
+                (
+                    regex("(?<![\\d.])1(?:79|8\\d)\\d{7}(?:\\.\\d+)?(?!\\d)"),
+                    "<seconds>",
+                ),
             ],
             seen: HashMap::new(),
         }

@@ -3,16 +3,23 @@
 pub mod google_auth;
 pub mod google_setup;
 pub mod http;
+mod jira;
 pub mod jira_settings;
+mod jobs;
+mod notion;
 mod operations;
 mod routes;
+mod slack;
 
 use std::sync::Arc;
 
 use hub_js::JsValue;
 
 use crate::connectors::google_auth::GoogleAuth;
-use crate::module::{Call, Module, Operation, Reply, Request, Response, Route};
+use crate::connectors::http::Web;
+use crate::module::{
+    Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request, Response, Route,
+};
 use crate::store::Store;
 
 /// The module of the connected sources.
@@ -20,11 +27,12 @@ use crate::store::Store;
 pub struct Connections {
     store: Store,
     google: Arc<GoogleAuth>,
+    web: Arc<dyn Web>,
 }
 
 impl Connections {
-    pub fn new(store: Store, google: Arc<GoogleAuth>) -> Self {
-        Self { store, google }
+    pub fn new(store: Store, google: Arc<GoogleAuth>, web: Arc<dyn Web>) -> Self {
+        Self { store, google, web }
     }
 }
 
@@ -43,5 +51,20 @@ impl Module for Connections {
 
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
         Box::pin(async move { Ok(self.route(route, request).await?) })
+    }
+
+    fn jobs(&self) -> &'static [&'static str] {
+        jobs::KINDS
+    }
+
+    fn run_job<'a>(&'a self, job: &'a Job, run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
+        Box::pin(async move {
+            self.run_import(job, run).await?;
+            Ok(JobEnd::Completed)
+        })
+    }
+
+    fn schedule(&self) -> Reply<'_, Option<i64>> {
+        Box::pin(async { Ok(self.schedule_imports().await?) })
     }
 }

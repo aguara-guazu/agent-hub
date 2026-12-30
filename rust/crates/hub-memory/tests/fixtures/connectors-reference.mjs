@@ -14,6 +14,7 @@ const { Vault } = await load("config.js")
 const { GoogleAuth, googleBearer } = await load("connectors/google-auth.js")
 const { ProviderHttp, pages } = await load("connectors/http.js")
 const { registerConnections } = await load("connectors/routes.js")
+const { runConnectorJob, scheduleImports } = await load("connectors/jobs.js")
 
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
@@ -66,6 +67,21 @@ const run = {
     try { for await (const row of pages(new ProviderHttp(fetcher), url, googleBearer(google, connector), field)) rows.push(row) } catch (error) { return { rows, ...refused(error) } }
     return { rows }
   },
+  // The worker notes the failure of a sync on its connector.
+  job: async ([connector, extra]) => {
+    const job = { kind: "sync", payload: { connector_id: connector, ...extra } }, progress = []
+    try {
+      await runConnectorJob({ store, vault, google, fetcher }, job, new AbortController().signal, async (value) => { progress.push(value) })
+      return { progress }
+    } catch (error) {
+      if (error instanceof MemoryError) await db.query("UPDATE connectors SET last_error=$2 WHERE id=$1", [connector, job.payload.since ? `Período histórico: ${error.message}` : error.message])
+      return { ...refused(error), progress }
+    }
+  },
+  schedule: async () => {
+    const next = await scheduleImports(store, google)
+    return next === null ? null : Math.floor((Math.max(next - Date.now(), 0) + 30000) / 60000)
+  },
   enabled: ([next]) => { enabled = next; return null },
   sql: ([query]) => db.query(query).then(() => null),
   outside: ([next]) => { says = structuredClone(next); return null },
@@ -79,7 +95,7 @@ for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
   notices.push(told)
 }
 const tables = {}
-for (const table of ["connectors", "jobs", "settings", "entities"]) tables[table] = await db.query(`SELECT * FROM ${table} WHERE ${table === "settings" ? "key='jira'" : "1"} ORDER BY rowid`)
+for (const table of ["connectors", "jobs", "settings", "entities", "sources", "fragments", "tasks"]) tables[table] = await db.query(`SELECT * FROM ${table} WHERE ${table === "settings" ? "key='jira'" : "1"} ORDER BY rowid`)
 const secrets = readdirSync(join(directory, "secrets")).filter((name) => name.endsWith(".json")).map((name) => readFileSync(join(directory, "secrets", name), "utf8")).sort()
 await app.close()
 await db.close()

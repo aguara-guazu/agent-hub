@@ -201,6 +201,34 @@ pub fn refusal(answer: &WebAnswer) -> JobFailure {
     }
 }
 
+/// A request that did not end well. `status` is absent when there was no refusal to read.
+pub struct Failed {
+    pub status: Option<u16>,
+    pub failure: JobFailure,
+}
+
+impl From<JobFailure> for Failed {
+    fn from(failure: JobFailure) -> Self {
+        Self {
+            status: None,
+            failure,
+        }
+    }
+}
+
+/// `encodeURIComponent`.
+pub fn encode_component(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 /// Talks JSON with a provider and waits when it asks to.
 #[derive(Clone)]
 pub struct ProviderHttp {
@@ -232,12 +260,23 @@ impl ProviderHttp {
         login: Login<'_>,
         body: Option<&JsValue>,
     ) -> Result<JsValue, JobFailure> {
+        let answer = self.exchange(url, login, body).await;
+        answer.map_err(|failed| failed.failure)
+    }
+
+    /// [`ProviderHttp::request`] keeping the HTTP status of a refusal.
+    pub async fn exchange(
+        &self,
+        url: &str,
+        login: Login<'_>,
+        body: Option<&JsValue>,
+    ) -> Result<JsValue, Failed> {
         let mut attempt = 0;
         let mut rejected: Option<Secret<String>> = None;
         let mut renewed = false;
         loop {
             if self.cancel.is_cancelled() {
-                return Err(JobFailure::default());
+                return Err(JobFailure::default().into());
             }
             let (headers, token) = match login {
                 Login::Headers(headers) => (headers.to_vec(), None),
@@ -259,7 +298,7 @@ impl ProviderHttp {
             let answer = self.cancel.or(self.web.send(request)).await;
             let answer = answer.ok_or_else(JobFailure::default)??;
             if answer.ok() {
-                return answer.json();
+                return Ok(answer.json()?);
             }
             if answer.status == 401 && body.is_none() && !renewed && token.is_some() {
                 rejected = token;
@@ -269,7 +308,8 @@ impl ProviderHttp {
             let failure = refusal(&answer);
             let again = failure.error.as_ref().is_some_and(|error| error.transient);
             if !again || attempt >= MAX_WAITS {
-                return Err(failure);
+                let status = Some(answer.status);
+                return Err(Failed { status, failure });
             }
             let own = Duration::from_secs(1 << attempt);
             let wait = failure.retry_after.unwrap_or_default().max(own);
