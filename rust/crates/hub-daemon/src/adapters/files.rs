@@ -154,6 +154,150 @@ pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
     }
 }
 
+/// `rendered`, which ends its lines with LF, written as `original` is: byte order mark, final
+/// line break and line endings. With mixed endings every line that was already there keeps its
+/// own, and new lines take the most frequent one.
+pub(crate) fn keep_format(original: &[u8], rendered: &str) -> Vec<u8> {
+    const MARK: &[u8] = "\u{feff}".as_bytes();
+    let (mark, original) = match original.strip_prefix(MARK) {
+        Some(rest) => (MARK, rest),
+        None => (&[] as &[u8], original),
+    };
+    let split = |line: &[u8]| -> (Vec<u8>, &'static [u8]) {
+        match line.strip_suffix(b"\r\n") {
+            Some(text) => (text.to_vec(), b"\r\n"),
+            None => match line.strip_suffix(b"\n") {
+                Some(text) => (text.to_vec(), b"\n"),
+                None => (line.to_vec(), b""),
+            },
+        }
+    };
+    let lines: Vec<_> = original
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(split)
+        .collect();
+    let windows = lines.iter().filter(|(_, end)| *end == b"\r\n").count();
+    let unix = lines.iter().filter(|(_, end)| *end == b"\n").count();
+    let usual: &[u8] = if windows > unix { b"\r\n" } else { b"\n" };
+    let mut content = mark.to_vec();
+    let mut next = 0;
+    for line in rendered.as_bytes().split_inclusive(|byte| *byte == b'\n') {
+        let (text, end) = split(line);
+        content.extend_from_slice(&text);
+        let found = lines
+            .get(next..)
+            .and_then(|rest| rest.iter().position(|(known, _)| *known == text));
+        let ending = match found.and_then(|at| lines.get(next + at).map(|line| (at, line.1))) {
+            Some((at, ending)) => {
+                next += at + 1;
+                ending
+            }
+            None => usual,
+        };
+        if !end.is_empty() {
+            content.extend_from_slice(if ending.is_empty() { usual } else { ending });
+        }
+    }
+    // A file without a final line break keeps none.
+    if lines.last().is_some_and(|(_, end)| end.is_empty()) {
+        while content.ends_with(b"\n") || content.ends_with(b"\r") {
+            content.pop();
+        }
+    }
+    content
+}
+
+/// The file a temporary of [`replace`] was written for.
+pub(crate) fn temporary_target(path: &Path) -> Option<PathBuf> {
+    let name = name_of(path);
+    temporary_owner(&name).map(|owner| path.with_file_name(owner))
+}
+
+/// What is kept about the first and latest writes of one path.
+pub(crate) struct History {
+    base: PathBuf,
+}
+
+impl History {
+    pub(crate) fn of(home: &Path, path: &Path) -> Self {
+        let stamp = sha256(path.to_string_lossy().as_bytes());
+        let base = format!("{}.{}", name_of(path), stamp.get(..8).unwrap_or_default());
+        Self {
+            // Apart from the backups, whose content 1.0.x also writes.
+            base: hub_dir(home).join("history").join(base),
+        }
+    }
+
+    fn backup(&self) -> PathBuf {
+        let mut name = self.base.file_name().unwrap_or_default().to_os_string();
+        name.push(".bak");
+        let hub = self
+            .base
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
+        hub.join("backups").join(name)
+    }
+
+    fn file(&self, suffix: &str) -> PathBuf {
+        let mut name = self.base.clone().into_os_string();
+        name.push(suffix);
+        name.into()
+    }
+
+    /// Whether the hub created the file.
+    pub(crate) fn created(&self) -> bool {
+        self.file(".created").exists()
+    }
+
+    /// The content the hub first found.
+    pub(crate) fn original(&self) -> Option<Vec<u8>> {
+        (!self.created()).then(|| fs::read(self.backup()).ok())?
+    }
+
+    /// Whether `current` is what the hub left and nobody else wrote between two of its writes.
+    pub(crate) fn untouched(&self, current: &[u8]) -> bool {
+        !self.file(".edited").exists()
+            && fs::read_to_string(self.file(".left")).is_ok_and(|left| left == sha256(current))
+    }
+
+    /// Ends the history once nothing of the hub is left; the first copy is kept aside.
+    pub(crate) fn close(&self) -> io::Result<()> {
+        for suffix in [".created", ".edited", ".left"] {
+            remove_path(&self.file(suffix))?;
+        }
+        let original = self.backup();
+        if original.exists() {
+            let mut aside = original.clone().into_os_string();
+            aside.push(".previous");
+            fs::rename(original, aside)?;
+        }
+        Ok(())
+    }
+}
+
+/// Records the outcome of a write of `path` over `before`.
+pub(crate) fn remember(
+    home: &Path,
+    path: &Path,
+    before: Option<&[u8]>,
+    after: &[u8],
+) -> io::Result<()> {
+    let history = History::of(home, path);
+    fs::create_dir_all(hub_dir(home).join("history"))?;
+    set_mode(&hub_dir(home), 0o700)?;
+    match before {
+        None => fs::write(history.file(".created"), "")?,
+        Some(before) => {
+            let left = fs::read_to_string(history.file(".left"));
+            if left.is_ok_and(|left| left != sha256(before)) {
+                fs::write(history.file(".edited"), "")?;
+            }
+        }
+    }
+    fs::write(history.file(".left"), sha256(after))
+}
+
 /// The name of the file a temporary of [`replace`] was written for.
 fn temporary_owner(name: &str) -> Option<&str> {
     let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;

@@ -27,6 +27,41 @@ pub(crate) fn parse(path: &Path, content: &str) -> Result<DocumentMut, Unreadabl
     })
 }
 
+/// The whole document as plain data.
+pub(crate) fn plain(document: &DocumentMut) -> JsValue {
+    table_value(document.as_table())
+}
+
+/// Removes the table of `keys`, and each parent it leaves empty that `keep` does not claim.
+pub(crate) fn remove(
+    document: &mut DocumentMut,
+    keys: &[String],
+    keep: &dyn Fn(&[String]) -> bool,
+) {
+    fn walk(
+        table: &mut dyn TableLike,
+        keys: &[String],
+        depth: usize,
+        keep: &dyn Fn(&[String]) -> bool,
+    ) {
+        let Some(key) = keys.get(depth) else {
+            return;
+        };
+        if depth + 1 == keys.len() {
+            table.remove(key);
+            return;
+        }
+        let Some(child) = table.get_mut(key).and_then(Item::as_table_like_mut) else {
+            return;
+        };
+        walk(child, keys, depth + 1, keep);
+        if child.is_empty() && !keys.get(..=depth).is_some_and(keep) {
+            table.remove(key);
+        }
+    }
+    walk(document.as_table_mut(), keys, 0, keep);
+}
+
 /// The object `@iarna/toml` gives for a value, as far as `JSON.stringify` tells them apart.
 fn value_of(value: &Value) -> JsValue {
     match value {

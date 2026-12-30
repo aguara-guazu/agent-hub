@@ -140,7 +140,7 @@ pub fn plan_skills(planner: &Planner<'_>, snapshot: &JsValue, roots: &[PathBuf])
                     )
                 }
             };
-            let mut linked = planner.symlink(&path, &target, external.is_some(), copy, &summary);
+            let mut linked = planner.symlink(&path, &target, copy, &summary);
             for change in &mut linked.changes {
                 change.skills_root = Some(root.clone());
                 change.skill_slug = Some(slug.clone());
@@ -165,7 +165,7 @@ fn plan_removals(planner: &Planner<'_>, roots: &[PathBuf], wanted: &[&String]) -
     };
     let mut plan = Plan::default();
     for root in roots.iter().chain(&legacy).chain([&store]) {
-        for slug in planner.manifest.skills_for(root) {
+        for slug in planner.manifest.claimed_skills(root) {
             if wanted.contains(&&slug) && !legacy.contains(root) {
                 continue;
             }

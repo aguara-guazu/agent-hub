@@ -10,7 +10,7 @@ use hub_js::pretty;
 use hub_js::{JsString, JsValue};
 
 use super::files::{self, hub_dir};
-use super::region::Region;
+use super::region::{Region, region_digest};
 use crate::js::{coerce, number, object, text};
 
 const MANIFEST_VERSION: u64 = 1;
@@ -146,6 +146,72 @@ impl Manifest {
         self.pending
             .insert(region.manifest_key(path), digest.to_owned());
         self.write_pending()
+    }
+
+    /// Puts back what [`Self::intend`] replaced, for a write that did not happen.
+    pub(crate) fn withdraw(&mut self, path: &Path, region: &Region, previous: Option<String>) {
+        let key = region.manifest_key(path);
+        match previous {
+            Some(digest) => self.pending.insert(key, digest),
+            None => self.pending.remove(&key),
+        };
+        // An entry that cannot be rewritten only matches content the hub meant to write.
+        let _ = self.write_pending();
+    }
+
+    pub(crate) fn intended(&self, path: &Path, region: &Region) -> Option<String> {
+        self.pending.get(&region.manifest_key(path)).cloned()
+    }
+
+    /// Whether a path is recorded or was about to be written.
+    pub(crate) fn knows(&self, path: &Path, region: &Region) -> bool {
+        self.digest_for(path, region).is_some() || self.intended(path, region).is_some()
+    }
+
+    /// Every managed key, recorded or in course.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .files
+            .keys()
+            .chain(self.pending.keys())
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    pub(crate) fn forget(&mut self, key: &str) -> io::Result<()> {
+        self.files.remove(key);
+        if self.pending.remove(key).is_some() {
+            self.write_pending()?;
+        }
+        Ok(())
+    }
+
+    /// The slugs under a root, with those of a run cut before the manifest was saved. A file or
+    /// link of such a run counts only while it holds what was about to be written.
+    pub(crate) fn claimed_skills(&self, root: &Path) -> Vec<String> {
+        let mut slugs = self.skills_for(root);
+        let prefix = format!("{}{MAIN_SEPARATOR}", root.display());
+        for (key, digest) in &self.pending {
+            let Some((path, _)) = key.rsplit_once('#') else {
+                continue;
+            };
+            let Some(rest) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            let slug = rest.split(MAIN_SEPARATOR).next().unwrap_or_default();
+            let entry = root.join(slug);
+            let claimed = std::fs::symlink_metadata(&entry).is_ok_and(|info| info.is_dir())
+                || region_digest(&entry, &Region::tree())
+                    .is_ok_and(|found| found.as_ref() == Some(digest));
+            if claimed && !slugs.iter().any(|known| known == slug) {
+                slugs.push(slug.to_owned());
+            }
+        }
+        slugs.sort();
+        slugs
     }
 
     pub fn digest_for(&self, path: &Path, region: &Region) -> Option<&str> {
