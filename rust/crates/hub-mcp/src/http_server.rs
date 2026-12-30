@@ -175,15 +175,16 @@ async fn post(dispatch: Dispatch, request: HttpRequest<'_>) -> HttpResponse {
         };
         let at = ids.len();
         ids.push(id);
-        let work = (method != "ping").then(|| dispatch.request(&method, params));
+        let ping = method == "ping";
+        let work = dispatch.request(&method, params);
         calls.spawn(async move {
             let outcome = match work {
-                None => Ok(JsValue::Object(Vec::new())),
-                Some(None) => Err(RpcError::new(
+                Some(work) => work.await,
+                None if ping => Ok(JsValue::Object(Vec::new())),
+                None => Err(RpcError::new(
                     error_code::METHOD_NOT_FOUND,
                     "Method not found",
                 )),
-                Some(Some(work)) => work.await,
             };
             (at, outcome)
         });
