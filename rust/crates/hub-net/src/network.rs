@@ -42,6 +42,9 @@ pub struct TopicGroups {
     pub interhub: Vec<NetworkTopic>,
 }
 
+/// Module switches as the network receives them. `sharing` is the effective state,
+/// with its Memory requirement resolved. `agents` gates inter-hub routes and tools
+/// above this crate, not topic membership.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModuleState {
     pub sharing: bool,
@@ -129,14 +132,7 @@ fn desired_topics(modules: ModuleState, groups: &TopicGroups) -> Vec<NetworkTopi
         return Vec::new();
     }
     let mut wanted = Vec::<NetworkTopic>::new();
-    let source = groups.shared_projects.iter().chain(
-        modules
-            .agents
-            .then_some(groups.interhub.iter())
-            .into_iter()
-            .flatten(),
-    );
-    for topic in source {
+    for topic in groups.shared_projects.iter().chain(&groups.interhub) {
         if let Some(existing) = wanted.iter_mut().find(|entry| entry.topic == topic.topic) {
             existing.server |= topic.server;
             existing.client |= topic.client;

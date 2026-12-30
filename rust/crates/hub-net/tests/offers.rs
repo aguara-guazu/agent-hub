@@ -11,9 +11,9 @@ use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, HubNetwork, Identity, JoinAccepted,
     JoinCoordinator, JoinLeader, JoinPeer, JoinResult, JoinSchedule, JoinStep, ManagedNetwork,
     ModuleState, NetError, NetFuture, NetworkConfig, NetworkTopic, OfferAnswer, OfferCoordinator,
-    OfferOutcome, OfferPort, OfferStatus, OfferTarget, PeerSession, PeeroxideFactory, ProjectOffer,
-    TopicGroups, authenticate_connection, channel_topic, check_frame, digest, frame_limit,
-    identity, offer_answered_retry_at_ms, offer_retry_at_ms, rendezvous_topic, sign,
+    OfferOutcome, OfferPort, OfferStatus, OfferTarget, OutgoingJoin, PeerSession, PeeroxideFactory,
+    ProjectOffer, TopicGroups, authenticate_connection, channel_topic, check_frame, digest,
+    frame_limit, identity, offer_answered_retry_at_ms, offer_retry_at_ms, rendezvous_topic, sign,
 };
 
 mod support;
@@ -348,9 +348,10 @@ async fn join(
     key: &Secret,
 ) -> TestResult<JoinResult> {
     let peer = join_peer(session, who);
+    let outgoing = OutgoingJoin::new(key.clone());
     let request = coordinator.begin(
+        &outgoing,
         &peer,
-        key,
         JoinLeader {
             id: "rust-leader".into(),
             label: "Rust leader".into(),
@@ -602,28 +603,34 @@ async fn offers_of_a_real_1_0_1_creator_and_their_retries() -> TestResult {
         shared_projects: Vec::new(),
         interhub: wanted(&[channel_bytes]),
     };
-    for (sharing, agents) in [
-        (true, true),
-        (true, false),
-        (true, true),
-        (false, true),
-        (true, true),
-    ] {
-        managed
-            .apply(ModuleState { sharing, agents }, &groups)
-            .await?;
-        assert_eq!(managed.running(), sharing && agents);
-        if !managed.running() {
-            offers.reset()?;
-            continue;
-        }
-        let mut session = managed_link(&mut managed, &groups, &who).await?;
-        node.command(of_member("forget_offer", &channel, &rust_hub))
-            .await?;
-        answer_offer(&offers, &mut session, &mut node, false).await?;
-        member_with(&mut node, &channel, &rust_hub, "accepted").await?;
-        session.close().await;
-    }
+    let state = |sharing, agents| ModuleState { sharing, agents };
+
+    managed.apply(state(true, false), &groups).await?;
+    assert!(managed.running());
+    let mut session = managed_link(&mut managed, &groups, &who).await?;
+    node.command(of_member("forget_offer", &channel, &rust_hub))
+        .await?;
+    answer_offer(&offers, &mut session, &mut node, false).await?;
+    member_with(&mut node, &channel, &rust_hub, "accepted").await?;
+    let stored = lock(&ports.offered)?.len();
+
+    managed.apply(state(true, true), &groups).await?;
+    node.command(node_command("tick", Vec::new())).await?;
+    assert!(no_offer(&mut session).await);
+    assert_eq!(lock(&ports.offered)?.len(), stored);
+    session.close().await;
+
+    managed.apply(state(false, true), &groups).await?;
+    assert!(!managed.running());
+    offers.reset()?;
+
+    managed.apply(state(true, true), &groups).await?;
+    let mut session = managed_link(&mut managed, &groups, &who).await?;
+    node.command(of_member("forget_offer", &channel, &rust_hub))
+        .await?;
+    answer_offer(&offers, &mut session, &mut node, false).await?;
+    member_with(&mut node, &channel, &rust_hub, "accepted").await?;
+    session.close().await;
     managed.stop().await?;
 
     let stranger = hub("CgoK", "Rust stranger")?;
@@ -955,9 +962,10 @@ async fn bounds_and_clocks_match_the_1_0_1_constants() -> TestResult {
         local_noise: "1".repeat(64),
         remote_noise: "1".repeat(64),
     };
+    let outgoing = OutgoingJoin::new(key.clone());
     let request = joiner.begin(
+        &outgoing,
         &peer(&who, &other),
-        &key,
         JoinLeader {
             id: "leader".into(),
             label: "Líder".into(),

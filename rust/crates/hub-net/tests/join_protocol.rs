@@ -6,7 +6,7 @@ use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::JsValue;
 use hub_net::{
     AdmissionAttempt, AdmissionGrant, AdmissionPort, INVALID_JOIN_MESSAGE, JoinCoordinator,
-    JoinLeader, JoinPeer, JoinResult, NetError, NetFuture,
+    JoinLeader, JoinPeer, JoinResult, NetError, NetFuture, OutgoingJoin,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -96,14 +96,15 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
     let joiner = JoinCoordinator::new(Arc::clone(&port));
     let creator = JoinCoordinator::new(Arc::clone(&port));
     let (joiner_peer, creator_peer) = peers();
+    let outgoing = OutgoingJoin::new(port.key.clone());
     let leader = JoinLeader {
         id: "leader".into(),
         label: "Líder".into(),
     };
 
     let request = joiner.begin(
+        &outgoing,
         &joiner_peer,
-        &port.key,
         leader,
         "018f47f2-a661-7b7d-a847-327e7928e912",
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -127,8 +128,8 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
     assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, 1);
 
     let second = joiner.begin(
+        &outgoing,
         &joiner_peer,
-        &port.key,
         JoinLeader {
             id: "leader".into(),
             label: "Líder".into(),
@@ -171,9 +172,10 @@ async fn false_and_cross_channel_proofs_return_only_generic_refusal() -> TestRes
     let creator = JoinCoordinator::new(Arc::clone(&port));
     let (joiner_peer, creator_peer) = peers();
     let wrong = Secret::new("33".repeat(32));
+    let outgoing = OutgoingJoin::new(wrong);
     let request = joiner.begin(
+        &outgoing,
         &joiner_peer,
-        &wrong,
         JoinLeader {
             id: "leader".into(),
             label: "Líder".into(),
@@ -208,6 +210,7 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
     let joiner = JoinCoordinator::new(Arc::clone(&port));
     let creator = JoinCoordinator::new(Arc::clone(&port));
     let (joiner_peer, creator_peer) = peers();
+    let outgoing = OutgoingJoin::new(port.key.clone());
     for (index, request) in [
         "018f47f2-a664-7ba4-a43f-f4ac61844f4f",
         "018f47f2-a665-7ba4-a43f-f4ac61844f4f",
@@ -216,8 +219,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
     .enumerate()
     {
         joiner.begin(
+            &outgoing,
             &joiner_peer,
-            &port.key,
             JoinLeader {
                 id: "leader".into(),
                 label: "Líder".into(),
@@ -247,8 +250,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
     }
 
     let request = joiner.begin(
+        &outgoing,
         &joiner_peer,
-        &port.key,
         JoinLeader {
             id: "leader".into(),
             label: "Líder".into(),
@@ -265,6 +268,58 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
         .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
         .await?;
     assert_eq!(result, JoinResult::Accepted { legacy: true });
+
+    let second = Arc::new(Port {
+        key: Secret::new("55".repeat(32)),
+        admitted: Mutex::new(0),
+        completed: Mutex::new(0),
+    });
+    for (port, request) in [
+        (&second, "018f47f2-a668-7ba4-a43f-f4ac61844f4f"),
+        (&port, "018f47f2-a669-7ba4-a43f-f4ac61844f4f"),
+    ] {
+        let creator = JoinCoordinator::new(Arc::clone(port));
+        let request = joiner.begin(
+            &OutgoingJoin::new(port.key.clone()),
+            &joiner_peer,
+            JoinLeader {
+                id: "leader".into(),
+                label: "Líder".into(),
+            },
+            request,
+            "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH",
+            NOW,
+        )?;
+        let response = creator
+            .handle_request(&creator_peer, &request, 4_096, NOW)
+            .await?;
+        assert_eq!(response.get("version"), Some(&JsValue::Number(2.0)));
+    }
+
+    let abandoned = OutgoingJoin::new(port.key.clone());
+    let request = joiner.begin(
+        &abandoned,
+        &joiner_peer,
+        JoinLeader {
+            id: "leader".into(),
+            label: "Líder".into(),
+        },
+        "018f47f2-a66a-7ba4-a43f-f4ac61844f4f",
+        "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        NOW,
+    )?;
+    let response = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW)
+        .await?;
+    drop(abandoned);
+    let completed = *port.completed.lock().map_err(|_| lock_error())?;
+    assert!(
+        joiner
+            .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(*port.completed.lock().map_err(|_| lock_error())?, completed);
     Ok(())
 }
 
@@ -278,10 +333,11 @@ async fn a_leader_label_with_a_lone_surrogate_is_admitted_unchanged() -> TestRes
     let joiner = JoinCoordinator::new(Arc::clone(&port));
     let creator = JoinCoordinator::new(Arc::clone(&port));
     let (joiner_peer, creator_peer) = peers();
+    let outgoing = OutgoingJoin::new(port.key.clone());
     let label = hub_js::JsString::from_units(vec![u16::from(b'L'), 0xd800]);
     let request = joiner.begin(
+        &outgoing,
         &joiner_peer,
-        &port.key,
         JoinLeader {
             id: "leader".into(),
             label: label.clone(),

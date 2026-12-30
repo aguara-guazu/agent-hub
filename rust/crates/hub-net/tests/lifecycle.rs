@@ -121,9 +121,6 @@ async fn sharing_and_agents_toggle_one_network_without_restart() -> TestResult {
         .map_err(|_| std::io::Error::other("lock poisoned"))?;
     assert_eq!(calls.starts, 2);
     assert_eq!(calls.stops, 2);
-    assert_eq!(
-        calls.reconciled,
-        vec![vec![[1; 32]], vec![[1; 32], [2; 32]], vec![[1; 32]]]
-    );
+    assert_eq!(calls.reconciled, vec![vec![[1; 32], [2; 32]]; 3]);
     Ok(())
 }
