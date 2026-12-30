@@ -224,6 +224,19 @@ fn received(log: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// What a scenario showed, with the number of `stderr` lines apart: each pipe keeps its own order
+/// and neither keeps one with the other.
+fn settled(seen: &Value) -> (Vec<Value>, usize) {
+    let all = seen.as_array().cloned().unwrap_or_default();
+    let total = all.len();
+    let ordered: Vec<Value> = all
+        .into_iter()
+        .filter(|item| item["output"] != "warned\n")
+        .collect();
+    let warned = total - ordered.len();
+    (ordered, warned)
+}
+
 #[tokio::test]
 async fn protocols_match_the_reference() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -257,8 +270,8 @@ async fn protocols_match_the_reference() {
         let log = directory.join("rust").join(format!("{index}.jsonl"));
         let seen = observe(scenario, &directory.join("rust"), &log).await;
         assert_eq!(
-            json!(seen),
-            expected[index]["seen"],
+            settled(&json!(seen)),
+            settled(&expected[index]["seen"]),
             "scenario {index}: {scenario}"
         );
         assert_eq!(
