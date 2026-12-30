@@ -4,7 +4,10 @@ use std::sync::{Arc, LazyLock};
 
 use hub_contracts::ContractError;
 use hub_contracts::memory::id;
-use hub_contracts::schema::{Schema, array, boolean, number, object as shape, one_of};
+use hub_contracts::modules::ModuleId;
+use hub_contracts::schema::{
+    Schema, array, boolean, coerced_number, number, object as shape, one_of,
+};
 use hub_js::JsValue;
 use hub_store::Transaction;
 use serde::Deserialize;
@@ -17,9 +20,10 @@ use crate::error::Result;
 use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
 use crate::projects::{listing, sources};
 use crate::store::Store;
-use crate::transcriptions::MediaIndex;
 use crate::transcriptions::media::{self, Asked, MODELS};
+use crate::transcriptions::recordings::{self, RecordingSettings, SETTINGS_PATCH};
 use crate::transcriptions::settings::{MEDIA, MediaSettings};
+use crate::transcriptions::{MediaIndex, voices};
 
 static PROCESS_FILES: LazyLock<Schema> = LazyLock::new(|| {
     shape(vec![
@@ -78,7 +82,32 @@ const ROUTES: &[Route] = &[
     Route::new("GET", "/api/memory/media", Access::Session),
     Route::new("PUT", "/api/memory/media", Access::Session),
     Route::new("POST", "/api/memory/media/:module/:action", Access::Session),
+    Route::new("GET", "/api/memory/recordings", Access::Session),
+    Route::new("POST", "/api/memory/recordings", Access::Session).body_limit(262_144),
+    Route::new("GET", "/api/memory/recordings/settings", Access::Session),
+    Route::new("PUT", "/api/memory/recordings/settings", Access::Session).body_limit(4096),
+    Route::new("GET", "/api/memory/recordings/voices", Access::Session),
+    Route::new(
+        "POST",
+        "/api/memory/recordings/:id/voices/:voice",
+        Access::Session,
+    )
+    .body_limit(4096),
+    Route::new(
+        "DELETE",
+        "/api/memory/recordings/:id/audio",
+        Access::Session,
+    ),
 ];
+
+static VOICE: LazyLock<Schema> = LazyLock::new(|| {
+    shape(vec![
+        ("id", id()),
+        ("voice", coerced_number().int().min(1).max(1000)),
+    ])
+    .strict()
+});
+static ONE_RECORDING: LazyLock<Schema> = LazyLock::new(|| shape(vec![("id", id())]).strict());
 
 #[derive(Clone)]
 pub struct Transcriptions {
@@ -100,6 +129,12 @@ struct TranscriptInput {
     project_id: Option<String>,
     limit: i64,
     offset: i64,
+}
+
+#[derive(Deserialize)]
+struct VoiceParams {
+    id: String,
+    voice: u32,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +219,58 @@ impl Transcriptions {
         Response::json(200, answer)
     }
 
+    /// The settings of the recordings as whoever captures has to apply them.
+    async fn recording_settings(&self) -> Result<RecordingSettings> {
+        let mut settings = self.store.read(RecordingSettings::load).await?;
+        let switches = &self.store.context.switches;
+        settings.enabled = settings.enabled && switches.enabled(ModuleId::Transcriptions);
+        Ok(settings)
+    }
+
+    async fn recordings_route(&self, route: &'static Route, request: Request) -> Result<Response> {
+        let body = request.body.as_ref().map(JsValue::to_serde);
+        let id = request.param("id");
+        Ok(match (route.method, route.path) {
+            ("GET", "/api/memory/recordings") => {
+                Response::json(200, self.store.read(recordings::list).await?)
+            }
+            ("POST", "/api/memory/recordings") => {
+                Response::json(201, recordings::register(&self.store, body).await?)
+            }
+            ("GET", "/api/memory/recordings/settings") => {
+                Response::json(200, self.recording_settings().await?.to_js())
+            }
+            ("PUT", "/api/memory/recordings/settings") => {
+                let patch: Value = hub_contracts::parse(&SETTINGS_PATCH, body.as_ref())?;
+                let save = move |sql: &Transaction<'_>| RecordingSettings::save(sql, &patch);
+                Response::json(200, self.store.change(save).await?.to_js())
+            }
+            ("GET", "/api/memory/recordings/voices") => {
+                let found = self.store.read(|sql| {
+                    if !RecordingSettings::load(sql)?.enabled {
+                        return Ok(object([("items", JsValue::Array(Vec::new()))]));
+                    }
+                    voices::pending(sql)
+                });
+                Response::json(200, found.await?)
+            }
+            ("POST", "/api/memory/recordings/:id/voices/:voice") => {
+                let params = json!({ "id": id, "voice": request.param("voice") });
+                let params: VoiceParams = hub_contracts::parse(&VOICE, Some(&params))?;
+                let (id, voice) = (&params.id, params.voice);
+                let decided = voices::decide(&self.store, id, voice, body.as_ref());
+                Response::json(200, decided.await?)
+            }
+            ("DELETE", "/api/memory/recordings/:id/audio") => {
+                let params = json!({ "id": id });
+                ONE_RECORDING.parse(Some(&params))?;
+                let id = id.unwrap_or_default();
+                Response::json(200, recordings::delete_audio(&self.store, id).await?)
+            }
+            _ => return Err(ContractError::internal().into()),
+        })
+    }
+
     async fn route(&self, route: &'static Route, request: Request) -> Result<Response> {
         Ok(match (route.method, route.path) {
             ("GET", "/api/memory/media") => {
@@ -223,7 +310,7 @@ impl Transcriptions {
                     Response::json(200, self.engines.cancel(model).await?)
                 }
             }
-            _ => return Err(ContractError::internal().into()),
+            _ => return self.recordings_route(route, request).await,
         })
     }
 }
