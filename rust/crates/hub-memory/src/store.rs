@@ -58,7 +58,7 @@ impl Store {
     }
 
     /// Runs `work` on a thread that may block, while no other process touches the originals.
-    async fn with_originals<T: Send + 'static>(
+    pub async fn with_originals<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -73,7 +73,12 @@ impl Store {
         }
     }
 
-    fn ingest_locked(&self, prepared: Prepared, actor: &str, index_only: bool) -> Result<Imported> {
+    pub(crate) fn ingest_locked(
+        &self,
+        prepared: Prepared,
+        actor: &str,
+        index_only: bool,
+    ) -> Result<Imported> {
         let (directory, actor) = (self.context.directory.clone(), actor.to_owned());
         let imported = write_blocking(&self.context.db, move |sql| {
             sources::ingest(sql, &directory, &prepared, &actor, index_only)

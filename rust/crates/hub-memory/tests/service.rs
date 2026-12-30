@@ -10,16 +10,19 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{AllOn, context, fixtures, repository};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use common::{AllOn, Nobody, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::JsValue;
+use hub_memory::projects::operations::Projects;
 use hub_memory::service::admission::{Admission, Work};
 use hub_memory::service::revisions::Revisions;
 use hub_memory::service::{Config, Memory, ROUTES, Wiring};
 use hub_memory::skills::Skills;
 use hub_memory::{
-    Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Signals,
+    Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
     Switches, SystemClock,
 };
 use hub_store::snapshot::SnapshotOptions;
@@ -94,53 +97,90 @@ fn config(folder: &Path, switches: Arc<dyn Switches>) -> Config {
     }
 }
 
-fn skills(_: &Wiring) -> Vec<Arc<dyn Module>> {
-    vec![Arc::new(Skills)]
+fn modules(wiring: &Wiring) -> Vec<Arc<dyn Module>> {
+    let projects = Projects::new(wiring.store.clone(), neighbors(Arc::new(Nobody)));
+    vec![Arc::new(Skills), Arc::new(projects)]
 }
 
 fn memory(folder: &Folder) -> Memory {
-    Memory::new(config(&folder.0, Arc::new(AllOn)), skills)
+    Memory::new(config(&folder.0, Arc::new(AllOn)), modules)
 }
 
-/// The request of the fixture, with the route it goes to.
-fn request(asked: &Value) -> (&'static hub_memory::Route, Request) {
-    let url = asked["url"].as_str().unwrap();
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+/// The parameters of the path when the request is for `route`.
+fn matched(route: &Route, asked: &Value) -> Option<Vec<(String, String)>> {
+    let path = asked["url"].as_str().unwrap().split('?').next().unwrap();
+    let (ours, theirs) = (route.path.split('/'), path.split('/'));
+    if route.method != asked["method"] || ours.clone().count() != theirs.clone().count() {
+        return None;
+    }
     let mut params = Vec::new();
-    let route = ROUTES.iter().find(|route| {
-        params.clear();
-        let (ours, theirs) = (route.path.split('/'), path.split('/'));
-        route.method == asked["method"]
-            && ours.clone().count() == theirs.clone().count()
-            && ours.zip(theirs).all(|(ours, theirs)| {
-                let name = ours.strip_prefix(':');
-                params.extend(name.map(|name| (name.to_owned(), theirs.to_owned())));
-                name.is_some() || ours == theirs
-            })
+    let same = ours.zip(theirs).all(|(ours, theirs)| {
+        let name = ours.strip_prefix(':');
+        params.extend(name.map(|name| (name.to_owned(), theirs.to_owned())));
+        name.is_some() || ours == theirs
     });
+    same.then_some(params)
+}
+
+fn request(asked: &Value, params: Vec<(String, String)>) -> Request {
+    let url = asked["url"].as_str().unwrap();
+    let query = url.split_once('?').map_or("", |(_, query)| query);
     let query = query.split('&').filter_map(|pair| pair.split_once('='));
     let query = query.map(|(key, value)| (key.into(), JsValue::String(value.into())));
     let session = ("authorization".to_owned(), "session".to_owned());
     let known = asked.get("nobody").is_none();
-    let request = Request {
+    Request {
         query: JsValue::Object(query.collect()),
         headers: known.then_some(session).into_iter().collect(),
         body: asked.get("body").map(JsValue::from),
         actor: None,
         cancel: Cancel::never(),
         params,
-    };
-    (route.unwrap(), request)
+    }
+}
+
+async fn answer(memory: &Memory, asked: &Value) -> Result<Response, ContractError> {
+    let own = ROUTES
+        .iter()
+        .find_map(|route| Some((route, matched(route, asked)?)));
+    if let Some((route, params)) = own {
+        return memory.handle(route, request(asked, params), &Session).await;
+    }
+    let registry = memory.open().await?.registry.clone();
+    let mut routes = registry.routes();
+    let found = routes.find_map(|(id, route)| Some((id, matched(route, asked)?)));
+    let (id, params) = found.unwrap();
+    registry.handle(id, request(asked, params), &Session).await
 }
 
 async fn ask(memory: &Memory, asked: &Value) -> (u16, Value) {
-    let (route, request) = request(asked);
-    match memory.handle(route, request, &Session).await {
+    match answer(memory, asked).await {
         Ok(Response { status, body, .. }) => {
             let Body::Json(value) = body else { panic!() };
             (status, value.to_serde())
         }
         Err(error) => (error.status, serde_json::to_value(&error).unwrap()),
+    }
+}
+
+/// The content of a file goes in base64 and with its headers, as in the reference program.
+async fn seen(memory: &Memory, asked: &Value) -> Value {
+    let answer = match answer(memory, asked).await {
+        Ok(answer) => answer,
+        Err(error) => return json!([error.status, error]),
+    };
+    let names = [
+        "Content-Type",
+        "Content-Disposition",
+        "X-Content-Type-Options",
+        "Cache-Control",
+    ];
+    let header = |name| answer.headers.iter().find(|(own, _)| *own == name);
+    let headers = names.map(|name| header(name).map(|(_, value)| value));
+    match answer.body {
+        Body::Bytes(content) => json!([answer.status, STANDARD.encode(content), headers]),
+        Body::Json(value) => json!([answer.status, value.to_serde()]),
+        _ => panic!(),
     }
 }
 
@@ -266,6 +306,94 @@ fn worlds() -> Vec<World> {
     ]
 }
 
+async fn operation(memory: &Memory, operation: &str, input: Value) -> Value {
+    let asked = json!({ "operation": operation, "input": input });
+    let (status, answer) = ask(memory, &post("/api/memory/call", asked)).await;
+    assert_eq!(status, 200, "{answer}");
+    answer
+}
+
+/// The same files and projects in both folders, saved by this program.
+async fn files_and_projects() -> World {
+    let ours = Folder::new("files-ours");
+    let hub = memory(&ours);
+    let project = operation(
+        &hub,
+        "create_entity",
+        json!({ "kind": "project", "title": "A" }),
+    );
+    let project = project.await["id"].as_str().unwrap().to_owned();
+    let mut requests = Vec::new();
+    let files: [(&str, &[u8]); 6] = [
+        ("notas.txt", b"hola"),
+        ("se\u{f1}al (1)'!*~ 50%.csv", b"a;b"),
+        ("\u{1f600}\".md", b"\xef\xbb\xbftexto"),
+        ("nada", b"\x00\x01"),
+        ("a.pdf", b"%PDF-1.7 roto"),
+        ("a.png", b"\x89PNG\r\n\x1a\n"),
+    ];
+    for (name, content) in files {
+        let data = STANDARD.encode(content);
+        let file = json!({ "data_base64": data, "filename": name, "title": name });
+        let version = operation(&hub, "import_file", file).await["version_id"].take();
+        let version = version.as_str().unwrap();
+        requests.push(get(&format!("/api/memory/files/{version}")));
+        requests.push(get(&format!("/api/memory/originals/{version}")));
+        if name != "a.pdf" {
+            requests.push(get(&format!("/api/memory/files/{version}/pages/1")));
+        }
+    }
+    let plain = json!({ "kind": "document", "external_id": "a", "title": "a", "text": "a" });
+    let plain = operation(&hub, "import_source", plain).await["version_id"].take();
+    hub.close().await.unwrap();
+    let version = plain.as_str().unwrap();
+    let missing = "00000000-0000-4000-8000-000000000009";
+    for version in [version, missing, "x"] {
+        requests.push(get(&format!("/api/memory/files/{version}")));
+        requests.push(get(&format!("/api/memory/originals/{version}")));
+        requests.push(get(&format!("/api/memory/files/{version}/pages/1")));
+    }
+    for page in ["0", "201", "1.5", "x", "1e0", "0x1"] {
+        requests.push(get(&format!("/api/memory/files/{version}/pages/{page}")));
+    }
+    let archive = |id: &str, body: Value| {
+        let url = format!("/api/memory/projects/{id}/archive");
+        json!({ "method": "PUT", "url": url, "body": body })
+    };
+    let to = |state: &str, version: u32| json!({ "state": state, "version": version });
+    requests.extend([
+        archive("x", to("archived", 0)),
+        archive(missing, to("archived", 0)),
+        archive(&project, json!({})),
+        archive(&project, to("archived", 7)),
+        archive(&project, to("archived", 0)),
+        archive(&project, to("archived", 1)),
+        archive(&project, to("active", 1)),
+    ]);
+    let stranger =
+        |url: &str, method: &str| json!({ "method": method, "url": url, "nobody": true });
+    requests.push(stranger(&format!("/api/memory/files/{version}"), "GET"));
+    requests.push(stranger(&format!("/api/memory/originals/{version}"), "GET"));
+    let theirs = Folder::new("files-theirs");
+    copied(&ours.0, &theirs.0);
+    World {
+        ours,
+        theirs,
+        requests,
+    }
+}
+
+fn copied(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        match from.is_dir() {
+            true => copied(&from, &to),
+            false => drop(std::fs::copy(from, to).unwrap()),
+        }
+    }
+}
+
 /// What does not depend on the program that answers.
 fn comparable(url: &str, answer: &mut Value) {
     if url.ends_with("/report") && answer[0] == 200 {
@@ -279,6 +407,12 @@ fn comparable(url: &str, answer: &mut Value) {
         assert!(url.starts_with("https://github.com/aguara-guazu/agent-hub/issues/new?title="));
         report["url"] = Value::Null;
     }
+    if url.ends_with("/archive") && answer[0] == 200 {
+        for key in ["archived_at", "resumed_at"] {
+            let at = &mut answer[1][key];
+            *at = at.is_string().into();
+        }
+    }
     // Every answer moves it a different number of times.
     if url.contains("/revision") && answer[0] == 200 {
         assert!(answer[1]["revision"].as_u64().unwrap() >= 1);
@@ -288,7 +422,8 @@ fn comparable(url: &str, answer: &mut Value) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn it_answers_as_1_0_3() {
-    let worlds = worlds();
+    let mut worlds = worlds();
+    worlds.push(files_and_projects().await);
     let base = Folder::new("case");
     let case: Vec<Value> = worlds
         .iter()
@@ -316,7 +451,7 @@ async fn it_answers_as_1_0_3() {
             let theirs = theirs.to_string();
             let theirs = theirs.replace(system, "SYSTEM");
             let mut theirs: Value = serde_json::from_str(&theirs).unwrap();
-            let mut ours = json!(ask(&memory, asked).await);
+            let mut ours = seen(&memory, asked).await;
             comparable(url, &mut ours);
             comparable(url, &mut theirs);
             // Nobody started the queue of either.
@@ -328,6 +463,36 @@ async fn it_answers_as_1_0_3() {
         }
         memory.close().await.unwrap();
     }
+}
+
+/// 1.0.3 draws the page itself, so only what goes around it is known here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_a_pdf_goes_as_an_image() {
+    let folder = Folder::new("page");
+    let hub = memory(&folder);
+    let content = b"%PDF-1.7 tres";
+    let file =
+        json!({ "data_base64": STANDARD.encode(content), "filename": "a.pdf", "title": "a" });
+    let saved = operation(&hub, "import_file", file).await;
+    let version = saved["version_id"].as_str().unwrap();
+    let image = STANDARD.encode(b"%PDF-1.7 tres2");
+    let url = format!("/api/memory/files/{version}/pages/2");
+    let headers = json!(["image/png", null, "nosniff", "no-store"]);
+    assert_eq!(seen(&hub, &get(&url)).await, json!([200, image, headers]));
+    let ask = |inline: bool| {
+        let input = json!({ "version_id": version, "page": 2, "include_content": inline });
+        operation(&hub, "get_file", input)
+    };
+    let mut expected = json!({
+        "filename": "a.pdf.page-2.png", "mime_type": "image/png", "size": 14,
+        "sha256": "082b6ed75303908cb3c76308d998e572032c96db8a3889864e91e16a9ec5595c",
+        "version_id": version, "source_sha256": saved["attachment"]["sha256"], "page": 2,
+        "pages": 3, "download_url": url,
+    });
+    assert_eq!(ask(false).await, expected);
+    expected["data_base64"] = image.into();
+    assert_eq!(ask(true).await, expected);
+    hub.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -396,7 +561,7 @@ impl Switches for AllOff {
 #[tokio::test]
 async fn with_every_module_off_it_still_says_how_it_is() {
     let folder = Folder::new("off");
-    let memory = Memory::new(config(&folder.0, Arc::new(AllOff)), skills);
+    let memory = Memory::new(config(&folder.0, Arc::new(AllOff)), modules);
     let (status, seen) = ask(&memory, &get("/api/memory/status")).await;
     assert_eq!((status, &seen["ready"]), (200, &json!(true)));
     let asked = post("/api/memory/call", json!({ "operation": "list_entities" }));
@@ -582,7 +747,16 @@ async fn a_backup_waits_for_who_writes_and_lets_them_go_on() {
             .count()
     };
     assert!(backup(&receipt.id) > 0);
-    let error = open.create_snapshot(None, true).await.unwrap_err();
+    let copying = open.create_snapshot(None, true);
+    let during = async {
+        while !open.admission.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        open.busy(None).await.unwrap().work
+    };
+    let (copied, during) = tokio::join!(copying, during);
+    let error = copied.unwrap_err();
+    assert_eq!((during, open.busy(None).await.unwrap().work), (1, 0));
     assert_eq!(error.to_string(), "backup_barrier_timeout");
     agents(0, 1);
     let error = open.create_snapshot(None, false).await.unwrap_err();

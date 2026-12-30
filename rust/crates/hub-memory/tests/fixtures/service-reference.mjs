@@ -15,6 +15,8 @@ const session = async (request) => {
   return { id: "user" }
 }
 const answers = []
+/** What a file is sent with. */
+const served = ["content-type", "content-disposition", "x-content-type-options", "cache-control"]
 for (const { directory, requests } of JSON.parse(readFileSync(process.argv[2], "utf8"))) {
   const app = fastify({ forceCloseConnections: true })
   app.setErrorHandler((error, _request, reply) => {
@@ -27,7 +29,9 @@ for (const { directory, requests } of JSON.parse(readFileSync(process.argv[2], "
   const seen = []
   for (const { method, url, body, nobody } of requests) {
     const response = await app.inject({ method, url, headers: nobody ? {} : { authorization: "session" }, ...(body === undefined ? {} : { payload: body }) })
-    seen.push([response.statusCode, response.json()])
+    const { headers, rawPayload } = response
+    if (headers["content-type"].startsWith("application/json")) seen.push([response.statusCode, response.json()])
+    else seen.push([response.statusCode, rawPayload.toString("base64"), served.map((name) => headers[name] ?? null)])
   }
   answers.push(seen)
 }

@@ -5,8 +5,9 @@ use std::sync::{Arc, LazyLock};
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
 use hub_contracts::memory::{
-    ENTITY_INPUT, ENTITY_PATCH, IMPORT_INPUT, KINDS, LINK_INPUT, RECORD_INPUT, id,
+    ENTITY_INPUT, ENTITY_PATCH, IMPORT_INPUT, KINDS, LINK_INPUT, RECORD_INPUT, RULE_INPUT, id,
 };
+use hub_contracts::modules::ModuleId;
 use hub_contracts::schema::{Schema, any, array, boolean, number, object, one_of, record, string};
 use hub_js::JsValue;
 use serde::Deserialize;
@@ -16,15 +17,21 @@ use crate::ai::Infer;
 use crate::data::{js, new_id, object as value};
 use crate::error::Result;
 use crate::jobs::enqueue;
-use crate::module::{Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply};
+use crate::module::{
+    Access, Call, Job, JobEnd, JobFailure, JobRun, Module, Operation, Reply, Request, Response,
+    Route,
+};
 use crate::presence::{project_for_agent, shared_without_folder};
 use crate::projects::deletion::Farewell;
 use crate::projects::entities::{check_projects, link, require_entity, unlink};
-use crate::projects::index;
 use crate::projects::people::merge_people;
-use crate::projects::{evidence, listing, records};
-use crate::sql::text;
+use crate::projects::rules::Again;
+use crate::projects::{
+    evidence, files, index, listing, memories, records, reviews, rules, sources, suggestions,
+};
+use crate::sql::{json, text, write};
 use crate::store::Store;
+use crate::transcriptions::MediaIndex;
 use crate::{AgentContext, Caller};
 
 /// Sources whose project can be inferred.
@@ -72,8 +79,15 @@ static LIST_RECORDS: LazyLock<Schema> = LazyLock::new(|| {
         ("filter", record(any()).default(json!({}))),
     ])
 });
-static INFER_PROJECTS: LazyLock<Schema> =
+static ONE_ENTITY: LazyLock<Schema> =
     LazyLock::new(|| object(vec![("entity_id", id().optional())]).strict());
+static NOTHING: LazyLock<Schema> = LazyLock::new(|| object(vec![]).strict());
+static ONLY_PAGE: LazyLock<Schema> = LazyLock::new(|| paged(vec![]));
+static TIMELINE: LazyLock<Schema> = LazyLock::new(|| paged(vec![("project_id", id())]));
+static SUGGESTIONS: LazyLock<Schema> = LazyLock::new(|| {
+    let states = one_of(&["pending", "accepted", "rejected", "superseded"]);
+    paged(vec![("state", states.default("pending"))])
+});
 
 const OPERATIONS: &[Operation] = &[
     Operation::read("list_entities")
@@ -100,13 +114,77 @@ const OPERATIONS: &[Operation] = &[
     Operation::read("list_records")
         .input(&LIST_RECORDS)
         .scoped(),
-    Operation::write("infer_projects").input(&INFER_PROJECTS),
+    Operation::write("infer_projects").input(&ONE_ENTITY),
+    Operation::write("remember").input(&memories::REMEMBER),
+    Operation::read("list_memories")
+        .input(&memories::LIST)
+        .scoped(),
+    Operation::write("manage_memory").input(&memories::MANAGE),
+    Operation::write("tidy_memory").input(&memories::TIDY),
+    Operation::read("health").input(&memories::HEALTH).scoped(),
+    Operation::write("import_file").input(&files::IMPORT_FILE),
+    Operation::read("get_file").input(&files::GET_FILE).scoped(),
+    Operation::write("create_rule").input(&RULE_INPUT),
+    Operation::read("list_rules").input(&NOTHING).scoped(),
+    Operation::write("update_rule").input(&rules::UPDATE_RULE),
+    Operation::write("reprocess")
+        .input(&rules::REPROCESS)
+        .wakes_jobs(),
+    Operation::write("infer_identities").input(&ONE_ENTITY),
+    Operation::write("rebuild_embeddings")
+        .input(&NOTHING)
+        .wakes_jobs(),
+    Operation::read("review").input(&ONLY_PAGE).scoped(),
+    Operation::read("pending_summary").input(&NOTHING).scoped(),
+    Operation::read("timeline").input(&TIMELINE).scoped(),
+    Operation::read("list_identity_proposals")
+        .input(&reviews::PROPOSALS)
+        .scoped(),
+    Operation::write("review_identity")
+        .input(&reviews::DECISION)
+        .wakes_jobs(),
+    Operation::write("dedupe_people").input(&NOTHING),
+    Operation::read("list_duplicate_proposals")
+        .input(&reviews::PROPOSALS)
+        .scoped(),
+    Operation::write("review_duplicate")
+        .input(&reviews::DECISION)
+        .wakes_jobs(),
+    Operation::read("list_project_suggestions")
+        .input(&SUGGESTIONS)
+        .scoped(),
+    Operation::write("review_project_suggestion").input(&suggestions::REVIEW),
 ];
+
+const ROUTES: &[Route] = &[
+    Route::new("PUT", "/api/memory/projects/:id/archive", Access::Session),
+    Route::new("GET", "/api/memory/files/:version", Access::Session),
+    Route::new(
+        "GET",
+        "/api/memory/files/:version/pages/:page",
+        Access::Session,
+    ),
+    Route::new("GET", "/api/memory/originals/:version", Access::Session),
+];
+
+/// The modules this one asks something of.
+#[derive(Clone)]
+pub struct Neighbors {
+    pub farewell: Arc<dyn Farewell>,
+    pub infer: Arc<dyn Infer>,
+    pub media: Arc<dyn MediaIndex>,
+    pub tracking: Arc<dyn Tracking>,
+}
+
+/// Whoever follows the active projects.
+pub trait Tracking: Send + Sync {
+    /// The project was archived or is active again.
+    fn changed<'a>(&'a self, project: &'a str) -> Reply<'a, ()>;
+}
 
 pub struct Projects {
     store: Store,
-    others: Arc<dyn Farewell>,
-    infer: Arc<dyn Infer>,
+    neighbors: Neighbors,
 }
 
 #[derive(Deserialize)]
@@ -128,12 +206,8 @@ fn typed<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, ContractErr
 }
 
 impl Projects {
-    pub fn new(store: Store, others: Arc<dyn Farewell>, infer: Arc<dyn Infer>) -> Self {
-        Self {
-            store,
-            others,
-            infer,
-        }
+    pub fn new(store: Store, neighbors: Neighbors) -> Self {
+        Self { store, neighbors }
     }
 
     /// An agent keeps to the project it is in unless the person asked for another one.
@@ -237,9 +311,35 @@ impl Projects {
             }
             Ok(rows.len())
         };
-        let queued = crate::sql::write(&self.store.context.db, work).await?;
+        let queued = write(&self.store.context.db, work).await?;
         self.store.context.signals.wake_jobs();
         Ok(value([("queued", js(queued))]))
+    }
+
+    async fn tidy(&self, input: Value, author: String) -> Result<JsValue> {
+        let now = self.store.context.clock.now_ms();
+        let work = move |sql: &hub_store::Transaction<'_>| {
+            memories::request_tidy(sql, &input, &author, now)
+        };
+        let answer = write(&self.store.context.db, work).await?;
+        if answer.get("queued") == Some(&JsValue::Bool(true)) {
+            self.store.changed();
+        }
+        Ok(answer)
+    }
+
+    async fn rebuild(&self) -> Result<JsValue> {
+        let (model, queued) = self.store.change(rules::rebuild_embeddings).await?;
+        let switches = &self.store.context.switches;
+        let media = match switches.enabled(ModuleId::Transcriptions) {
+            true => self.neighbors.media.rebuild(&model).await?,
+            false => 0,
+        };
+        Ok(value([
+            ("queued", js(queued + media)),
+            ("model", js(model)),
+            ("media_queued", js(media)),
+        ]))
     }
 
     async fn run(&self, call: Call) -> Result<JsValue> {
@@ -248,9 +348,10 @@ impl Projects {
             input,
             caller,
             scope,
+            cancel,
             ..
         } = call;
-        let actor = caller.actor.clone();
+        let (actor, author) = (caller.actor.clone(), caller.author());
         let named = |key: &str| input[key].as_str().unwrap_or_default().to_owned();
         let store = &self.store;
         match operation.as_str() {
@@ -273,8 +374,8 @@ impl Projects {
             }
             "delete_entity" => {
                 let id = named("id");
-                self.others.before(&id).await?;
-                store.delete(&id, self.others.clone()).await?;
+                self.neighbors.farewell.before(&id).await?;
+                store.delete(&id, self.neighbors.farewell.clone()).await?;
                 Ok(value([
                     ("deleted", js(true)),
                     ("backups_preserved", js(true)),
@@ -338,18 +439,148 @@ impl Projects {
                 let entity = entity.get("entity_id").and_then(Value::as_str);
                 self.infer(entity.map(str::to_owned)).await
             }
+            "remember" => memories::remember(store, &input, &author).await,
+            "list_memories" => {
+                store
+                    .read(move |sql| memories::list(sql, &input, &scope))
+                    .await
+            }
+            "manage_memory" => {
+                store
+                    .change(move |sql| memories::manage(sql, &input, &author))
+                    .await
+            }
+            "tidy_memory" => self.tidy(input, author).await,
+            "health" => {
+                let now = store.context.clock.now_ms();
+                store
+                    .read(move |sql| memories::health(sql, input["project_id"].as_str(), now))
+                    .await
+            }
+            "import_file" => files::import(store, input, &author).await,
+            "get_file" => files::get(store, &*self.neighbors.infer, &input, &cancel).await,
+            "create_rule" => store.change(move |sql| rules::create(sql, &input)).await,
+            "list_rules" => store.read(move |sql| rules::list(sql, &scope)).await,
+            "update_rule" => store.change(move |sql| rules::update(sql, &input)).await,
+            "reprocess" | "infer_identities" => {
+                let what = match operation.as_str() {
+                    "reprocess" => Again::Everything {
+                        force: input["force"] == true,
+                    },
+                    _ => Again::Identities,
+                };
+                let work = move |sql: &hub_store::Transaction<'_>| {
+                    rules::reprocess(sql, input["entity_id"].as_str(), what)
+                };
+                let queued = store.change(work).await?;
+                Ok(value([("queued", js(queued))]))
+            }
+            "rebuild_embeddings" => self.rebuild().await,
+            "review" => {
+                store
+                    .read(move |sql| reviews::pending(sql, &input, &scope))
+                    .await
+            }
+            "pending_summary" => {
+                let connections = store.context.switches.enabled(ModuleId::Connections);
+                store
+                    .read(move |sql| reviews::summary(sql, &scope, connections))
+                    .await
+            }
+            "timeline" => {
+                store
+                    .read(move |sql| reviews::timeline(sql, &input, &scope))
+                    .await
+            }
+            "list_identity_proposals" => {
+                store
+                    .read(move |sql| reviews::identities(sql, &input))
+                    .await
+            }
+            "list_duplicate_proposals" => {
+                store
+                    .read(move |sql| reviews::duplicates(sql, &input))
+                    .await
+            }
+            "review_identity" | "review_duplicate" => {
+                let (id, decision) = (named("id"), named("decision"));
+                let work = move |sql: &hub_store::Transaction<'_>| match operation.as_str() {
+                    "review_identity" => {
+                        reviews::review_identity(sql, &id, &decision, &actor, false)
+                    }
+                    _ => reviews::review_duplicate(sql, &id, &decision, &actor),
+                };
+                store.change(work).await
+            }
+            "dedupe_people" => {
+                let work = |sql: &hub_store::Transaction<'_>| {
+                    json(&enqueue(sql, "dedupe_people", value([]), "dedupe:people")?)
+                };
+                store.change(work).await
+            }
+            "list_project_suggestions" => {
+                store
+                    .read(move |sql| suggestions::list(sql, &input, &scope))
+                    .await
+            }
+            "review_project_suggestion" => {
+                store
+                    .change(move |sql| suggestions::review(sql, &input, &author))
+                    .await
+            }
             _ => Err(ContractError::internal().into()),
         }
     }
 }
 
+impl Projects {
+    async fn route(&self, route: &'static Route, request: Request) -> Result<Response> {
+        let param = |name: &str| request.param(name).unwrap_or_default().to_owned();
+        let store = &self.store;
+        Ok(match route.path {
+            "/api/memory/projects/:id/archive" => {
+                let project = param("id");
+                ONLY_ID.parse(Some(&json!({ "id": project })))?;
+                let body = request.body.as_ref().map(JsValue::to_serde);
+                let (answer, changed) = store.set_archived(&project, body.as_ref()).await?;
+                if changed {
+                    self.neighbors.tracking.changed(&project).await?;
+                }
+                Response::json(200, answer)
+            }
+            "/api/memory/files/:version" => files::download(store, &param("version")).await?,
+            "/api/memory/files/:version/pages/:page" => {
+                let params = json!({ "version": param("version"), "page": param("page") });
+                let infer = &*self.neighbors.infer;
+                files::download_page(store, infer, &params, &request.cancel).await?
+            }
+            "/api/memory/originals/:version" => {
+                let (directory, version) = (store.context.directory.clone(), param("version"));
+                let read = move |sql: &hub_store::Transaction<'_>| {
+                    sources::original(sql, &directory, &version)
+                };
+                Response::json(200, store.read(read).await?)
+            }
+            _ => return Err(ContractError::internal().into()),
+        })
+    }
+}
+
 impl Module for Projects {
+    fn routes(&self) -> &'static [Route] {
+        ROUTES
+    }
+
+    fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
+        Box::pin(async move { Ok(self.route(route, request).await?) })
+    }
+
     fn operations(&self) -> &'static [Operation] {
         OPERATIONS
     }
 
     fn jobs(&self) -> &'static [&'static str] {
-        &["index_entities"]
+        &["index_entities", "tidy_memory"]
     }
 
     fn call(&self, call: Call) -> Reply<'_, JsValue> {
@@ -359,7 +590,13 @@ impl Module for Projects {
     fn run_job<'a>(&'a self, job: &'a Job, run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
         Box::pin(async {
             match job.kind.as_str() {
-                "index_entities" => index::index(&self.store, &*self.infer, run).await?,
+                "index_entities" => {
+                    index::index(&self.store, &*self.neighbors.infer, run).await?;
+                }
+                "tidy_memory" => {
+                    memories::tidy(&self.store, &job.payload, run).await?;
+                    self.store.changed();
+                }
                 _ => return Err(ContractError::internal().into()),
             }
             Ok(JobEnd::Completed)

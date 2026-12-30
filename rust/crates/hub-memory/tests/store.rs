@@ -7,15 +7,14 @@ mod common;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use common::{AllOn, context, fixtures, repository};
+use common::{AllOn, Nobody, context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_js::{JsValue, stringify};
-use hub_memory::ai::{AiConfig, Embeddings, Infer};
 use hub_memory::data::{canonical, hash};
-use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::Projects;
 use hub_memory::projects::{entities, listing, people, records, sources};
 use hub_memory::skills::Skills;
@@ -23,13 +22,14 @@ use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::{
-    AgentContext, Call, Caller, Cancel, Error, JobFailure, Module, Registry, Reply, Scope, Signals,
+    AgentContext, Call, Caller, Cancel, Error, Job, JobFailure, JobRun, Module, Registry, Reply,
+    Scope, Signals,
 };
 use hub_store::Database;
 use regress::Regex;
 use serde_json::{Value, json};
 
-const TABLES: [&str; 19] = [
+const TABLES: [&str; 20] = [
     "entities",
     "sources",
     "versions",
@@ -49,6 +49,7 @@ const TABLES: [&str; 19] = [
     "agent_sessions",
     "chat_channels",
     "job_history",
+    "rules",
 ];
 
 #[derive(Default)]
@@ -74,45 +75,38 @@ fn reference(memory: &Path, steps: &Path) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-/// The modules that hear of a deletion are not here yet.
-struct Nobody;
-
-impl Farewell for Nobody {
-    fn before(&self, _: &str) -> Reply<'_, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn release(&self, _: &hub_store::Transaction<'_>, _: &str) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-impl Infer for Nobody {
-    fn embed<'a>(
-        &'a self,
-        _: &'a AiConfig,
-        _: Vec<String>,
-        _: bool,
-        _: &'a Cancel,
-    ) -> Reply<'a, Embeddings, JobFailure> {
-        Box::pin(async { Err(JobFailure::default()) })
-    }
-}
-
 struct World {
     store: Store,
     notices: Arc<Notices>,
+    projects: Arc<Projects>,
     registry: Registry,
+}
+
+/// Keeps what a job says of its progress.
+struct Heard {
+    said: Mutex<Vec<JsValue>>,
+    cancel: Cancel,
+}
+
+impl JobRun for Heard {
+    fn progress(&self, value: JsValue) -> Reply<'_, (), JobFailure> {
+        self.said.lock().unwrap().push(value);
+        Box::pin(async { Ok(()) })
+    }
+    fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+    fn check(&self) -> Result<(), JobFailure> {
+        Ok(())
+    }
 }
 
 fn open(memory: &Path) -> World {
     let notices = Arc::new(Notices::default());
     let store = Store::new(context(memory, Arc::new(AllOn), notices.clone()));
+    let projects = Arc::new(Projects::new(store.clone(), neighbors(Arc::new(Nobody))));
     let modules: Vec<Arc<dyn Module>> = vec![
-        Arc::new(Projects::new(
-            store.clone(),
-            Arc::new(Nobody),
-            Arc::new(Nobody),
-        )),
+        projects.clone(),
         Arc::new(System::new(store.clone(), None)),
         Arc::new(Skills),
     ];
@@ -121,6 +115,7 @@ fn open(memory: &Path) -> World {
         registry: Registry::new(modules, records, Arc::new(AllOn), || {}).unwrap(),
         store,
         notices,
+        projects,
     }
 }
 
@@ -135,6 +130,9 @@ async fn fill(db: &Database, answers: &[Value], value: &Value) -> Option<Value> 
                     _ => None,
                 }
             };
+            if let Some(name) = text.strip_prefix("@fixture:") {
+                return fixtures().join(name).to_str().map(Value::from);
+            }
             if let Some(title) = text.strip_prefix("@title:") {
                 let query = "SELECT id FROM entities WHERE title=$1 ORDER BY rid LIMIT 1";
                 return first(query, vec![title.into()]).await;
@@ -151,6 +149,13 @@ async fn fill(db: &Database, answers: &[Value], value: &Value) -> Option<Value> 
                 filled.push(Box::pin(fill(db, answers, item)).await.unwrap_or_default());
             }
             Value::Array(filled)
+        }
+        Value::Object(entries) if entries.contains_key("@times") => {
+            let times = usize::try_from(entries["@times"][0].as_u64().unwrap()).unwrap();
+            match &entries["@times"][1] {
+                Value::String(text) => text.repeat(times).into(),
+                item => vec![item.clone(); times].into(),
+            }
         }
         Value::Object(entries) => {
             let mut filled = serde_json::Map::new();
@@ -297,6 +302,27 @@ async fn run(world: &World, step: &str, args: Vec<Value>) -> Result<JsValue, Err
                 move |sql: &hub_store::Transaction<'_>| Ok(sql.query(&id, &[]).map(|_| ())?);
             write(&store.context.db, work).await.map(null)
         }
+        "rows" => {
+            let work = move |sql: &hub_store::Transaction<'_>| jsons(&sql.query(&id, &[])?);
+            store.read(work).await
+        }
+        "tidy" => {
+            let job = Job {
+                id: String::new(),
+                kind: "tidy_memory".to_owned(),
+                payload: JsValue::from(&args[0]),
+                attempts: 1,
+                max_attempts: 5,
+            };
+            let heard = Heard {
+                said: Mutex::default(),
+                cancel: Cancel::never(),
+            };
+            match world.projects.run_job(&job, &heard).await {
+                Ok(_) => Ok(JsValue::Array(heard.said.into_inner().unwrap())),
+                Err(failure) => Err((*failure.error.unwrap()).into()),
+            }
+        }
         other => panic!("{other}"),
     }
 }
@@ -308,6 +334,22 @@ fn entities_error(id: &Value) -> Error {
         .into()
 }
 
+/// The two of a pair come in the order of their ids.
+fn pair_in_order(pair: &mut Value) -> (String, String) {
+    let title = |pair: &Value, key: &str| pair[key].as_str().unwrap().to_owned();
+    let titles = |pair: &Value| (title(pair, "first_title"), title(pair, "second_title"));
+    let (first, second) = titles(pair);
+    if first > second {
+        for (one, other) in [("first_id", "second_id"), ("first_title", "second_title")] {
+            let (one, other) = (pair[one].take(), [other, one].map(str::to_owned));
+            let [other, own] = other;
+            pair[own] = pair[other.as_str()].take();
+            pair[other] = one;
+        }
+    }
+    titles(pair)
+}
+
 /// Several queries read the projects in the order of their ids, which are random.
 fn in_order(value: &mut Value, names: &mut Names) {
     match value {
@@ -315,6 +357,10 @@ fn in_order(value: &mut Value, names: &mut Names) {
         Value::Object(entries) => {
             for (key, item) in entries {
                 in_order(item, names);
+                if let ("related_memories", Value::Array(pairs)) = (key.as_str(), &mut *item) {
+                    pairs.sort_by_cached_key(|pair| pair_in_order(&mut pair.clone()));
+                    pairs.iter_mut().for_each(|pair| drop(pair_in_order(pair)));
+                }
                 if let (true, Value::Array(projects)) = (key == "project_ids", item) {
                     projects.sort_by_key(|project| names.replace(project));
                 }
@@ -410,6 +456,8 @@ async fn check_originals(store: &Store) {
 async fn steps(world: &World, steps: &[Value]) -> Vec<Value> {
     let mut answers = Vec::new();
     for step in steps {
+        // The lists are ordered by times of one millisecond.
+        tokio::time::sleep(Duration::from_millis(2)).await;
         let step = step.as_array().unwrap();
         let mut args = Vec::new();
         for arg in &step[1..] {
@@ -491,6 +539,12 @@ async fn compare(name: &str) -> (PathBuf, Vec<Value>) {
 #[tokio::test]
 async fn the_same_calls_leave_the_same_memory_as_1_0_3() {
     let (directory, _) = compare("operations").await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn the_same_work_on_the_projects_leaves_the_same_memory_as_1_0_3() {
+    let (directory, _) = compare("projects").await;
     std::fs::remove_dir_all(directory).unwrap();
 }
 

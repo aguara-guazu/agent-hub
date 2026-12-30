@@ -11,19 +11,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{context, fixtures, repository};
+use common::{context, fixtures, neighbors, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::{MODULES, ModuleId};
 use hub_js::JsValue;
-use hub_memory::ai::{AiConfig, Embeddings, Infer};
+use hub_memory::ai::{AiConfig, Embeddings, Infer, PdfPage};
 use hub_memory::jobs::{Runner, Wake, Worker, retain};
-use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::Projects;
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
 use hub_memory::{
-    Call, Cancel, CancelHandle, Clock, Context, Error, Job, JobEnd, JobFailure, JobRun, Module,
-    Registry, Reply, Signals, Switches, SystemClock,
+    Call, Cancel, CancelHandle, Clock, Context, Job, JobEnd, JobFailure, JobRun, Module, Registry,
+    Reply, Signals, Switches, SystemClock,
 };
 use hub_store::Database;
 use serde_json::{Value, json};
@@ -68,17 +67,6 @@ impl Signals for Notices {
     }
     fn sharing_dirty(&self) {
         self.seen.lock().unwrap().push("sharing");
-    }
-}
-
-struct Nobody;
-
-impl Farewell for Nobody {
-    fn before(&self, _: &str) -> Reply<'_, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn release(&self, _: &hub_store::Transaction<'_>, _: &str) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -186,6 +174,9 @@ impl Infer for Engine {
             })
         })
     }
+    fn pdf_page<'a>(&'a self, _: Vec<u8>, _: u32, _: &'a Cancel) -> Reply<'a, PdfPage> {
+        Box::pin(async { Err(ContractError::internal()) })
+    }
 }
 
 /// The rest of the kinds, whose modules are not here yet.
@@ -200,7 +191,6 @@ impl Module for Rest {
             "google_repair",
             "process",
             "describe_source",
-            "tidy_memory",
             "dedupe_people",
             "media",
             "recording",
@@ -238,11 +228,7 @@ fn open(memory: &Path) -> World {
         during: Arc::default(),
         runner: Arc::default(),
     });
-    let projects = Projects::new(
-        Store::new(context.clone()),
-        Arc::new(Nobody),
-        engine.clone(),
-    );
+    let projects = Projects::new(Store::new(context.clone()), neighbors(engine.clone()));
     let modules: Vec<Arc<dyn Module>> = vec![Arc::new(Rest(engine.clone())), Arc::new(projects)];
     let runner = Arc::new(Runner::new(context.clone(), registry(&context, modules)));
     *engine.runner.lock().unwrap() = Some(runner.clone());

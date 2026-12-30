@@ -25,7 +25,7 @@ use crate::sql::{exists, json, one, text, texts};
 use crate::transcriptions::transcript::{Part, parse_transcript, split_text};
 
 /// UTF-16 units of the fragments a plain text is cut into.
-const FRAGMENT_UNITS: usize = 1800;
+pub(crate) const FRAGMENT_UNITS: usize = 1800;
 
 /// An import checked and cut into fragments, ready for its transaction.
 pub struct Prepared {
@@ -85,11 +85,24 @@ fn content_key(kind: Option<&JsValue>, fragments: Option<&JsValue>) -> String {
 }
 
 pub fn prepare(raw: Option<&Value>) -> Result<Prepared> {
-    let value = IMPORT_INPUT.parse(raw)?;
+    finish(IMPORT_INPUT.parse(raw)?, None)
+}
+
+/// [`prepare`] of a content cut beforehand, whose fragments `raw` does not carry: a cut may split a
+/// character in two, which the text of `raw` cannot hold.
+pub fn prepare_parts(raw: &Value, parts: Vec<Part>) -> Result<Prepared> {
+    let mut raw = raw.clone();
+    raw["fragments"] = parts.iter().map(|part| part.value().to_serde()).collect();
+    finish(IMPORT_INPUT.parse(Some(&raw))?, Some(parts))
+}
+
+fn finish(value: Value, parts: Option<Vec<Part>>) -> Result<Prepared> {
     let mut normalized = Data::new(Some(&JsValue::from(&value)));
     let input: ImportInput =
         serde_json::from_value(value).map_err(|_| ContractError::internal())?;
-    let parts = if !input.fragments.is_empty() {
+    let parts = if let Some(parts) = parts {
+        parts
+    } else if !input.fragments.is_empty() {
         input.fragments.iter().map(Part::from).collect()
     } else if input.kind == EntityKind::Meeting {
         parse_transcript(&input.text)

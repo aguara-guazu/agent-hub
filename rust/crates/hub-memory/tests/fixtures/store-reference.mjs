@@ -11,6 +11,8 @@ const { MemoryError } = await load("contracts.js")
 const { setProjectArchive, withArchivedProject } = await load("projects/archive.js")
 const { mergePeople, settleIdentityProposals } = await load("projects/people.js")
 const { MemoryOperations } = await load("operations.js")
+const { defaultAI } = await load("config.js")
+const { tidyMemory } = await load("projects/memory-maintenance.js")
 
 const [, , directory, steps] = process.argv
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
@@ -18,8 +20,10 @@ await db.migrate()
 const store = new MemoryStore(db, directory)
 const operations = new MemoryOperations(store, {})
 const answers = []
-/** "@3.id" is that field of the answer of step 3; "@title:Ana" is the entity with that title. */
+/** "@3.id" is that field of the answer of step 3; "@title:Ana" is the entity with that title; "@fixture:a" is a file next to this one.
+    { "@times": [3, "a"] } is "aaa", and with anything but text a list of it. */
 const lookup = async (reference) => {
+  if (reference.startsWith("@fixture:")) return join(import.meta.dirname, reference.slice(9))
   if (reference.startsWith("@title:")) return (await db.query("SELECT id FROM entities WHERE title=$1 ORDER BY rid LIMIT 1", [reference.slice(7)]))[0]?.id
   if (reference.startsWith("@sql:")) return Object.values((await db.query(reference.slice(5)))[0] ?? {})[0]
   return reference.slice(1).split(".").reduce((value, key) => value?.[key], answers)
@@ -27,6 +31,10 @@ const lookup = async (reference) => {
 const fill = async (value) => {
   if (typeof value === "string" && value.startsWith("@")) return await lookup(value)
   if (Array.isArray(value)) return Promise.all(value.map(fill))
+  if (value?.["@times"]) {
+    const [times, item] = value["@times"]
+    return typeof item === "string" ? item.repeat(times) : Array.from({ length: times }, () => item)
+  }
   if (value && typeof value === "object") return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([key, item]) => [key, await fill(item)])))
   return value
 }
@@ -39,13 +47,20 @@ const run = {
   records: ([id, limit, offset, filter]) => store.records(id, limit, offset, filter), archive: ([id, raw]) => setProjectArchive(store, id, raw), original: ([id]) => store.original(id),
   merge: ([from, into]) => db.transaction((sql) => mergePeople(sql, from, into, "tester", "manual")).then(() => null), settle: () => db.transaction((sql) => settleIdentityProposals(sql)),
   call: ([operation, raw, actor, agent]) => operations.call(operation, raw, actor, agent),
-  sql: ([query]) => db.query(query).then(() => null),
+  sql: ([query]) => db.query(query).then(() => null), rows: ([query]) => db.query(query),
+  tidy: async ([payload]) => {
+    const seen = [], settings = (await db.query("SELECT value FROM settings WHERE key='ai'"))[0]?.value
+    const result = await tidyMemory(store, { ...defaultAI, ...settings }, payload, new AbortController().signal, async (value) => { seen.push(value) })
+    return [...seen, result]
+  },
 }
 for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
+  // The lists are ordered by times of one millisecond.
+  await new Promise((resolve) => setTimeout(resolve, 2))
   try { answers.push((await run[name](await fill(args))) ?? null) } catch (error) { answers.push({ refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] }) }
 }
 const tables = {}
-for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history"])
+for (const table of ["entities", "sources", "versions", "fragments", "fragment_projects", "links", "link_evidence", "evidence", "identities", "changes", "jobs", "collection_records", "record_evidence", "project_archive_state", "shared_source_sync", "rule_runs", "agent_sessions", "chat_channels", "job_history", "rules"])
   tables[table] = await db.query(`SELECT * FROM ${table} ORDER BY rowid`)
 let originals = []
 try { originals = readdirSync(join(directory, "originals")).sort().map((name) => [name, canonical(JSON.parse(readFileSync(join(directory, "originals", name), "utf8"))) === readFileSync(join(directory, "originals", name), "utf8")]) } catch {}

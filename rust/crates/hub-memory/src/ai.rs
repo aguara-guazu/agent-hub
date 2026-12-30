@@ -105,7 +105,16 @@ pub struct Embeddings {
     pub vectors: Vec<Vec<f64>>,
 }
 
-/// The models that turn content into vectors, with the engine of `config`.
+/// A page of a PDF as a PNG image.
+#[derive(Clone, Debug)]
+pub struct PdfPage {
+    pub image: Vec<u8>,
+    pub page: u32,
+    pub pages: u32,
+}
+
+/// The models that turn content into vectors, with the engine of `config`, and the readers of what
+/// is not text.
 pub trait Infer: Send + Sync {
     /// `query` when the texts are searched for rather than stored.
     fn embed<'a>(
@@ -115,4 +124,7 @@ pub trait Infer: Send + Sync {
         query: bool,
         cancel: &'a Cancel,
     ) -> Reply<'a, Embeddings, JobFailure>;
+
+    /// `page` counts from one.
+    fn pdf_page<'a>(&'a self, data: Vec<u8>, page: u32, cancel: &'a Cancel) -> Reply<'a, PdfPage>;
 }

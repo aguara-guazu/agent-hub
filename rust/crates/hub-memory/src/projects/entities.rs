@@ -228,6 +228,26 @@ pub fn check_evidence(sql: &Transaction<'_>, fragments: &[String]) -> Result<()>
     Ok(check(found == distinct(fragments).len(), message, 422)?)
 }
 
+/// A change of which only the outcome is kept.
+pub fn note(
+    sql: &Transaction<'_>,
+    entity: &str,
+    action: &str,
+    actor: &str,
+    after: JsValue,
+) -> Result<()> {
+    sql.query(
+        "INSERT INTO changes(entity_id,action,actor,after_value) VALUES($1,$2,$3,$4)",
+        &[
+            entity.into(),
+            action.into(),
+            actor.into(),
+            Param::Json(after),
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn audit(
     sql: &Transaction<'_>,
     entity: &str,

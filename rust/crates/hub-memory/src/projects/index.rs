@@ -161,7 +161,7 @@ fn due(sql: &Transaction<'_>, model: &str) -> Result<Due> {
     })
 }
 
-fn key(model: &str) -> String {
+pub fn key(model: &str) -> String {
     format!("entity-index:{model}")
 }
 

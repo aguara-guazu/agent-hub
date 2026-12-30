@@ -145,6 +145,11 @@ impl Issue {
         )
     }
 
+    pub(super) fn not_positive() -> Self {
+        let message = "Too small: expected number to be >0";
+        Self::new(Code::TooSmall, message.to_owned(), true)
+    }
+
     pub(super) fn number_too_big(bound: f64) -> Self {
         Self::new(
             Code::TooBig,

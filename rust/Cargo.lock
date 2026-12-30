@@ -999,6 +999,7 @@ dependencies = [
 name = "hub-memory"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "hub-contracts",
  "hub-js",
  "hub-store",

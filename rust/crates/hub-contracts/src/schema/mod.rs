@@ -34,6 +34,10 @@ enum Kind {
         fields: Vec<(&'static str, Schema)>,
         unknown: Unknown,
     },
+    Variants {
+        key: &'static str,
+        options: Vec<Schema>,
+    },
     Record {
         keys: Option<&'static [&'static str]>,
         values: Box<Schema>,
@@ -61,6 +65,7 @@ enum Check {
     Trim,
     Min(f64),
     Max(f64),
+    Positive,
     Int,
     Pattern {
         regex: Option<regress::Regex>,
@@ -121,6 +126,12 @@ pub fn object(fields: Vec<(&'static str, Schema)>) -> Schema {
     })
 }
 
+/// `z.discriminatedUnion(key, options)`. Each option is an object whose `key` is a [`one_of`] with
+/// the values that choose it.
+pub fn variants(key: &'static str, options: Vec<Schema>) -> Schema {
+    schema(Kind::Variants { key, options })
+}
+
 /// `z.record(z.string(), values)`.
 pub fn record(values: Schema) -> Schema {
     schema(Kind::Record {
@@ -176,6 +187,11 @@ impl Schema {
 
     pub fn max(self, bound: u32) -> Self {
         self.with(Check::Max(f64::from(bound)))
+    }
+
+    /// `z.number().positive()`.
+    pub fn positive(self) -> Self {
+        self.with(Check::Positive)
     }
 
     pub fn int(self) -> Self {
@@ -287,6 +303,15 @@ impl Schema {
         Err(Failure::Invalid(outcome.issues))
     }
 
+    fn is_chosen_by(&self, key: &str, value: &str) -> bool {
+        let Kind::Object { fields, .. } = &self.kind else {
+            return false;
+        };
+        fields.iter().any(|(name, field)| {
+            *name == key && matches!(&field.kind, Kind::Enum(values) if values.contains(&value))
+        })
+    }
+
     fn accepts_absent(&self) -> bool {
         match &self.kind {
             Kind::Optional(_) | Kind::Default(..) | Kind::Prefault(..) => true,
@@ -360,6 +385,24 @@ impl Schema {
             },
             Kind::Object { fields, unknown } => match input {
                 Some(Value::Object(map)) => parse_object(fields, *unknown, &map)?,
+                other => Outcome::wrong_type("object", other),
+            },
+            Kind::Variants { key, options } => match input {
+                Some(value @ Value::Object(_)) => {
+                    let chosen = value.get(key).and_then(Value::as_str);
+                    let chosen = chosen.and_then(|chosen| {
+                        let mut options = options.iter();
+                        options.find(|option| option.is_chosen_by(key, chosen))
+                    });
+                    match chosen {
+                        Some(option) => option.run(Some(value))?,
+                        None => {
+                            let issue = Issue::invalid_union();
+                            let issue = issue.under(Segment::Key((*key).to_owned()));
+                            Outcome::failed(Some(value), issue)
+                        }
+                    }
+                }
                 other => Outcome::wrong_type("object", other),
             },
             Kind::Record { keys, values } => match input {
@@ -465,6 +508,11 @@ impl Schema {
                 Check::Min(bound) => {
                     if outcome.number().is_some_and(|value| value < *bound) {
                         outcome.issues.push(Issue::number_too_small(*bound));
+                    }
+                }
+                Check::Positive => {
+                    if outcome.number().is_some_and(|value| value <= 0.0) {
+                        outcome.issues.push(Issue::not_positive());
                     }
                 }
                 Check::Max(bound) => {

@@ -60,13 +60,12 @@ impl Revisions {
         resources
     }
 
-    /// The current revision, once it is no longer `since` or `limit` passed. Zero does not wait.
+    /// The current revision, once it is no longer `since` or `limit` passed. The first one is 1, so
+    /// zero does not wait.
     pub async fn wait(&self, since: u64, limit: Duration) -> u64 {
-        if since != 0 {
-            let mut changes = self.0.subscribe();
-            let moved = changes.wait_for(|changes| changes.current != since);
-            let _ = tokio::time::timeout(limit, moved).await;
-        }
+        let mut changes = self.0.subscribe();
+        let moved = changes.wait_for(|changes| changes.current != since);
+        let _ = tokio::time::timeout(limit, moved).await;
         self.0.borrow().current
     }
 }
