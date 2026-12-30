@@ -6,6 +6,7 @@ use super::format::{
 };
 use super::progress::{Progress, SnapshotProgress, Transfer};
 use crate::backup_key::{BackupAuthKey, backup_auth_keys};
+use crate::error::gzip_failure;
 use crate::platform::{stat_file, stat_path};
 use crate::vault::Vault;
 use crate::{Error, Result, durable};
@@ -328,7 +329,7 @@ fn decompress(
             Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(compressed)?),
             Compression::Gzip => Box::new(MultiGzDecoder::new(compressed)),
         };
-        chunks(reader, |chunk| {
+        let read = chunks(reader, |chunk| {
             raw.update(chunk);
             if raw.bytes > entry.raw_bytes || raw.bytes > MAX_ENTRY_BYTES {
                 return Err(rejected("snapshot_entry_too_large"));
@@ -336,7 +337,11 @@ fn decompress(
             out.write_all(chunk)?;
             progress.emit(SnapshotProgress::Transfer(Transfer::Extract, raw.bytes));
             Ok(())
-        })?;
+        });
+        match manifest.compression {
+            Compression::Gzip => read.map_err(gzip_failure)?,
+            Compression::Zstd => read?,
+        }
     }
     out.sync_all()?;
     let (sha256, bytes) = raw.finish();
