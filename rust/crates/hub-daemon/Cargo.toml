@@ -22,6 +22,9 @@ toml_edit.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 url.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+junction.workspace = true
+
 [dev-dependencies]
 reqwest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
