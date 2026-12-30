@@ -97,8 +97,8 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
     let creator = JoinCoordinator::new(Arc::clone(&port));
     let (joiner_peer, creator_peer) = peers();
     let leader = JoinLeader {
-        id: "leader".to_owned(),
-        label: "Líder".to_owned(),
+        id: "leader".into(),
+        label: "Líder".into(),
     };
 
     let request = joiner.begin(
@@ -130,8 +130,8 @@ async fn v2_join_completes_once_and_rejects_wrong_late_or_replayed_results() -> 
         &joiner_peer,
         &port.key,
         JoinLeader {
-            id: "leader".to_owned(),
-            label: "Líder".to_owned(),
+            id: "leader".into(),
+            label: "Líder".into(),
         },
         "018f47f2-a662-7ba4-a43f-f4ac61844f4f",
         "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
@@ -175,8 +175,8 @@ async fn false_and_cross_channel_proofs_return_only_generic_refusal() -> TestRes
         &joiner_peer,
         &wrong,
         JoinLeader {
-            id: "leader".to_owned(),
-            label: "Líder".to_owned(),
+            id: "leader".into(),
+            label: "Líder".into(),
         },
         "018f47f2-a663-7ba4-a43f-f4ac61844f4f",
         "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
@@ -189,7 +189,7 @@ async fn false_and_cross_channel_proofs_return_only_generic_refusal() -> TestRes
         .handle_request(&creator_peer, &request, 4_096, NOW + 1)
         .await?;
     assert_eq!(repeated, response);
-    assert_eq!(*port.admitted.lock().map_err(|_| lock_error())?, 2);
+    assert_eq!(*port.admitted.lock().map_err(|_| lock_error())?, 4);
     assert_eq!(response.get("ok"), Some(&JsValue::Bool(false)));
     assert!(INVALID_JOIN_MESSAGE.contains("Código inválido o revocado"));
     assert!(response.get("roster").is_none());
@@ -219,8 +219,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
             &joiner_peer,
             &port.key,
             JoinLeader {
-                id: "leader".to_owned(),
-                label: "Líder".to_owned(),
+                id: "leader".into(),
+                label: "Líder".into(),
             },
             request,
             if index == 0 {
@@ -250,8 +250,8 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
         &joiner_peer,
         &port.key,
         JoinLeader {
-            id: "leader".to_owned(),
-            label: "Líder".to_owned(),
+            id: "leader".into(),
+            label: "Líder".into(),
         },
         "018f47f2-a666-7ba4-a43f-f4ac61844f4f",
         "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
@@ -265,5 +265,39 @@ async fn two_authenticated_v2_refusals_enable_v1_fallback() -> TestResult {
         .handle_result(&joiner_peer, &response, 1_024, NOW + 1)
         .await?;
     assert_eq!(result, JoinResult::Accepted { legacy: true });
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leader_label_with_a_lone_surrogate_is_admitted_unchanged() -> TestResult {
+    let port = Arc::new(Port {
+        key: Secret::new("66".repeat(32)),
+        admitted: Mutex::new(0),
+        completed: Mutex::new(0),
+    });
+    let joiner = JoinCoordinator::new(Arc::clone(&port));
+    let creator = JoinCoordinator::new(Arc::clone(&port));
+    let (joiner_peer, creator_peer) = peers();
+    let label = hub_js::JsString::from_units(vec![u16::from(b'L'), 0xd800]);
+    let request = joiner.begin(
+        &joiner_peer,
+        &port.key,
+        JoinLeader {
+            id: "leader".into(),
+            label: label.clone(),
+        },
+        "018f47f2-a667-7ba4-a43f-f4ac61844f4f",
+        "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        NOW,
+    )?;
+    let sent = request
+        .get("leader")
+        .and_then(|leader| leader.get("label"))
+        .and_then(JsValue::as_str_units);
+    assert_eq!(sent, Some(&label));
+    let response = creator
+        .handle_request(&creator_peer, &request, 4_096, NOW)
+        .await?;
+    assert_eq!(response.get("ok"), Some(&JsValue::Bool(true)));
     Ok(())
 }

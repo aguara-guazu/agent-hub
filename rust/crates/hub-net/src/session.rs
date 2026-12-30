@@ -6,11 +6,13 @@ use hub_contracts::interhub::InterhubPeerIdentity;
 use hub_js::JsValue;
 use libudx::UdxStreamHandle;
 use peeroxide::{PeerTopics, SwarmConnection};
+use peeroxide_dht::secret_stream::SecretStreamWriteHalf;
+use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::{
-    DecodedFrame, FrameDecoder, Identity, MAX_FRAME, NetError, encode_frame, hello_now,
+    DecodedFrame, FrameDecoder, Identity, MAX_FRAME, NetError, NetFuture, encode_frame, hello_now,
     verify_hello,
 };
 
@@ -19,9 +21,64 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_FRAMES: usize = 32;
 const MAX_QUEUED_BYTES: usize = MAX_FRAME * 2;
 
+/// Asked before every chunk of a queued frame; `false` or an error drops the frame.
+pub type SendGate = Arc<dyn Fn() -> NetFuture<'static, bool> + Send + Sync>;
+
 struct Outbound {
     bytes: Vec<u8>,
+    gate: Option<SendGate>,
     completed: oneshot::Sender<Result<(), NetError>>,
+}
+
+trait FrameSink: Send {
+    fn write<'a>(&'a mut self, chunk: &'a [u8]) -> NetFuture<'a, ()>;
+    fn destroy(&self);
+}
+
+struct StreamSink<W: AsyncWrite + Unpin + Send> {
+    writer: SecretStreamWriteHalf<W>,
+    stream: UdxStreamHandle,
+}
+
+impl<W: AsyncWrite + Unpin + Send> FrameSink for StreamSink<W> {
+    fn write<'a>(&'a mut self, chunk: &'a [u8]) -> NetFuture<'a, ()> {
+        Box::pin(async move { self.writer.write(chunk).await.map_err(stream_error) })
+    }
+
+    fn destroy(&self) {
+        self.stream.destroy();
+    }
+}
+
+async fn write_frames<W: FrameSink>(mut outgoing: mpsc::Receiver<Outbound>, mut sink: W) {
+    while let Some(outbound) = outgoing.recv().await {
+        let mut result = Ok(());
+        let mut broken = false;
+        for (index, chunk) in outbound.bytes.chunks(WRITE_CHUNK).enumerate() {
+            if let Some(gate) = &outbound.gate
+                && !gate().await.unwrap_or(false)
+            {
+                result = Err(NetError::new(
+                    403,
+                    "member_removed",
+                    "El peer ya no pertenece al canal",
+                ));
+                // A partial line cannot be withdrawn without ending the connection.
+                broken = index > 0;
+                break;
+            }
+            if let Err(error) = sink.write(chunk).await {
+                result = Err(error);
+                broken = true;
+                break;
+            }
+        }
+        let _ = outbound.completed.send(result);
+        if broken {
+            sink.destroy();
+            return;
+        }
+    }
 }
 
 pub struct ReceivedFrame {
@@ -102,14 +159,28 @@ pub struct PeerSession {
 impl PeerSession {
     pub async fn send(&self, value: &JsValue) -> Result<(), NetError> {
         generic_send_allowed(value)?;
-        self.send_unchecked(value).await
+        self.send_unchecked(value, None).await
     }
 
-    async fn send_unchecked(&self, value: &JsValue) -> Result<(), NetError> {
+    /// Sends a frame carrying channel data; `gate` is asked when the frame leaves the queue.
+    pub async fn send_gated(&self, value: &JsValue, gate: SendGate) -> Result<(), NetError> {
+        generic_send_allowed(value)?;
+        self.send_unchecked(value, Some(gate)).await
+    }
+
+    async fn send_unchecked(
+        &self,
+        value: &JsValue,
+        gate: Option<SendGate>,
+    ) -> Result<(), NetError> {
         let bytes = encode_frame(value)?;
         let (completed, result) = oneshot::channel();
         self.outbound
-            .send(Outbound { bytes, completed })
+            .send(Outbound {
+                bytes,
+                gate,
+                completed,
+            })
             .await
             .map_err(|_| NetError::new(503, "peer_disconnected", "El peer se desconectó"))?;
         result
@@ -145,7 +216,7 @@ impl PeerSession {
                 "Se esperaba un pedido ih_join",
             ));
         }
-        self.send_unchecked(value).await
+        self.send_unchecked(value, None).await
     }
 
     pub async fn next_frame(&mut self) -> Result<Option<ReceivedFrame>, NetError> {
@@ -254,29 +325,18 @@ pub async fn authenticate_connection(
     .await
     .map_err(|_| NetError::new(408, "hello_timeout", "El peer no envió hello a tiempo"))??;
 
-    let (mut reader, mut writer) = stream.into_split();
-    let (outbound, mut outgoing) = mpsc::channel::<Outbound>(MAX_PENDING_FRAMES);
+    let (mut reader, writer) = stream.into_split();
+    let (outbound, outgoing) = mpsc::channel::<Outbound>(MAX_PENDING_FRAMES);
     let (incoming, inbound) = mpsc::channel(MAX_PENDING_FRAMES);
     let queued_bytes = Arc::new(AtomicUsize::new(0));
 
-    let writer_stream = stream_handle.clone();
-    let writer_task = tokio::spawn(async move {
-        while let Some(outbound) = outgoing.recv().await {
-            let mut result = Ok(());
-            for chunk in outbound.bytes.chunks(WRITE_CHUNK) {
-                if let Err(error) = writer.write(chunk).await {
-                    result = Err(stream_error(error));
-                    break;
-                }
-            }
-            let failed = result.is_err();
-            let _ = outbound.completed.send(result);
-            if failed {
-                writer_stream.destroy();
-                return;
-            }
-        }
-    });
+    let writer_task = tokio::spawn(write_frames(
+        outgoing,
+        StreamSink {
+            writer,
+            stream: stream_handle.clone(),
+        },
+    ));
 
     let reader_stream = stream_handle.clone();
     let reader_queued = Arc::clone(&queued_bytes);
@@ -335,6 +395,117 @@ pub async fn authenticate_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Written {
+        bytes: Vec<u8>,
+        destroyed: bool,
+    }
+
+    struct Recorder {
+        written: Arc<std::sync::Mutex<Written>>,
+        member: Arc<std::sync::atomic::AtomicBool>,
+        revoke_after_write: bool,
+    }
+
+    impl FrameSink for Recorder {
+        fn write<'a>(&'a mut self, chunk: &'a [u8]) -> NetFuture<'a, ()> {
+            Box::pin(async move {
+                if let Ok(mut written) = self.written.lock() {
+                    written.bytes.extend_from_slice(chunk);
+                }
+                if self.revoke_after_write {
+                    self.member.store(false, Ordering::Release);
+                }
+                Ok(())
+            })
+        }
+
+        fn destroy(&self) {
+            if let Ok(mut written) = self.written.lock() {
+                written.destroyed = true;
+            }
+        }
+    }
+
+    type Completion = oneshot::Receiver<Result<(), NetError>>;
+
+    fn queued(bytes: Vec<u8>, gate: Option<SendGate>) -> (Outbound, Completion) {
+        let (completed, result) = oneshot::channel();
+        (
+            Outbound {
+                bytes,
+                gate,
+                completed,
+            },
+            result,
+        )
+    }
+
+    fn gate(member: &Arc<std::sync::atomic::AtomicBool>) -> SendGate {
+        let member = Arc::clone(member);
+        Arc::new(move || {
+            let member = Arc::clone(&member);
+            Box::pin(async move { Ok(member.load(Ordering::Acquire)) })
+        })
+    }
+
+    #[tokio::test]
+    async fn frames_queued_for_a_removed_member_are_not_written() {
+        let written = Arc::new(std::sync::Mutex::new(Written::default()));
+        let member = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (outbound, outgoing) = mpsc::channel(8);
+        let (first, first_done) = queued(b"a\n".to_vec(), Some(gate(&member)));
+        let (second, second_done) = queued(b"b\n".to_vec(), Some(gate(&member)));
+        let (third, third_done) = queued(b"c\n".to_vec(), None);
+        for frame in [first, second, third] {
+            assert!(outbound.send(frame).await.is_ok());
+        }
+        drop(outbound);
+        write_frames(
+            outgoing,
+            Recorder {
+                written: Arc::clone(&written),
+                member: Arc::clone(&member),
+                revoke_after_write: true,
+            },
+        )
+        .await;
+        assert!(matches!(first_done.await, Ok(Ok(()))));
+        assert!(matches!(second_done.await, Ok(Err(error)) if error.status == 403));
+        assert!(matches!(third_done.await, Ok(Ok(()))));
+        let written = written
+            .lock()
+            .map(|written| (written.bytes.clone(), written.destroyed));
+        assert!(matches!(written, Ok((bytes, false)) if bytes == b"a\nc\n"));
+    }
+
+    #[tokio::test]
+    async fn a_removal_between_chunks_ends_the_connection() {
+        let written = Arc::new(std::sync::Mutex::new(Written::default()));
+        let member = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (outbound, outgoing) = mpsc::channel(8);
+        let (large, large_done) = queued(vec![b'x'; WRITE_CHUNK * 2], Some(gate(&member)));
+        let (next, next_done) = queued(b"c\n".to_vec(), None);
+        for frame in [large, next] {
+            assert!(outbound.send(frame).await.is_ok());
+        }
+        write_frames(
+            outgoing,
+            Recorder {
+                written: Arc::clone(&written),
+                member: Arc::clone(&member),
+                revoke_after_write: true,
+            },
+        )
+        .await;
+        assert!(matches!(large_done.await, Ok(Err(error)) if error.status == 403));
+        assert!(next_done.await.is_err());
+        let written = written
+            .lock()
+            .map(|written| (written.bytes.len(), written.destroyed));
+        assert!(matches!(written, Ok((WRITE_CHUNK, true))));
+    }
 
     #[test]
     fn generic_send_rejects_join_frames() {
