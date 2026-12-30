@@ -14,6 +14,7 @@ mod recovery;
 mod sequences;
 mod space;
 mod store;
+mod upgrade;
 mod warnings;
 
 pub use archive::{
@@ -31,4 +32,8 @@ pub use recovery::{Recovery, RecoveryAction};
 pub use store::{
     Barrier, CreateOptions, DEFAULT_CAP, Listed, Receipt, Resume, Retention, SnapshotOptions,
     SnapshotStore,
+};
+pub use upgrade::{
+    ProvisionalBackup, Publication, UpgradeOrigin, discard_provisional_backup,
+    with_replacement_backup, with_upgrade_backups,
 };
