@@ -275,7 +275,7 @@ impl Drop for ParentWatch {
 /// Calls `on_orphan` once when the process that launched this one is gone.
 ///
 /// Inactive when the parent is PID 1 or lower, with `AGENTHUB_STDIN_LIFELINE=1` (the desktop app
-/// covers it through stdin) and with `AGENTHUB_EXIT_WITH_PARENT=0`. Not available on Windows.
+/// covers it through stdin) and with `AGENTHUB_EXIT_WITH_PARENT=0`.
 #[cfg(unix)]
 pub fn exit_with_parent(
     on_orphan: impl FnOnce() + Send + 'static,
@@ -311,14 +311,127 @@ pub fn exit_with_parent(
     Ok(ParentWatch(stopped))
 }
 
-#[cfg(not(unix))]
+/// Waits on a handle of the parent, which also keeps its PID from being reused. An error means the
+/// parent cannot be watched.
+#[cfg(windows)]
+pub fn exit_with_parent(
+    on_orphan: impl FnOnce() + Send + 'static,
+    interval: Duration,
+) -> io::Result<ParentWatch> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let set = |name: &str, value: &str| std::env::var_os(name).is_some_and(|found| found == value);
+    if set("AGENTHUB_STDIN_LIFELINE", "1") || set("AGENTHUB_EXIT_WITH_PARENT", "0") {
+        return Ok(ParentWatch(stopped));
+    }
+    let parent = win::parent_of(std::process::id())?;
+    let process = match parent {
+        0 | 1 => return Ok(ParentWatch(stopped)),
+        pid => win::Process::open(pid)?,
+    };
+    let watch = Arc::clone(&stopped);
+    std::thread::Builder::new()
+        .name("exit-with-parent".to_owned())
+        .spawn(move || {
+            while !watch.load(Ordering::Relaxed) {
+                // `None`: no process had that PID any more when the watch started.
+                let gone = process.as_ref().is_none_or(|found| found.ended(interval));
+                if gone && !watch.load(Ordering::Relaxed) {
+                    on_orphan();
+                    return;
+                }
+            }
+        })?;
+    Ok(ParentWatch(stopped))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win {
+    use std::io;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned valid to this value, its only owner.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub struct Process(Handle);
+
+    // SAFETY: a process handle may be waited on and closed from any thread.
+    unsafe impl Send for Process {}
+
+    impl Process {
+        /// `None` when there is no process with that PID.
+        pub fn open(pid: u32) -> io::Result<Option<Self>> {
+            // SAFETY: takes three integers.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if !handle.is_null() {
+                return Ok(Some(Self(Handle(handle))));
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Ok(None),
+                _ => Err(error),
+            }
+        }
+
+        /// Waits up to `limit` for the process to end. A failed wait counts as ended.
+        pub fn ended(&self, limit: Duration) -> bool {
+            let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: the handle is open while `self` lives.
+            unsafe { WaitForSingleObject(self.0.0, millis) != WAIT_TIMEOUT }
+        }
+    }
+
+    pub fn parent_of(pid: u32) -> io::Result<u32> {
+        // SAFETY: takes two integers.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = Handle(snapshot);
+        // SAFETY: the structure holds integers and an array of integers, valid as zeros.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        // SAFETY: the snapshot is open and `entry` carries its own size.
+        let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        while more != 0 {
+            if entry.th32ProcessID == pid {
+                return Ok(entry.th32ParentProcessID);
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "el proceso no figura en la lista del sistema",
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn exit_with_parent(
     _on_orphan: impl FnOnce() + Send + 'static,
     _interval: Duration,
 ) -> io::Result<ParentWatch> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "la vigilancia del proceso padre todavía no está implementada en este sistema",
+        "la vigilancia del proceso padre no está implementada en este sistema",
     ))
 }
 
