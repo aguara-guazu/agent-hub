@@ -2,4 +2,5 @@
 
 pub mod client;
 pub mod hook;
-mod wire;
+pub mod protocol;
+pub(crate) mod wire;

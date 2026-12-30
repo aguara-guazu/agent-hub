@@ -8,14 +8,14 @@ import { pathToFileURL } from "node:url"
 const dist = (file) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/daemon/dist/${file}`).href)
 
 async function serve() {
-  let agents, log, down, modules
-  const reset = () => { agents = []; log = []; down = false; modules = {} }
+  let agents, log, down, modules, usage
+  const reset = () => { agents = []; log = []; down = false; modules = {}; usage = false }
   reset()
   const snapshot = (agent) => ({
     agent_instance_id: agent.id, cli_kind: agent.cli_kind, snapshot_hash: `h-${agent.cli_kind}`,
     // Only Antigravity gets usage_status: 1.0.x would read the quotas of the others by running
     // their executables.
-    servers: [{ slug: "s", tools: ["finish_notes", ...(agent.cli_kind === "antigravity" ? ["chat_join", "usage_status"] : [])].map((name) => ({ name, exposed_name: `s_${name}` })) }],
+    servers: [{ slug: "s", tools: ["finish_notes", ...(agent.cli_kind === "antigravity" ? ["chat_join", "usage_status"] : []), ...(usage && agent.cli_kind === "claude_code" ? ["usage_status"] : [])].map((name) => ({ name, exposed_name: `s_${name}` })) }],
     skills: [{ slug: "alpha", display_name: "Alpha", description: "d", body: "b" }],
     denied: [{ resource_type: "mcp_tool", slug: "a/b" }],
   })
@@ -30,6 +30,7 @@ async function serve() {
       for (const agent of agents) if (agent.cli_kind === url.searchParams.get("kind")) agent.enabled = url.searchParams.get("on") === "1"
       return send({})
     }
+    if (url.pathname === "/__usage") { usage = true; return send({}) }
     if (url.pathname === "/__agents_off") { modules = { agents: false }; return send({}) }
     if (url.pathname === "/__down") { down = true; return send({}) }
     if (url.pathname === "/__log") { const taken = log; log = []; return send(taken) }
@@ -44,6 +45,7 @@ async function serve() {
     if (route === "/sync/bootstrap") return send({ machine_id: "m", agents, modules })
     if (route === "/sync/external-skills") return send({ created: ["x"], updated: [], removed: [], skipped: [] })
     if (route === "/sync/report") return send({})
+    if (route === "/memory/usage/installed") return send({ binding: {} })
     const agent = agents.find((item) => route.endsWith(`/${item.id}`) || url.searchParams.get("agent_id") === item.id)
     if (!agent) return send({ detail: "unknown" }, 404)
     if (request.url.includes(`h-${agent.cli_kind}`)) return response.writeHead(304).end()

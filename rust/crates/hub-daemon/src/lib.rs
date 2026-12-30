@@ -9,6 +9,7 @@ pub mod external_skills;
 mod js;
 pub mod naming;
 mod paths;
+pub mod quota;
 pub mod state;
 pub mod sync;
 pub mod unmanaged;
