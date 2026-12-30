@@ -44,6 +44,9 @@ jobs:
         working-directory: rust
       - run: cargo test --workspace --all-features --locked --no-fail-fast
         working-directory: rust
+      # The vendored peer-to-peer stack is its own workspace.
+      - run: cargo test -p peeroxide --locked
+        working-directory: rust/vendor/peeroxide
       # Kill points and backups of the upgrade, against the TypeScript build.
       - run: cargo test -p hub-store --features crash-points --locked --test restore_crash -- --ignored
         if: runner.os != 'Windows'
