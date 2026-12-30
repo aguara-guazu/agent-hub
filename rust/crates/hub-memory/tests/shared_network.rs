@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -18,15 +18,16 @@ use hub_contracts::modules::ModuleId;
 use hub_js::JsValue;
 use hub_memory::jobs::Wake;
 use hub_memory::sharing::events::Message;
-use hub_memory::sharing::network::SharedNetwork;
+use hub_memory::sharing::network::{Extension, ExtensionTopic, Peer, SharedNetwork};
 use hub_memory::sharing::operations::Sharing;
 use hub_memory::sharing::projects::Book;
 use hub_memory::sql::{text, write};
 use hub_memory::store::Store;
 use hub_memory::{
-    Body, Call, Caller, Cancel, Clock as _, Context, Error, Module as _, Request, Scope, Signals,
-    Switches, SystemClock,
+    Body, Call, Caller, Cancel, Clock as _, Context, Error, Module as _, Reply, Request, Scope,
+    Signals, Switches, SystemClock,
 };
+use hub_net::ReceivedFrame;
 use hub_store::Secret;
 use serde_json::{Value, json};
 
@@ -468,6 +469,115 @@ async fn a_project_is_replicated_with_a_1_0_3_hub_in_both_directions() {
     again.close().await.unwrap();
     assert_eq!(ours.status().await["connected_peers"], 0);
     // Windows does not remove the files of a memory that is still open.
+    ours.context.db.close();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// An extension whose round of an update does not end while `held`.
+#[derive(Default)]
+struct Held {
+    held: AtomicBool,
+    waiting: AtomicBool,
+    release: tokio::sync::Notify,
+    rounds: AtomicUsize,
+}
+
+impl Extension for Held {
+    fn topics(&self) -> Reply<'_, Vec<ExtensionTopic>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn connected(&self, _: Peer) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn exchange<'a>(&'a self, _: &'a Peer) -> Reply<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn frame<'a>(&'a self, _: &'a Peer, _: ReceivedFrame) -> Reply<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn disconnected(&self, _: Peer) {}
+    fn tick(&self, _: Vec<Peer>) -> Reply<'_, ()> {
+        Box::pin(async {
+            self.rounds.fetch_add(1, Ordering::SeqCst);
+            if self.held.load(Ordering::SeqCst) {
+                self.waiting.store(true, Ordering::SeqCst);
+                self.release.notified().await;
+            }
+            Ok(())
+        })
+    }
+    fn reconcile_projects(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn restore(&self) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// 1.0.3 leaves the network stopped here: it remembers the pause only once the stop ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_cut_by_its_deadline_is_undone_by_the_resume() {
+    let directory = std::env::temp_dir().join(format!("hub-pause-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&directory).unwrap();
+    let directory = directory.canonicalize().unwrap();
+    let context = context(&directory, Arc::new(Toggle::default()), Arc::new(Quiet));
+    let store = Store::new(context.clone());
+    let extension = Arc::new(Held::default());
+    let module = Sharing::connected(
+        store.clone(),
+        Arc::new(Wake::default()),
+        Some(extension.clone()),
+    );
+    let network = module.network().unwrap().clone();
+    let ours = Ours {
+        context,
+        store,
+        network,
+    };
+    let project = uuid::Uuid::new_v4().to_string();
+    ours.book(move |book| {
+        book.sql.query(
+            "INSERT INTO entities(id,kind,title,data) VALUES($1,'project','Synthetic','{}')",
+            &[project.as_str().into()],
+        )?;
+        book.create(&project).map(|_| ())
+    })
+    .await
+    .unwrap();
+    // The only node is a closed port of this machine.
+    let settings = JsValue::from(&json!({
+        "bootstrap": ["127.0.0.1:1"], "bind_host": "127.0.0.1",
+    }));
+    ours.network.configure(Some(&settings)).await.unwrap();
+    assert_eq!(ours.status().await["projects"], 1);
+
+    extension.held.store(true, Ordering::SeqCst);
+    let network = ours.network.clone();
+    let update = tokio::spawn(async move { network.tick().await });
+    while !extension.waiting.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The stop waits for the update in flight, and whoever asked gives up before it ends.
+    let paused = tokio::time::timeout(Duration::from_millis(200), module.pause()).await;
+    assert!(paused.is_err(), "the pause did not wait for the update");
+    // As a backup does: it resumes at once, with that update still running.
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        extension.held.store(false, Ordering::SeqCst);
+        extension.release.notify_one();
+    };
+    let (resumed, ()) = tokio::join!(module.resume(), release);
+    resumed.unwrap();
+    update.await.unwrap();
+
+    let (rounds, started) = (extension.rounds.load(Ordering::SeqCst), Instant::now());
+    while extension.rounds.load(Ordering::SeqCst) == rounds || ours.status().await["projects"] != 1
+    {
+        assert!(started.elapsed() < Duration::from_secs(20), "stopped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ours.network.tick().await;
+    }
+    module.close().await.unwrap();
     ours.context.db.close();
     fs::remove_dir_all(directory).unwrap();
 }
