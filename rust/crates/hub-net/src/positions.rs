@@ -68,7 +68,7 @@ pub fn missing<'a>(
     })
 }
 
-pub(crate) fn positions_schema() -> Schema {
+pub fn positions_schema() -> Schema {
     schema::array(
         schema::object(vec![
             ("signer", schema::string().max(200)),
@@ -82,7 +82,7 @@ pub(crate) fn positions_schema() -> Schema {
     .max(MAX_POSITIONS as u32)
 }
 
-pub(crate) fn positions_value(positions: &[Position]) -> JsValue {
+pub fn positions_value(positions: &[Position]) -> JsValue {
     let text = |value: &str| JsValue::String(value.into());
     let number = |value: u64| JsValue::Number(value as f64);
     JsValue::Array(

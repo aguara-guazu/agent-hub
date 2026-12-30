@@ -164,6 +164,14 @@ fn generic_send_allowed(value: &JsValue) -> Result<(), NetError> {
     }
 }
 
+/// The sending half of a session, for whoever does not read it.
+#[derive(Clone)]
+pub struct PeerSender {
+    topics: PeerTopics,
+    outbound: mpsc::Sender<Outbound>,
+    stream: UdxStreamHandle,
+}
+
 pub struct PeerSession {
     pub identity: InterhubPeerIdentity,
     pub projects: Vec<String>,
@@ -171,17 +179,23 @@ pub struct PeerSession {
     pub positions: bool,
     pub local_noise: String,
     pub remote_noise: String,
-    topics: PeerTopics,
+    sender: PeerSender,
     topic_updates: tokio::sync::watch::Receiver<u64>,
-    outbound: mpsc::Sender<Outbound>,
     inbound: mpsc::Receiver<Result<DecodedFrame, NetError>>,
     pending: Arc<Pending>,
-    stream: UdxStreamHandle,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
 }
 
-impl PeerSession {
+impl std::ops::Deref for PeerSession {
+    type Target = PeerSender;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sender
+    }
+}
+
+impl PeerSender {
     pub async fn send(&self, value: &JsValue) -> Result<(), NetError> {
         generic_send_allowed(value)?;
         self.send_unchecked(value, None).await
@@ -213,27 +227,8 @@ impl PeerSession {
             .map_err(|_| NetError::new(503, "peer_disconnected", "El peer se desconectó"))?
     }
 
-    /// This connection as the sync engine sees it.
-    pub fn sync_peer(&self) -> SyncPeer {
-        SyncPeer {
-            identity: self.identity.clone(),
-            positions: self.positions,
-        }
-    }
-
     pub fn topics(&self) -> Vec<[u8; 32]> {
         self.topics.snapshot()
-    }
-
-    pub async fn topics_changed(&mut self) -> Result<Vec<[u8; 32]>, NetError> {
-        self.topic_updates.changed().await.map_err(|_| {
-            NetError::new(
-                503,
-                "peer_disconnected",
-                "El seguimiento de topics se cerró",
-            )
-        })?;
-        Ok(self.topics.snapshot())
     }
 
     pub async fn send_join(
@@ -252,6 +247,40 @@ impl PeerSession {
         self.send_unchecked(value, None).await
     }
 
+    pub fn closed(&self) -> bool {
+        self.stream.is_closed()
+    }
+
+    /// Ends the connection; the session then reads its end.
+    pub fn destroy(&self) {
+        self.stream.destroy();
+    }
+}
+
+impl PeerSession {
+    pub fn sender(&self) -> PeerSender {
+        self.sender.clone()
+    }
+
+    /// This connection as the sync engine sees it.
+    pub fn sync_peer(&self) -> SyncPeer {
+        SyncPeer {
+            identity: self.identity.clone(),
+            positions: self.positions,
+        }
+    }
+
+    pub async fn topics_changed(&mut self) -> Result<Vec<[u8; 32]>, NetError> {
+        self.topic_updates.changed().await.map_err(|_| {
+            NetError::new(
+                503,
+                "peer_disconnected",
+                "El seguimiento de topics se cerró",
+            )
+        })?;
+        Ok(self.topics.snapshot())
+    }
+
     pub async fn next_frame(&mut self) -> Result<Option<ReceivedFrame>, NetError> {
         loop {
             return match self.inbound.recv().await {
@@ -267,7 +296,7 @@ impl PeerSession {
                 }
                 Some(Err(error)) => {
                     // An invalid line closes here, once the frames before it were handed out.
-                    self.stream.destroy();
+                    self.sender.destroy();
                     Err(error)
                 }
                 None => Ok(None),
@@ -275,12 +304,8 @@ impl PeerSession {
         }
     }
 
-    pub fn closed(&self) -> bool {
-        self.stream.is_closed()
-    }
-
     pub async fn close(mut self) {
-        self.stream.destroy();
+        self.sender.destroy();
         if let Some(task) = self.reader.take() {
             task.abort();
             let _ = task.await;
@@ -294,7 +319,7 @@ impl PeerSession {
 
 impl Drop for PeerSession {
     fn drop(&mut self) {
-        self.stream.destroy();
+        self.sender.destroy();
         if let Some(task) = &self.reader {
             task.abort();
         }
@@ -443,12 +468,14 @@ pub async fn authenticate_connection(
         positions,
         local_noise: hex::encode(local_noise),
         remote_noise: hex::encode(remote_noise),
-        topics,
+        sender: PeerSender {
+            topics,
+            outbound,
+            stream: stream_handle,
+        },
         topic_updates,
-        outbound,
         inbound,
         pending,
-        stream: stream_handle,
         reader: Some(reader_task),
         writer: Some(writer_task),
     })
