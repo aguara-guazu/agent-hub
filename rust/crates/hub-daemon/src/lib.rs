@@ -1,5 +1,6 @@
 //! The local daemon (`packages/daemon`): what it keeps on disk and how it follows the hub.
 
+pub mod adapters;
 pub mod config;
 mod js;
 pub mod naming;
