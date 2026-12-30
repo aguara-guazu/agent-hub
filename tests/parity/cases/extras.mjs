@@ -156,7 +156,7 @@ async function recordingExtras(s) {
   await s.http("delete recording audio", "DELETE", `/api/memory/recordings/${id}/audio`, { expect: 200 })
 }
 
-async function snapshot(s, ctx) {
+export async function snapshot(s, ctx) {
   const made = await s.http("snapshot to restore", "POST", "/api/memory/backups", { body: {}, expect: 200, mask: backupMask })
   ctx.snapshot = side => made[side].id
 }

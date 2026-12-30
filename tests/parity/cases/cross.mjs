@@ -84,7 +84,8 @@ function normalized(hub, { seen }, launcher) {
  */
 export async function crossPhase(s, options) {
   const sides = Object.values(s.hubs)
-  await Promise.all(sides.map(async (writer, index) => {
+  // Both writers are waited for: a difference in one must not leave the hubs of the other running.
+  const outcomes = await Promise.allSettled(sides.map(async (writer, index) => {
     const other = sides[1 - index]
     const aside = `${writer.root}-aside`, pristine = `${writer.root}-pristine`
     await copy(writer.root, pristine)
@@ -93,6 +94,8 @@ export async function crossPhase(s, options) {
     const opened = []
     for (const commands of [writer.commands, other.commands]) {
       await copy(aside, writer.root)
+      // Alterations of the data reach only what the other implementation opens, never the control.
+      if (commands !== writer.commands) options.alter?.(writer.root, writer)
       const hub = new Hub({ label: `${commands === writer.commands ? writer.label : other.label} on ${writer.label} data`, root: writer.root, port: writer.port, commands, env: writer.extraEnv })
       const found = await read(hub, written, options)
       const view = normalized(hub, found, [writer.launcher, other.launcher])
@@ -121,4 +124,6 @@ export async function crossPhase(s, options) {
     await copy(pristine, writer.root)
     await Promise.all([aside, pristine].map(path => rm(path, { recursive: true, force: true })))
   }))
+  const failed = outcomes.find(outcome => outcome.status === "rejected")
+  if (failed) throw failed.reason
 }
