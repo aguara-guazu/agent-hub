@@ -261,23 +261,49 @@ fn permission(
     })
 }
 
+/// One turn in line: a typed line, or a delivery whose listener waits for its outcome.
+struct Queued {
+    text: String,
+    delivered: Option<oneshot::Sender<Result<(), Error>>>,
+}
+
+/// Submits the turns one at a time, in the order they were queued.
+async fn take_turns(
+    session: Arc<ConnectedChatSession>,
+    mut turns: mpsc::UnboundedReceiver<Queued>,
+    errors: Output,
+    say: Output,
+    ended: watch::Receiver<bool>,
+) {
+    while let Some(Queued { text, delivered }) = turns.recv().await {
+        let outcome = session.submit(&text, delivered.is_some()).await;
+        match delivered {
+            // A listener that stopped waits no longer.
+            Some(delivered) => drop(delivered.send(outcome)),
+            None => {
+                if let Err(failure) = outcome {
+                    errors(&format!("\n{}\n", failure.0));
+                }
+                if !*ended.borrow() {
+                    say("\n> ");
+                }
+            }
+        }
+    }
+}
+
 struct Running {
     session: Arc<ConnectedChatSession>,
-    protocol: Arc<ChatProtocol>,
     broker: Arc<NativeChatClient>,
+    turns: mpsc::UnboundedSender<Queued>,
 }
 
 impl Running {
-    fn submit(&self, line: String, errors: &Output, say: &Output, ended: &watch::Receiver<bool>) {
-        let session = self.session.clone();
-        let (errors, say, ended) = (errors.clone(), say.clone(), ended.clone());
-        tokio::spawn(async move {
-            if let Err(failure) = session.submit(&line, false).await {
-                errors(&format!("\n{}\n", failure.0));
-            }
-            if !*ended.borrow() {
-                say("\n> ");
-            }
+    fn submit(&self, text: String) {
+        // The consumer outlives every sender.
+        let _ = self.turns.send(Queued {
+            text,
+            delivered: None,
         });
     }
 }
@@ -448,18 +474,35 @@ where
                 say(&format!(
                     "\n{label} · {cwd}\nSesión {native}. Escucha activa; /exit para cerrar.\n> "
                 ));
+                let (turns, waiting) = mpsc::unbounded_channel();
+                background.push(tokio::spawn(take_turns(
+                    session.clone(),
+                    waiting,
+                    errors.clone(),
+                    say.clone(),
+                    ended.clone(),
+                )));
+                let current = Running { session, broker: broker.clone(), turns };
+                // What was typed while the session opened goes before any delivery.
+                for line in queued.drain(..) {
+                    current.submit(line);
+                }
                 // `submit` adds the context once; the listener adds none.
-                let (listening, delivering) = (broker.clone(), session.clone());
+                let (listening, delivering) = (broker, current.turns.clone());
                 let (mut stop, lost) = (ended.clone(), lost.clone());
                 background.push(tokio::spawn(async move {
                     let listened = listening
                         .listen(&mut stop, false, |delivery| {
-                            let session = delivering.clone();
+                            let (delivered, outcome) = oneshot::channel();
+                            let _ = delivering.send(Queued {
+                                text: delivery,
+                                delivered: Some(delivered),
+                            });
                             async move {
-                                session
-                                    .submit(&delivery, true)
-                                    .await
-                                    .map_err(|_| super::client::ChatError::Unreachable)
+                                match outcome.await {
+                                    Ok(Ok(())) => Ok(()),
+                                    _ => Err(super::client::ChatError::Unreachable),
+                                }
                             }
                         })
                         .await;
@@ -467,10 +510,6 @@ where
                         let _ = lost.send(failure.to_string()).await;
                     }
                 }));
-                let current = Running { session, protocol: protocol.clone(), broker };
-                for line in queued.drain(..) {
-                    current.submit(line, &errors, &say, &ended);
-                }
                 running = Some(current);
             }
             line = inbox.recv() => {
@@ -484,7 +523,7 @@ where
                     "/exit" => break Ok(0),
                     "" => {}
                     _ => match &running {
-                        Some(current) => current.submit(line, &errors, &say, &ended),
+                        Some(current) => current.submit(line),
                         None => queued.push_back(line),
                     },
                 }
@@ -537,13 +576,13 @@ where
     let _ = finish.send(true);
     answer(&reply, String::new());
     reader.abort();
-    match &running {
+    match running {
+        // Dropping its sender ends the turns once the queued ones are answered.
         Some(current) => current.session.close().await,
         None => protocol.close().await,
     }
     for task in background {
         let _ = task.await;
     }
-    drop(running.map(|current| current.protocol));
     outcome
 }

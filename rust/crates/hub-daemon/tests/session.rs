@@ -1074,3 +1074,41 @@ fn the_terminal_is_restored() {
     wait_for(&output, "test result", 1);
     assert!(status.success(), "{:?}", output.lock().unwrap());
 }
+
+/// The words of the prompts the client received, in their order.
+fn prompted(directory: &Path) -> Vec<String> {
+    lines(&directory.join("cli.jsonl"))
+        .iter()
+        .filter_map(|line| line["params"]["prompt"][0]["text"].as_str())
+        .filter_map(|text| text.rsplit('\n').next())
+        .filter(|word| word.starts_with("line-"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_lines_keep_their_order() {
+    let base = std::env::temp_dir().join(format!("hub-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let broker = Broker::start();
+    let typed: Vec<String> = (0..20).map(|number| format!("line-{number:02}")).collect();
+    let paste = format!("{}\n", typed.join("\n"));
+    // Pasted with the session open, and before it opens.
+    for run in 0..24 {
+        let directory = base.join(run.to_string());
+        std::fs::create_dir_all(directory.join("home")).unwrap();
+        let bin = fake_bin(&directory);
+        state(&directory, &broker, "gemini_cli");
+        broker.script(&json!({})).await;
+        let mut running = launch(DaemonState::new(&directory), options(&directory, &bin, ""));
+        if run % 2 == 0 {
+            waited(&running.output, "> ", 1).await;
+        }
+        running.input.write_all(paste.as_bytes()).await.unwrap();
+        waited(&running.output, "turn 20", 1).await;
+        running.input.write_all(b"/exit\n").await.unwrap();
+        finish(running).await;
+        assert_eq!(prompted(&directory), typed, "run {run}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
