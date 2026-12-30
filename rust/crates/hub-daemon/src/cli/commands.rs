@@ -11,7 +11,11 @@ use super::{Arguments, EXIT_ERROR, EXIT_OK, say, variable, warn};
 use crate::Error;
 use crate::adapters::{Applied, sweep_stale_temporaries};
 use crate::app::{DaemonApp, Pass, SyncReport, diff_for, normalize_tool_name};
+#[cfg(unix)]
+use crate::chat::line::{Key, LineEditor};
 use crate::chat::tui::console::HiddenInput;
+#[cfg(unix)]
+use crate::chat::tui::console::RawMode;
 use crate::consumption::{Sources, run_consumption_collectors};
 use crate::js::field;
 use crate::sync::Source;
@@ -155,6 +159,10 @@ fn ask(question: &str, secret: bool) -> Result<String, Error> {
     let mut output = std::io::stdout().lock();
     let _ = write!(output, "{question}").and_then(|()| output.flush());
     let terminal = std::io::stdin().is_terminal();
+    #[cfg(unix)]
+    if secret && terminal {
+        return ask_secret();
+    }
     let hidden = (secret && terminal)
         .then(HiddenInput::enter)
         .transpose()
@@ -170,6 +178,46 @@ fn ask(question: &str, secret: bool) -> Result<String, Error> {
     }
     line.truncate(line.trim_end_matches(['\r', '\n']).len());
     Ok(line)
+}
+
+/// A line read in raw mode without echo, so it has no limit and Ctrl-C leaves the terminal as it
+/// was.
+#[cfg(unix)]
+fn ask_secret() -> Result<String, Error> {
+    use std::io::Read;
+
+    let failed = |error: std::io::Error| Error(error.to_string());
+    let raw = RawMode::enter_input().map_err(failed)?;
+    let mut keyboard = std::io::stdin().lock();
+    let mut editor = LineEditor::default();
+    let mut read = [0; 1024];
+    let answer = loop {
+        let count = keyboard.read(&mut read).map_err(failed)?;
+        if count == 0 {
+            break Some(String::new());
+        }
+        let fed = editor.feed(read.get(..count).unwrap_or_default(), usize::MAX);
+        let found = fed.keys.into_iter().find_map(|key| match key {
+            Key::Line(line) => Some(Some(line)),
+            Key::End => Some(Some(String::new())),
+            Key::Interrupt => Some(None),
+            Key::Suspend => None,
+        });
+        if let Some(found) = found {
+            break found;
+        }
+    };
+    drop(raw);
+    let _ = writeln!(std::io::stdout());
+    match answer {
+        Some(line) => Ok(line),
+        None => {
+            // The process ends by the signal the key stands for.
+            let interrupt = rustix::process::Signal::INT;
+            let _ = rustix::process::kill_process(rustix::process::getpid(), interrupt);
+            Err(Error("Interrumpido.".into()))
+        }
+    }
 }
 
 pub(super) async fn enroll(app: &DaemonApp, arguments: &Arguments) -> Result<i32, Error> {
