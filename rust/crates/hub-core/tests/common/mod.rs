@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use hub_contracts::ContractError;
-use hub_core::assembly::{self, Outside};
+use hub_core::assembly::{self, Absent, Outside};
 use hub_core::store::Store;
 use hub_core::upstream::Upstream;
+use hub_fleet::launch::Launcher;
 use hub_js::{JsValue, parse};
 use hub_memory::agents::runtime::{Process, Programs, Undelivered};
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
@@ -205,6 +206,13 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
             infer: Arc::new(Nobody),
             web: Arc::new(Nobody),
             programs: Arc::new(Nobody),
+            catalog: Arc::new(Absent),
+            launcher: Launcher {
+                host: vec![
+                    env!("CARGO_BIN_EXE_agenthub-core").into(),
+                    "fleet-host".into(),
+                ],
+            },
         };
         assembly::memory(config(store), outside, upstream)
     }

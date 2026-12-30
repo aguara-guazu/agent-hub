@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use hub_contracts::ContractError;
+use hub_fleet::launch::Launcher;
 use hub_js::JsValue;
 use hub_memory::agents::archive::Timing;
 use hub_memory::agents::chat::Chat;
 use hub_memory::agents::operations::Agents;
 use hub_memory::agents::runtime::{Programs, Reach};
+use hub_memory::agents::teams::Catalog;
+use hub_memory::agents::teams::service::{Fleet, Ground};
 use hub_memory::agents::usage::Usage;
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::connectors::Connections;
@@ -31,6 +34,7 @@ use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
 
 use crate::companions::Book;
+use crate::store::PRIORITY;
 use crate::upstream::Upstream;
 
 /// What the memory uses of the computer and of the network.
@@ -40,6 +44,10 @@ pub struct Outside {
     pub web: Arc<dyn Web>,
     /// The ones of the agents that the person opened.
     pub programs: Arc<dyn Programs>,
+    /// The programs and models with which a team can be made.
+    pub catalog: Arc<dyn Catalog>,
+    /// What starts the process that holds each worker.
+    pub launcher: Launcher,
 }
 
 /// In the place of the modules that are not here yet.
@@ -110,6 +118,15 @@ impl Farewell for Others {
     }
 }
 
+impl Catalog for Absent {
+    fn view(&self) -> Reply<'_, JsValue> {
+        Box::pin(async { absent() })
+    }
+    fn validate<'a>(&'a self, _: &'a str, _: &'a str, _: Option<&'a str>) -> Reply<'a, JsValue> {
+        Box::pin(async { absent() })
+    }
+}
+
 impl Tracking for Absent {
     fn changed<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
         Box::pin(async { Ok(()) })
@@ -174,7 +191,7 @@ fn modules(
         Arc::new(System::new(store.clone(), None)),
         sharing,
     ];
-    modules.extend(agents(chat, outside, book));
+    modules.extend(agents(chat, wiring, outside, book));
     modules
 }
 
@@ -184,18 +201,30 @@ fn chat(store: &Store, book: &Book) -> Chat {
     Chat::new(store.clone(), Timing::default(), quotas)
 }
 
-fn agents(chat: Chat, outside: &Outside, book: Book) -> [Arc<dyn Module>; 2] {
-    let allowed = book.clone();
+fn agents(chat: Chat, wiring: &Wiring, outside: &Outside, book: Book) -> [Arc<dyn Module>; 3] {
+    let (allowed, switches) = (book.clone(), book.store.clone());
+    let fleet = Ground {
+        launcher: outside.launcher.clone(),
+        environment: std::env::vars_os().collect(),
+        directory: wiring.store.context.directory.clone(),
+        programs: outside.programs.clone(),
+        catalog: outside.catalog.clone(),
+        priority: Arc::new(move || switches.on(PRIORITY)),
+        residents: None,
+    };
+    let fleet = Fleet::new(chat.clone(), wiring, fleet);
+    let teams = fleet.teams();
     let reach = Reach {
         programs: outside.programs.clone(),
-        workers: None,
+        workers: Some(teams.workers()),
         neighbours: None,
         allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
     };
     let book = Arc::new(book);
     [
-        Arc::new(Usage::new(chat.clone(), book.clone())),
-        Arc::new(Agents::new(chat, reach, book)),
+        Arc::new(Usage::new(chat.clone(), book.clone(), teams.clone())),
+        Arc::new(Agents::new(chat, reach, book, teams)),
+        Arc::new(fleet),
     ]
 }
 

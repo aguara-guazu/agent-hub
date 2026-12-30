@@ -1,5 +1,6 @@
 //! Entry point of the local server of the hub.
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -7,6 +8,20 @@ use hub_core::assembly::{Absent, Outside};
 use hub_core::companions::Nearby;
 use hub_core::start::{Settings, run};
 use hub_core::web::Network;
+use hub_fleet::launch::Launcher;
+
+/// The first argument with which this program is the head of the session of a worker.
+#[cfg(unix)]
+const FLEET_HOST: &str = "fleet-host";
+
+/// This same program, which is the one that is known to be here.
+fn launcher() -> Result<Launcher, String> {
+    let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut host = vec![OsString::from(own)];
+    #[cfg(unix)]
+    host.push(FLEET_HOST.into());
+    Ok(Launcher { host })
+}
 
 fn attend() -> Result<(), String> {
     let settings = Settings::read(|name| std::env::var(name).ok())?;
@@ -14,6 +29,8 @@ fn attend() -> Result<(), String> {
         infer: Arc::new(Absent),
         web: Arc::new(Network::new()?),
         programs: Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default())),
+        catalog: Arc::new(Absent),
+        launcher: launcher()?,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -27,6 +44,17 @@ fn attend() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    {
+        let mut arguments = std::env::args_os().skip(1);
+        if arguments.next().is_some_and(|first| first == FLEET_HOST) {
+            // It only comes back when the program could not take its place.
+            if let Err(error) = hub_fleet::host::run(arguments) {
+                eprintln!("{error}");
+            }
+            return ExitCode::FAILURE;
+        }
+    }
     // The first thread of Windows has less stack than a deep JSON value needs.
     let core = std::thread::Builder::new()
         .name("core".to_owned())

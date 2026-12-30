@@ -14,6 +14,7 @@ mod recovery;
 mod resident;
 mod rules;
 pub mod runtime;
+pub mod service;
 pub mod stopping;
 mod unjoined;
 mod view;
@@ -40,6 +41,7 @@ use self::rules::{Coordinator, DISABLED};
 use self::runtime::Runtime;
 use super::chat::Chat;
 use super::room::{Asker, Room, field, id_of, named, open, refused};
+use super::runtime::Workers;
 use crate::caller::AgentContext;
 use crate::error::Result;
 
@@ -124,6 +126,15 @@ impl Teams {
             let chat = own.chat.clone();
             chat.write(move |room| work(&own, room)).await
         })
+    }
+
+    /// The processes of its members, for whoever has something to tell them.
+    pub fn workers(&self) -> Arc<dyn Workers> {
+        self.0.runtime.clone()
+    }
+
+    pub(super) fn log(&self, line: &str) {
+        self.0.chat.store.context.signals.log(line);
     }
 
     /// An operation that an agent asks for.

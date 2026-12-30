@@ -10,6 +10,7 @@ use hub_contracts::modules::ModuleId;
 use hub_contracts::schema::{Schema, array, coerced_number, number, object, one_of, string};
 use hub_js::JsValue;
 use serde_json::Value;
+use tokio::task::AbortHandle;
 
 use super::access::{Page, decisions};
 use super::chat::Chat;
@@ -17,9 +18,10 @@ use super::leadership::{Actor, DESIGNATE, KICK_BY_PERSON};
 use super::reading::{permissions, requests};
 use super::runtime::{Reach, Runtime};
 use super::sessions::Event;
-use super::{channels, consumption};
+use super::teams::Teams;
+use super::{channels, consumption, watchdog};
 use crate::caller::{AgentContext, orca_workspace};
-use crate::data::{Data, js, object as value};
+use crate::data::{Data, js, object as value, string as text};
 use crate::error::Result;
 use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
 
@@ -198,7 +200,14 @@ pub struct Agents {
     chat: Chat,
     reach: Reach,
     clients: Arc<dyn Clients>,
-    runtime: Mutex<Option<Arc<Runtime>>>,
+    teams: Teams,
+    runtime: Mutex<Option<Open>>,
+}
+
+/// While the module is on.
+struct Open {
+    runtime: Arc<Runtime>,
+    watchdog: AbortHandle,
 }
 
 fn private(value: JsValue) -> Response {
@@ -210,11 +219,12 @@ fn body(request: &Request) -> Option<Value> {
 }
 
 impl Agents {
-    pub fn new(chat: Chat, reach: Reach, clients: Arc<dyn Clients>) -> Self {
+    pub fn new(chat: Chat, reach: Reach, clients: Arc<dyn Clients>, teams: Teams) -> Self {
         Self {
             chat,
             reach,
             clients,
+            teams,
             runtime: Mutex::default(),
         }
     }
@@ -229,24 +239,29 @@ impl Agents {
         check(on, "La colaboración está desactivada en Ajustes", 403)
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Runtime>>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Open>> {
         self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn runtime(&self) -> Arc<Runtime> {
         let mut slot = self.slot();
-        let runtime = slot.get_or_insert_with(|| {
+        let open = slot.get_or_insert_with(|| {
             let runtime = Runtime::new(self.chat.clone(), self.reach.clone());
             runtime.start();
-            Arc::new(runtime)
+            let watchdog = tokio::spawn(watchdog::watch(self.chat.clone()));
+            Open {
+                runtime: Arc::new(runtime),
+                watchdog: watchdog.abort_handle(),
+            }
         });
-        runtime.clone()
+        open.runtime.clone()
     }
 
     async fn leave(&self) {
-        let runtime = self.slot().take();
-        if let Some(runtime) = runtime {
-            runtime.close().await;
+        let open = self.slot().take();
+        if let Some(open) = open {
+            open.watchdog.abort();
+            open.runtime.close().await;
         }
     }
 
@@ -324,17 +339,19 @@ impl Agents {
         });
         let done = done.await?;
         self.chat.changed();
-        Ok(self.stop_transferred(done).await)
+        self.stop_transferred(done).await
     }
 
     /// The plans of a channel that has another leader, or none, do not go on.
-    async fn stop_transferred(&self, answer: JsValue) -> JsValue {
-        if answer.get("affected_plans").is_none() {
-            return answer;
-        }
+    async fn stop_transferred(&self, answer: JsValue) -> Result<JsValue> {
+        let Some(JsValue::Array(plans)) = answer.get("affected_plans") else {
+            return Ok(answer);
+        };
+        let plans: Vec<_> = plans.iter().filter_map(|it| text(Some(it))).collect();
+        let uncertain = self.teams.stop_plans(&plans).await?;
         let mut answer = Data::new(Some(&answer));
-        answer.set("uncertain_members", Value::Array(Vec::new()));
-        answer.into_value()
+        answer.put("uncertain_members".into(), js(uncertain));
+        Ok(answer.into_value())
     }
 
     async fn look(&self, path: &str, request: &Request) -> Result<JsValue> {
@@ -392,7 +409,7 @@ impl Module for Agents {
                 _ => false,
             };
             Ok(match transfers {
-                true => self.stop_transferred(answer).await,
+                true => self.stop_transferred(answer).await?,
                 false => answer,
             })
         })
