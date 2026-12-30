@@ -105,7 +105,11 @@ pub fn account_cache_stamp(system: &System<'_>, home: &Path) -> String {
                 .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
             let stamp = modified.map_or_else(
                 || "-".to_owned(),
-                |at| hub_js::format_number(at.as_nanos() as f64 / 1e6),
+                // `mtimeMs` rounds in two steps; one division of the nanoseconds differs.
+                |at| {
+                    let millis = at.as_secs() as f64 * 1e3 + f64::from(at.subsec_nanos()) / 1e6;
+                    hub_js::format_number(millis)
+                },
             );
             parts.push(format!("{}:{stamp}", path.display()));
         }
