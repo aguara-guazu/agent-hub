@@ -13,7 +13,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { McpServerRow } from '../types.js'
-import { AUTH_OAUTH, FileOAuthProvider, OAUTH_AUTH_REQUIRED_MESSAGE, childEnv, closeClient, defaultResolver, isAuthorizationRequired, type OAuthStore } from '@agenthub/gateway'
+import { AUTH_OAUTH, FileOAuthProvider, OAUTH_AUTH_REQUIRED_MESSAGE, childEnv, closeClient, createServerBoundFetch, defaultResolver, isAuthorizationRequired, type OAuthStore } from '@agenthub/gateway'
 import { redactReport } from '@agenthub/memory/report'
 
 export const DEFAULT_TIMEOUT_MS = 10_000
@@ -92,6 +92,8 @@ function transportFor(server: McpServerRow, options: ProbeOptions, diagnostics: 
   if (server.transport === 'http') {
     if (!server.url.trim()) return { error: 'el server http no tiene URL configurada' }
     const headers = { ...server.headers, ...defaultResolver().resolveHeaders(server.secret_refs) }
+    const url = new URL(server.url)
+    const http = { requestInit: { headers }, fetch: createServerBoundFetch(url, headers) }
     if (server.auth === AUTH_OAUTH) {
       // Modo pasivo: el sondeo usa la cuenta ya autorizada; autorizar es tarea de la consola.
       if (!options.oauthStore) return { error: 'no hay almacén OAuth configurado para este core' }
@@ -103,9 +105,9 @@ function transportFor(server: McpServerRow, options: ProbeOptions, diagnostics: 
         redirectUrl: options.redirectUrl ?? 'http://127.0.0.1:8765/api/oauth/callback',
         interactive: false,
       })
-      return { transport: new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers }, authProvider }) as Transport }
+      return { transport: new StreamableHTTPClientTransport(url, { ...http, authProvider }) as Transport }
     }
-    return { transport: new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }) as Transport }
+    return { transport: new StreamableHTTPClientTransport(url, http) as Transport }
   }
   return { error: `transporte no soportado: ${server.transport || 'vacio'}` }
 }
