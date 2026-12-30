@@ -192,7 +192,7 @@ pub fn file_text(data: &[u8], name: &str) -> Option<String> {
 }
 
 /// Tells the type by the content; the name only decides what the content does not.
-fn mime(data: &[u8], name: &str) -> &'static str {
+pub(crate) fn mime(data: &[u8], name: &str) -> &'static str {
     // The mark of UTF-16 is also how an MPEG audio frame may start.
     if byte_order_mark(data) == Some(Mark::Utf16Little) && file_text(data, name).is_some() {
         return "text/plain";

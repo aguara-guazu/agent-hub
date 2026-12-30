@@ -470,6 +470,8 @@ fn minutes_ahead(next: Option<i64>) -> Value {
     })
 }
 
+const MAIL_ORIGINALS: &str = "SELECT v.original_path FROM versions v JOIN sources s ON s.id=v.source_id WHERE s.external_id LIKE 'gmail:%' ORDER BY v.rowid";
+
 const LINKS: &str = "SELECT f.title AS source,t.title AS target,l.type,l.data FROM links l JOIN entities f ON f.id=l.from_id JOIN entities t ON t.id=l.to_id ORDER BY 1,2,3";
 
 /// A time of the run as its distance in days, which the windows of a sync are made of.
@@ -630,6 +632,34 @@ async fn the_same_steps_leave_the_same_sources_as_1_0_3() {
     let reference = right.replace(&expected["secrets"]);
     if mine != reference {
         different.push(format!("secrets\n{}", apart(&mine, &reference)));
+    }
+    // Hashes cover ids of each run: what is stored of each mail is compared instead.
+    let rows = world
+        .store
+        .context
+        .db
+        .query(MAIL_ORIGINALS.to_owned(), vec![])
+        .await
+        .unwrap();
+    let originals: Vec<Value> = jsons(&rows)
+        .unwrap()
+        .to_serde()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let file = ours
+                .join("originals")
+                .join(row["original_path"].as_str().unwrap());
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+        })
+        .collect();
+    let (mine, reference) = (
+        left.replace(&json!(originals)),
+        right.replace(&expected["originals"]),
+    );
+    if mine != reference {
+        different.push(format!("originals\n{}", apart(&mine, &reference)));
     }
     assert!(different.is_empty(), "{}", different.join("\n"));
     world.store.context.db.close();

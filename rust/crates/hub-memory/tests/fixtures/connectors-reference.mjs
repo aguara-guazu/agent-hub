@@ -103,6 +103,9 @@ const tables = {}
 tables.links = await db.query("SELECT f.title AS source,t.title AS target,l.type,l.data FROM links l JOIN entities f ON f.id=l.from_id JOIN entities t ON t.id=l.to_id ORDER BY 1,2,3")
 for (const table of ["identities", "connectors", "jobs", "settings", "entities", "sources", "fragments", "tasks"]) tables[table] = await db.query(`SELECT * FROM ${table} WHERE ${table === "settings" ? "key='jira'" : "1"} ORDER BY rowid`)
 const secrets = readdirSync(join(directory, "secrets")).filter((name) => name.endsWith(".json")).map((name) => readFileSync(join(directory, "secrets", name), "utf8")).sort()
+// Hashes cover ids of each run: what is stored of each mail is compared instead.
+const mail = await db.query("SELECT v.original_path FROM versions v JOIN sources s ON s.id=v.source_id WHERE s.external_id LIKE 'gmail:%' ORDER BY v.rowid")
+const originals = mail.map((row) => JSON.parse(readFileSync(join(directory, "originals", row.original_path), "utf8")))
 await app.close()
 await db.close()
-process.stdout.write(JSON.stringify({ answers, notices, tables, secrets }))
+process.stdout.write(JSON.stringify({ answers, notices, tables, secrets, originals }))

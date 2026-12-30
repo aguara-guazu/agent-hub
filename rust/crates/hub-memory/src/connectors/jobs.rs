@@ -15,7 +15,7 @@ use crate::module::{Job, JobFailure, JobRun};
 use crate::sql::{flag, json, one, text, write};
 use crate::store::Store;
 
-pub(super) const KINDS: &[&str] = &["sync", "google_document", "google_repair"];
+pub(super) const KINDS: &[&str] = &["sync", "gmail", "google_document", "google_repair"];
 
 /// Mail is polled apart from the full Google sync, which reads calendar windows and Meet records
 /// again on every run.
@@ -254,6 +254,17 @@ impl Connections {
         };
         let asked = |name: &str| string(job.payload.get(name));
         match job.kind.as_str() {
+            "gmail" => {
+                import.gmail().await?;
+                let synced = import.connector.id.clone();
+                let query = "UPDATE connectors SET last_error=NULL WHERE id=$1 AND last_error LIKE 'Gmail:%'";
+                write(&self.store.context.db, move |sql| {
+                    sql.query(query, &[synced.into()])?;
+                    Ok(())
+                })
+                .await?;
+                return Ok(());
+            }
             "google_repair" => return import.google_repair().await,
             "google_document" => {
                 let related = given(job.payload.get("meeting_entity_id"))

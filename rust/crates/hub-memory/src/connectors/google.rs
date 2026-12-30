@@ -54,19 +54,19 @@ struct Meeting {
 }
 
 impl Import<'_> {
-    fn bearer(&self) -> GoogleBearer<'_> {
+    pub(super) fn bearer(&self) -> GoogleBearer<'_> {
         GoogleBearer {
             google: self.google,
             connector: &self.connector.id,
         }
     }
 
-    fn at(&self, millis: i64) -> Result<String, JobFailure> {
+    pub(super) fn at(&self, millis: i64) -> Result<String, JobFailure> {
         iso_string(millis).ok_or_else(|| ContractError::internal().into())
     }
 
     /// What every import of the source says of itself.
-    fn source(&self) -> Data {
+    pub(super) fn source(&self) -> Data {
         let mut input = Data::default();
         input.set("provider", "google");
         input.set("account", self.connector.id.as_str());
@@ -76,7 +76,11 @@ impl Import<'_> {
     }
 
     /// Imports and returns the ids of the source.
-    async fn keep(&self, input: Data, index_only: bool) -> Result<(String, String), JobFailure> {
+    pub(super) async fn keep(
+        &self,
+        input: Data,
+        index_only: bool,
+    ) -> Result<(String, String), JobFailure> {
         let input = input.into_value().to_serde();
         let imported = self
             .store
@@ -85,7 +89,12 @@ impl Import<'_> {
         Ok((imported.entity_id, imported.version_id))
     }
 
-    async fn relate(&self, from: &str, to: &str, kind: &'static str) -> Result<(), JobFailure> {
+    pub(super) async fn relate(
+        &self,
+        from: &str,
+        to: &str,
+        kind: &'static str,
+    ) -> Result<(), JobFailure> {
         let input = object([("from_id", js(from)), ("to_id", js(to)), ("type", js(kind))]);
         let input = input.to_serde();
         self.store
@@ -555,22 +564,23 @@ impl Import<'_> {
         if enabled(&self.connector.config, "calendar_enabled") {
             self.calendar(since, until, None, &mut imported).await?;
         }
+        let mut mail = 0;
         if enabled(&self.connector.config, "gmail_enabled") {
             if self.google.granted(&self.connector.id, GMAIL_SCOPE)? {
-                // The mail of a period is not imported by this module yet.
-                return Err(ContractError::internal().into());
+                mail = self.gmail_range(since, until).await?;
+            } else {
+                let warning =
+                    "La cuenta no autorizó la lectura de Gmail; el período se importó sin correos";
+                self.run
+                    .progress(object([("gmail_warning", js(warning))]))
+                    .await?;
             }
-            let warning =
-                "La cuenta no autorizó la lectura de Gmail; el período se importó sin correos";
-            self.run
-                .progress(object([("gmail_warning", js(warning))]))
-                .await?;
         }
         let range = object([("since", js(since)), ("until", js(until))]);
         let progress = object([
             ("stage", js("complete")),
             ("imported", js(imported)),
-            ("gmail_imported", js(0)),
+            ("gmail_imported", js(mail)),
             ("range", range),
         ]);
         self.run.progress(progress).await
