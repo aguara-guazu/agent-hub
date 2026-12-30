@@ -333,9 +333,12 @@ async fn a_project_is_replicated_with_a_1_0_3_hub_in_both_directions() {
     let version = Some(json!({ "version": "2.0.1" }));
     let sent = hint_route(&module, "POST", path, version).await;
     assert_eq!(sent["announced"].as_f64(), Some(1.0), "{sent}");
-    until!("hinted there", ours, theirs, {
-        theirs.ask(json!({ "do": "hinted" }))["generation"].as_f64() == Some(1.0)
-    });
+    // The announcement offers by itself: neither hub ticks here, and the timer is ten seconds away.
+    let announced = Instant::now();
+    while theirs.ask(json!({ "do": "hinted" }))["generation"].as_f64() != Some(1.0) {
+        assert!(announced.elapsed() < Duration::from_secs(4), "not offered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(generation(&module).await, 1.0);
 
     // Each side loses a message it had received: only the positions tell that it is missing.

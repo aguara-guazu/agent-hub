@@ -103,9 +103,27 @@ const hints = [await receipt(hint("a")), await receipt(hint("b")), await receipt
 const reader = await memory(2)
 await reader.sharing.importInvitation(invitation)
 hints.push(await receipt(hint("d"), reader))
+// Hexadecimal, and one digit short.
+hints.push(await receipt(`${UPDATE_HINT_PREFIX}${"e".repeat(31)}`))
 await owner.db.close()
 await maintainer.db.close()
 await reader.db.close()
+
+/** A second project, with a message of someone who was made a reader before the owner received it. */
+const SECOND = "7d9a1f54-2c3b-4e8a-9b6d-5a1c0e2f4b33"
+const second = await memory(0)
+await second.db.query("INSERT INTO entities(id,kind,title,data) VALUES($1,'project','Second','{}')", [SECOND])
+await second.sharing.create(SECOND)
+const grant = (role) => second.db.transaction(() => second.sharing.changeMember(SECOND, R, role, false, false))
+await grant("maintainer")
+const demoted = await memory(2)
+await demoted.sharing.importInvitation(await second.sharing.invitation(SECOND))
+await demoted.sharing.message(SECOND, "written before losing the role", later())
+const late = (await demoted.sharing.events(SECOND, 0, 100)).find((row) => row.payload.kind === "message").document
+await grant("reader")
+const secondInvitation = await second.sharing.invitation(SECOND)
+await second.db.close()
+await demoted.db.close()
 
 const queries = {
   projects: "SELECT id,enabled,conflict FROM shared_projects ORDER BY id",
@@ -194,6 +212,16 @@ const altered = { ...archive, created_at: "2020-01-01T00:00:00.000Z" }
 // Signed by its exporter, but dated before the exporter was a member of anything it can show.
 const { signature: _signature, ...unsigned } = { ...archive, exporter: people.map(C.publicIdentity)[3] }
 const resigned = { ...unsigned, signature: C.signature(unsigned, people[3]) }
+// Signed by the owner and readable by it, with whatever invitation and log it is given.
+async function forged(project, sent, events) {
+  const key = C.randomKey(), purpose = `archive:${project}`, root = sent.genesis.recovery
+  const made = { format: archive.format, project, created_at: new Date().toISOString(), exporter: C.publicIdentity(people[0]), recovery: root,
+    recipients: { [people[0].id]: await C.seal(key, people[0], purpose), [root.id]: await C.seal(key, root, purpose) },
+    body: C.encrypt({ invitation: sent, events }, key, purpose) }
+  return { ...made, signature: C.signature(made, people[0]) }
+}
+const mislabeled = await forged(PROJECT, secondInvitation, [])
+const outranked = await forged(SECOND, secondInvitation, [late])
 
 const cases = []
 const add = (name, as, steps, from = "owner") => cases.push({ name, as, steps, from })
@@ -217,11 +245,12 @@ add("restores with the phrase", 3, [restore({ folder: folder("recovered") }), re
 const unknown = folder("refused")
 add("refuses an archive", 1, [call("restore", { archive: altered, folder: unknown }), call("restore", { archive: { ...archive, project: "x" }, folder: unknown }),
   call("restore", { archive: { ...archive, extra: 1 }, folder: unknown }), call("restore", { archive: { ...archive, body: { ...archive.body, tag: "AAAAAAAAAAAAAAAAAAAAAA" } }, folder: unknown }),
-  call("restore", { archive: { project: PROJECT }, folder: unknown }), call("restore", { archive: "text" }), call("restore", { archive: resigned, folder: unknown })], "blank")
+  call("restore", { archive: { project: PROJECT }, folder: unknown }), call("restore", { archive: "text" }), call("restore", { archive: resigned, folder: unknown }), call("restore", { archive: resigned, phrase, folder: unknown })], "blank")
+add("refuses a forged archive", 0, [call("restore", { archive: mislabeled, folder: unknown }), call("restore", { archive: outranked, folder: unknown }), call("status")], "blank")
 add("hears hints", 0, [{ hint: {} }, { hint: { after: "0", wait: "10" } }, { receive: hints[0] }, { sweep: true }, { hint: { after: "0" } },
   { receive: hints[4] }, { sweep: true }, { hint: { after: "1" } },
   { receive: hints[1] }, { sweep: true }, { advance: 61_000 }, { receive: hints[2] }, { sweep: true }, { advance: 600_000 },
-  { receive: hints[3] }, { sweep: true }, { hint: { after: "1" } }, { hint: { after: "9" } }, { hint: { after: "-1" } }, { hint: { wait: "30000" } }, { sweep: true }])
+  { receive: hints[3] }, { sweep: true }, { receive: hints[5] }, { sweep: true }, { hint: { after: "1" } }, { hint: { after: "9" } }, { hint: { after: "-1" } }, { hint: { wait: "30000" } }, { sweep: true }])
 add("announces", 0, [{ announce: { version: "1.2.3" } }, { announce: { version: "1.2.3" } }, { announce: { version: "1.2.2" } },
   { announce: { version: "01.2.3" } }, { announce: { version: "2.0.0", more: 1 } }, { announce: {} }, { announce: { version: "1.10.0" } }, { sweep: true }])
 
