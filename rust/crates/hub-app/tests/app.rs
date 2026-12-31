@@ -174,6 +174,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
         "restarted": true,
         "question": {
             "seen": { "focused": false, "visible": true },
+            "text": ["¿Seguimos?", "<b>Faro</b> & más", "Keep recording", "Stop and save"],
             "stopped": true,
             "closed": [false, true],
         },
