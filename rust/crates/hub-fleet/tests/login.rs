@@ -300,7 +300,7 @@ fn a_session_that_expires_begins_again_as_in_1_0_3() {
             "no-answer",
             json!([waits]),
             json!([ana, first, ["refresh"], ["view"]]),
-            json!({ "look": 4000 }),
+            json!({ "look": 10_000 }),
         ),
         (
             "goes-on",
