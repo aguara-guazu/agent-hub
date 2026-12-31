@@ -67,7 +67,14 @@ impl Facts {
         let resources = if cfg!(target_os = "macos") {
             binaries.with_file_name("Resources")
         } else {
-            binaries.join("resources")
+            // An AppImage has the usual folders of Linux inside.
+            let beside = binaries.join("resources");
+            let shared = binaries.join("../lib").join(APP_NAME);
+            if cfg!(target_os = "linux") && !beside.is_dir() {
+                shared
+            } else {
+                beside
+            }
         };
         Ok(Self {
             arguments,

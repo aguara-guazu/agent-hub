@@ -9,7 +9,7 @@
  */
 import { Buffer } from "node:buffer"
 import { execFileSync } from "node:child_process"
-import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
@@ -112,9 +112,34 @@ function installers({ app }) {
   run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"])
 }
 
+/**
+ * A single file that takes the web view with it, since each distribution has its own. Tauri knows which parts
+ * that needs; the folder inside is the usual one of Linux, with the programs in `bin` and the rest in `lib`.
+ */
+function appImage({ app, resources }) {
+  const here = join(root, "rust", "crates", "hub-app")
+  const beside = join(root, "release", "beside")
+  mkdirSync(beside, { recursive: true })
+  const programs = ["agenthub-core", "agenthub-daemon"].map(name => {
+    copyFileSync(join(app, name), join(beside, `${name}-${triple}`))
+    return join(beside, name)
+  })
+  const config = { bundle: { active: true, category: "DeveloperTool", externalBin: programs, resources: { [`${resources}/app/`]: "app/" } } }
+  const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")
+  const common = ["bundle", "--ci", "--bundles", "appimage", "--config", JSON.stringify(config)]
+  run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here })
+  const made = join(root, "rust", "target", ...target, "release", "bundle", "appimage")
+  const [image] = readdirSync(made).filter(name => name.endsWith(".AppImage"))
+  copyFileSync(join(made, image), join(root, "release", `AgentHub-${arch === "x64" ? "x86_64" : arch}.AppImage`))
+  rmSync(beside, { recursive: true })
+}
+
 if (!options["skip-build"]) build()
 const made = assemble()
 if (mac) seal(made)
 if (windows) await webview(made)
-if (!options.dir) installers(made)
+if (!options.dir) {
+  installers(made)
+  if (platform === "linux") appImage(made)
+}
 console.log(made.app)
