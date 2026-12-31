@@ -130,12 +130,15 @@ async fn fetch_trusted(
         if !(300..400).contains(&status.as_u16()) {
             return Ok(response);
         }
-        current = response
+        let location = response
             .headers()
             .get(header::LOCATION)
             .and_then(|location| location.to_str().ok())
-            .and_then(|location| current.join(location).ok())
+            .filter(|location| !location.is_empty())
             .ok_or(Message::DownloadHttp(status.as_u16()))?;
+        current = current
+            .join(location)
+            .map_err(|_| Message::Other("Invalid URL".to_owned()))?;
     }
     Err(Message::TooManyRedirects)
 }
@@ -224,6 +227,7 @@ pub async fn fetch_latest_release(feed: &Feed) -> Result<Option<Release>, Messag
             .await
             .ok()
             .and_then(|body| serde_json::from_slice(&body).ok())
+            .filter(|body: &serde_json::Value| !body.is_null())
             .ok_or(Message::GithubUnreachable)?;
         release(&body, &feed.repo).map(Some)
     };
@@ -360,7 +364,9 @@ async fn attempt(
     let mut response = timeout_at(waiting(Instant::now()), asked)
         .await
         .map_err(|_| late())??;
-    if !response.status().is_success() {
+    // These two bring no body.
+    let empty = matches!(response.status().as_u16(), 204 | 205);
+    if !response.status().is_success() || empty {
         return Err(Message::DownloadHttp(response.status().as_u16()).into());
     }
     let header_of = |name: header::HeaderName| {
