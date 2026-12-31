@@ -231,7 +231,13 @@ impl Quota for World {
 impl Processes for World {
     fn inspect(&self, pid: u32) -> Reply<'_, Process, Error> {
         let born = self.processes.lock().unwrap().get(&pid).cloned();
-        Box::pin(async { Ok(born.map_or(Process::Gone, Process::Born)) })
+        let answers = self.fake("inspect") != "never";
+        Box::pin(async move {
+            if !answers {
+                std::future::pending::<()>().await;
+            }
+            Ok(born.map_or(Process::Gone, Process::Born))
+        })
     }
 
     fn signal(&self, pid: u32, force: bool, group: bool) {
@@ -403,7 +409,12 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
                 Err(error) => json!({ "error": error.message }),
             };
         } else {
-            if step["run"] == "start" {
+            if step["run"] == "leave" {
+                runtime.start();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let left = std::time::Duration::from_secs(2);
+                tokio::time::timeout(left, runtime.close()).await.unwrap();
+            } else if step["run"] == "start" {
                 runtime.begin().await;
             } else {
                 if step["run"] == "restart" {
@@ -822,4 +833,33 @@ async fn what_is_due_outlives_another_name_of_its_zone() {
         let table: Value = serde_json::from_str(&lines[steps.len() + 1]).unwrap();
         assert_eq!(table.as_array().unwrap().len(), runs, "{left}: {table}");
     }
+}
+
+/// Who leaves while the processes of a previous start are looked for does not wait for them.
+#[tokio::test]
+async fn leaving_does_not_wait_for_the_previous_processes() {
+    let agent = json!({ "agent_id": "agent-one", "cli_kind": "claude_code", "client": "claude", "session_id": "session-one" });
+    let once = json!({ "type": "once", "at": "2026-09-04T13:21:00.000Z" });
+    let reminder = json!({ "project_id": PROJECT, "template": "reminder", "title": "d", "params": { "message": "uno" }, "recurrence": once, "request_id": "z" });
+    let left = "INSERT INTO schedule_run_attempts(run_id,generation,phase,profile,cli_pid,cli_started,boot_id,state,started_at,deadline_at) SELECT id,90,'synthesize','synthesis',77,'x','previous','running',created_at,created_at FROM schedule_runs";
+    let steps = [
+        json!({ "clock": "2026-09-04T13:20:07.123Z" }),
+        json!({ "sql": format!("INSERT INTO entities(id,kind,title) VALUES('{PROJECT}','project','Alfa')") }),
+        json!({ "tool": "schedule_create", "agent": agent, "args": reminder }),
+        json!({ "clock": "2026-09-04T13:22:00.000Z" }),
+        json!({ "run": "tick" }),
+        json!({ "sql": left }),
+        json!({ "process": 77, "started": "x" }),
+        json!({ "fake": { "inspect": "never" } }),
+        json!({ "run": "leave" }),
+    ];
+    let folder = std::env::temp_dir().join(format!("hub-clock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let lines = ours(&folder, &steps, "UTC").await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    // The next start finds it as it was.
+    assert!(
+        lines[steps.len() + 3].contains(r#""state":"running""#),
+        "{lines:#?}"
+    );
 }
