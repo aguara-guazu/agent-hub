@@ -39,7 +39,7 @@ const run = {
   until: async (id, state) => { await until(id, state); return null },
   done: async id => {
     while (!fleet.status(id)?.cleanup_state && !readFileSync(process.env.FAKE_LOG, "utf8").includes('"done"')) await new Promise(resolve => setTimeout(resolve, 5))
-    await new Promise(resolve => setTimeout(resolve, 150))
+    await new Promise(resolve => setTimeout(resolve, process.platform === "win32" ? 1000 : 150))
     if (fleet.status(id).state === "failed") await until(id, "failed", true)
     return null
   },

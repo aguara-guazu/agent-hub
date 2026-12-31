@@ -166,7 +166,9 @@ async fn run(fleet: &Fleet, order: &Value, environment: &Environment) -> Value {
             while !gone() && !done() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // What it said last is still on its way, longer on Windows with the machine busy.
+            let on_its_way = if cfg!(windows) { 1000 } else { 150 };
+            tokio::time::sleep(Duration::from_millis(on_its_way)).await;
             if fleet.status(&id).unwrap().state.ended() {
                 until(fleet, &id, "failed", true).await;
             }

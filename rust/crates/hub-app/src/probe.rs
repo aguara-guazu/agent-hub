@@ -110,7 +110,11 @@ async fn question(shell: &Arc<Shell>) -> Value {
     }
     let before = asked.is_closed();
     drop(asked);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The window leaves once the thread of the windows gets to it.
+    let dropped = Instant::now();
+    while find().is_some() && dropped.elapsed() < SOON {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     json!({ "seen": seen, "text": *lock(&text), "stopped": stopped, "closed": [before, find().is_none()] })
 }
 
@@ -236,5 +240,19 @@ async fn reopen(shell: &Arc<Shell>) -> Value {
     while open() > 0 && began.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    open().into()
+    let left = open();
+    // Two that ask at once, with a window to leave first, open one between them.
+    let choose = || picker::choose(&shell.app, &shell.texts, Vec::new());
+    let two = async {
+        let third = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::join!(choose(), choose())
+        };
+        tokio::join!(choose(), third)
+    };
+    let seen = tokio::select! {
+        _ = two => None,
+        () = tokio::time::sleep(Duration::from_secs(2)) => Some(open()),
+    };
+    json!([left, seen])
 }

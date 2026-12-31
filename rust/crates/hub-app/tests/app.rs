@@ -30,6 +30,18 @@ const STALLED: &str = "stalled";
 fn keep_stalled(folder: &Path, app: u32) {
     let kept = folder.join(STALLED);
     std::fs::create_dir_all(&kept).unwrap();
+    let moment = || {
+        let gone = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        gone.unwrap_or_default().as_millis()
+    };
+    // Before the stacks, which take long on a loaded computer and while the run goes on.
+    let began = moment();
+    let _ = std::fs::copy(
+        folder.join("data/logs/core.log"),
+        kept.join("app-before.log"),
+    );
+    let _ = std::fs::copy(folder.join("probe.stage"), kept.join("page-before.txt"));
+    let _ = std::fs::copy(folder.join("probe.json"), kept.join("answers-before.json"));
     let listed = Command::new("ps")
         .args(["-axo", "pid=,ppid=,stat=,etime=,%cpu=,command="])
         .output();
@@ -60,6 +72,9 @@ fn keep_stalled(folder: &Path, app: u32) {
     }
     let _ = std::fs::copy(folder.join("data/logs/core.log"), kept.join("app.log"));
     let _ = std::fs::copy(folder.join("probe.stage"), kept.join("page.txt"));
+    let _ = std::fs::copy(folder.join("probe.json"), kept.join("answers.json"));
+    let moments = format!("began {began}\nended {}\n", moment());
+    std::fs::write(kept.join("when.txt"), moments).unwrap();
 }
 
 /// On the computer of a person nothing of its home nor of its programs is reached. `ps` changes of
@@ -183,6 +198,10 @@ fn run(folder: &Path, probe: &Path, arguments: &[&str]) -> Option<i32> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // On a loaded computer the last wait lasts long, and the app may have ended during it.
+    if let Some(status) = app.try_wait().unwrap() {
+        return status.code();
+    }
     keep_stalled(folder, app.id());
     app.kill().unwrap();
     app.wait().unwrap();
@@ -234,7 +253,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
             "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
             "left": 0,
         },
-        "reopen": 0,
+        "reopen": [0, 1],
         "recording": [
             {
                 "supported": true,

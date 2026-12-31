@@ -60,6 +60,39 @@
   ["together", [
     ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
     ["later", ["PATCH /api/catalog/skills/{{resumen}}", { "description": "Resume bien" }]]]],
+  ["PUT /api/policy/rules", { "scope": "user", "resource_type": "mcp_server", "resource_id": "{{notas}}", "state": "on" }],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["POST /api/catalog/servers", { "slug": "nuevo", "display_name": "Nuevo", "transport": "stdio", "command": "npx" }]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["PATCH /api/catalog/servers/{{notas}}", { "command": "uvx" }]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["DELETE /api/catalog/servers/{{notas}}"]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["POST /api/catalog/servers/{{notas}}/restore"]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["POST /api/catalog/servers/{{notas}}/approve"]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["POST /api/catalog/skills", { "slug": "nueva", "display_name": "Nueva", "description": "Es nueva", "body": "Texto" }]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["DELETE /api/catalog/skills/{{resumen}}"]]]],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["POST /api/catalog/skills/{{resumen}}/restore"]]]],
   ["PUT /api/policy/rules", { "scope": "user", "resource_type": "skill", "resource_id": "{{resumen}}", "state": "inherit", "reset_clients": true }],
   ["rows", "SELECT last_snapshot_hash,last_seen_at IS NOT NULL AS seen FROM machines"],
   ["GET /api/policy/explain?agent_id={{claude}}&resource_type=mcp_server&resource_id={{notas}}"],
