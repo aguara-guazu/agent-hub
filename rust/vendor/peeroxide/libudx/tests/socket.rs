@@ -156,3 +156,28 @@ async fn stream_receives_after_a_refused_datagram() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_datagram_with_a_ttl_of_its_own_leaves_the_socket_with_the_usual_one() {
+    with_timeout(DEFAULT_TIMEOUT, async {
+        let runtime = create_runtime();
+        let (sender, _) = create_bound_socket(&runtime).await;
+        let (receiver, address) = create_bound_socket(&runtime).await;
+        let mut arrived = receiver.recv_start().expect("recv_start failed");
+        let usual = sender.ttl().expect("ttl failed");
+
+        for number in 0..20u8 {
+            sender
+                .send_to_with_ttl(&[number], address, 5)
+                .expect("send_to_with_ttl failed");
+            let datagram = tokio::time::timeout(Duration::from_secs(5), arrived.recv())
+                .await
+                .expect("recv timed out")
+                .expect("channel closed");
+            assert_eq!(datagram.data, [number]);
+        }
+        assert_eq!(sender.ttl().expect("ttl failed"), usual);
+        assert_ne!(usual, 5);
+    })
+    .await;
+}

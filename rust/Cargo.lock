@@ -2788,6 +2788,7 @@ dependencies = [
  "icu_casemap",
  "icu_collator",
  "icu_locale_core",
+ "libc",
  "ryu-js",
  "serde_json",
 ]

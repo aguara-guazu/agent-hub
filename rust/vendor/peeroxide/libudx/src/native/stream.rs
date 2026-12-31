@@ -207,6 +207,8 @@ pub(crate) struct IncomingPacket {
     pub data: Vec<u8>,
     #[allow(dead_code)]
     pub addr: SocketAddr,
+    /// The socket it arrived on.
+    pub by: Option<Arc<tokio::net::UdpSocket>>,
 }
 
 // ── Reliability types ────────────────────────────────────────────────────────
@@ -519,6 +521,10 @@ pub(crate) struct StreamInner {
     /// lock that connects the stream, or closes it when the hook turns the
     /// remote away.
     firewall_pending: bool,
+    /// The sockets besides its own that the stream is registered on: while it
+    /// waits on its firewall hook, all those it listens on; afterwards, the
+    /// one that its remote came by.
+    also_on: Vec<super::socket::UdxSocket>,
 }
 
 impl StreamInner {
@@ -614,6 +620,7 @@ impl StreamInner {
             firewall_hook: None,
             firewall_socket: None,
             firewall_pending: false,
+            also_on: Vec::new(),
         }
     }
 
@@ -3234,6 +3241,41 @@ impl UdxStreamHandle {
         let _ = holds.wait_for(|holds| !*holds).await;
     }
 
+    /// Wait for the stream's first packet on `socket` as well.
+    ///
+    /// In C libudx a stream belongs to every socket until it connects. A
+    /// remote that punched its way in may answer any of the sockets it was
+    /// probed from, and the stream stays with the one its first packet
+    /// arrives on, which its firewall hook is given.
+    ///
+    /// Does nothing on a stream that no longer waits on its firewall hook.
+    /// Fails if another stream holds its id on `socket`.
+    pub fn listen_on(&self, socket: &super::socket::UdxSocket) -> Result<()> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Ok(());
+        };
+        {
+            // Registered under the stream's lock, as in `connect`.
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.terminated {
+                return Ok(());
+            }
+            let Some(own) = guard.firewall_socket.clone() else {
+                return Ok(());
+            };
+            let Some((local_id, incoming)) = registration(&own.streams_ref(), &inner) else {
+                return Ok(());
+            };
+            socket.insert_stream(local_id, Arc::clone(&inner), incoming)?;
+            guard.also_on.push(socket.clone());
+        }
+        let receiving = socket.start_receiving();
+        if receiving.is_err() {
+            leave(socket, &inner);
+        }
+        receiving
+    }
+
     /// End the stream now, and send the remote a DESTROY (once, as a
     /// datagram that may be lost, as `UdxStream::destroy` sends it).
     ///
@@ -3303,6 +3345,26 @@ fn deregister(streams: &StreamMap, local_id: u32, inner: &Arc<Mutex<StreamInner>
     }
 }
 
+/// The id of `inner` among a socket's streams, and the way to its task.
+fn registration(
+    streams: &StreamMap,
+    inner: &Arc<Mutex<StreamInner>>,
+) -> Option<(u32, mpsc::UnboundedSender<IncomingPacket>)> {
+    let map = streams.lock().unwrap_or_else(|e| e.into_inner());
+    map.iter()
+        .find(|(_, entry)| Arc::ptr_eq(&entry.inner, inner))
+        .map(|(local_id, entry)| (*local_id, entry.incoming.clone()))
+}
+
+/// Take `inner` off the streams of one of the sockets it also listens on.
+fn leave(socket: &super::socket::UdxSocket, inner: &Arc<Mutex<StreamInner>>) {
+    let streams = socket.streams_ref();
+    let registered = registration(&streams, inner);
+    if let Some((local_id, _)) = registered {
+        deregister(&streams, local_id, inner);
+    }
+}
+
 /// Owned by a stream's task: when the task ends, however it ends (returning,
 /// aborted, or dropped with its runtime, polled or not), the stream is over
 /// and leaves its socket.
@@ -3317,8 +3379,15 @@ struct ProcessorGuard {
 
 impl Drop for ProcessorGuard {
     fn drop(&mut self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).terminate();
+        let also_on = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.terminate();
+            std::mem::take(&mut guard.also_on)
+        };
         deregister(&self.streams, self.local_id, &self.inner);
+        for socket in &also_on {
+            leave(socket, &self.inner);
+        }
     }
 }
 
@@ -3510,17 +3579,32 @@ async fn handle_incoming(inner: &Arc<Mutex<StreamInner>>, packet: IncomingPacket
                 );
                 return true;
             }
-            let hook_and_socket = {
+            let (hook_and_socket, also_on) = {
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 // A stream destroyed before its first packet never asks its
                 // hook.
                 if guard.terminated {
                     return false;
                 }
-                guard.firewall_hook.take().zip(guard.firewall_socket.take())
+                let hook = guard.firewall_hook.take().zip(guard.firewall_socket.take());
+                (hook, std::mem::take(&mut guard.also_on))
             };
             match hook_and_socket {
-                Some((hook, sock)) => {
+                Some((hook, own)) => {
+                    // It stays with the socket its remote came by.
+                    let (mut came_by, others): (Vec<_>, Vec<_>) = also_on
+                        .into_iter()
+                        .partition(|socket| packet.by.as_ref().is_some_and(|by| socket.is_of(by)));
+                    for socket in &others {
+                        leave(socket, inner);
+                    }
+                    let elsewhere = came_by.pop();
+                    let sock = elsewhere.clone().unwrap_or(own);
+                    if let Some(socket) = elsewhere {
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.udp = socket.udp_arc().ok();
+                        guard.also_on.push(socket);
+                    }
                     if hook(&sock, packet.addr.port(), packet.addr.ip()) {
                         let link_mtu = super::pmtu::link_mtu(packet.addr);
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -5096,7 +5180,7 @@ mod engine_tests {
             seq: 0,
             ack: 1,
         };
-        let packet = IncomingPacket { data: header.encode().to_vec(), addr: REMOTE.parse().unwrap() };
+        let packet = IncomingPacket { data: header.encode().to_vec(), addr: REMOTE.parse().unwrap(), by: None };
         assert!(handle_incoming(&inner, packet).await);
 
         assert_eq!(woken.count(), 1);
@@ -5312,7 +5396,7 @@ mod engine_tests {
         let mut data = header.encode().to_vec();
         data.resize(HEADER_SIZE + 8, 0);
         encode_sack(&[SackRange { start: 2, end: 4 }], &mut data[HEADER_SIZE..]);
-        let packet = IncomingPacket { data, addr: REMOTE.parse().unwrap() };
+        let packet = IncomingPacket { data, addr: REMOTE.parse().unwrap(), by: None };
 
         assert!(handle_incoming(&inner, packet).await);
 
@@ -5445,7 +5529,7 @@ mod engine_tests {
         let said = Header::decode(&part).unwrap();
         assert_eq!((said.type_flags, said.data_offset, said.ack), (0, 0, 2));
 
-        let packet = IncomingPacket { data: part, addr: REMOTE.parse().unwrap() };
+        let packet = IncomingPacket { data: part, addr: REMOTE.parse().unwrap(), by: None };
         assert!(handle_incoming(&inner, packet).await);
         {
             let inner = inner.lock().unwrap();
@@ -5593,7 +5677,7 @@ mod engine_tests {
         let (_, mut data) = incoming(type_flags, 0, ack, &[]);
         data.resize(HEADER_SIZE + ranges.len() * SACK_RANGE_SIZE, 0);
         encode_sack(ranges, &mut data[HEADER_SIZE..]);
-        IncomingPacket { data, addr: REMOTE.parse().unwrap() }
+        IncomingPacket { data, addr: REMOTE.parse().unwrap(), by: None }
     }
 
     #[test]
@@ -6232,7 +6316,7 @@ mod engine_tests {
         let (mut header, mut data) = incoming(0, seq, ack, &[]);
         header.recv_window = window;
         header.encode_into(&mut data);
-        IncomingPacket { data, addr: REMOTE.parse().unwrap() }
+        IncomingPacket { data, addr: REMOTE.parse().unwrap(), by: None }
     }
 
     /// The stream hears from its remote, at `now`: it acknowledges `ack` and
