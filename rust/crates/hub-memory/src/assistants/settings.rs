@@ -203,7 +203,6 @@ fn known<'a>(names: &'a Names, connector: &str, channel: &str) -> Option<Option<
         .map(|(_, _, name)| name.as_deref())
 }
 
-/// Channel names the ownership check of `config` cannot do without.
 /// What `work` reads, undoing what it writes: a save that is refused creates no profile.
 fn discarded<T>(
     sql: &Transaction<'_>,
@@ -223,6 +222,7 @@ fn discarded<T>(
     }
 }
 
+/// Channel names the ownership check of `config` cannot do without.
 async fn names_needed(
     store: &Store,
     identities: &dyn Identities,
