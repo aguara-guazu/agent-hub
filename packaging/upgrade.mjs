@@ -146,7 +146,11 @@ const files = contents()
 say(running())
 
 if (image) {
-  const inherited = Object.fromEntries(readFileSync(`/proc/${first.pid}/environ`, "utf8").split("\0").filter(Boolean).map(pair => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)]))
+  // The process of the window writes its title over its own variables: those of the hub are what it left to its programs.
+  const hub = running().split("\n").find(line => line.includes("/packages/core/dist/server.js")).trim().split(" ")[0]
+  const given = readFileSync(`/proc/${hub}/environ`, "utf8").split("\0").filter(Boolean).map(pair => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)])
+  const inherited = { ...Object.fromEntries(given.filter(([name]) => !/^(AGENTHUB|ELECTRON)_/.test(name))), AGENTHUB_MEMORY_WORKER: "0", AGENTHUB_NO_AUTO_UPDATE: "1" }
+  say(["PATH", "APPDIR", "APPIMAGE", "LD_LIBRARY_PATH", "XDG_DATA_DIRS", "GSETTINGS_SCHEMA_DIR"].map(name => `${name}=${inherited[name]}`).join(" "))
   process.kill(first.pid, "SIGTERM")
   for (let turn = 0; turn < 90 && alive(first.pid); turn += 1) await wait(500)
   must(!alive(first.pid), "the old version ends")
@@ -166,9 +170,10 @@ await ready("the new version")
 const now = running()
 say(now)
 must(/agenthub-core/.test(now), "the hub is the new one")
-const after = await kept()
 /** What changes by itself is left out, and each list is told by its elements. */
 const plain = value => JSON.parse(JSON.stringify(value, (key, held) => (["last_seen_at", "generated_at", "last_snapshot_hash", "last_hash"].includes(key) ? undefined : held)))
+let after = await kept()
+for (let turn = 0; turn < 30 && JSON.stringify(plain(after)) !== JSON.stringify(plain(before)) && JSON.stringify(after).includes("pending_sync"); turn += 1) { await wait(1000); after = await kept() }
 for (const what of ["/api/catalog/servers", "/api/catalog/skills"]) {
   const [was, is] = [before[what][1], after[what][1]].map(list => new Map(plain(list).map(item => [item.slug, item])))
   for (const slug of new Set([...was.keys(), ...is.keys()])) {
