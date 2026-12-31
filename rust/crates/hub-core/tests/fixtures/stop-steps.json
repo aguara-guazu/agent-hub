@@ -49,7 +49,7 @@
     ["GET /api/internal/update-drain/status", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["ROWS SELECT key,json_extract(value,'$.token') IS NOT NULL FROM settings WHERE key='update_admission'"],
     ["POST /api/memory/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"headers": {"Authorization": "{{memory}}", "Accept": "application/json, text/event-stream"}, "only": "/result/tools/0/name"}],
-    ["SQL INSERT INTO jobs(id,kind,state,dedupe_key) VALUES('00000000-0000-4000-8000-000000000007','embed','running','prueba')"],
+    ["SQL INSERT INTO jobs(id,kind,state,dedupe_key) VALUES('00000000-0000-4000-8000-000000000007','embed','running','prueba'),('00000000-0000-4000-8000-000000000008','embed','running','otra')"],
     ["POST /api/internal/update-drain", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["GET /api/internal/update-drain/status", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["POST /api/memory/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"headers": {"Authorization": "{{memory}}", "Accept": "application/json, text/event-stream"}, "only": "/result/tools/0/name"}],

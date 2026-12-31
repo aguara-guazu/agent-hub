@@ -2247,16 +2247,19 @@ fn both_servers_answer_the_same() {
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
 
-/// What is left of a lease, and the process that answers.
+/// What is left of a lease, and the process that answers. The hub may have some work of its own under
+/// way at any moment: only more than one is what the steps leave running.
 fn without_moments(answer: String) -> String {
     let mut clean = answer;
-    for name in ["expires_in_ms", "remaining_ms", "pid"] {
+    for name in ["expires_in_ms", "remaining_ms", "pid", "jobs_nonresumable"] {
         let mark = format!("\"{name}\":");
         if let Some(at) = clean.find(&mark) {
             let start = at + mark.len();
             let digits = clean[start..].find(|c: char| !c.is_ascii_digit()).unwrap();
             assert!(digits > 0, "{clean}");
-            clean.replace_range(start..start + digits, "0");
+            let digits = start..start + digits;
+            let held = name == "jobs_nonresumable" && !["0", "1"].contains(&&clean[digits.clone()]);
+            clean.replace_range(digits, if held { "2" } else { "0" });
         }
     }
     clean
