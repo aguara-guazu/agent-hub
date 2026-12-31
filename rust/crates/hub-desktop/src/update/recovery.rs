@@ -204,7 +204,15 @@ impl Pending<'_> {
         if !(self.deps.no_swap)() {
             return Some("no se puede descartar que haya un intercambio en curso");
         }
-        match bundle_version(Path::new(&transaction.paths.incoming)) {
+        let incoming = Path::new(&transaction.paths.incoming);
+        // Nothing beside the bundle leaves nothing to remove; any other failure to look keeps it.
+        if incoming
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        match bundle_version(incoming) {
             None => Some("no se puede leer la versión de lo que está junto al bundle"),
             Some(version) if version != transaction.to.version => {
                 Some("lo que está junto al bundle no es la descarga")

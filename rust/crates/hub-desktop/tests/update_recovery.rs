@@ -84,6 +84,7 @@ fn build(case: &Case) -> Install {
         // Replaced by hand, with the download still beside it.
         "replaced" => (TO, Some(TO)),
         "replaced-unreadable" => (TO, Some("")),
+        "replaced-file" => (TO, None),
         _ => (FROM, Some(FROM)),
     };
     bundle(&install.installed, installed);
@@ -293,6 +294,15 @@ fn abandoned_exchange(case: &Case) -> bool {
     matches!(case.phase, Some(Phase::SwapIntent | Phase::Ambiguous))
         && case.layout == "not-swapped"
         && case.running == FROM
+        && case.watchdog == "dead"
+        && case.extra.is_empty()
+}
+
+/// The same, found by a version installed by hand with no download left beside it.
+fn replaced_while_stuck(case: &Case) -> bool {
+    matches!(case.phase, Some(Phase::SwapIntent | Phase::Ambiguous))
+        && case.layout == "gone-new"
+        && case.running == TO
         && case.watchdog == "dead"
         && case.extra.is_empty()
 }
@@ -529,6 +539,15 @@ fn discards_the_download_that_an_installation_by_hand_left() {
                 ..base
             },
             false,
+            None,
+        ),
+        (
+            "a file that is no bundle beside it",
+            Case {
+                layout: "replaced-file",
+                ..base
+            },
+            false,
             Some("no se puede leer"),
         ),
         (
@@ -576,6 +595,9 @@ fn discards_the_download_that_an_installation_by_hand_left() {
     ];
     for (name, case, swapping, missing) in cases {
         let install = build(&case);
+        if case.layout == "replaced-file" {
+            fs::write(&install.incoming, "not a bundle").unwrap();
+        }
         let update = &install.update_dir;
         let installed = install.installed.to_str().unwrap().to_owned();
         let before = (install.installed.exists(), install.incoming.exists());
@@ -585,7 +607,7 @@ fn discards_the_download_that_an_installation_by_hand_left() {
             update_dir: update,
             installed: &installed,
             version: case.running,
-            remove_tree: &|path| fs::remove_dir_all(path),
+            remove_tree: &journal::remove,
             pid: std::process::id(),
             alive: &|_| case.watchdog == "alive",
             gone: &|_| case.watchdog == "dead",
@@ -849,7 +871,7 @@ fn recovers_as_the_reference() {
             }
             Err(error) => json!({ "error": steady(&error, root), "logs": logs }),
         };
-        if replaced_outside(case) || abandoned_exchange(case) {
+        if replaced_outside(case) || abandoned_exchange(case) || replaced_while_stuck(case) {
             assert_eq!(ours["result"], "cleaned", "{case:?}");
             assert_eq!(expected[index]["result"], "ambiguous", "{case:?}");
             assert!(!install.incoming.exists(), "{case:?}");
