@@ -15,8 +15,10 @@ hub-fleet = { path = "crates/hub-fleet" }
 hub-gateway = { path = "crates/hub-gateway" }
 toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
 hub-contracts = { path = "crates/hub-contracts" }
+hub-daemon = { path = "crates/hub-daemon" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }
+hub-memory = { path = "crates/hub-memory" }
 hub-net = { path = "crates/hub-net" }
 hub-store = { path = "crates/hub-store" }
 libudx = { path = "vendor/peeroxide/libudx" }

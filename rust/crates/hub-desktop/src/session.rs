@@ -256,6 +256,36 @@ impl SessionCore {
         })
     }
 
+    /// The same with a client already made and no session yet.
+    pub fn with_client(base_url: String, client: reqwest::Client, login: Login) -> Self {
+        Self {
+            base_url,
+            client,
+            token: Mutex::new(None),
+            login,
+        }
+    }
+
+    /// Keeps a session obtained elsewhere.
+    pub fn adopt(&self, token: Secret) {
+        *lock(&self.token) = Some(token);
+    }
+
+    /// The session in use, asking for one when there is none.
+    pub async fn token(&self) -> Result<Secret, String> {
+        let known = lock(&self.token)
+            .as_ref()
+            .map(|token| Secret::new(token.expose()));
+        match known {
+            Some(token) => Ok(token),
+            None => self.renew_token().await,
+        }
+    }
+
+    pub async fn renew_token(&self) -> Result<Secret, String> {
+        self.renew().await.map(Secret::new)
+    }
+
     async fn renew(&self) -> Result<String, String> {
         let token = (self.login)().await?;
         let value = token.expose().to_owned();

@@ -12,15 +12,17 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 hub-contracts.workspace = true
+hub-daemon.workspace = true
 hub-gateway.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
+hub-memory.workspace = true
 hub-store.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
