@@ -80,6 +80,10 @@ impl<N: Engines> Engines for Person<N> {
         self.native.cancel(model)
     }
 
+    fn unload(&self, model: LocalModel) -> Reply<'_, ()> {
+        self.native.unload(model)
+    }
+
     fn program<'a>(&'a self, program: Program, _: &'a Cancel) -> Reply<'a, JsValue> {
         Box::pin(async move {
             Ok(match program {

@@ -19,7 +19,7 @@ use hub_memory::JobFailure;
 use hub_memory::ai::{AiConfig, Infer as _};
 use hub_memory::cancel::Cancel;
 use hub_memory::engines::{Engines as _, LocalModel};
-use hub_memory::transcriptions::runtime::{Embedded, MediaEngines as _, PageUse, Region, Tool};
+use hub_memory::transcriptions::runtime::{Embedded, MediaEngines, PageUse, Region, Tool};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 
@@ -658,7 +658,9 @@ async fn what_is_said_comes_with_its_times() {
     let (stop, cancelled) = Cancel::pair();
     stop.cancel();
     assert_eq!(here.status(base)["loaded"], true);
-    here.local.unload(base, &cancelled).await.unwrap();
+    MediaEngines::unload(&here.local, base, &cancelled)
+        .await
+        .unwrap();
     assert_eq!(here.status(base)["loaded"], false);
     assert_eq!(here.status(small)["loaded"], true);
     assert_eq!(say(base, &[0.0; 2], "es").await, expected("es", 2));

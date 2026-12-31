@@ -56,6 +56,9 @@ pub trait Engines: Send + Sync {
     /// Waits until a download in course stops.
     fn cancel(&self, model: LocalModel) -> Reply<'_, JsValue>;
 
+    /// Frees the memory a loaded model takes, until it is used again.
+    fn unload(&self, model: LocalModel) -> Reply<'_, ()>;
+
     /// `installed`, `models` and, when something is missing, a `detail` for the person.
     fn program<'a>(&'a self, program: Program, cancel: &'a Cancel) -> Reply<'a, JsValue>;
 

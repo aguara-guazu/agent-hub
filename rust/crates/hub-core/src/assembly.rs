@@ -146,6 +146,9 @@ impl Engines for Absent {
     fn cancel(&self, _: LocalModel) -> Reply<'_, JsValue> {
         Box::pin(async { absent() })
     }
+    fn unload(&self, _: LocalModel) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn program<'a>(&'a self, _: Program, _: &'a Cancel) -> Reply<'a, JsValue> {
         Box::pin(async { absent() })
     }

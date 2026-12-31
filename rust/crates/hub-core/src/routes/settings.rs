@@ -70,7 +70,7 @@ fn fields(request: &Request) -> Vec<(String, JsValue)> {
 /// Applies `changes` and tells the clients and the memory that `module` works another way.
 async fn switch(hub: &Arc<Hub>, module: ModuleId) -> Result<()> {
     if let Some(memory) = hub.memory.opened().await {
-        memory.registry.modules_changed(module).await?;
+        memory.modules_changed(module).await?;
     }
     Ok(())
 }

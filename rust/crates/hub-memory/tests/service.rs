@@ -8,7 +8,7 @@ mod machine;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,8 +25,8 @@ use hub_memory::service::{Config, Memory, Open, ROUTES, Wiring};
 use hub_memory::skills::Skills;
 use hub_memory::stop::Arrival;
 use hub_memory::{
-    Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
-    Switches, SystemClock,
+    Body, Busy, Call, Cancel, Clock, Doors, Host, Job, JobEnd, JobFailure, JobRun, Module, Reply,
+    Request, Response, Route, Signals, Switches, SystemClock,
 };
 use hub_store::migrations::{MigrationOptions, migrate_file};
 use hub_store::snapshot::SnapshotOptions;
@@ -2106,4 +2106,152 @@ async fn a_damaged_file_is_told_and_not_read_forever() {
         "{status}"
     );
     assert_eq!(status["ready"], true);
+}
+
+/// Its job ends only when it is cut, and takes a moment to leave.
+#[derive(Default)]
+struct Waiting {
+    running: AtomicUsize,
+    together: AtomicUsize,
+    runs: AtomicUsize,
+}
+
+impl Module for Waiting {
+    fn jobs(&self) -> &'static [&'static str] {
+        &["sync"]
+    }
+
+    fn call(&self, _: Call) -> Reply<'_, JsValue> {
+        Box::pin(async { Err(ContractError::internal()) })
+    }
+
+    fn run_job<'a>(&'a self, _: &'a Job, run: &'a dyn JobRun) -> Reply<'a, JobEnd, JobFailure> {
+        Box::pin(async move {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.together.fetch_max(now, Ordering::SeqCst);
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            run.cancel().cancelled().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Err(run.check().unwrap_err())
+        })
+    }
+}
+
+struct Toggled(ModuleId, AtomicBool);
+
+impl Switches for Toggled {
+    fn enabled(&self, module: ModuleId) -> bool {
+        module != self.0 || !self.1.load(Ordering::SeqCst)
+    }
+    fn collaboration(&self) -> bool {
+        true
+    }
+}
+
+async fn becomes(memory: &Memory, state: &str) -> Value {
+    let db = memory.open().await.unwrap().store.context.db.clone();
+    let query = "SELECT state,attempts FROM jobs WHERE kind='sync'";
+    let limit = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let rows = db.query(query.to_owned(), vec![]).await.unwrap();
+        let job = hub_memory::sql::jsons(&rows).unwrap().to_serde()[0].clone();
+        if job["state"] == state || std::time::Instant::now() > limit {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An open memory running a job of the module `connections`.
+async fn working(name: &str) -> (Folder, Arc<Toggled>, Arc<Waiting>, Memory) {
+    let folder = Folder::new(name);
+    let switches = Arc::new(Toggled(ModuleId::Connections, AtomicBool::new(false)));
+    let waiting = Arc::new(Waiting::default());
+    let module = waiting.clone();
+    let memory = Memory::new(config(&folder.0, switches.clone()), move |_| {
+        vec![module.clone()]
+    });
+    let open = memory.open().await.unwrap();
+    let queued = "INSERT INTO jobs(id,dedupe_key,kind,state,attempts,max_attempts,created_at,updated_at) \
+                  VALUES('00000000-0000-4000-8000-0000000000c1','one','sync','queued',0,3,now(),now())";
+    let db = open.store.context.db.clone();
+    db.query(queued.to_owned(), vec![]).await.unwrap();
+    open.start(true);
+    assert_eq!(becomes(&memory, "running").await["state"], "running");
+    (folder, switches, waiting, memory)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_of_a_module_turned_off_goes_back_to_the_queue() {
+    let (_folder, switches, _, memory) = working("switched-job").await;
+    let open = memory.open().await.unwrap();
+    switches.1.store(true, Ordering::SeqCst);
+    open.modules_changed(ModuleId::Connections).await.unwrap();
+    let job = becomes(&memory, "queued").await;
+    assert_eq!(job, json!({ "state": "queued", "attempts": 0 }));
+    memory.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_cut_and_turned_on_again_is_taken_once_at_a_time() {
+    let (_folder, switches, waiting, memory) = working("switched-back").await;
+    let open = memory.open().await.unwrap();
+    switches.1.store(true, Ordering::SeqCst);
+    open.modules_changed(ModuleId::Connections).await.unwrap();
+    switches.1.store(false, Ordering::SeqCst);
+    open.modules_changed(ModuleId::Connections).await.unwrap();
+    let limit = std::time::Instant::now() + Duration::from_secs(20);
+    while waiting.runs.load(Ordering::SeqCst) < 2 {
+        assert!(std::time::Instant::now() < limit, "it never ran again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(waiting.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(waiting.together.load(Ordering::SeqCst), 1);
+    let job = becomes(&memory, "running").await;
+    assert_eq!(job, json!({ "state": "running", "attempts": 1 }));
+    memory.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_of_a_module_turned_off_stops_downloading() {
+    let media = [
+        "ocr",
+        "decoder",
+        "vision",
+        "audio",
+        "speech",
+        "speech_small",
+        "diarization",
+    ];
+    for (name, module, expected) in [
+        (
+            "switched-media",
+            ModuleId::Transcriptions,
+            media.map(|model| format!("cancel {model}")).to_vec(),
+        ),
+        (
+            "switched-embeddings",
+            ModuleId::Memory,
+            vec!["cancel embeddings".into(), "unload embeddings".into()],
+        ),
+    ] {
+        let folder = Folder::new(name);
+        let switches = Arc::new(Toggled(module, AtomicBool::new(false)));
+        let machine = Arc::new(Machine::default());
+        machine.says(&json!({ "speech": { "state": "downloading" },
+                              "embeddings": { "state": "downloading" } }));
+        let memory = Memory::new(
+            config_with(&folder.0, switches.clone(), machine.clone()),
+            |_| Vec::new(),
+        );
+        let open = memory.open().await.unwrap();
+        open.modules_changed(module).await.unwrap();
+        assert!(machine.asked.lock().unwrap().is_empty(), "{name}: on");
+        switches.1.store(true, Ordering::SeqCst);
+        open.modules_changed(module).await.unwrap();
+        assert_eq!(*machine.asked.lock().unwrap(), expected, "{name}");
+        memory.close().await.unwrap();
+    }
 }
