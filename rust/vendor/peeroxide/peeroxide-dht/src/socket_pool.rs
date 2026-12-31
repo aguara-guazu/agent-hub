@@ -115,16 +115,22 @@ impl SocketRef {
     }
 
     pub fn send_holepunch(&self, addr: SocketAddr, low_ttl: bool) -> Result<()> {
-        let ttl = if low_ttl { HOLEPUNCH_TTL } else { DEFAULT_TTL };
-        self.socket.set_ttl(ttl)?;
-        self.socket.send_to(HOLEPUNCH_MSG, addr)?;
-        Ok(())
+        send_holepunch(&self.socket, addr, low_ttl)
     }
 
     pub fn send_holepunch_to(&self, host: &str, port: u16, low_ttl: bool) -> Result<()> {
         let addr: SocketAddr = format!("{host}:{port}").parse()?;
         self.send_holepunch(addr, low_ttl)
     }
+}
+
+/// Send a probe from `socket`. One of a low TTL opens the way in our own NAT
+/// without reaching the remote's; whatever else the socket sends goes the
+/// whole way.
+pub(crate) fn send_holepunch(socket: &UdxSocket, addr: SocketAddr, low_ttl: bool) -> Result<()> {
+    let ttl = if low_ttl { HOLEPUNCH_TTL } else { DEFAULT_TTL };
+    socket.send_to_with_ttl(HOLEPUNCH_MSG, addr, ttl)?;
+    Ok(())
 }
 
 pub fn random_port() -> u16 {

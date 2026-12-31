@@ -32,5 +32,5 @@ linux:
   synopsis: Un solo hub para los MCP servers y skills de tus agentes
   target: [deb]
 deb:
-  depends: [libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libasound2 | libasound2t64, libxdo3]
-  recommends: [lsof, libsecret-tools]
+  depends: [libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libasound2 | libasound2t64, libxdo3, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good]
+  recommends: [lsof, libsecret-tools, gstreamer1.0-plugins-bad, gstreamer1.0-libav]

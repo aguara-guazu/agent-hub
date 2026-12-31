@@ -1655,6 +1655,13 @@ async fn the_data_of_an_earlier_version_are_told_and_removed_as_in_1_0_3() {
             }
         }
     };
+    // 1.0.3 gives PowerShell 5 s to open the old data, less than its first start may take.
+    #[cfg(windows)]
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg("[IO.File]::Open($env:SystemRoot + '\\win.ini', 'Open', 'Read').Dispose()")
+        .status()
+        .unwrap();
     compare("previous", worlds, alike).await;
     // Before it is removed, twice in each one.
     assert_eq!(told.into_inner(), 4);

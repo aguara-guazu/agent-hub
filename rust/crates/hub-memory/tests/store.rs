@@ -843,11 +843,16 @@ async fn compare(name: &str) -> (PathBuf, Vec<Value>) {
     let world = open(&ours);
     let (answers, notices) = steps(&world, &fixture).await;
 
+    // The clock of Windows moves every 16 ms: what changes sooner keeps its date.
+    let dated = |answer: String| match cfg!(windows) {
+        true => answer.replace("\"moved\":0", "\"moved\":1"),
+        false => answer,
+    };
     let (mut left, mut right) = (Names::new(), Names::new());
     let mut different = Vec::new();
     for (at, step) in fixture.iter().enumerate() {
-        let ours = left.answer(&answers[at]);
-        let theirs = right.answer(&expected["answers"][at]);
+        let ours = dated(left.answer(&answers[at]));
+        let theirs = dated(right.answer(&expected["answers"][at]));
         if ours != theirs {
             different.push(format!("{at} {step}\n{}", apart(&ours, &theirs)));
         }
