@@ -1,7 +1,9 @@
 //! The app that runs: its window, its tray and the modules of the desktop.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -73,6 +75,7 @@ pub struct Shell {
     seen: AtomicBool,
     over: AtomicBool,
     /// In steps, as the ones of Chromium.
+    #[cfg(target_os = "macos")]
     zoom: AtomicI32,
     /// What the tray shows, so that an open menu is only replaced by another one.
     drawn: Mutex<Option<(Vec<Item>, String)>>,
@@ -133,6 +136,7 @@ impl Shell {
                 shortcut: AtomicBool::new(false),
                 seen: AtomicBool::new(false),
                 over: AtomicBool::new(false),
+                #[cfg(target_os = "macos")]
                 zoom: AtomicI32::new(0),
                 drawn: Mutex::default(),
             }
@@ -188,6 +192,7 @@ impl Shell {
     }
 
     /// The app is over, and the system may end it.
+    #[cfg(target_os = "macos")]
     pub fn is_over(&self) -> bool {
         self.over.load(Ordering::SeqCst)
     }

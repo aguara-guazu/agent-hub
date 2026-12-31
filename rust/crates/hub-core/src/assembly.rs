@@ -1,6 +1,7 @@
 //! The memory of this program: its modules, and what each one asks of the others.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use hub_contracts::ContractError;
@@ -14,15 +15,16 @@ use hub_memory::agents::chat::Chat;
 use hub_memory::agents::operations::Agents;
 use hub_memory::agents::runtime::{Programs, Reach};
 use hub_memory::agents::teams::service::{Fleet, Ground};
-use hub_memory::agents::teams::{Catalog, Teams, Which};
+use hub_memory::agents::teams::{Catalog, Teams};
 use hub_memory::agents::usage::Usage;
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage, QueryVectors};
 use hub_memory::assistants::cli_terminal::CliTerminal;
 use hub_memory::assistants::close_shadow::CloseSources;
-use hub_memory::assistants::module::{Assistants, ResidentTeams, Surroundings};
+use hub_memory::assistants::module::{Assistants, Surroundings};
 use hub_memory::assistants::portfolio::Origins;
 use hub_memory::assistants::ports::Caffeinate;
 use hub_memory::assistants::project_model::ProjectModel;
+use hub_memory::assistants::resident_teams::{Reached, ResidentGrants};
 use hub_memory::assistants::sessions::{self, AssistantSessions, ClaudeSession};
 use hub_memory::assistants::signals::InstalledGh;
 use hub_memory::assistants::teams::AssistantResidents;
@@ -60,8 +62,10 @@ use hub_memory::transcriptions::operations::Transcriptions;
 use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
 
+use crate::assistant_reads::AssistantReadTools;
 use crate::companions::Book;
 use crate::store::PRIORITY;
+use crate::team_client;
 use crate::upstream::Upstream;
 
 /// What the memory uses of the computer and of the network.
@@ -79,6 +83,17 @@ pub struct Outside {
     pub launcher: Launcher,
     /// The command that starts each turn of an assistant.
     pub turns: Vec<OsString>,
+}
+
+/// Where this program attends.
+#[derive(Clone)]
+pub struct Here {
+    pub hostname: String,
+    /// The address the clients have for this hub.
+    pub base_url: String,
+    /// The loopback address it listens on now.
+    pub origin: Arc<dyn Fn() -> String + Send + Sync>,
+    pub program: PathBuf,
 }
 
 /// In the place of the modules that are not here yet.
@@ -163,19 +178,6 @@ impl Catalog for Absent {
     }
 }
 
-/// The teams the assistants made, which end with them.
-struct TeamsOfAssistants(Teams);
-
-impl ResidentTeams for TeamsOfAssistants {
-    fn close<'a>(&'a self, project: Option<&'a str>) -> Reply<'a, ()> {
-        Box::pin(async move {
-            let which = Which::Resident(project.map(str::to_owned));
-            self.0.close_all(which).await?;
-            Ok(())
-        })
-    }
-}
-
 /// What the turns of the assistants tell of the session of Claude Code.
 struct ClaudeOfTurns(Arc<hub_memory::agents::teams::runtime::Runtime>);
 
@@ -196,6 +198,7 @@ fn modules(
     outside: &Outside,
     upstream: &Arc<Upstream>,
     redirect_url: &str,
+    here: &Here,
 ) -> Vec<Arc<dyn Module>> {
     let (store, web) = (&wiring.store, &outside.web);
     let book = Book {
@@ -229,9 +232,10 @@ fn modules(
     ));
     let around = Around {
         calendars,
-        jira: upstream.clone(),
+        upstream: upstream.clone(),
+        here: here.clone(),
     };
-    let assistants = assistants(&fleet, wiring, outside, around);
+    let (assistants, grants) = assistants(&fleet, wiring, outside, around);
     // Whether a member goes on depends on what became of its process.
     let fleet = Arc::new(fleet.once(clock.settled()));
     let stops = Stops::new(chat.clone(), fleet.runtime().clone(), wiring);
@@ -264,6 +268,7 @@ fn modules(
     let mut modules: Vec<Arc<dyn Module>> = vec![
         // They leave before the teams and the memory they use.
         Arc::new(assistants),
+        Arc::new(grants),
         Arc::new(Skills),
         Arc::new(projects),
         transcriptions,
@@ -371,22 +376,45 @@ fn schedules(
     (Arc::new(schedules), clock)
 }
 
-/// What the assistants read of the accounts of the person.
+/// What the assistants read of the accounts of the person, and how their turns reach this hub.
 struct Around {
     calendars: Arc<CalendarAvailability>,
-    jira: Arc<Upstream>,
+    upstream: Arc<Upstream>,
+    here: Here,
 }
 
-fn assistants(fleet: &Fleet, wiring: &Wiring, outside: &Outside, around: Around) -> Assistants {
+fn assistants(
+    fleet: &Fleet,
+    wiring: &Wiring,
+    outside: &Outside,
+    around: Around,
+) -> (Assistants, ResidentGrants) {
+    let Around {
+        calendars,
+        upstream,
+        here,
+    } = around;
     let store = &wiring.store;
     let terminal = CliTerminal {
         host: outside.turns.clone(),
         home: std::env::home_dir().unwrap_or_default(),
         environment: None,
     };
+    let reached = Reached {
+        origin: here.origin,
+        program: here.program,
+        command: team_client::COMMAND,
+    };
+    let grants = ResidentGrants::new(store.clone(), Arc::new(fleet.teams()), reached);
+    let read_tools = AssistantReadTools {
+        store: upstream.switches().clone(),
+        owner: upstream.owner().to_owned(),
+        hostname: here.hostname,
+        base_url: here.base_url,
+    };
     let ports = sessions::Ports {
-        teams: None,
-        read_tools: None,
+        teams: Some(Arc::new(grants.clone())),
+        read_tools: Some(Arc::new(read_tools)),
         claude: Some(Arc::new(ClaudeOfTurns(fleet.runtime().clone()))),
     };
     let sessions = AssistantSessions::new(store.clone(), Arc::new(terminal), ports);
@@ -408,13 +436,13 @@ fn assistants(fleet: &Fleet, wiring: &Wiring, outside: &Outside, around: Around)
         gaps: model,
         web: outside.web.clone(),
         queries: Arc::new(QueryVectors::new(outside.infer.clone())),
-        jira_reader: Some(around.jira),
-        notion: None,
-        calendar: Some(around.calendars),
+        jira_reader: Some(upstream.clone()),
+        notion: Some(upstream),
+        calendar: Some(calendars),
         gh: Arc::new(InstalledGh),
         origins: Origins::new(git, store.context.clock.clone()),
         wake: Arc::new(Caffeinate::system()),
-        teams: Arc::new(TeamsOfAssistants(fleet.teams())),
+        teams: Arc::new(grants.clone()),
         close: CloseSources {
             store: store.clone(),
             zone,
@@ -422,7 +450,7 @@ fn assistants(fleet: &Fleet, wiring: &Wiring, outside: &Outside, around: Around)
             jira: None,
         },
     };
-    Assistants::new(store.clone(), surroundings)
+    (Assistants::new(store.clone(), surroundings), grants)
 }
 
 fn agents(chat: Chat, fleet: &Fleet, reach: Reach, book: Book) -> [Arc<dyn Module>; 2] {
@@ -433,9 +461,9 @@ fn agents(chat: Chat, fleet: &Fleet, reach: Reach, book: Book) -> [Arc<dyn Modul
     ]
 }
 
-pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>) -> Memory {
+pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>, here: Here) -> Memory {
     let redirect_url = config.google_redirect_url.clone();
     Memory::new(config, move |wiring| {
-        modules(wiring, &outside, &upstream, &redirect_url)
+        modules(wiring, &outside, &upstream, &redirect_url, &here)
     })
 }

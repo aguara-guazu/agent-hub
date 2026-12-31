@@ -138,7 +138,7 @@ impl Facts {
                 "x86_64" => "x64".to_owned(),
                 other => other.to_owned(),
             },
-            release: crate::system::release(),
+            release: hub_gateway::platform::release(),
             started: self.started,
         }
     }

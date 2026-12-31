@@ -1760,6 +1760,8 @@ fn both_servers_keep_the_assistants() {
     ]);
     asked.extend(everything());
     asked.push(kept);
+    let is_chosen = |step: &Value| step[0].as_str().unwrap().starts_with("SQL INSERT");
+    let chosen = asked.iter().position(is_chosen).unwrap();
     let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
     let asked = JsValue::Array(asked);
     let run = |server: Command, name: &str| {
@@ -1792,6 +1794,13 @@ fn both_servers_keep_the_assistants() {
             .iter()
             .map(|answer| moments.replace_all(answer, "MOMENT"));
         let mut seen: Vec<String> = seen.collect();
+        // Until there is a model, the projects without one are counted as their cycles go by.
+        let without =
+            Regex::new(r#""model":\{"gap":(null,"projects":0|"disabled","projects":[12])\}"#);
+        let without = without.unwrap();
+        for answer in &mut seen[..chosen] {
+            *answer = without.replace_all(answer, "\"model\":\"MOMENT\"");
+        }
         let told = std::fs::read_to_string(folder.0.join("told")).unwrap_or_default();
         seen.push(format!("{} turns", told.lines().count()));
         seen

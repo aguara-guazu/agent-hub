@@ -2171,7 +2171,6 @@ dependencies = [
  "open",
  "reqwest",
  "rfd",
- "rustix",
  "serde_json",
  "sys-locale",
  "tauri",
