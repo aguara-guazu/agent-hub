@@ -1104,6 +1104,58 @@ async fn starts_as_the_reference() {
     compare(scenarios).await;
 }
 
+type Seed = fn(&Side, &Identity);
+
+/// The core keeps applied the stop of a version that is not the one that runs, which 1.0.3 leaves
+/// so: closed at every start, and without another update.
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_the_stop_of_an_update_that_went_back() {
+    fn told(side: &Side, _: &Identity) {
+        stored_intent(side, json!({ "strategy": "dmg" }));
+    }
+    fn untold(_: &Side, _: &Identity) {}
+    fn prepared(side: &Side, me: &Identity) {
+        told(side, me);
+        transaction(side, "watchdog_ready", NEXT, me, Some(me));
+    }
+    fn unreadable(side: &Side, me: &Identity) {
+        told(side, me);
+        unreadable_seed(side, me);
+    }
+    let waiting =
+        json!({ "body": { "boot_id": "boot-1", "draining": true, "startup_transaction": TX } });
+    let open =
+        json!({ "body": { "boot_id": "boot-1", "draining": false, "startup_transaction": null } });
+    let mut applied = view("applied");
+    applied["target_version"] = json!(NEXT);
+    applied["transaction_id"] = json!(TX);
+    let me = own_identity().await;
+    let seeds: [(&str, Seed, bool, bool); 5] = [
+        ("its intent is kept", told, true, true),
+        ("only the core knows it", untold, true, true),
+        ("the exchange never began", prepared, true, true),
+        ("nobody knows about the exchange", unreadable, true, false),
+        ("the core is open", told, false, false),
+    ];
+    for (name, seed, waits, ends) in seeds {
+        let mut scenario = Scenario::new(name, "bookkeeping");
+        scenario.routes = healthy();
+        scenario.routes[STATUS] = match waits {
+            true => json!([waiting, waiting, open]),
+            false => json!([open]),
+        };
+        scenario.routes[ACTIVE] = json!([{ "body": applied }]);
+        let side = Side::new();
+        seed(&side, &me);
+        let intent = side.state_dir.join("update/stop-intent.json");
+        let kept = intent.exists() && !ends;
+        let found = port(&scenario, &side).await;
+        let admitted = found["calls"].to_string().matches(ADMIT).count();
+        assert_eq!(admitted, usize::from(ends), "{name}: {}", found["calls"]);
+        assert_eq!(intent.exists(), kept, "{name}: {}", found["logs"]);
+    }
+}
+
 fn installed_seed(side: &Side, me: &Identity) {
     side.runtime_copy();
     bundle(&side.incoming, PREVIOUS);

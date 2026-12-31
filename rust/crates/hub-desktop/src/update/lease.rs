@@ -239,6 +239,16 @@ impl DrainClient {
         }
     }
 
+    /// Whether the core started closed and still waits for that transaction.
+    pub async fn waits_for(&self, transaction: &str) -> bool {
+        let status = self
+            .call("GET", "/api/internal/update-drain/status", None)
+            .await;
+        status.is_ok_and(|status| {
+            ok(&status) && filled(&parsed(&status), "startup_transaction") == Some(transaction)
+        })
+    }
+
     /// Opens a core started by a transaction, only after seeing its boot id and getting its explicit
     /// acknowledgement.
     pub async fn admit_startup(&self, transaction: &str) -> bool {

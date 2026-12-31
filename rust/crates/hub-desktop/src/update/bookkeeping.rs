@@ -25,9 +25,7 @@ use crate::update::health::{
 };
 #[cfg(unix)]
 use crate::update::health::{HealthDeps, confirm_when_healthy};
-#[cfg(unix)]
-use crate::update::journal::Journal;
-use crate::update::journal::{self, Patch, advance_phase, read_transaction};
+use crate::update::journal::{self, Journal, Patch, advance_phase, read_transaction};
 use crate::update::lease::DRAIN_SECRET_HEADER;
 use crate::update::probe::{memory_credential_path, probe_memory_mcp};
 #[cfg(unix)]
@@ -89,6 +87,10 @@ pub(crate) struct Observed {
     /// The version just installed has to be the one `runtime/current` points at.
     expect_runtime: bool,
     stop_intent_recovered: bool,
+    /// The transaction of a stop that the core keeps applied for a version that does not run,
+    /// when no intent tells it.
+    undone: Option<String>,
+    ending: bool,
     corrupt_intent_shown: bool,
 }
 
@@ -184,7 +186,16 @@ impl Application {
         if known.status.is_none_or(|status| status >= 500) {
             return None;
         }
-        lock(&self.observed).stop_intent_recovered = true;
+        {
+            let mut observed = lock(&self.observed);
+            observed.stop_intent_recovered = true;
+            observed.undone = known.view.as_ref().and_then(|view| {
+                let applied = view.reason == hub_stop::Reason::Update
+                    && view.state == hub_stop::StopState::Applied
+                    && view.target_version.as_deref() != Some(setup.version.as_str());
+                view.transaction_id.clone().filter(|_| applied)
+            });
+        }
         let rebuilt = stop_intent::from_active_stop(known.view.as_ref(), &setup.version)?;
         if let Err(error) = setup.store.write_stop_intent(&rebuilt) {
             self.log(&format!("[updater] no se pudo guardar la parada: {error}"));
@@ -371,7 +382,8 @@ impl Application {
         }
         // Without a journal of exchange the new core started closed and the intent of the stop
         // opens it.
-        if let Some(pending) = self.recover_stop_intent().await
+        let pending = self.recover_stop_intent().await;
+        if let Some(pending) = &pending
             && pending.strategy != Some(stop_intent::Strategy::Dmg)
             && pending.opens_core(&setup.version)
             && let Some(id) = &pending.transaction_id
@@ -380,14 +392,16 @@ impl Application {
                 return false;
             }
             // Read again: another update may have stored its intent while waiting.
-            if stop_intent::clear_if_same(setup.store.as_ref(), &pending).is_err() {
+            if stop_intent::clear_if_same(setup.store.as_ref(), pending).is_err() {
                 return false;
             }
         }
         let startup = lock(&self.observed).startup.clone();
-        if let Some(id) = startup
-            && !self.admit(&id).await
-        {
+        let admitted = match startup {
+            Some(id) => self.admit(&id).await,
+            None => self.end_undone(pending.as_ref()).await,
+        };
+        if !admitted {
             return false;
         }
         !mcp || probe_memory_mcp(
@@ -396,6 +410,47 @@ impl Application {
             HEALTH_PROBE_TIMEOUT,
         )
         .await
+    }
+
+    /// The stop of an update that went back stays applied, and only the version that it brought
+    /// would end it: the core would start closed every time and refuse the next update. The
+    /// version that stays ends it, once no exchange is in course.
+    async fn end_undone(&self, intent: Option<&StopIntent>) -> bool {
+        let setup = &self.setup;
+        let settled = match read_transaction(&setup.store.dir) {
+            Journal::Missing => true,
+            Journal::Found(found) => found.phase == Phase::RolledBack,
+            Journal::Corrupt(_) => false,
+        };
+        let undone = match intent {
+            Some(intent) => intent.transaction_id.clone().filter(|_| {
+                intent.reason == hub_stop::Reason::Update && !intent.opens_core(&setup.version)
+            }),
+            None => lock(&self.observed).undone.clone(),
+        };
+        let Some(id) = undone.filter(|id| settled && !id.is_empty()) else {
+            return true;
+        };
+        // Several observations of the health run at once.
+        if std::mem::replace(&mut lock(&self.observed).ending, true) {
+            return false;
+        }
+        let ended = !setup.drain.waits_for(&id).await || self.end_stop_of(&id, intent).await;
+        lock(&self.observed).ending = false;
+        ended
+    }
+
+    async fn end_stop_of(&self, id: &str, intent: Option<&StopIntent>) -> bool {
+        if !self.setup.drain.admit_startup(id).await {
+            return false;
+        }
+        self.log(&format!(
+            "[updater] la actualización {id} no quedó instalada; se cierra su parada"
+        ));
+        lock(&self.observed).undone = None;
+        intent.is_none_or(|intent| {
+            stop_intent::clear_if_same(self.setup.store.as_ref(), intent).is_ok()
+        })
     }
 
     /// Takes the transaction of this start through its admission: `launched`, `admitting`, the
