@@ -339,8 +339,8 @@ impl Assets {
     }
 
     pub fn status(&self) -> JsValue {
-        let installed = self.installed();
         let state = self.state();
+        let installed = self.installed();
         let named = match (&state.installing, installed, &state.error) {
             (Some(_), ..) => "downloading",
             (None, true, _) => "ready",
@@ -363,9 +363,9 @@ impl Assets {
     }
 
     pub fn install(&self) -> Result<JsValue, ContractError> {
-        let installed = self.installed();
         {
             let mut state = self.state();
+            let installed = self.installed();
             let own = self.own.upgrade().filter(|_| !state.closed);
             let own = own.ok_or_else(|| refused(503, "El Hub está cerrado"))?;
             if state.installing.is_some() || installed {

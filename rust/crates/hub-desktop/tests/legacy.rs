@@ -7,15 +7,13 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, repository};
-use hub_desktop::command::System;
-use hub_desktop::gateway_runtime::{Collect, collect, collect_without_electron};
 use hub_desktop::legacy::{remove_caches, running};
 
 /// A process of the test, ended with it even when an assertion fails.
@@ -140,8 +138,11 @@ fn removes_only_the_caches_of_a_folder_that_electron_used() {
     assert!(outside.join("theirs").exists());
 }
 
+#[cfg(target_os = "macos")]
 /// A copy of a version as `ensure` leaves it, of the Electron app or not.
 fn copy(versions: &Path, version: &str, electron: bool, own: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+
     let folder = versions.join(version);
     let contents = folder.join("Agent Hub.app/Contents");
     fs::create_dir_all(contents.join("MacOS")).unwrap();
@@ -159,8 +160,13 @@ fn copy(versions: &Path, version: &str, electron: bool, own: bool) {
     }
 }
 
+/// Only macOS has copies of the runtime.
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn drops_the_copies_of_electron_that_nothing_uses() {
+    use hub_desktop::command::System;
+    use hub_desktop::gateway_runtime::{Collect, collect, collect_without_electron};
+
     let scratch = Scratch::new();
     let root = scratch.0.join("runtime");
     let versions = root.join("versions");

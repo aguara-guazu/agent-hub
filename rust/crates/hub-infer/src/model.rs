@@ -142,8 +142,8 @@ impl Model {
     }
 
     pub fn status(&self) -> JsValue {
-        let installed = self.installed();
         let state = self.state();
+        let installed = self.installed();
         let named = match (&state.installing, installed, &state.error) {
             (Some(_), ..) => "downloading",
             (None, true, _) => "ready",
@@ -179,9 +179,9 @@ impl Model {
 
     /// Starts the download, unless it is here or on its way.
     pub fn install(&self) -> Result<JsValue, ContractError> {
-        let installed = self.installed();
         {
             let mut state = self.state();
+            let installed = self.installed();
             if state.closed {
                 return Err(ContractError::new(503, CLOSED));
             }
