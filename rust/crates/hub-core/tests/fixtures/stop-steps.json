@@ -235,7 +235,8 @@
     ["ROWS SELECT type,actor_session_id,payload FROM hub_stop_events ORDER BY rowid"],
     ["POST /api/internal/hub-stop", {"source_id": "00000000-0000-4000-8000-00000000000c", "reason": "quit"}, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}, "only": "/state", "save": {"stop": "/stop_id"}}],
     ["SQL UPDATE hub_stops SET deadline_at='2020-01-01T00:00:00.000Z',force_at='2020-01-01T00:00:01.000Z' WHERE state NOT IN ('cancelled','resumed','postponed')"],
-    ["GET /api/internal/hub-stop/status", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
+    ["GET /api/internal/hub-stop/status", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}, "until": "ready"}],
+    ["SQL DELETE FROM hub_stop_events WHERE type='force_gate_retry_scheduled'"],
     ["POST /api/internal/hub-stop/cancel", {"stop_id": "{{stop}}"}, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["ROWS SELECT type,actor_session_id,payload FROM hub_stop_events ORDER BY rowid"]
   ]},
