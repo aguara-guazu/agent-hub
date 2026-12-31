@@ -35,7 +35,11 @@ export class ApiError extends Error {
   }
 }
 
-export interface SaveFileHandle { createWritable(): Promise<WritableStream> }
+export interface SaveFileHandle {
+  createWritable(): Promise<WritableStream>
+  /** The desktop app writes the answer of the core itself. */
+  download?(path: string): Promise<void>
+}
 interface SaveFilePickerOptions {
   suggestedName?: string
   types?: Array<{ description: string; accept: Record<string, string[]> }>
@@ -57,6 +61,7 @@ export async function pickSaveFile(filename: string): Promise<SaveFileHandle> {
 /** Streams a large response directly to disk; the renderer never holds the whole file as a Blob. */
 async function downloadTo(path: string, filename: string, target?: SaveFileHandle): Promise<void> {
   const handle = target ?? await pickSaveFile(filename)
+  if (handle.download) return handle.download(`/api${path}`)
   const token = getToken()
   const headers: Record<string, string> = {}
   if (token) headers.Authorization = `Bearer ${token}`
@@ -77,7 +82,8 @@ async function downloadTo(path: string, filename: string, target?: SaveFileHandl
 let sessionRenewal: Promise<string> | null = null
 
 async function request<T>(method: string, path: string, body?: unknown, retry = true, asBlob = false, signal?: AbortSignal): Promise<T> {
-  const headers: Record<string, string> = {}
+  // The core answers some pages outside the interface in this language.
+  const headers: Record<string, string> = { "Accept-Language": document.documentElement.lang || "es" }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
   // Un Blob viaja tal cual con su tipo; el resto de los cuerpos es JSON.
