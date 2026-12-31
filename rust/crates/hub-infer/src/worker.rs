@@ -111,6 +111,11 @@ impl Worker {
         Broken::Left(status.ok().and_then(Result::ok).and_then(|it| it.code()))
     }
 
+    /// The same one, unless the system ended it while nobody asked anything.
+    pub fn alive(mut self) -> Option<Self> {
+        matches!(self.child.try_wait(), Ok(None)).then_some(self)
+    }
+
     /// Nothing of the process is worth waiting for: it writes no file.
     pub async fn end(mut self) {
         let _ = self.child.start_kill();

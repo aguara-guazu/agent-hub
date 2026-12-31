@@ -1,10 +1,17 @@
 //! `agenthub-infer <role> <libraries> <model>`: runs one model and answers what the hub asks
 //! through its pipes. It ends when the hub closes its input, whatever it is doing.
 
+mod audio;
 mod library;
+mod ocr;
 mod pdf;
+mod picture;
 mod pipe;
+mod sound;
+mod speech;
 mod text;
+mod vision;
+mod voices;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,11 +29,16 @@ trait Model {
 
 fn load(role: Role, libraries: PathBuf, model: PathBuf) -> Result<Box<dyn Model>, Failure> {
     match role {
-        Role::Text => Ok(Box::new(text::Text::load(&libraries, &model)?)),
-        Role::Pdf => Ok(Box::new(pdf::Reader::load(&libraries)?)),
-        Role::Vision | Role::Audio | Role::Speech => {
-            Err("Este módulo no está disponible en esta versión".to_owned())
+        Role::Text => {
+            let environment = library::onnx(&libraries)?;
+            Ok(Box::new(text::Gemma::load(&environment, &model)?))
         }
+        Role::Vision => Ok(Box::new(vision::Vision::load(&libraries, &model)?)),
+        Role::Audio => Ok(Box::new(audio::Audio::load(&libraries, &model)?)),
+        Role::Pdf => Ok(Box::new(pdf::Reader::load(&libraries)?)),
+        Role::Voices => Ok(Box::new(voices::Voices::load(&libraries, &model)?)),
+        Role::Ocr => Ok(Box::new(ocr::Ocr::load(&libraries, &model)?)),
+        Role::Speech => Ok(Box::new(speech::Speech::load(&libraries, &model)?)),
     }
 }
 

@@ -217,6 +217,7 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
     move |store, upstream| {
         let outside = Outside {
             infer: Arc::new(Nobody),
+            media: None,
             web: Arc::new(Nobody),
             programs: Arc::new(Nobody),
             processes: Arc::new(Nobody),

@@ -83,9 +83,12 @@ zeroize = "=1.9.2"
 zstd = "=0.13.3"
 
 # The models of this computer. The version of the bindings goes with the one of the library.
+libloading = "=0.9.1"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24", "load-dynamic"] }
 pdfium-render = "=0.9.8"
 png = "=0.18.1"
+rustfft = { version = "=6.4.1", default-features = false }
+tesseract-rs = "=0.6.1"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 
 # The app with windows. Tauri, its tools and its plugins move together.

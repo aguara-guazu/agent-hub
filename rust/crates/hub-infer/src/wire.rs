@@ -4,6 +4,7 @@
 //! of each one as `u64`, the head in JSON and the blobs. Numbers are little-endian.
 
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,15 +23,19 @@ pub enum Role {
     Audio,
     Speech,
     Pdf,
+    Voices,
+    Ocr,
 }
 
 impl Role {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Text,
         Self::Vision,
         Self::Audio,
         Self::Speech,
         Self::Pdf,
+        Self::Voices,
+        Self::Ocr,
     ];
 
     pub fn name(self) -> &'static str {
@@ -40,6 +45,8 @@ impl Role {
             Self::Audio => "audio",
             Self::Speech => "speech",
             Self::Pdf => "pdf",
+            Self::Voices => "voices",
+            Self::Ocr => "ocr",
         }
     }
 
@@ -48,11 +55,37 @@ impl Role {
     }
 }
 
+/// How the text of an image is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Layout {
+    Document,
+    Line,
+    /// Here and there.
+    Sparse,
+}
+
 /// What the hub asks, one thing at a time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Ask {
     /// The vector of each text.
     Texts { texts: Vec<String>, query: bool },
+    /// The vector of the image in the blob, as it came in its file.
+    Image,
+    /// The one of the video whose frames are the blobs.
+    Video,
+    /// The one of the samples in the blob, mono at 16 kHz.
+    Audio,
+    /// What is said in the samples of the blob, that are at most 30 seconds.
+    Speech { language: String },
+    /// Where somebody speaks in a file of samples, mono at 16 kHz.
+    Speaking { pcm: PathBuf },
+    /// Who speaks in it. The blob, when there is one, holds the only seconds that count, as pairs
+    /// of `f64`.
+    Voices { pcm: PathBuf },
+    /// How the only voice of the seconds of the blob is.
+    Voice { pcm: PathBuf },
+    /// The text of the image in the blob, as it came in its file.
+    Read { layout: Layout },
     /// The blob is the document that the next pages belong to.
     Document,
     /// `index` counts from zero.
@@ -66,6 +99,15 @@ pub enum Told {
     Ready,
     /// The blob holds the vectors, one after the other, as `f32`.
     Vectors,
+    Speech(Vec<Phrase>),
+    /// The blob holds the start and the end of each one, as `f64`.
+    Spans,
+    /// The first blob holds the start, the end and the voice of each turn, and the second one the
+    /// seconds and the vector of each of the `count` voices, all as `f64`.
+    Voices {
+        count: usize,
+    },
+    Read(Reading),
     Document {
         pages: u32,
     },
@@ -76,6 +118,34 @@ pub enum Told {
     },
     /// The text is for the person. Before [`Told::Ready`] it is the last thing that is told.
     Refused(String),
+}
+
+/// The text of an image. The sides and the areas are the ones of the image as it was prepared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub width: usize,
+    pub height: usize,
+    pub text: String,
+    /// From 0 to 100, as the one of each part.
+    pub confidence: f64,
+    /// The paragraphs of a document, and the lines of the rest.
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Part {
+    pub text: String,
+    pub confidence: f64,
+    /// Its left, top, right and bottom.
+    pub area: [i32; 4],
+}
+
+/// In seconds from the start of what was heard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Phrase {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub text: String,
 }
 
 fn invalid(what: &'static str) -> io::Error {
@@ -194,6 +264,17 @@ pub async fn receive<T: DeserializeOwned>(
 
 pub fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values.into_iter().flat_map(f32::to_le_bytes).collect()
+}
+
+pub fn doubles(values: impl IntoIterator<Item = f64>) -> Vec<u8> {
+    values.into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+pub fn read_doubles(bytes: &[u8]) -> io::Result<Vec<f64>> {
+    match bytes.as_chunks::<8>() {
+        (values, []) => Ok(values.iter().map(|one| f64::from_le_bytes(*one)).collect()),
+        _ => Err(invalid("floats")),
+    }
 }
 
 pub fn read_floats(bytes: &[u8]) -> io::Result<Vec<f32>> {

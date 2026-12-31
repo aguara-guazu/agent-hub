@@ -315,6 +315,10 @@ impl Assets {
         }
     }
 
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     /// What says that every file arrived.
     fn mark(&self) -> String {
         let hashes = self.files().iter().map(|file| js(file.sha256));

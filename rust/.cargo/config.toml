@@ -4,3 +4,7 @@
 AGENTHUB_BACKUP_AUTH_KEY = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
 # The reference programs order the texts as this language does.
 LC_ALL = { value = "es_AR.UTF-8", force = true }
+# The OCR library is built from its sources, whose hashes the crate knows. By default it leaves them in
+# the home folder of whoever builds, with languages that the program does not use.
+TESSERACT_RS_CACHE_DIR = { value = "target/tesseract-rs", relative = true }
+TESSERACT_RS_SKIP_TESSDATA = "1"

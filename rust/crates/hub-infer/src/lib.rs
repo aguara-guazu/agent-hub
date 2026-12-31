@@ -3,7 +3,10 @@
 
 pub mod assets;
 pub mod download;
+mod kept;
+mod media;
 pub mod model;
+pub mod ocr;
 pub mod pdf;
 pub mod profile;
 pub mod wire;
@@ -24,25 +27,30 @@ use hub_memory::{JobFailure, Reply};
 
 use assets::{Assets, Kind};
 use model::{Model, Shared, unknown};
+use ocr::Ocr;
 use pdf::Reader;
 use profile::Profile;
 use wire::{Ask, Told, read_floats};
+use worker::Program;
 
 const DIMENSIONS: usize = 768;
 const MOST_TEXTS: usize = 64;
 const MOST_UNITS: usize = 20_000;
 
 /// Everything that runs here.
+#[derive(Clone)]
 pub struct Local {
     text: Arc<Model>,
     vision: Arc<Model>,
     audio: Arc<Model>,
     speech: Arc<Model>,
     speech_small: Arc<Model>,
-    ocr: Arc<Assets>,
+    ocr: Arc<Ocr>,
+    languages: Arc<Assets>,
     decoder: Arc<Assets>,
     diarization: Arc<Assets>,
     pdf: Arc<Reader>,
+    shared: Arc<Shared>,
 }
 
 enum Module<'a> {
@@ -56,17 +64,24 @@ impl Local {
         let shared = Arc::new(shared);
         let model = |profile| Model::new(profile, memory, shared.clone());
         let assets = |kind| Assets::new(kind, memory, shared.clone());
+        let languages = assets(Kind::Ocr);
         Self {
             text: model(Profile::Text),
             vision: model(Profile::Vision),
             audio: model(Profile::Audio),
             speech: model(Profile::Speech),
             speech_small: model(Profile::SpeechSmall),
-            ocr: assets(Kind::Ocr),
+            ocr: Arc::new(Ocr::new(shared.clone(), languages.clone())),
+            languages,
             decoder: assets(Kind::Decoder),
             diarization: assets(Kind::Diarization),
-            pdf: Reader::new(shared.clone()),
+            pdf: Arc::new(Reader::new(shared.clone())),
+            shared,
         }
+    }
+
+    fn program(&self) -> &Program {
+        &self.shared.program
     }
 
     fn module(&self, model: LocalModel) -> Module<'_> {
@@ -76,7 +91,7 @@ impl Local {
             LocalModel::Audio => Module::Model(&self.audio),
             LocalModel::Speech => Module::Model(&self.speech),
             LocalModel::SpeechSmall => Module::Model(&self.speech_small),
-            LocalModel::Ocr => Module::Assets(&self.ocr),
+            LocalModel::Ocr => Module::Assets(&self.languages),
             LocalModel::Decoder => Module::Assets(&self.decoder),
             LocalModel::Diarization => Module::Assets(&self.diarization),
         }
@@ -109,9 +124,10 @@ impl Local {
         ] {
             model.close().await;
         }
-        for assets in [&self.ocr, &self.decoder, &self.diarization] {
+        for assets in [&self.languages, &self.decoder, &self.diarization] {
             assets.close().await;
         }
+        self.ocr.close().await;
         self.pdf.close().await;
     }
 }
