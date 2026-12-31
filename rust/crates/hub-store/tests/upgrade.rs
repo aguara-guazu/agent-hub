@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use flate2::read::ZlibDecoder;
 use hub_js::{JsValue, stringify};
+use hub_store::locks::{LockOptions, acquire_file_lock};
 use hub_store::migrations::{apply, migration_count};
 use hub_store::restore::restore_marker_path;
 use hub_store::snapshot::SnapshotOptions;
@@ -830,6 +831,17 @@ fn what_changes_while_publishing_leaves_the_published_memory() {
         assert!(receipt["failed_sha256"].is_string(), "{what} {receipt}");
         assert_eq!(profile.title("memory-v1.sqlite"), "publicado", "{what}");
         assert_eq!(profile.abandoned(), Vec::<String>::new(), "{what}");
+        // Only the backup of the published memory stays: that of the attempt is discarded.
+        let backup = receipt["backup"].as_str().unwrap();
+        assert!(
+            profile.file(&format!("backups/{backup}.ahb")).exists(),
+            "{what}"
+        );
+        let mut backups = profile.names();
+        backups.retain(|name| name.ends_with(".ahb"));
+        assert_eq!(backups.len(), 1, "{what} {backups:?}");
+        assert_eq!(receipt.get("provisional"), None, "{what} {receipt}");
+        assert_eq!(receipt.get("deferred_backups"), None, "{what} {receipt}");
         if what == "a_restore" {
             fs::remove_file(restore_marker_path(&profile.file("memory-v1.sqlite")).unwrap())
                 .unwrap();
@@ -923,6 +935,113 @@ fn a_publication_ends_only_over_what_it_sealed() {
             let is_published = profile.receipt()["published"] == true;
             assert_eq!(is_published, expected.is_empty(), "{hub:?} {name}");
         }
+    }
+}
+
+/// What a start is told before opening the memory, and what its upgrade does then. `None` leaves
+/// the state as it is.
+#[test]
+fn a_start_is_told_what_is_left() {
+    type Case = (&'static str, Break, bool, bool, Option<&'static str>);
+    let cases: [Case; 8] = [
+        ("as published", |_| {}, false, false, Some("")),
+        (
+            "an empty published memory",
+            |p| fs::write(p.file("memory-v1.sqlite"), "").unwrap(),
+            true,
+            false,
+            Some("upgrade_published_missing"),
+        ),
+        (
+            "a second name of the published memory",
+            |p| fs::hard_link(p.file("memory-v1.sqlite"), p.file("other")).unwrap(),
+            true,
+            false,
+            Some("upgrade_published_missing"),
+        ),
+        (
+            "without the hash of the content",
+            |p| forget_field(p, "source_sha256"),
+            true,
+            false,
+            Some(""),
+        ),
+        (
+            "without the date",
+            |p| forget_field(p, "published_at"),
+            true,
+            false,
+            Some(""),
+        ),
+        (
+            "without the older data",
+            |p| {
+                fs::remove_file(p.file("memory.sqlite-wal")).unwrap();
+                fs::remove_file(p.file("memory.sqlite")).unwrap();
+            },
+            true,
+            false,
+            Some(""),
+        ),
+        (
+            "a change of memories recorded",
+            |p| p.change_receipt(|receipt| receipt["replacing"] = true.into()),
+            true,
+            true,
+            None,
+        ),
+        (
+            "a name not yet recorded",
+            |p| p.forget_the_publication(),
+            true,
+            true,
+            None,
+        ),
+    ];
+    for (name, damage, needs, pending, expected) in cases {
+        for hub in hubs() {
+            let context = format!("{hub:?} {name}");
+            let profile = Profile::new(48);
+            profile.upgrade(hub);
+            damage(&profile);
+            assert_eq!(profile.result(hub, "needs", ""), needs, "{context}");
+            assert_eq!(profile.result(hub, "pending", ""), pending, "{context}");
+            let Some(expected) = expected else {
+                continue;
+            };
+            let found = profile.result(hub, "upgrade", "");
+            assert_eq!(found.as_str().unwrap_or_default(), expected, "{context}");
+            if !expected.is_empty() {
+                continue;
+            }
+            assert_eq!(profile.result(hub, "needs", ""), false, "{context}");
+            assert_eq!(profile.abandoned(), Vec::<String>::new(), "{context}");
+            let receipt = profile.receipt();
+            assert!(receipt["source_sha256"].is_string(), "{context} {receipt}");
+            assert!(receipt["published_at"].is_string(), "{context} {receipt}");
+            let is_gone = !profile.file("memory.sqlite").exists();
+            assert_eq!(receipt["retired"] == true, is_gone, "{context} {receipt}");
+        }
+    }
+}
+
+fn forget_field(profile: &Profile, name: &str) {
+    profile.change_receipt(|receipt| {
+        receipt.as_object_mut().unwrap().remove(name);
+    });
+}
+
+/// While another process upgrades, a start waits for it even over a published memory.
+#[test]
+fn a_start_waits_for_the_upgrade_of_another_process() {
+    for hub in hubs() {
+        let profile = Profile::new(48);
+        profile.upgrade(hub);
+        let options = LockOptions::with_timeout(std::time::Duration::from_secs(5));
+        let held = acquire_file_lock(&profile.file(".upgrade.lock"), options).unwrap();
+        assert_eq!(profile.result(hub, "needs", ""), true, "{hub:?}");
+        drop(held);
+        assert_eq!(profile.result(hub, "needs", ""), false, "{hub:?}");
     }
 }
 
@@ -1172,8 +1291,8 @@ fn stopped_before_the_exchange(writer: Hub) -> Profile {
     unreachable!()
 }
 
-/// What was recorded is not gone on with while someone has the memory open, or once it has a log
-/// that was not there.
+/// What was recorded is not gone on with while someone has the memory open, once it has a log
+/// that was not there, or once its backup is damaged.
 #[cfg(all(unix, feature = "crash-points"))]
 #[test]
 #[ignore = "takes minutes"]
@@ -1202,6 +1321,19 @@ fn a_change_of_memories_left_halfway_waits() {
             fs::remove_file(log).unwrap();
             profile.upgrade(resumer);
             assert_eq!(profile.title("memory-v1.sqlite"), "tres", "{context}");
+
+            let profile = stopped_before_the_exchange(writer);
+            let receipt = profile.receipt();
+            let backup = receipt["backup"].as_str().unwrap();
+            let file = profile.file(&format!("backups/{backup}.ahb"));
+            let mut content = fs::read(&file).unwrap();
+            let middle = content.len() / 2;
+            content[middle] ^= 1;
+            fs::write(&file, content).unwrap();
+            let found = profile.result(resumer, "upgrade", "");
+            assert!(found.is_string(), "{context} {found}");
+            assert_eq!(profile.title("memory-v1.sqlite"), "dos", "{context}");
+            assert_eq!(profile.abandoned(), Vec::<String>::new(), "{context}");
         }
     }
 }
