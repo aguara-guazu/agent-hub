@@ -1,5 +1,5 @@
 // The workers of 1.0.3 with the same orders.
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -17,6 +17,15 @@ const until = async (id, state, gone) => {
   while (fleet.status(id)?.state !== state || gone && !fleet.status(id).cleanup_state) {
     if (Date.now() > limit) throw new Error(`${id} is not ${state}: ${JSON.stringify(fleet.status(id))}`)
     await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+// Windows ends a program without letting it note what it was just told.
+const settled = async () => {
+  const noted = () => statSync(process.env.FAKE_LOG, { throwIfNoEntry: false })?.size ?? 0
+  let known = noted(), since = Date.now()
+  while (process.platform === "win32" && Date.now() - since < 500) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+    if (noted() !== known) [known, since] = [noted(), Date.now()]
   }
 }
 const run = {
@@ -47,8 +56,10 @@ const run = {
 const acts = ["start", "send", "enqueue", "answer", "interrupt", "stop", "stop_again"]
 const answers = []
 for (const [name, ...args] of orders) {
+  if (name === "stop" || name === "close") await settled()
   try { const answer = await run[name](...args); answers.push(acts.includes(name) ? answer.id : answer ?? null) } catch (error) { answers.push({ refused: error.message }) }
 }
+await settled()
 await fleet.close()
 writeFileSync(join(folder, "theirs.json"), JSON.stringify({ answers, events, told }))
 process.exit(0)

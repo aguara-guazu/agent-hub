@@ -152,18 +152,24 @@ fn disconnecting_every_client_leaves_the_files_as_they_were() {
         write(&home, path, content);
     }
     let before = files(&home);
+    let launcher = home.join(if cfg!(windows) {
+        ".agenthub/bin/agenthub-codex.ps1"
+    } else {
+        ".local/bin/agenthub-codex"
+    });
     for _ in 0..2 {
         for kind in CLI_KINDS {
             let drift = sync(&home, kind, &["alpha"]);
             assert!(drift.is_empty(), "{kind}: {drift:?}");
         }
-        assert!(files(&home).contains_key(".local/bin/agenthub-codex"));
+        assert!(launcher.exists());
         assert!(files(&home).contains_key(".claude/skills/alpha"));
         // A second pass over the same state writes over what the hub left.
         sync(&home, "claude_code", &["alpha", "beta"]);
         let drift = remove_all(&home, &[]);
         assert!(drift.is_empty(), "{drift:?}");
         assert_eq!(files(&home), before);
+        assert!(!launcher.exists());
         assert!(!home.join(".agenthub/skills/alpha").exists());
         assert!(!home.join(".agenthub/pending.json").exists());
     }

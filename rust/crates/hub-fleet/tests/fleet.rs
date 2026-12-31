@@ -101,7 +101,24 @@ async fn until(fleet: &Fleet, id: &str, state: &str, gone: bool) {
     }
 }
 
+/// Windows ends a program without letting it note what it was just told: there it is ended once it
+/// has nothing else to note.
+async fn settled(environment: &Environment) {
+    let log = PathBuf::from(&environment[OsStr::new("FAKE_LOG")]);
+    let noted = || fs::metadata(&log).map_or(0, |file| file.len());
+    let (mut known, mut since) = (noted(), Instant::now());
+    while cfg!(windows) && since.elapsed() < Duration::from_millis(500) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if noted() != known {
+            (known, since) = (noted(), Instant::now());
+        }
+    }
+}
+
 async fn run(fleet: &Fleet, order: &Value, environment: &Environment) -> Value {
+    if matches!(order[0].as_str(), Some("stop" | "close")) {
+        settled(environment).await;
+    }
     let told = |status: Result<Status, Fault>| match status {
         // What it is by then depends on how fast the program was.
         Ok(status) => status.id.into(),
@@ -218,6 +235,7 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     for order in orders["orders"].as_array().unwrap() {
         answers.push(run(&fleet, order, &environment).await);
     }
+    settled(&environment).await;
     fleet.close().await;
     let ours = json!({
         "answers": answers,
