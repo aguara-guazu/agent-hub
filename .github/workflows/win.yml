@@ -19,7 +19,8 @@ jobs:
         include:
           - tests: -p hub-fleet --test fleet --test login
           - tests: -p hub-daemon --test session
-          - tests: -p hub-daemon --test cli --test quota
+          - tests: -p hub-desktop --test processes
+          - tests: -p hub-desktop --test lifecycle
     runs-on: windows-latest
     timeout-minutes: 60
     env:
