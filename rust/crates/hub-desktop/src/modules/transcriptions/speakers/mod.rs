@@ -3,4 +3,5 @@
 
 pub mod label;
 pub mod reader;
+pub mod tab;
 pub mod view;

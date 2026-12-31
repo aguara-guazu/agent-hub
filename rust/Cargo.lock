@@ -2520,6 +2520,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -2676,6 +2677,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "hmac 0.12.1",
+ "http-body-util",
  "hub-contracts",
  "hub-daemon",
  "hub-gateway",
@@ -2684,6 +2686,8 @@ dependencies = [
  "hub-mcp",
  "hub-memory",
  "hub-store",
+ "hyper",
+ "hyper-util",
  "libc",
  "objc2-foundation",
  "objc2-service-management",
@@ -2694,6 +2698,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]
