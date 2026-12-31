@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -901,10 +901,16 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
     answers.iter().map(stringify).collect()
 }
 
-/// Without the processes and the invitations, which are others, and with the path that the name of
-/// a workspace has inside.
 const SAID: &str = "Listo el pollo";
 
+/// Each program that 1.0.3 starts on Windows takes a PowerShell, with a limit.
+fn alone() -> Option<MutexGuard<'static, ()>> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    cfg!(windows).then(|| ALONE.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Without the processes and the invitations, which are others, and with the path that the name of
+/// a workspace has inside.
 fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     let other = Regex::new(concat!(
         r#"(?<="(?:pid|process_id|expires_in_ms|remaining_ms)":)\d+|(?<="process_started":")[^"]*"#,
@@ -914,8 +920,13 @@ fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     ));
     let named = Regex::new(r"(?<=hub(?:-repo|-virtual)?:)[\w-]{12,}").unwrap();
     let other = other.unwrap();
+    // On Windows 1.0.3 asks PowerShell when a process began, and does not wait long for it.
+    let began = Regex::new(r#""process_started":(?:null|"OTHER"),?"#).unwrap();
     let one = |answer: &String| {
-        let answer = other.replace_all(answer, "OTHER");
+        let mut answer = other.replace_all(answer, "OTHER");
+        if cfg!(windows) {
+            answer = began.replace_all(&answer, "");
+        }
         named.replace_all_with(&answer, |found| {
             let path = URL_SAFE_NO_PAD.decode(&answer[found.range()]).ok();
             let path = path.and_then(|path| String::from_utf8(path).ok());
@@ -982,6 +993,7 @@ fn catalog() -> Value {
 }
 
 fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
+    let _alone = alone();
     let folder = Folder::new(name);
     let place = Arc::new(Place(folder.0.clone()));
     let (agents, catalog) = (agents(&place), catalog());
@@ -2075,6 +2087,7 @@ fn who_does_not_confirm_does_not_hold_who_leaves() {
 
 fn only_ours(name: &str, steps: &[Value]) -> Vec<String> {
     assert!(std::env::var_os(COPIES).is_some());
+    let _alone = alone();
     let folder = Folder::new(name);
     let place = Arc::new(Place(folder.0.clone()));
     place.clean();
