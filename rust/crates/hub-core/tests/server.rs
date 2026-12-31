@@ -186,8 +186,7 @@ impl Side {
         let step = self.filled(step);
         let what = string(Some(item(&step, 0))).unwrap();
         if let Some(change) = what.strip_prefix("SQL ") {
-            let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
-            let memory = rusqlite::Connection::open(memory).unwrap();
+            let memory = self.databases();
             let changed = memory.execute(change, []).unwrap();
             // What is only cleaned depends on the time that each took.
             let is_told = !change.starts_with("DELETE");
@@ -298,10 +297,19 @@ impl Side {
         stream
     }
 
-    /// Of the memory, one in each line.
+    /// The one of the memory, and with it the one of the hub.
+    fn databases(&self) -> rusqlite::Connection {
+        let folder = Path::new(&self.folder);
+        let memory = rusqlite::Connection::open(folder.join("memory/memory-v1.sqlite")).unwrap();
+        let hub = folder.join("hub.db");
+        let hub = hub.to_str().unwrap();
+        memory.execute("ATTACH DATABASE $1 AS hub", [hub]).unwrap();
+        memory
+    }
+
+    /// One in each line.
     fn rows(&self, query: &str) -> String {
-        let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
-        let memory = rusqlite::Connection::open(memory).unwrap();
+        let memory = self.databases();
         let mut rows = memory.prepare(query).unwrap();
         let columns = rows.column_count();
         let read = rows.query_map([], |row| {
@@ -3076,9 +3084,18 @@ fn both_servers_answer_the_same() {
     let pages = Folder::new("server-console");
     console(&pages.0);
     let asked = steps("server-steps.json");
-    let programs = [(ours(), "server-ours"), (theirs(), "server-theirs")];
-    let [ours, theirs] =
-        programs.map(|(server, name)| answers(server, &Folder::new(name).0, &pages.0, &asked));
+    let run = |server, name| answers(server, &Folder::new(name).0, &pages.0, &asked);
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "server-theirs"));
+        (run(ours(), "server-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("SERVER_TRACE") {
+        let steps = items(&asked).iter().map(stringify);
+        let lines = steps.zip(ours.iter().zip(&theirs));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        std::fs::write(kept, lines.collect::<String>()).unwrap();
+    }
     let different = compare(&asked, ours, theirs, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
