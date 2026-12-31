@@ -1,16 +1,21 @@
 //! Entry point of the local server of the hub.
 
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use hub_core::assembly::{Absent, Outside};
+use hub_core::assembly::Outside;
 use hub_core::companions::Nearby;
 use hub_core::start::{Settings, run};
 use hub_core::team_client;
 use hub_core::web::Network;
 use hub_engines::{Key, OpenCode, Person, Programs, Services, TeamCatalog};
 use hub_fleet::launch::Launcher;
+use hub_infer::Local;
+use hub_infer::download::Source;
+use hub_infer::model::{IDLE, Shared};
+use hub_infer::worker::Program;
 use hub_memory::connectors::http::Web;
 use hub_memory::data::string;
 use hub_store::vault::Vault;
@@ -31,6 +36,24 @@ fn launcher(own: &OsString) -> Launcher {
     }
 }
 
+/// The program of the models is next to this one, and the desktop tells where its libraries are.
+fn models(own: &Path) -> Result<Shared, String> {
+    let folder = own.parent().unwrap_or(own);
+    let libraries = std::env::var_os("AGENTHUB_MODEL_LIBRARIES").map(PathBuf::from);
+    let client = hub_mcp::network::download_client().map_err(|error| error.to_string())?;
+    Ok(Shared {
+        program: Program {
+            executable: folder.join(format!("agenthub-infer{}", std::env::consts::EXE_SUFFIX)),
+            libraries: libraries.unwrap_or_else(|| folder.join("lib")),
+        },
+        source: Source {
+            client,
+            mirror: None,
+        },
+        idle: IDLE,
+    })
+}
+
 /// The one that the person saved for `service`.
 fn key(settings: &Settings, service: &'static str) -> Key {
     let vault = Vault::new(settings.memory.clone());
@@ -43,6 +66,7 @@ fn key(settings: &Settings, service: &'static str) -> Key {
 fn attend() -> Result<(), String> {
     let settings = Settings::read(|name| std::env::var(name).ok())?;
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    let native = Local::new(&settings.memory, models(&own)?);
     let own = OsString::from(own);
     let home = std::env::home_dir().unwrap_or_default();
     let nearby = Arc::new(Nearby::here(&home));
@@ -59,7 +83,7 @@ fn attend() -> Result<(), String> {
         programs: readers.clone(),
         opencode: OpenCode::new(host.clone(), &home, &settings.memory, web.clone()),
         services: Services::new(web.clone(), key(&settings, "deepseek")),
-        native: Absent,
+        native,
     });
     let outside = Outside {
         infer: engines.clone(),
@@ -79,6 +103,7 @@ fn attend() -> Result<(), String> {
     let outcome = runtime.block_on(async {
         let outcome = run(settings, engines.clone(), outside).await;
         engines.opencode.close().await;
+        engines.native.close().await;
         outcome
     });
     // What is still blocked does not hold the end of the process.

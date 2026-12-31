@@ -876,6 +876,7 @@ impl Desktop {
             state: self.state_dir.clone(),
             port: self.port,
             console: self.launch.paths.console.clone(),
+            libraries: self.launch.paths.libraries.clone(),
             bootstrap: Secret::new(self.bootstrap.expose()),
             drain_secret: Secret::new(self.drain_secret.expose()),
             session_secret,

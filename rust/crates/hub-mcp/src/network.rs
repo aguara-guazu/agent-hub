@@ -277,7 +277,15 @@ fn base() -> ClientBuilder {
 
 /// The client of remote servers and authorization servers.
 pub fn remote_client() -> Result<Client, reqwest::Error> {
-    let builder = base().redirect(redirect::Policy::none());
+    proxied(base().redirect(redirect::Policy::none()))
+}
+
+/// The client of what is published as a file: its servers send it from another one.
+pub fn download_client() -> Result<Client, reqwest::Error> {
+    proxied(base().redirect(redirect::Policy::limited(MAX_REDIRECTS)))
+}
+
+fn proxied(builder: ClientBuilder) -> Result<Client, reqwest::Error> {
     let proxied = std::env::var_os("NODE_USE_ENV_PROXY").is_some_and(|value| value == "1");
     if proxied {
         builder.build()

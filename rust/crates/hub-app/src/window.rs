@@ -12,9 +12,9 @@ use tauri::ipc::CapabilityBuilder;
 use tauri::utils::config::BackgroundThrottlingPolicy;
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
-use tauri::{AppHandle, Manager as _, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager as _, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 
-use crate::facts::APP_NAME;
+use crate::facts::{self, APP_NAME};
 use crate::shell::Shell;
 
 pub const MAIN: &str = "main";
@@ -48,6 +48,18 @@ fn script() -> String {
     }
 }
 
+type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
+
+/// An instance with data of its own does not reach what the pages of the person keep. All its
+/// windows take it in the same way: on Linux what serves the local pages is of one of these places.
+pub fn apart(builder: Builder<'_>) -> Builder<'_> {
+    match facts::own_data() {
+        Some(_) if cfg!(target_os = "macos") => builder.incognito(true),
+        Some(folder) => builder.data_directory(folder.join("webview")),
+        None => builder,
+    }
+}
+
 /// The window of the interface, hidden until its first page is ready.
 pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<WebviewWindow> {
     let origin = address.origin().ascii_serialization();
@@ -62,12 +74,12 @@ pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<Web
     let console = address.clone();
     let loading = Arc::downgrade(shell);
     let waits = AtomicBool::new(!hidden);
-    let builder = WebviewWindowBuilder::new(&shell.app, MAIN, WebviewUrl::External(address))
+    let page = WebviewUrl::External(address);
+    let builder = apart(WebviewWindowBuilder::new(&shell.app, MAIN, page))
         .title(APP_NAME)
         .inner_size(1280.0, 840.0)
         .min_inner_size(960.0, 600.0)
         .visible(false)
-        .incognito(shell.facts.isolated)
         // Otherwise the page gets no files dropped on it.
         .disable_drag_drop_handler()
         .zoom_hotkeys_enabled(cfg!(windows))
@@ -143,7 +155,7 @@ impl Upgrade {
             Some(window) => window,
             None => {
                 let page = WebviewUrl::App("upgrade.html".into());
-                WebviewWindowBuilder::new(&self.0, UPGRADE, page)
+                apart(WebviewWindowBuilder::new(&self.0, UPGRADE, page))
                     .title(upgrade_text::WINDOW_TITLE)
                     .inner_size(510.0, 295.0)
                     .resizable(false)

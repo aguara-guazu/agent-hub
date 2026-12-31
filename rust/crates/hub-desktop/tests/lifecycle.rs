@@ -288,6 +288,7 @@ async fn run(scenario: &Value, side: &Side, port: u16) {
             console: side.root.join("console"),
             entry: side.root.join("entry.js"),
             icon: side.root.join("icon.png"),
+            libraries: side.root.join("lib"),
         },
         trust: side.root.join("update-trust.json"),
         arch: arch.to_owned(),

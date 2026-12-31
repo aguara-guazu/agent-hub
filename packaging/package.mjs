@@ -13,6 +13,7 @@ import { chmodSync, copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, 
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
+import { libraries, visualCRuntime } from "./libraries.mjs"
 import { canonicalTrustStore } from "./trust-store.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -40,7 +41,7 @@ const npm = (args) => run(windows ? "npm.cmd" : "npm", args, { shell: windows })
 function build() {
   npm(["run", "build", "-w", "@agenthub/shared"])
   npm(["run", "build", "-w", "@agenthub/frontend"])
-  const packages = ["hub-app", "hub-core", "hub-daemon", "hub-desktop"].flatMap(name => ["-p", name])
+  const packages = ["hub-app", "hub-core", "hub-daemon", "hub-desktop", "hub-models"].flatMap(name => ["-p", name])
   run("cargo", ["build", "--release", "--locked", "--bins", ...target.flatMap(name => ["--target", name]), "--features", "tauri/custom-protocol", ...packages], {
     cwd: join(root, "rust"),
     env: { ...process.env, ...(mac && { MACOSX_DEPLOYMENT_TARGET: "13.0" }) },
@@ -48,7 +49,7 @@ function build() {
 }
 
 /** The folder of an installed app: on macOS the bundle, elsewhere the program with `resources` next to it. */
-function assemble() {
+async function assemble() {
   const output = join(root, "release", mac ? "mac-arm64" : `${windows ? "win" : "linux"}${arch === "x64" ? "" : `-${arch}`}-unpacked`)
   rmSync(output, { recursive: true, force: true })
   const app = mac ? join(output, "Agent Hub.app") : output
@@ -66,6 +67,9 @@ function assemble() {
   program("agent-hub", programs, platform === "linux" ? "agent-hub" : "Agent Hub")
   program("agenthub-core", programs)
   program("agenthub-daemon", programs)
+  program("agenthub-infer", programs)
+  await libraries({ root, platform, arch, folder: join(resources, "lib") })
+  if (windows) visualCRuntime({ arch, folder: programs })
   if (mac) for (const name of ["agenthub-swap", "agenthub-watchdog"]) program(name, join(resources, "bin"))
 
   cpSync(join(root, "frontend", "dist"), join(content, "frontend", "dist"), { recursive: true })
@@ -91,7 +95,8 @@ function seal({ app, resources }) {
   // Without a Developer ID the signature is ad hoc, from the inside out: the updater checks that it is consistent.
   const sign = (path, ...more) => run("/usr/bin/codesign", ["--force", "--sign", "-", ...more, path])
   for (const name of ["agenthub-swap", "agenthub-watchdog"]) sign(join(resources, "bin", name), "--identifier", `io.craftech.agenthub.${name}`)
-  for (const name of ["agenthub-core", "agenthub-daemon"]) sign(join(app, "Contents", "MacOS", name), "--identifier", `io.craftech.agenthub.${name}`)
+  for (const name of readdirSync(join(resources, "lib")).filter(name => name.endsWith(".dylib"))) sign(join(resources, "lib", name))
+  for (const name of ["agenthub-core", "agenthub-daemon", "agenthub-infer"]) sign(join(app, "Contents", "MacOS", name), "--identifier", `io.craftech.agenthub.${name}`)
   sign(app)
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app])
 }
@@ -122,11 +127,11 @@ function appImage({ app, resources }) {
   const here = join(root, "rust", "crates", "hub-app")
   const beside = join(root, "release", "beside")
   mkdirSync(beside, { recursive: true })
-  const programs = ["agenthub-core", "agenthub-daemon"].map(name => {
+  const programs = ["agenthub-core", "agenthub-daemon", "agenthub-infer"].map(name => {
     copyFileSync(join(app, name), join(beside, `${name}-${triple}`))
     return join(beside, name)
   })
-  const config = { bundle: { active: true, category: "DeveloperTool", externalBin: programs, resources: { [`${resources}/app/`]: "app/" } } }
+  const config = { bundle: { active: true, category: "DeveloperTool", externalBin: programs, resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" } } }
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")
   const common = ["bundle", "--ci", "--bundles", "appimage", "--config", JSON.stringify(config)]
   run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here })
@@ -137,7 +142,7 @@ function appImage({ app, resources }) {
 }
 
 if (!options["skip-build"]) build()
-const made = assemble()
+const made = await assemble()
 if (mac) seal(made)
 if (windows) await webview(made)
 if (!options.dir) {

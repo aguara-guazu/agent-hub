@@ -43,7 +43,7 @@ use hub_memory::projects::operations::{Neighbors, Projects};
 use hub_memory::projects::tasks::jira::Jira;
 use hub_memory::schedules::activation::{Activations, Delegated};
 use hub_memory::schedules::admin::{Admin, Zone};
-use hub_memory::schedules::contract::Templates;
+use hub_memory::schedules::contract::{Effects, Templates};
 use hub_memory::schedules::daily::JiraGuard;
 use hub_memory::schedules::daily::brief::DailyBrief;
 use hub_memory::schedules::daily::close::DailyClose;
@@ -68,6 +68,7 @@ use hub_store::Transaction;
 use crate::assistant_reads::AssistantReadTools;
 use crate::companions::Book;
 use crate::effects::jira_guard::Guard;
+use crate::effects::wiring::CoreEffects;
 use crate::store::PRIORITY;
 use crate::team_client;
 use crate::upstream::Upstream;
@@ -246,7 +247,20 @@ fn modules(
         readers.follow(Arc::new(ClaudeOfReaders(fleet.runtime().clone())));
     }
     let jira: Arc<dyn JiraGuard> = Arc::new(Guard::new(upstream.clone()));
-    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, (&book, &jira));
+    let effects = Arc::new(CoreEffects::connected(
+        store.clone(),
+        upstream.clone(),
+        google.clone(),
+        web.clone(),
+    ));
+    let around_schedules = (&book, &jira, &effects);
+    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, around_schedules);
+    let kicked = Arc::downgrade(&clock);
+    effects.on_approved(move || {
+        if let Some(clock) = kicked.upgrade() {
+            clock.kick_actions();
+        }
+    });
     let calendars = Arc::new(CalendarAvailability::new(
         store.clone(),
         google.clone(),
@@ -333,11 +347,12 @@ fn schedules(
     teams: &Teams,
     store: &Store,
     outside: &Outside,
-    (book, jira): (&Book, &Arc<dyn JiraGuard>),
+    (book, jira, effects): (&Book, &Arc<dyn JiraGuard>, &Arc<CoreEffects>),
 ) -> (Arc<Schedules>, Arc<Clock>) {
     let zone: Zone = Arc::new(|| system_zone().name().to_owned());
     let (git, teams) = (Arc::new(InstalledGit), Arc::new(teams.clone()));
     let settings = book.store.clone();
+    let effects: Arc<dyn Effects> = effects.clone();
     let delegated = Delegated {
         store: store.clone(),
         git: git.clone(),
@@ -350,7 +365,7 @@ fn schedules(
         Arc::new(DailyBrief {
             store: store.clone(),
             zone: zone.clone(),
-            effects: None,
+            effects: Some(effects.clone()),
             jira: Some(jira.clone()),
         }),
         Arc::new(DailyClose {
@@ -366,7 +381,7 @@ fn schedules(
         }),
     ]);
     let ports = Ports {
-        effects: None,
+        effects: Some(effects.clone()),
         synthesizer: Some(Arc::new(EngineSynthesizer {
             store: store.clone(),
             infer: outside.infer.clone(),
@@ -384,7 +399,7 @@ fn schedules(
     let admin = Admin {
         store: store.clone(),
         templates,
-        effects: None,
+        effects: Some(effects.clone()),
         zone,
         waker: clock.clone(),
     };

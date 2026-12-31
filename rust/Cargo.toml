@@ -132,6 +132,10 @@ print_stdout = "deny"
 debug = false
 strip = "symbols"
 
+# Without optimization the print of a model takes longer than its download.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Slow on purpose: without optimization each password of a test takes seconds.
 [profile.dev.package.argon2]
 opt-level = 3

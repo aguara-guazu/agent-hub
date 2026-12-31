@@ -152,6 +152,7 @@ async fn drives_the_real_core_and_daemon() {
         state: state.clone(),
         port,
         console: scratch.0.join("console"),
+        libraries: scratch.0.join("lib"),
         bootstrap: random_secret().unwrap(),
         drain_secret: random_secret().unwrap(),
         session_secret: random_secret().unwrap(),

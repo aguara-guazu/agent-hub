@@ -2594,6 +2594,7 @@ dependencies = [
  "hub-engines",
  "hub-fleet",
  "hub-gateway",
+ "hub-infer",
  "hub-js",
  "hub-mcp",
  "hub-memory",
