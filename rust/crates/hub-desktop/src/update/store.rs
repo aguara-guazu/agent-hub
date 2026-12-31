@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use hub_js::JsValue;
 
@@ -100,12 +101,16 @@ pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
 #[derive(Clone, Debug)]
 pub struct Store {
     pub dir: PathBuf,
+    /// Held from the read to the write of `state.json`, by every clone: two writers of this
+    /// process would share the temporary file and drop each other's change.
+    changing: Arc<Mutex<()>>,
 }
 
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             dir: state_dir.join("update"),
+            changing: Arc::default(),
         }
     }
 
@@ -143,7 +148,12 @@ impl Store {
         Ok(())
     }
 
+    fn hold(&self) -> MutexGuard<'_, ()> {
+        crate::lock(&self.changing)
+    }
+
     fn change(&self, change: impl FnOnce(&mut State)) -> Result<(), Error> {
+        let _changing = self.hold();
         let mut state = self.read()?;
         change(&mut state);
         self.write(&state)
@@ -151,6 +161,7 @@ impl Store {
 
     /// Records the running version as the highest installed one if it is above the stored one.
     pub fn note_installed(&self, version: &str) -> Result<(), Error> {
+        let _changing = self.hold();
         let state = self.read()?;
         let order = compare_versions(version, &state.max_installed)
             .ok_or_else(|| Error::Update(format!("versión inválida: {version}")))?;
@@ -194,6 +205,7 @@ impl Store {
 
     /// Makes the signature mandatory, for good.
     pub fn require_signature(&self) -> Result<(), Error> {
+        let _changing = self.hold();
         let state = self.read()?;
         if state.require_signature {
             return Ok(());
