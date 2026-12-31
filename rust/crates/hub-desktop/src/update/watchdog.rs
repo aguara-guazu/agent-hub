@@ -49,52 +49,76 @@ fn pause(milliseconds: u64) {
     thread::sleep(Duration::from_millis(milliseconds));
 }
 
-fn ps(args: &[&str]) -> Option<String> {
-    let output = Command::new("/bin/ps")
+/// The `LC_CTYPE` under which `ps` writes a path as its bytes.
+const UTF8_CTYPE: &str = if cfg!(target_os = "macos") {
+    "UTF-8"
+} else {
+    "C.UTF-8"
+};
+
+/// `ps` as the person's language words it: the text that the journals and markers of 1.0.x keep.
+fn ps(args: &[&str]) -> Command {
+    let mut command = Command::new("/bin/ps");
+    command
         .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// `ps` with English dates and paths as they are. `LC_ALL=C` would give the dates but escape every
+/// byte of a path outside ASCII.
+fn english_ps(args: &[&str]) -> Command {
+    let mut command = ps(args);
+    command
+        .env_remove("LC_ALL")
+        .env("LC_TIME", "C")
+        .env("LC_CTYPE", UTF8_CTYPE);
+    command
+}
+
+fn output_of(mut command: Command) -> Option<String> {
+    let output = command
         .output()
         .ok()
         .filter(|output| output.status.success())?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn one_field(field: &str, pid: u32) -> Option<String> {
-    let output = ps(&["-o", field, "-p", &pid.to_string()])?;
+fn one_field(command: Command) -> Option<String> {
+    let output = output_of(command)?;
     Some(output.trim().to_owned()).filter(|found| !found.is_empty())
 }
 
 /// The start time as `ps` words it; with the pid it is the identity of a process.
 pub fn start_time_of(pid: u32) -> Option<String> {
-    one_field("lstart=", pid)
+    one_field(ps(&["-o", "lstart=", "-p", &pid.to_string()]))
+}
+
+fn english_start_of(pid: u32) -> Option<String> {
+    one_field(english_ps(&["-o", "lstart=", "-p", &pid.to_string()]))
 }
 
 pub fn executable_of(pid: u32) -> Option<String> {
-    one_field("comm=", pid)
+    one_field(english_ps(&["-o", "comm=", "-p", &pid.to_string()]))
 }
 
+/// The identity may hold the start in the person's language or in English.
 pub fn same_process(identity: &Identity) -> bool {
-    start_time_of(identity.pid).as_deref() == Some(&identity.start)
+    let start = Some(identity.start.as_str());
+    start_time_of(identity.pid).as_deref() == start
+        || english_start_of(identity.pid).as_deref() == start
 }
 
 /// Whether `ps` answers that the process of this identity is no longer there. A `ps` that fails
-/// says nothing about it, and neither do two start times written in another language than English:
-/// the same process reads differently under another locale.
+/// says nothing about it, and neither does a start recorded in another language than English when
+/// the pid exists: the same process reads differently under another locale.
 pub fn proven_gone(identity: &Identity) -> bool {
-    let output = Command::new("/bin/ps")
-        .args(["-o", "lstart=", "-p", &identity.pid.to_string()])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let output = english_ps(&["-o", "lstart=", "-p", &identity.pid.to_string()]).output();
     let Ok(output) = output else { return false };
     let found = String::from_utf8_lossy(&output.stdout);
     match output.status.code() {
-        Some(0) => {
-            found.trim() != identity.start
-                && ps_time(found.trim()).is_some()
-                && ps_time(&identity.start).is_some()
-        }
+        Some(0) => found.trim() != identity.start && ps_time(&identity.start).is_some(),
         Some(1) => found.trim().is_empty(),
         _ => false,
     }
@@ -151,7 +175,7 @@ pub fn ps_time(start: &str) -> Option<i64> {
 }
 
 pub fn list_processes() -> io::Result<Vec<Process>> {
-    let output = ps(&["-axo", "pid=,lstart=,comm="])
+    let output = output_of(english_ps(&["-axo", "pid=,lstart=,comm="]))
         .ok_or_else(|| io::Error::other("Command failed: /bin/ps -axo pid=,lstart=,comm="))?;
     Ok(output.lines().filter_map(listed).collect())
 }
@@ -666,7 +690,7 @@ impl Watch<'_> {
             let (Some(pid), Some(start)) = (pid_of(core), string_at(core, "start")) else {
                 return false;
             };
-            start_time_of(pid).as_deref() != Some(&start)
+            !same_process(&Identity { pid, start })
         });
         Ok(app_matches && core_gone)
     }

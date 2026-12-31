@@ -30,7 +30,10 @@ use hub_desktop::update::journal::{self, Journal};
 use hub_desktop::update::lease::{DrainClient, DrainLease, DrainPorts, Request};
 use hub_desktop::update::probe::probe_memory_mcp;
 use hub_desktop::update::recovery::{RecoveryDeps, recover_transaction};
-use hub_desktop::update::watchdog::{proven_gone, ps_time, start_time_of};
+use hub_desktop::update::watchdog::{
+    executable_of, executable_under, list_processes, proven_gone, ps_time, same_process,
+    start_time_of,
+};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -378,6 +381,53 @@ fn closes_what_an_installation_by_hand_left_behind() {
     }
 }
 
+/// The tests run under `es_AR.UTF-8`, where `ps` writes the dates in Spanish. The bundle sits
+/// under a path that `ps` escapes without a UTF-8 language.
+#[test]
+fn finds_the_processes_of_a_bundle_in_any_language() {
+    let scratch = common::Scratch::new();
+    let folder = scratch.0.join("Aplicación ñ/Hub.app/Contents/MacOS");
+    fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("Hub");
+    fs::copy("/bin/sleep", &program).unwrap();
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["-s", "-", "-f"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    let mut child = Command::new(&program).arg("30").spawn().unwrap();
+    let pid = child.id();
+    let spoken = start_time_of(pid).unwrap();
+    let listed = list_processes()
+        .unwrap()
+        .into_iter()
+        .find(|process| process.pid == pid);
+    let bundle = scratch.0.join("Aplicación ñ/Hub.app");
+    let executable = executable_of(pid);
+    let both = listed.as_ref().map(|process| {
+        [spoken.clone(), process.start.clone()].map(|start| {
+            let identity = Identity { pid, start };
+            (same_process(&identity), proven_gone(&identity))
+        })
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert_eq!(ps_time(&spoken), None, "{spoken}");
+    let listed = listed.expect("the process of the bundle is not listed");
+    assert!(ps_time(&listed.start).is_some(), "{}", listed.start);
+    assert!(
+        executable_under(Some(&listed.executable), &bundle),
+        "{listed:?}"
+    );
+    assert!(
+        executable_under(executable.as_deref(), &bundle),
+        "{executable:?}"
+    );
+    assert_eq!(both, Some([(true, false); 2]));
+}
+
 #[test]
 fn only_an_answer_of_ps_proves_a_process_gone() {
     let living = sleeper("5");
@@ -386,11 +436,8 @@ fn only_an_answer_of_ps_proves_a_process_gone() {
         start: start.to_owned(),
         pid: living.pid,
     };
-    // Under another language than English a reused pid cannot be told apart.
-    assert_eq!(
-        proven_gone(&reused("Thu Jan 1 00:00:00 2026")),
-        ps_time(&living.start).is_some()
-    );
+    // A start recorded in another language than English cannot tell a reused pid apart.
+    assert!(proven_gone(&reused("Thu Jan 1 00:00:00 2026")));
     assert!(!proven_gone(&reused("jue. 1 ene. 00:00:00 2026")));
     assert!(proven_gone(&nobody()));
 }
