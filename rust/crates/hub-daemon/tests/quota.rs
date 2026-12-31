@@ -649,6 +649,33 @@ async fn the_statusline_as_in_1_0_x() {
     std::fs::remove_dir_all(&stage.root).unwrap();
 }
 
+/// The program running, and its process.
+#[cfg(unix)]
+fn session(program: &Path, args: &[&str]) -> (Child, u32) {
+    let session = Command::new(program).args(args).spawn().unwrap();
+    let id = session.id();
+    (session, id)
+}
+
+/// `Command` puts the program between quotes; whoever starts a client there does not.
+#[cfg(windows)]
+fn session(program: &Path, args: &[&str]) -> (Child, u32) {
+    const STARTS: &str = "const [program, ...args] = process.argv.slice(1)\n\
+        const started = require('child_process').spawn(program, args, { stdio: 'ignore' })\n\
+        console.log(started.pid)";
+    let mut session = Command::new("node")
+        .args(["-e", STARTS, "--"])
+        .arg(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut told = String::new();
+    let output = session.stdout.as_mut().unwrap();
+    BufReader::new(output).read_line(&mut told).unwrap();
+    (session, told.trim().parse().unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hook_probe_as_in_1_0_x() {
     let stage = Stage::new("hook");
@@ -662,7 +689,7 @@ async fn the_hook_probe_as_in_1_0_x() {
             let waits = write(program.with_extension("cjs"), "setTimeout(() => {}, 30000)");
             stand_in::runs(&program, &[waits.to_str().unwrap()])
         };
-        Command::new(program).args(args).spawn().unwrap()
+        session(&program, args)
     };
     let env = stage.env();
     let probe = HookProbe {
@@ -675,22 +702,37 @@ async fn the_hook_probe_as_in_1_0_x() {
         ("daemon", &["app-server"][..], false),
         ("profile", &["--profile", "x"][..], false),
     ] {
-        let mut session = owner(name, args);
-        let Inspection::Running(process) = inspect_native_process(session.id()).await else {
+        let (mut session, id) = owner(name, args);
+        let Inspection::Running(process) = inspect_native_process(id).await else {
             panic!("the fake session is not running");
         };
-        let payload = json!({"native_id": "n", "cwd": stage.home, "process_id": session.id(), "process_started": process.started});
+        let payload = json!({"native_id": "n", "cwd": stage.home, "process_id": id, "process_started": process.started});
         let before = stage.state(&format!("{name}-reference"), "codex_cli");
         stage.drive("hook", &before, &payload.to_string());
-        let expected = stage.hub.log().await;
+        let mut expected = stage.hub.log().await;
+        // 1.0.3 gives PowerShell three seconds to say what process it is.
+        for _ in 0..5 {
+            if cfg!(unix) || !probed || !expected.as_array().unwrap().is_empty() {
+                break;
+            }
+            stage.drive("hook", &before, &payload.to_string());
+            expected = stage.hub.log().await;
+        }
         assert_eq!(!expected.as_array().unwrap().is_empty(), probed, "{name}");
         let state = DaemonState::new(stage.state(name, "codex_cli"));
         probe.run(&state, "agent", &js(&payload)).await.unwrap();
         assert_eq!(stage.hub.log().await, expected, "{name}");
+        #[cfg(windows)]
+        Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &session.id().to_string()])
+            .output()
+            .unwrap();
+        #[cfg(unix)]
         session.kill().unwrap();
         session.wait().unwrap();
     }
-    std::fs::remove_dir_all(&stage.root).unwrap();
+    // Windows holds the program of a process a moment after it ends.
+    let _ = std::fs::remove_dir_all(&stage.root);
 }
 
 /// Windows has no way to ask a program to leave.
