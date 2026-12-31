@@ -114,6 +114,10 @@ impl EffectServers for Servers {
         self.ids.clone()
     }
 
+    fn published(&self, _: &[&str]) -> bool {
+        false
+    }
+
     fn for_server(&self, server: &str, _: CallTrace) -> Arc<dyn EffectTools> {
         Arc::new(Server {
             id: server.to_owned(),
