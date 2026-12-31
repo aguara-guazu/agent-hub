@@ -115,7 +115,10 @@ impl MediaEngines for Fake {
         });
         let read = PdfText {
             pages: u32::try_from(pages.as_array().unwrap().len()).unwrap(),
-            text: found[0].as_str().unwrap().to_owned(),
+            text: match found[0].as_u64() {
+                Some(length) => "é".repeat(usize::try_from(length).unwrap()),
+                None => found[0].as_str().unwrap().to_owned(),
+            },
             needs_ocr: found[1] == true,
             image,
         };
