@@ -2077,6 +2077,7 @@ fn who_does_not_confirm_does_not_hold_who_leaves() {
 }
 
 fn only_ours(name: &str, steps: &[Value]) -> Vec<String> {
+    assert!(std::env::var_os(COPIES).is_some());
     let folder = Folder::new(name);
     let place = Arc::new(Place(folder.0.clone()));
     place.clean();
