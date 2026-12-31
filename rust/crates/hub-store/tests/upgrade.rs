@@ -1166,6 +1166,114 @@ fn the_older_data_go_on_their_date() {
     }
 }
 
+/// A removal that the person asks for takes nothing while the older data may be in use, or when
+/// what is there is not what the request was about.
+#[test]
+fn a_removal_is_refused_without_touching_the_older_data() {
+    type Case = (&'static str, Break, &'static str);
+    let cases: [Case; 4] = [
+        ("of another attempt", |_| {}, "upgrade_attempt_changed"),
+        (
+            "with the older data open",
+            |p| {
+                let open = Connection::open(p.file("memory.sqlite")).unwrap();
+                open.query_row("SELECT count(*) FROM entities", [], |_| Ok(()))
+                    .unwrap();
+                std::mem::forget(open);
+            },
+            "upgrade_legacy_busy",
+        ),
+        (
+            "while an importer runs",
+            |p| fs::write(p.file("migration.json"), r#"{"state":"completed"}"#).unwrap(),
+            "upgrade_retirement_blocked",
+        ),
+        (
+            "with the older data moved away",
+            |p| {
+                for name in ["memory.sqlite", "memory.sqlite-wal"] {
+                    fs::rename(p.file(name), p.root.join(name)).unwrap();
+                }
+            },
+            "upgrade_source_changed",
+        ),
+    ];
+    for (name, damage, expected) in cases {
+        for hub in hubs() {
+            let context = format!("{hub:?} {name}");
+            let profile = Profile::new(48);
+            profile.upgrade(hub);
+            let receipt = profile.receipt();
+            let attempt = match name {
+                "of another attempt" => json!("00000000-0000-4000-8000-000000000000"),
+                _ => receipt["attempt"].clone(),
+            };
+            damage(&profile);
+            let before = profile.names();
+            let retire = json!({ "kind": "retire", "attempt": attempt }).to_string();
+            let found = profile.result(hub, "previous", &retire);
+            assert_eq!(found, expected, "{context}");
+            assert_eq!(profile.names(), before, "{context}");
+            assert_eq!(profile.receipt(), receipt, "{context}");
+        }
+    }
+}
+
+/// Older data that appear again after they were found gone are not those of the upgrade: neither
+/// their date nor the person removes them.
+#[test]
+fn older_data_installed_again_stay() {
+    for hub in hubs() {
+        let profile = Profile::new(48);
+        profile.upgrade(hub);
+        for name in ["memory.sqlite", "memory.sqlite-wal"] {
+            fs::remove_file(profile.file(name)).unwrap();
+        }
+        profile.upgrade(hub);
+        assert_eq!(profile.receipt()["retired"], true, "{hub:?}");
+        fs::write(profile.file("memory.sqlite"), "installed again").unwrap();
+        profile.change_receipt(|receipt| {
+            receipt["published_at"] = days_ago(31).into();
+            receipt["notice_shown_at"] = days_ago(4).into();
+        });
+        profile.result(hub, "previous", r#"{"kind":"automatic"}"#);
+        let kept = fs::read_to_string(profile.file("memory.sqlite")).unwrap();
+        assert_eq!(kept, "installed again", "{hub:?}");
+    }
+}
+
+/// What the status says of the older data, from their publication to their removal.
+#[test]
+fn the_status_follows_the_older_data() {
+    let status = r#"{"kind":"status"}"#;
+    for hub in hubs() {
+        let profile = Profile::new(48);
+        profile.upgrade(hub);
+        let attempt = profile.receipt()["attempt"].clone();
+        let found = profile.result(hub, "previous", status);
+        assert_eq!(found["can_retire"], true, "{hub:?} {found}");
+        assert_eq!(found["acknowledged"], false, "{hub:?} {found}");
+        assert!(found["delete_at"].is_string(), "{hub:?} {found}");
+        profile.change_receipt(|receipt| receipt["published_at"] = days_ago(28).into());
+        let notice = json!({ "kind": "notice", "attempt": attempt }).to_string();
+        profile.result(hub, "previous", &notice);
+        let found = profile.result(hub, "previous", status);
+        assert_eq!(found["acknowledged"], true, "{hub:?} {found}");
+        let retire = json!({ "kind": "retire", "attempt": attempt }).to_string();
+        assert_eq!(profile.result(hub, "previous", &retire), Value::Null);
+        assert_eq!(profile.result(hub, "previous", status), Value::Null);
+        assert_eq!(profile.receipt()["cleanup_done"], true, "{hub:?}");
+        assert!(!profile.file("memory.sqlite").exists(), "{hub:?}");
+
+        let profile = Profile::new(48);
+        profile.upgrade(hub);
+        profile.write_older("tres");
+        let found = profile.result(hub, "previous", status);
+        assert_eq!(found["unverified"], true, "{hub:?} {found}");
+        assert_eq!(found["delete_at"], Value::Null, "{hub:?} {found}");
+    }
+}
+
 #[test]
 fn only_the_temporaries_of_older_backups_go() {
     for hub in hubs() {
