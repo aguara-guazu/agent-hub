@@ -52,6 +52,8 @@ libc = "=0.2.192"
 # Sets the bundled SQLite release; rusqlite alone accepts any 0.39.x.
 libsqlite3-sys = "=0.39.0"
 md-5 = "=0.10.6"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-service-management = { version = "=0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
 regress = "=0.12.0"
 portable-pty = "=0.9.0"
 alacritty_terminal = "=0.26.0"
