@@ -91,7 +91,7 @@ const immediate = setImmediate, timeout = setTimeout
 async function settle() {
   for (let quiet = 0; quiet < 5;) {
     await new Promise((resolve) => immediate(resolve))
-    quiet = process.getActiveResourcesInfo().some((name) => name.startsWith("FSReq")) ? 0 : quiet + 1
+    quiet = process.getActiveResourcesInfo().some((name) => name.includes("Req")) ? 0 : quiet + 1
   }
 }
 

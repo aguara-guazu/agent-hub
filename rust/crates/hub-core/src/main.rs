@@ -18,18 +18,19 @@ const FLEET_HOST: &str = "fleet-host";
 const CLI_HOST: &str = "cli-host";
 
 /// This same program, which is the one that is known to be here.
-fn launcher() -> Result<Launcher, String> {
-    let own = std::env::current_exe().map_err(|error| error.to_string())?;
-    let host = [OsString::from(own)].into_iter();
+fn launcher(own: &OsString) -> Launcher {
+    let host = [own.clone()].into_iter();
     #[cfg(unix)]
     let host = host.chain([FLEET_HOST.into()]);
-    Ok(Launcher {
+    Launcher {
         host: host.collect(),
-    })
+    }
 }
 
 fn attend() -> Result<(), String> {
     let settings = Settings::read(|name| std::env::var(name).ok())?;
+    let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    let own = OsString::from(own);
     let nearby = Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default()));
     let outside = Outside {
         infer: Arc::new(Absent),
@@ -37,7 +38,8 @@ fn attend() -> Result<(), String> {
         programs: nearby.clone(),
         processes: nearby,
         catalog: Arc::new(Absent),
-        launcher: launcher()?,
+        launcher: launcher(&own),
+        turns: vec![own, CLI_HOST.into()],
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

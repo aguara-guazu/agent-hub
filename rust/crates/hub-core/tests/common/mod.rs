@@ -227,6 +227,10 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
                     "fleet-host".into(),
                 ],
             },
+            turns: vec![
+                env!("CARGO_BIN_EXE_agenthub-core").into(),
+                "cli-host".into(),
+            ],
         };
         assembly::memory(config(store), outside, upstream)
     }

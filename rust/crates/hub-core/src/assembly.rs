@@ -1,9 +1,12 @@
 //! The memory of this program: its modules, and what each one asks of the others.
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use hub_contracts::ContractError;
+use hub_contracts::modules::ModuleId;
 use hub_fleet::launch::Launcher;
+use hub_fleet::login::Source;
 use hub_js::JsValue;
 use hub_js::zone::system_zone;
 use hub_memory::agents::archive::Timing;
@@ -11,11 +14,20 @@ use hub_memory::agents::chat::Chat;
 use hub_memory::agents::operations::Agents;
 use hub_memory::agents::runtime::{Programs, Reach};
 use hub_memory::agents::teams::service::{Fleet, Ground};
-use hub_memory::agents::teams::{Catalog, Teams};
+use hub_memory::agents::teams::{Catalog, Teams, Which};
 use hub_memory::agents::usage::Usage;
-use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
+use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage, QueryVectors};
+use hub_memory::assistants::cli_terminal::CliTerminal;
+use hub_memory::assistants::close_shadow::CloseSources;
+use hub_memory::assistants::module::{Assistants, ResidentTeams, Surroundings};
+use hub_memory::assistants::portfolio::Origins;
+use hub_memory::assistants::ports::Caffeinate;
+use hub_memory::assistants::project_model::ProjectModel;
+use hub_memory::assistants::sessions::{self, AssistantSessions, ClaudeSession};
+use hub_memory::assistants::signals::InstalledGh;
 use hub_memory::assistants::teams::AssistantResidents;
 use hub_memory::connectors::Connections;
+use hub_memory::connectors::calendar_window::CalendarAvailability;
 use hub_memory::connectors::google_auth::GoogleAuth;
 use hub_memory::connectors::http::Web;
 use hub_memory::data::{js, object};
@@ -23,7 +35,7 @@ use hub_memory::engines::{Engines, LocalModel, OllamaModel, Program};
 use hub_memory::error::Result;
 use hub_memory::interhub::Interhub;
 use hub_memory::projects::deletion::Farewell;
-use hub_memory::projects::operations::{Neighbors, Projects, Tracking};
+use hub_memory::projects::operations::{Neighbors, Projects};
 use hub_memory::projects::tasks::jira::Jira;
 use hub_memory::schedules::activation::{Activations, Delegated};
 use hub_memory::schedules::admin::{Admin, Zone};
@@ -65,6 +77,8 @@ pub struct Outside {
     pub catalog: Arc<dyn Catalog>,
     /// What starts the process that holds each worker.
     pub launcher: Launcher,
+    /// The command that starts each turn of an assistant.
+    pub turns: Vec<OsString>,
 }
 
 /// In the place of the modules that are not here yet.
@@ -149,9 +163,31 @@ impl Catalog for Absent {
     }
 }
 
-impl Tracking for Absent {
-    fn changed<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
-        Box::pin(async { Ok(()) })
+/// The teams the assistants made, which end with them.
+struct TeamsOfAssistants(Teams);
+
+impl ResidentTeams for TeamsOfAssistants {
+    fn close<'a>(&'a self, project: Option<&'a str>) -> Reply<'a, ()> {
+        Box::pin(async move {
+            let which = Which::Resident(project.map(str::to_owned));
+            self.0.close_all(which).await?;
+            Ok(())
+        })
+    }
+}
+
+/// What the turns of the assistants tell of the session of Claude Code.
+struct ClaudeOfTurns(Arc<hub_memory::agents::teams::runtime::Runtime>);
+
+impl ClaudeSession for ClaudeOfTurns {
+    fn required(&self) {
+        self.0.login.required_by_assistant();
+    }
+    fn working(&self) -> Reply<'_, (), hub_memory::Error> {
+        Box::pin(async {
+            self.0.login.works(Source::Assistant).await;
+            Ok(())
+        })
     }
 }
 
@@ -186,6 +222,16 @@ fn modules(
     let transcriptions = Arc::new(transcriptions.reading_calendars(google.clone(), web.clone()));
     let fleet = fleet(&chat, wiring, outside, &book);
     let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, &book);
+    let calendars = Arc::new(CalendarAvailability::new(
+        store.clone(),
+        google.clone(),
+        web.clone(),
+    ));
+    let around = Around {
+        calendars,
+        jira: upstream.clone(),
+    };
+    let assistants = assistants(&fleet, wiring, outside, around);
     // Whether a member goes on depends on what became of its process.
     let fleet = Arc::new(fleet.once(clock.settled()));
     let stops = Stops::new(chat.clone(), fleet.runtime().clone(), wiring);
@@ -205,7 +251,7 @@ fn modules(
             }),
             infer: outside.infer.clone(),
             media: transcriptions.clone(),
-            tracking: Arc::new(Absent),
+            tracking: Arc::new(assistants.clone()),
             agenda: schedules.clone(),
             forum: sharing.clone(),
             shift: sharing.clone(),
@@ -216,6 +262,8 @@ fn modules(
         },
     );
     let mut modules: Vec<Arc<dyn Module>> = vec![
+        // They leave before the teams and the memory they use.
+        Arc::new(assistants),
         Arc::new(Skills),
         Arc::new(projects),
         transcriptions,
@@ -321,6 +369,60 @@ fn schedules(
     };
     let schedules = Schedules::new(admin, activations).running(clock.clone());
     (Arc::new(schedules), clock)
+}
+
+/// What the assistants read of the accounts of the person.
+struct Around {
+    calendars: Arc<CalendarAvailability>,
+    jira: Arc<Upstream>,
+}
+
+fn assistants(fleet: &Fleet, wiring: &Wiring, outside: &Outside, around: Around) -> Assistants {
+    let store = &wiring.store;
+    let terminal = CliTerminal {
+        host: outside.turns.clone(),
+        home: std::env::home_dir().unwrap_or_default(),
+        environment: None,
+    };
+    let ports = sessions::Ports {
+        teams: None,
+        read_tools: None,
+        claude: Some(Arc::new(ClaudeOfTurns(fleet.runtime().clone()))),
+    };
+    let sessions = AssistantSessions::new(store.clone(), Arc::new(terminal), ports);
+    let (switches, admission) = (store.context.switches.clone(), wiring.admission.clone());
+    let allowed = Arc::new(move || {
+        let on = |module| switches.enabled(module);
+        on(ModuleId::Assistants) && on(ModuleId::Memory) && !admission.is_closed()
+    });
+    let model = ProjectModel::new(store.clone(), outside.infer.clone(), sessions, allowed);
+    let model = Arc::new(model);
+    let git = Arc::new(InstalledGit);
+    let zone: Zone = Arc::new(|| system_zone().name().to_owned());
+    let delegated = Delegated {
+        store: store.clone(),
+        git: git.clone(),
+    };
+    let surroundings = Surroundings {
+        model: model.clone(),
+        gaps: model,
+        web: outside.web.clone(),
+        queries: Arc::new(QueryVectors::new(outside.infer.clone())),
+        jira_reader: Some(around.jira),
+        notion: None,
+        calendar: Some(around.calendars),
+        gh: Arc::new(InstalledGh),
+        origins: Origins::new(git, store.context.clock.clone()),
+        wake: Arc::new(Caffeinate::system()),
+        teams: Arc::new(TeamsOfAssistants(fleet.teams())),
+        close: CloseSources {
+            store: store.clone(),
+            zone,
+            automation: Some(Arc::new(delegated)),
+            jira: None,
+        },
+    };
+    Assistants::new(store.clone(), surroundings)
 }
 
 fn agents(chat: Chat, fleet: &Fleet, reach: Reach, book: Book) -> [Arc<dyn Module>; 2] {
