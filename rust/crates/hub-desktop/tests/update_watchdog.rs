@@ -1010,7 +1010,7 @@ exit $code
         let own = world.install.root.0.join("own");
         fs::create_dir_all(&own).unwrap();
         fs::copy(&binary, own.join("agenthub-watchdog")).unwrap();
-        let prepare_with = |own: Option<&Path>| {
+        let prepare_with = |own: Option<&Path>, seconds: u64| {
             watchdog::prepare(&Prepare {
                 state_dir: &world.install.state_dir,
                 update_dir: world.update(),
@@ -1021,10 +1021,9 @@ exit $code
                 executable_name: "Hub",
                 old_exit: None,
                 relaunch_confirm: None,
-                ready_wait: Some(Duration::from_secs(if own.is_some() { 10 } else { 1 })),
+                ready_wait: Some(Duration::from_secs(seconds)),
             })
         };
-        let prepare = || prepare_with(None);
         let script = |body: &str| {
             fs::remove_file(&binary).unwrap();
             fs::write(&binary, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1032,21 +1031,21 @@ exit $code
         };
         script("exit 1");
         assert_eq!(
-            prepare().unwrap_err(),
+            prepare_with(None, 10).unwrap_err(),
             "el vigía terminó antes de quedar listo"
         );
         script("sleep 30");
         assert_eq!(
-            prepare().unwrap_err(),
+            prepare_with(None, 1).unwrap_err(),
             "el vigía no confirmó que está listo"
         );
         fs::remove_file(&binary).unwrap();
         assert_eq!(
-            prepare().unwrap_err(),
+            prepare_with(None, 1).unwrap_err(),
             "el runtime anterior no trae agenthub-watchdog"
         );
         // The runtime of 1.0.x has none: the one of the app that runs takes its place.
-        let ready = prepare_with(Some(&own)).unwrap();
+        let ready = prepare_with(Some(&own), 10).unwrap();
         assert!(same_process(&ready));
         signal(-i32::try_from(ready.pid).unwrap());
         wait_exit(&ready);

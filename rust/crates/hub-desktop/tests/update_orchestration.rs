@@ -34,8 +34,9 @@ use hub_desktop::update::silent::Applied;
 use hub_desktop::update::store::Store;
 use hub_desktop::update::text::Language;
 use hub_desktop::update::updater::{AutoUpdater, Downloaded, Options, Platform, Stage, Strategy};
-use hub_desktop::update::watchdog::record_launch;
+use hub_desktop::update::watchdog::{record_launch, same_process};
 use hub_desktop::{BoxFuture, Log, process_identity};
+use hub_gateway::platform::{Signal, kill_tree};
 use serde_json::{Value, json};
 
 const VERSION: &str = "2.0.0";
@@ -697,6 +698,7 @@ async fn port(scenario: &Scenario, side: &Side) -> Value {
                 Err(found) => error = failed(found),
             }
         }
+        "watch" => application.watch_again().await,
         "check" => match application.check().await {
             Ok(status) => {
                 assert_eq!(status, hub_desktop::update::updater::Status::Disabled);
@@ -1348,6 +1350,74 @@ async fn waits_for_the_watchdog_to_record_it() {
         let (found, ()) = tokio::join!(port(&scenario, &side), recorded);
         // Without a watchdog another one is prepared, which this side has no program for.
         assert_eq!(phase().is_none(), waits, "{name}: {}", found["logs"]);
+    }
+}
+
+/// With what watched the exchange gone, a core that does not open would leave this version in place
+/// for good. 1.0.3 looks for it only once the core answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn is_watched_before_the_core_starts() {
+    let me = own_identity().await;
+    let gone = Identity {
+        start: "Thu Jan  1 00:00:00 2026".to_owned(),
+        ..me.clone()
+    };
+    for (phase, to, watchdog, is_replaced) in [
+        ("swapped", VERSION, &gone, true),
+        ("launched", VERSION, &gone, true),
+        ("admitted", VERSION, &gone, true),
+        ("ambiguous", VERSION, &gone, true),
+        ("launched", VERSION, &me, false),
+        ("healthy", VERSION, &gone, false),
+        ("swap_intent", NEXT, &gone, false),
+    ] {
+        let side = Side::new();
+        bundle(&side.incoming, if to == VERSION { PREVIOUS } else { to });
+        transaction(&side, phase, to, &gone, Some(watchdog));
+        let runtime = side.state_dir.join("runtime/versions").join(PREVIOUS);
+        for (folder, name, program) in [
+            (
+                side.installed.clone(),
+                "agenthub-watchdog",
+                env!("CARGO_BIN_EXE_agenthub-watchdog"),
+            ),
+            (
+                runtime.join("Hub.app"),
+                "agenthub-swap",
+                env!("CARGO_BIN_EXE_agenthub-swap"),
+            ),
+        ] {
+            let folder = folder.join("Contents/Resources/bin");
+            fs::create_dir_all(&folder).unwrap();
+            fs::copy(program, folder.join(name)).unwrap();
+        }
+        let journal = || {
+            journal::read_transaction(&side.state_dir.join("update"))
+                .found()
+                .unwrap()
+        };
+        let before = journal();
+        let found = port(&Scenario::new(phase, "watch"), &side).await;
+        let after = journal();
+        let name = format!("{phase}, to {to}: {}", found["logs"]);
+        if !is_replaced {
+            assert_eq!(after.phase, before.phase, "{name}");
+            assert_eq!(after.watchdog, before.watchdog, "{name}");
+            assert_eq!(after.new_app, before.new_app, "{name}");
+            continue;
+        }
+        let watchdog = after.watchdog.unwrap();
+        let is_alive = same_process(&watchdog);
+        if is_alive {
+            kill_tree(watchdog.pid, Signal::Kill).unwrap();
+        }
+        assert!(is_alive, "{name}");
+        assert_ne!(Some(&watchdog), before.watchdog.as_ref(), "{name}");
+        assert_eq!(after.new_app.as_ref(), Some(&me), "{name}");
+        assert!(
+            matches!(after.phase, Phase::Launched | Phase::Admitted),
+            "{name}"
+        );
     }
 }
 

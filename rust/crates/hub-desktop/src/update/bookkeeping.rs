@@ -562,6 +562,36 @@ impl Application {
         });
     }
 
+    /// Before the core starts: when what watched the exchange died with a cut, a version whose core
+    /// does not open has nobody to take the earlier one back.
+    #[cfg(unix)]
+    pub async fn watch_again(&self) {
+        let setup = &self.setup;
+        let unwatched = |found: &Transaction| {
+            let exchanged = found.phase.after_swap()
+                || matches!(found.phase, Phase::SwapIntent | Phase::Ambiguous);
+            exchanged && found.to.version == setup.version && !found.crosses_memory_upgrade()
+        };
+        let pending = || {
+            read_transaction(&setup.store.dir)
+                .found()
+                .filter(|found| unwatched(found))
+        };
+        // Any other outcome, and why, is told by the bookkeeping of this start.
+        if pending().is_none() || self.recover().await != Ok(Recovery::MonitorWithoutWatchdog) {
+            return;
+        }
+        let Some(found) = pending() else { return };
+        if settled(&setup.store.dir, &found.id) == Settled::Healthy {
+            return;
+        }
+        if let Err(error) = self.replace_watchdog(&found).await {
+            self.log(&format!(
+                "[updater] no se pudo reemplazar el vigía antes de iniciar el core: {error}"
+            ));
+        }
+    }
+
     /// Records the installed version, recovers an interrupted transaction and arms what confirms
     /// the health of this start.
     pub async fn start_update_bookkeeping(self: &Arc<Self>) {

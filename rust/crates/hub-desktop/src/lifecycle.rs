@@ -803,6 +803,8 @@ impl Desktop {
         if !self.ensure_core_port().await? {
             return Ok(());
         }
+        #[cfg(unix)]
+        self.application.watch_again().await;
         self.prepare_environment(inherited_stop.as_ref())?;
         let runtime = self.prepare_gateway_runtime().await;
         if legacy_upgrade && !(runtime && self.application.runtime_current_matches()) {
