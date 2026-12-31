@@ -14,7 +14,7 @@ use hub_contracts::core::UpgradeStatus;
 use hub_desktop::Error;
 use hub_desktop::autostart::{Autostart, LoginItem, Target, linux_entry, linux_path};
 use hub_desktop::environment::{Environment, Runtime, core_port, persistent_secret};
-use hub_desktop::login_item::{quoted, run_command, starts};
+use hub_desktop::login_item::{Entry, RUN_VALUE, approved, migration, quoted, run_command, starts};
 use hub_desktop::paths::resolve;
 use hub_desktop::upgrade_text::{percent, time_line};
 use serde_json::json;
@@ -126,6 +126,49 @@ fn writes_the_run_value_as_electron() {
     assert!(starts(r"C:\hub.exe --x", r"C:\Hub.exe"));
     assert!(!starts(r#""C:\other.exe" --hidden"#, executable));
     assert!(!starts(executable, executable));
+}
+
+#[test]
+fn replaces_only_the_outdated_entries() {
+    let executable = r"C:\Apps\Agent Hub.exe";
+    let hidden = run_command(executable);
+    let visible = format!("\"{executable}\"");
+    let entry = |name: &str, command: &str, user: bool, enabled: bool| Entry {
+        name: name.to_owned(),
+        command: command.to_owned(),
+        user,
+        enabled,
+    };
+    let ours = |command: &str, enabled| entry(RUN_VALUE, command, true, enabled);
+    let old = |enabled| entry("Agent Hub", &hidden, true, enabled);
+    let replaced = |entries: &[Entry]| migration(entries, executable).map(|names| names.join(","));
+
+    assert_eq!(replaced(&[]), None);
+    assert_eq!(replaced(&[ours(&hidden, true)]), None);
+    let upper = entry(&RUN_VALUE.to_uppercase(), &hidden, true, true);
+    assert_eq!(replaced(&[upper]), None);
+    assert_eq!(replaced(&[entry("x", r"C:\x.exe", true, true)]), None);
+    assert_eq!(replaced(&[ours(&visible, true)]), Some(String::new()));
+    let near = format!("{visible} --hidden-mode");
+    assert_eq!(replaced(&[ours(&near, true)]), Some(String::new()));
+    assert_eq!(replaced(&[old(true)]), Some("Agent Hub".to_owned()));
+    assert_eq!(
+        replaced(&[ours(&hidden, true), old(true)]),
+        Some("Agent Hub".to_owned())
+    );
+    // What the person disabled is neither removed nor enabled again.
+    assert_eq!(replaced(&[old(false)]), None);
+    assert_eq!(replaced(&[ours(&visible, false)]), None);
+    assert_eq!(replaced(&[ours(&hidden, false), old(true)]), None);
+    // An entry of the machine is not removed.
+    let machine = entry("Agent Hub", &visible, false, true);
+    assert_eq!(replaced(&[machine]), Some(String::new()));
+
+    assert!(approved(None));
+    assert!(approved(Some(&[])));
+    assert!(approved(Some(&[2, 0, 0, 0])));
+    assert!(approved(Some(&[0; 12])));
+    assert!(!approved(Some(&[3, 0, 0, 0])));
 }
 
 #[test]
