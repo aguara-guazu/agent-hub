@@ -2,6 +2,7 @@
 //! sockets or probes: one at a time and spaced out, as Node's
 //! `dht._randomPunches` and `dht._lastRandomPunch` keep it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,18 +30,34 @@ impl RandomPunches {
             return None;
         }
         turns.taken = true;
-        Some(RandomPunch(self.clone()))
+        Some(RandomPunch {
+            turns: self.clone(),
+            punched: AtomicBool::new(false),
+        })
     }
 }
 
-/// A turn, over when it is dropped.
-pub struct RandomPunch(RandomPunches);
+/// A turn, over when it is dropped. Only one that got to punch keeps the next
+/// one waiting.
+pub struct RandomPunch {
+    turns: RandomPunches,
+    punched: AtomicBool,
+}
+
+impl RandomPunch {
+    /// The probes start.
+    pub fn punches(&self) {
+        self.punched.store(true, Ordering::Relaxed);
+    }
+}
 
 impl Drop for RandomPunch {
     fn drop(&mut self) {
-        let mut turns = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turns = self.turns.0.lock().unwrap_or_else(|e| e.into_inner());
         turns.taken = false;
-        turns.last_ended = Some(Instant::now());
+        if self.punched.load(Ordering::Relaxed) {
+            turns.last_ended = Some(Instant::now());
+        }
     }
 }
 
@@ -55,6 +72,9 @@ mod tests {
         tokio::time::advance(INTERVAL * 2).await;
         assert!(punches.begin().is_none(), "while one is on");
 
+        drop(turn);
+        let turn = punches.begin().expect("the one before did not punch");
+        turn.punches();
         drop(turn);
         assert!(punches.begin().is_none(), "right after one ended");
         tokio::time::advance(INTERVAL - Duration::from_millis(1)).await;

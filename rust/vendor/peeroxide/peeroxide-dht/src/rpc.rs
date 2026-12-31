@@ -307,6 +307,7 @@ enum DhtCommand {
     Ping {
         host: String,
         port: u16,
+        nearby: bool,
         reply_tx: oneshot::Sender<Result<PingResponse, DhtError>>,
     },
     FindNode {
@@ -376,6 +377,7 @@ enum DhtCommand {
 
 enum StandaloneRequest {
     Ping(oneshot::Sender<Result<PingResponse, DhtError>>),
+    PingNearby(oneshot::Sender<Result<PingResponse, DhtError>>),
     UserRequest(oneshot::Sender<Result<ResponseData, DhtError>>),
     Reping {
         new_node: Node,
@@ -477,11 +479,31 @@ impl DhtHandle {
 
     /// Sends a ping to `host:port`.
     pub async fn ping(&self, host: &str, port: u16) -> Result<PingResponse, DhtError> {
+        self.ping_from(host, port, false).await
+    }
+
+    /// Sends a ping to a peer of the shared network. It sees the address of
+    /// this node there, which tells nothing of the one others see.
+    pub(crate) async fn ping_nearby(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<PingResponse, DhtError> {
+        self.ping_from(host, port, true).await
+    }
+
+    async fn ping_from(
+        &self,
+        host: &str,
+        port: u16,
+        nearby: bool,
+    ) -> Result<PingResponse, DhtError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DhtCommand::Ping {
                 host: host.to_string(),
                 port,
+                nearby,
                 reply_tx: tx,
             })
             .map_err(|_| DhtError::ChannelClosed)?;
@@ -1023,7 +1045,9 @@ impl DhtNode {
             } => {
                 self.add_node_from_network(from.clone(), id);
 
-                if to.port != 0 && !to.host.is_empty() {
+                let asked = self.standalone_tids.get(&tid);
+                let nearby = matches!(asked, Some(StandaloneRequest::PingNearby(_)));
+                if to.port != 0 && !to.host.is_empty() && !nearby {
                     if self.needs_id_update
                         && on_listen_socket
                         && from == request.to
@@ -1293,7 +1317,7 @@ impl DhtNode {
         reflexive_addr: Ipv4Peer,
     ) {
         match standalone {
-            StandaloneRequest::Ping(reply_tx) => {
+            StandaloneRequest::Ping(reply_tx) | StandaloneRequest::PingNearby(reply_tx) => {
                 let to = if reflexive_addr.port != 0 && !reflexive_addr.host.is_empty() {
                     Some(reflexive_addr)
                 } else {
@@ -1384,7 +1408,7 @@ impl DhtNode {
 
     fn handle_standalone_timeout(&mut self, standalone: StandaloneRequest) {
         match standalone {
-            StandaloneRequest::Ping(reply_tx) => {
+            StandaloneRequest::Ping(reply_tx) | StandaloneRequest::PingNearby(reply_tx) => {
                 let _ = reply_tx.send(Err(DhtError::RequestFailed("timeout".into())));
             }
             StandaloneRequest::UserRequest(reply_tx) => {
@@ -1552,6 +1576,7 @@ impl DhtNode {
             DhtCommand::Ping {
                 host,
                 port,
+                nearby,
                 reply_tx,
             } => {
                 let target = self.table.lock().ok().map(|t| *t.id());
@@ -1566,8 +1591,12 @@ impl DhtNode {
                     retries: None,
                 };
                 if let Some(tid) = self.io.create_request(params) {
-                    self.standalone_tids
-                        .insert(tid, StandaloneRequest::Ping(reply_tx));
+                    let asked = if nearby {
+                        StandaloneRequest::PingNearby(reply_tx)
+                    } else {
+                        StandaloneRequest::Ping(reply_tx)
+                    };
+                    self.standalone_tids.insert(tid, asked);
                 } else {
                     let _ = reply_tx.send(Err(DhtError::Destroyed));
                 }
@@ -2242,6 +2271,35 @@ mod tests {
         );
 
         let _ = handle.destroy().await;
+    }
+
+    /// Three samples of one address are enough to take it as that of the NAT.
+    #[tokio::test]
+    async fn a_peer_of_the_shared_network_is_no_sample_of_the_nat() {
+        use crate::hyperdht_messages::{FIREWALL_CONSISTENT, FIREWALL_UNKNOWN};
+
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let config = || DhtConfig {
+            bootstrap: vec![],
+            host: "127.0.0.1".into(),
+            ..DhtConfig::default()
+        };
+        let (_task, handle) = spawn(&runtime, config()).await.expect("spawn");
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let (task, peer) = spawn(&runtime, config()).await.expect("spawn");
+            let socket = peer.server_socket().await.expect("socket").expect("bound");
+            let port = socket.local_addr().await.expect("address").port();
+            handle.ping_nearby("127.0.0.1", port).await.expect("answer");
+            peers.push((task, peer, port));
+        }
+        assert_eq!(handle.firewalled().await.expect("firewall"), FIREWALL_UNKNOWN);
+        assert!(handle.remote_address().await.expect("address").is_none());
+
+        for (_, _, port) in &peers {
+            handle.ping("127.0.0.1", *port).await.expect("answer");
+        }
+        assert_eq!(handle.firewalled().await.expect("firewall"), FIREWALL_CONSISTENT);
     }
 
     #[tokio::test]
