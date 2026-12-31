@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::command::Runner;
 use crate::process_identity::{self, Identity};
-use crate::session::{Answered, Call, Core};
+use crate::session::{Answered, Call, Core, Method};
 use crate::supervisor::{State, Supervisor};
 use crate::{BoxFuture, Log, lock};
 
@@ -297,7 +297,11 @@ impl Client {
         }
         Call {
             path,
-            post: post.is_some(),
+            method: if post.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            },
             headers,
             body,
         }

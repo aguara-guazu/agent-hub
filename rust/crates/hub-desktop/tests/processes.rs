@@ -18,7 +18,9 @@ use hub_desktop::BoxFuture;
 use hub_desktop::command::System;
 use hub_desktop::environment::{PortDecision, choose_port};
 use hub_desktop::process_identity::{self, Identity};
-use hub_desktop::session::{Call, Core, Login, SessionCore, Upgrading, wait_for_desktop_session};
+use hub_desktop::session::{
+    Call, Core, Login, Method, SessionCore, Upgrading, wait_for_desktop_session,
+};
 use hub_desktop::supervisor::{Event, Hold, Options, Supervisor};
 use hub_js::JsValue;
 use serde_json::{Value, json};
@@ -361,7 +363,7 @@ async fn renews_the_session_and_keeps_the_port_of_a_hub() {
     });
     let post = |path: &str| Call {
         path: path.to_owned(),
-        post: true,
+        method: Method::POST,
         headers: Vec::new(),
         body: None,
     };

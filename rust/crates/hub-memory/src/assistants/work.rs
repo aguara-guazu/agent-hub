@@ -336,247 +336,250 @@ impl WorkQueue {
     }
 
     /// Nothing when the task was cancelled because its ticket is gone or closed.
-    async fn run(
-        &self,
-        job: &JsValue,
-        project: &str,
-        profile: &Value,
+    fn run<'a>(
+        &'a self,
+        job: &'a JsValue,
+        project: &'a str,
+        profile: &'a Value,
         version: f64,
-        cancel: &Cancel,
-    ) -> Result<Option<Outcome>> {
-        let value = |key: &str| part(job, key).unwrap_or_default();
-        let (id, role, objective) = (value("id"), value("role"), value("objective"));
-        let case_id = part(job, "case_id").filter(|c| !c.is_empty());
-        let origin = match &case_id {
-            Some(case_id) => {
-                let query = "SELECT kind,source,title,source_key FROM assistant_cases WHERE id=$1 AND project_id=$2";
-                let params = vec![case_id.as_str().into(), project.into()];
-                self.row(query.to_owned(), params).await?
-            }
-            None => None,
-        };
-        let asked = origin.clone().unwrap_or(JsValue::Null);
-        let live = self
-            .desk
-            .live_evidence(project, &asked, &objective, cancel)
-            .await?;
-        let kind = origin.as_ref().and_then(|o| part(o, "kind"));
-        let kind = kind.as_deref();
-        let source = Data::new(origin.as_ref().and_then(|o| o.get("source")));
-        if kind == Some("jira") {
-            let gone = live.status == Status::NotVisible || live.resolved == Some(true);
-            let key = value("request_key");
-            if gone && (key.starts_with("attention/") || key.starts_with("child/")) {
-                let summary = if live.status == Status::NotVisible {
-                    live.detail.clone()
-                } else {
-                    "Jira confirmó que la tarea ya se cerró.".to_owned()
-                };
-                self.change(
+        cancel: &'a Cancel,
+    ) -> Reply<'a, Option<Outcome>, Error> {
+        Box::pin(async move {
+            let value = |key: &str| part(job, key).unwrap_or_default();
+            let (id, role, objective) = (value("id"), value("role"), value("objective"));
+            let case_id = part(job, "case_id").filter(|c| !c.is_empty());
+            let origin = match &case_id {
+                Some(case_id) => {
+                    let query = "SELECT kind,source,title,source_key FROM assistant_cases WHERE id=$1 AND project_id=$2";
+                    let params = vec![case_id.as_str().into(), project.into()];
+                    self.row(query.to_owned(), params).await?
+                }
+                None => None,
+            };
+            let asked = origin.clone().unwrap_or(JsValue::Null);
+            let live = self
+                .desk
+                .live_evidence(project, &asked, &objective, cancel)
+                .await?;
+            let kind = origin.as_ref().and_then(|o| part(o, "kind"));
+            let kind = kind.as_deref();
+            let source = Data::new(origin.as_ref().and_then(|o| o.get("source")));
+            if kind == Some("jira") {
+                let gone = live.status == Status::NotVisible || live.resolved == Some(true);
+                let key = value("request_key");
+                if gone && (key.starts_with("attention/") || key.starts_with("child/")) {
+                    let summary = if live.status == Status::NotVisible {
+                        live.detail.clone()
+                    } else {
+                        "Jira confirmó que la tarea ya se cerró.".to_owned()
+                    };
+                    self.change(
                     "UPDATE assistant_work SET state='cancelled',lease_pid=NULL,result=$2,updated_at=now() WHERE id=$1 AND state='running'",
                     vec![id.into(), Param::Json(js(json!({ "summary": summary })))],
                 )
                 .await?;
-                return Ok(None);
+                    return Ok(None);
+                }
+                if live.status != Status::Verified {
+                    return Err(refused(409, live.detail.clone()));
+                }
             }
-            if live.status != Status::Verified {
-                return Err(refused(409, live.detail.clone()));
-            }
-        }
-        let needs_memory =
-            kind != Some("jira") && !(kind == Some("slack") && !live.evidence.is_empty());
-        let memory = if needs_memory {
-            let exclude = Exclude {
-                jira: live.status != Status::NotApplicable,
-                ..Exclude::default()
+            let needs_memory =
+                kind != Some("jira") && !(kind == Some("slack") && !live.evidence.is_empty());
+            let memory = if needs_memory {
+                let exclude = Exclude {
+                    jira: live.status != Status::NotApplicable,
+                    ..Exclude::default()
+                };
+                self.desk.lookup(project, &objective, exclude).await?
+            } else {
+                Vec::new()
             };
-            self.desk.lookup(project, &objective, exclude).await?
-        } else {
-            Vec::new()
-        };
-        let contracts = self.desk.contract_evidence(project).await?;
-        if kind == Some("contract") {
-            let contract = source.string("contract_id").unwrap_or_default();
-            let wanted = format!("notion/{contract}");
-            let confirmed = contracts
-                .iter()
-                .any(|e| part(e, "id").as_deref() == Some(wanted.as_str()));
-            if !confirmed {
-                return Err(refused(
-                    409,
-                    "Notion no pudo confirmar este contrato del área",
-                ));
+            let contracts = self.desk.contract_evidence(project).await?;
+            if kind == Some("contract") {
+                let contract = source.string("contract_id").unwrap_or_default();
+                let wanted = format!("notion/{contract}");
+                let confirmed = contracts
+                    .iter()
+                    .any(|e| part(e, "id").as_deref() == Some(wanted.as_str()));
+                if !confirmed {
+                    return Err(refused(
+                        409,
+                        "Notion no pudo confirmar este contrato del área",
+                    ));
+                }
             }
-        }
-        let activities = if contracts.is_empty() {
-            Vec::new()
-        } else {
-            self.desk.activities(project).await?
-        };
-        let contract_hash = (!contracts.is_empty()).then(|| {
-            digest(&JsValue::Array(vec![
-                JsValue::Array(contracts.clone()),
-                JsValue::Array(activities.clone()),
-            ]))
-        });
-        let timed = !contracts.is_empty();
-        let mut sources: Vec<JsValue> = Vec::new();
-        for entry in [live.evidence.clone(), contracts, memory, activities].concat() {
-            if !sources
-                .iter()
-                .any(|known| part(known, "id") == part(&entry, "id"))
-            {
-                sources.push(entry);
-            }
-        }
-        let context = shareable(self.model.as_ref(), sources).await?;
-        let engineering = job
-            .get("scope")
-            .and_then(|scope| scope.get("engineering"))
-            .map(JsValue::to_serde)
-            .and_then(|scope| WorkScope::from_json(&scope));
-        let checkpoint = parsed(job.get("checkpoint"));
-        if role == "developer"
-            && let Some(scope) = engineering
-        {
-            let allowed = scope_for(&self.store.context.db, project, profile, cancel).await?;
-            let same = allowed.is_some_and(|allowed| {
-                allowed.repository == scope.repository
-                    && allowed.files == scope.files
-                    && allowed.verify == scope.verify
+            let activities = if contracts.is_empty() {
+                Vec::new()
+            } else {
+                self.desk.activities(project).await?
+            };
+            let contract_hash = (!contracts.is_empty()).then(|| {
+                digest(&JsValue::Array(vec![
+                    JsValue::Array(contracts.clone()),
+                    JsValue::Array(activities.clone()),
+                ]))
             });
-            if !same {
-                return Err(refused(409, "El alcance de desarrollo cambió"));
+            let timed = !contracts.is_empty();
+            let mut sources: Vec<JsValue> = Vec::new();
+            for entry in [live.evidence.clone(), contracts, memory, activities].concat() {
+                if !sources
+                    .iter()
+                    .any(|known| part(known, "id") == part(&entry, "id"))
+                {
+                    sources.push(entry);
+                }
             }
+            let context = shareable(self.model.as_ref(), sources).await?;
+            let engineering = job
+                .get("scope")
+                .and_then(|scope| scope.get("engineering"))
+                .map(JsValue::to_serde)
+                .and_then(|scope| WorkScope::from_json(&scope));
+            let checkpoint = parsed(job.get("checkpoint"));
+            if role == "developer"
+                && let Some(scope) = engineering
+            {
+                let allowed = scope_for(&self.store.context.db, project, profile, cancel).await?;
+                let same = allowed.is_some_and(|allowed| {
+                    allowed.repository == scope.repository
+                        && allowed.files == scope.files
+                        && allowed.verify == scope.verify
+                });
+                if !same {
+                    return Err(refused(409, "El alcance de desarrollo cambió"));
+                }
+                let saved = Saved {
+                    queue: self,
+                    id: &id,
+                    version,
+                    cancel,
+                };
+                let development = Development {
+                    id: &id,
+                    project,
+                    objective: &objective,
+                    profile,
+                    scope: &scope,
+                    directory: &self.directory,
+                    home: &self.store.context.host.home,
+                    context: &context,
+                    checkpoint,
+                };
+                let result = develop(development, self.model.as_ref(), &saved, cancel).await?;
+                return Ok(Some(Outcome { result, context }));
+            }
+            let known = checkpoint["contract_hash"].as_str() == contract_hash.as_deref();
+            let kept =
+                Some(&checkpoint["answer"]).filter(|a| known && truthy(Some(&js((*a).clone()))));
+            let answer = match kept {
+                Some(answer) => answer.clone(),
+                None => {
+                    let mut case = vec![];
+                    if let Some(origin) = &origin {
+                        let mut entries = vec![
+                            (
+                                "kind".into(),
+                                word(&part(origin, "kind").unwrap_or_default()),
+                            ),
+                            (
+                                "title".into(),
+                                word(&part(origin, "title").unwrap_or_default()),
+                            ),
+                        ];
+                        for (name, field) in [("key", "issue_key"), ("url", "url")] {
+                            if let Some(value) = source.get(field) {
+                                entries.push((name.into(), value.clone()));
+                            }
+                        }
+                        case.push(("case".into(), JsValue::Object(entries)));
+                    }
+                    let mut input = vec![
+                        ("role".into(), word(&role)),
+                        ("objective".into(), word(&objective)),
+                    ];
+                    input.extend(case);
+                    input.push(("evidence".into(), JsValue::Array(context.clone())));
+                    if timed {
+                        input.push(("timeline".into(), word(TIMELINE)));
+                    }
+                    let remote_allowed = context.iter().all(|e| truthy(e.get("remote")))
+                        && source.value().get("remote") != Some(&JsValue::Bool(false))
+                        && live.remote != Some(false);
+                    let turn = Turn {
+                        role: &role,
+                        project,
+                        profile,
+                        prompt: ROLE_PROMPT,
+                        input: JsValue::Object(input),
+                        expected: Expected::Work {
+                            citations: citation_ids(&context),
+                        },
+                        remote_allowed,
+                        owner: false,
+                        conversation: None,
+                        team: true,
+                        worktree: None,
+                    };
+                    self.model.run(turn, cancel).await?.to_serde()
+                }
+            };
+            let answer = WORK_ANSWER.parse(Some(&answer))?;
+            let cited: Vec<&str> = answer["citations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let ids = citation_ids(&context);
+            if !cited.iter().all(|id| ids.iter().any(|known| known == id)) {
+                return Err(refused(409, "La microtarea citó fuentes desconocidas"));
+            }
+            let mut kept = json!({ "answer": answer });
+            kept["contract_hash"] = json!(contract_hash);
             let saved = Saved {
                 queue: self,
                 id: &id,
                 version,
                 cancel,
             };
-            let development = Development {
-                id: &id,
-                project,
-                objective: &objective,
-                profile,
-                scope: &scope,
-                directory: &self.directory,
-                home: &self.store.context.host.home,
-                context: &context,
-                checkpoint,
-            };
-            let result = develop(development, self.model.as_ref(), &saved, cancel).await?;
-            return Ok(Some(Outcome { result, context }));
-        }
-        let known = checkpoint["contract_hash"].as_str() == contract_hash.as_deref();
-        let kept = Some(&checkpoint["answer"]).filter(|a| known && truthy(Some(&js((*a).clone()))));
-        let answer = match kept {
-            Some(answer) => answer.clone(),
-            None => {
-                let mut case = vec![];
-                if let Some(origin) = &origin {
-                    let mut entries = vec![
-                        (
-                            "kind".into(),
-                            word(&part(origin, "kind").unwrap_or_default()),
-                        ),
-                        (
-                            "title".into(),
-                            word(&part(origin, "title").unwrap_or_default()),
-                        ),
-                    ];
-                    for (name, field) in [("key", "issue_key"), ("url", "url")] {
-                        if let Some(value) = source.get(field) {
-                            entries.push((name.into(), value.clone()));
-                        }
+            saved.save(&kept).await?;
+            let delegated = job.get("scope").is_some_and(|s| truthy(s.get("child")));
+            if !delegated {
+                let children = answer["delegate"].as_array().cloned().unwrap_or_default();
+                for (index, child) in children.iter().enumerate() {
+                    let role = child["role"].as_str().unwrap_or_default();
+                    if role == "developer"
+                        && let Some(case_id) = &case_id
+                        && !self.owns(case_id, profile).await?
+                    {
+                        continue;
                     }
-                    case.push(("case".into(), JsValue::Object(entries)));
+                    let key = format!("child/{id}/{index}");
+                    let delegated = Job {
+                        role,
+                        objective: child["objective"].as_str().unwrap_or_default(),
+                        key: &key,
+                        case_id: case_id.as_deref(),
+                        child: true,
+                    };
+                    self.enqueue(project, profile, version, delegated, cancel)
+                        .await?;
                 }
-                let mut input = vec![
-                    ("role".into(), word(&role)),
-                    ("objective".into(), word(&objective)),
-                ];
-                input.extend(case);
-                input.push(("evidence".into(), JsValue::Array(context.clone())));
-                if timed {
-                    input.push(("timeline".into(), word(TIMELINE)));
-                }
-                let remote_allowed = context.iter().all(|e| truthy(e.get("remote")))
-                    && source.value().get("remote") != Some(&JsValue::Bool(false))
-                    && live.remote != Some(false);
-                let turn = Turn {
-                    role: &role,
-                    project,
-                    profile,
-                    prompt: ROLE_PROMPT,
-                    input: JsValue::Object(input),
-                    expected: Expected::Work {
-                        citations: citation_ids(&context),
-                    },
-                    remote_allowed,
-                    owner: false,
-                    conversation: None,
-                    team: true,
-                    worktree: None,
-                };
-                self.model.run(turn, cancel).await?.to_serde()
             }
-        };
-        let answer = WORK_ANSWER.parse(Some(&answer))?;
-        let cited: Vec<&str> = answer["citations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let ids = citation_ids(&context);
-        if !cited.iter().all(|id| ids.iter().any(|known| known == id)) {
-            return Err(refused(409, "La microtarea citó fuentes desconocidas"));
-        }
-        let mut kept = json!({ "answer": answer });
-        kept["contract_hash"] = json!(contract_hash);
-        let saved = Saved {
-            queue: self,
-            id: &id,
-            version,
-            cancel,
-        };
-        saved.save(&kept).await?;
-        let delegated = job.get("scope").is_some_and(|s| truthy(s.get("child")));
-        if !delegated {
-            let children = answer["delegate"].as_array().cloned().unwrap_or_default();
-            for (index, child) in children.iter().enumerate() {
-                let role = child["role"].as_str().unwrap_or_default();
-                if role == "developer"
-                    && let Some(case_id) = &case_id
-                    && !self.owns(case_id, profile).await?
-                {
-                    continue;
-                }
-                let key = format!("child/{id}/{index}");
-                let delegated = Job {
-                    role,
-                    objective: child["objective"].as_str().unwrap_or_default(),
-                    key: &key,
-                    case_id: case_id.as_deref(),
-                    child: true,
-                };
-                self.enqueue(project, profile, version, delegated, cancel)
-                    .await?;
-            }
-        }
-        let evidence: Vec<Value> = context
-            .iter()
-            .filter(|e| part(e, "id").is_some_and(|id| cited.contains(&id.as_str())))
-            .map(JsValue::to_serde)
-            .collect();
-        let result = json!({
-            "summary": answer["summary"],
-            "criteria": answer["criteria"],
-            "missing": answer["missing"],
-            "evidence": evidence,
-        });
-        Ok(Some(Outcome { result, context }))
+            let evidence: Vec<Value> = context
+                .iter()
+                .filter(|e| part(e, "id").is_some_and(|id| cited.contains(&id.as_str())))
+                .map(JsValue::to_serde)
+                .collect();
+            let result = json!({
+                "summary": answer["summary"],
+                "criteria": answer["criteria"],
+                "missing": answer["missing"],
+                "evidence": evidence,
+            });
+            Ok(Some(Outcome { result, context }))
+        })
     }
 
     /// Whether a case is a ticket of the owner, the only one a developer may be delegated.

@@ -1,7 +1,6 @@
 //! Clock and lifecycle of the runs of the schedules.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -180,7 +179,7 @@ pub struct Runtime {
     changes: Mutex<Option<watch::Receiver<u64>>>,
     /// Once what a previous process left is in order.
     settled: (CancelHandle, Cancel),
-    closing: AtomicBool,
+    leaving: (CancelHandle, Cancel),
     clock: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -336,7 +335,7 @@ impl Runtime {
             wake: Notify::new(),
             changes: Mutex::default(),
             settled: Cancel::pair(),
-            closing: AtomicBool::new(false),
+            leaving: Cancel::pair(),
             clock: Mutex::default(),
         });
         if let Some(effects) = effects {
@@ -466,8 +465,12 @@ impl Runtime {
     /// Puts in order what a previous process left and makes the first pass.
     pub async fn begin(self: &Arc<Self>) {
         locked(&self.state).open = true;
-        // What could not be reconciled is offered again on the next start.
-        let _ = self.reconcile_orphans().await;
+        // What could not be reconciled is offered again on the next start, and so is what is left
+        // when the Hub leaves meanwhile.
+        tokio::select! {
+            _ = self.reconcile_orphans() => {}
+            () = self.leaving.1.cancelled() => return,
+        }
         self.settled.0.cancel();
         // A failed pass is retried by the next one.
         let _ = self.tick().await;
@@ -486,20 +489,20 @@ impl Runtime {
     /// Starts the clock. A second call does nothing.
     pub fn start(self: &Arc<Self>) {
         let mut clock = locked(&self.clock);
-        if clock.is_some() || self.closing.load(Ordering::SeqCst) {
+        if clock.is_some() || self.leaving.1.is_cancelled() {
             return;
         }
         let runtime = self.clone();
         let mut changes = locked(&self.changes).take();
         *clock = Some(tokio::spawn(async move {
             runtime.begin().await;
-            while !runtime.closing.load(Ordering::SeqCst) {
+            while !runtime.leaving.1.is_cancelled() {
                 tokio::select! {
                     () = tokio::time::sleep(TICK) => {}
                     () = runtime.wake.notified() => {}
                     () = moved(&mut changes) => {}
                 }
-                if !runtime.closing.load(Ordering::SeqCst) {
+                if !runtime.leaving.1.is_cancelled() {
                     // A failed pass is retried by the next one.
                     let _ = runtime.tick().await;
                 }
@@ -512,7 +515,7 @@ impl Runtime {
     }
 
     pub async fn close(&self) {
-        self.closing.store(true, Ordering::SeqCst);
+        self.leaving.0.cancel();
         self.wake.notify_one();
         locked(&self.state).open = false;
         let clock = locked(&self.clock).take();

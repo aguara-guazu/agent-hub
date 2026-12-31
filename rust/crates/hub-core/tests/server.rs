@@ -186,7 +186,10 @@ impl Side {
         if let Some(change) = what.strip_prefix("SQL ") {
             let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
             let memory = rusqlite::Connection::open(memory).unwrap();
-            return format!("SQL {}", memory.execute(change, []).unwrap());
+            let changed = memory.execute(change, []).unwrap();
+            // What is only cleaned depends on the time that each took.
+            let is_told = !change.starts_with("DELETE");
+            return format!("SQL {}", if is_told { changed } else { 0 });
         }
         match &*what {
             "HOLD" => {
@@ -413,10 +416,20 @@ fn theirs() -> Command {
     server
 }
 
+/// The hub also looks where Homebrew installs, and the program of the person is not for the tests.
+#[cfg(unix)]
+fn stand_in(program: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(program, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 impl Program {
     fn command(mut server: Command, folder: &Path, console: &Path, port: u16) -> Command {
         let temporary = folder.join("tmp");
         std::fs::create_dir_all(&temporary).unwrap();
+        #[cfg(unix)]
+        stand_in(&temporary.join("opencode"));
         server.env_clear();
         // Windows does not start a program without it.
         server.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
@@ -1617,6 +1630,185 @@ fn both_servers_run_what_is_scheduled() {
             lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
         std::fs::write(kept, lines.collect::<String>()).unwrap();
     }
+    let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// The settings of the assistants, a conversation that a program of the computer answers, their
+/// work, and what is left of them when their module or another one is off.
+#[cfg(unix)]
+#[test]
+fn both_servers_keep_the_assistants() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pages = Folder::new("assistants-pages");
+    console(&pages.0);
+    let asks = |what: &str| person(what, Value::Null);
+    let module = |name: &str, on: bool| {
+        person(
+            &format!("PUT /api/modules/{name}"),
+            json!({ "enabled": on }),
+        )
+    };
+    let made = |title: &str, name: &str, data: Value| {
+        let input = json!({ "kind": "project", "title": title, "data": data });
+        let body = json!({ "operation": "create_entity", "input": input });
+        json!(["POST /api/memory/call", body, { "as": "owner", "save": { name: "/id" } }])
+    };
+    let unknown = "00000000-0000-4000-8000-000000000001";
+    let config = json!({ "active": true, "roles": ["secretary", "pm"], "repository": "" });
+    let profile = |project: &str, version: u32, config: &Value| {
+        let body = json!({ "version": version, "config": config });
+        person(&format!("PUT /api/assistants/projects/{project}"), body)
+    };
+    let says = |text: &str, more: Value| {
+        let mut body = json!({ "text": text });
+        let more = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(more);
+        body
+    };
+    let everything = || {
+        [
+            asks("GET /api/assistants/settings"),
+            asks("GET /api/assistants/projects"),
+            asks("GET /api/assistants/projects/{{faro}}"),
+            asks("GET /api/assistants/projects/{{faro}}/chat"),
+            asks("GET /api/assistants/chat"),
+            asks("GET /api/assistants/inbox?state=attention"),
+            asks("GET /api/assistants/inbox?project={{faro}}&limit=5&q=nada"),
+            asks("GET /api/assistants/work"),
+            asks("GET /api/assistants/work/{{faro}}"),
+            asks("GET /api/assistants/notices"),
+        ]
+    };
+    let mut asked = vec![json!(["GET /api/assistants/settings", null, {}])];
+    asked.extend(everything().into_iter().take(2));
+    asked.extend([
+        made("Faro", "faro", json!({ "aliases": ["El faro"] })),
+        made("Libre", "free", json!({})),
+        profile("{{faro}}", 0, &config),
+        profile("{{faro}}", 0, &config),
+        profile("{{free}}", 0, &json!({ "active": true, "roles": [] })),
+        profile(unknown, 0, &config),
+        asks(&format!("GET /api/assistants/projects/{unknown}")),
+        asks("GET /api/assistants/projects/otro"),
+        person("PUT /api/assistants/settings", json!({ "version": 0, "config": { "timezone": "America/Argentina/Buenos_Aires", "style": "Breve" } })),
+        person("PUT /api/assistants/settings", json!({ "version": 9, "config": {} })),
+    ]);
+    asked.extend(everything());
+    let chat = "POST /api/assistants/projects/{{faro}}/chat";
+    asked.extend([
+        // Nobody chose who answers.
+        person(chat, says("¿Qué hay?", json!({}))),
+        json!(["SQL INSERT INTO settings(key,value) VALUES('ai','{\"extraction\":\"claude_code\",\"extraction_model\":\"m1\",\"remote_processing_enabled\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value", null]),
+        person(chat, says("¿Qué hay?", json!({ "request_id": unknown }))),
+        person(chat, says("¿Qué hay?", json!({ "request_id": unknown }))),
+        person(chat, says("", json!({}))),
+        person("POST /api/assistants/chat", says("¿Cómo viene todo?", json!({}))),
+        person("POST /api/assistants/work/{{faro}}", json!({ "role": "pm", "objective": "Ordenar", "request_id": unknown })),
+        person("POST /api/assistants/work/{{faro}}", json!({ "role": "nadie", "objective": "Ordenar", "request_id": unknown })),
+        json!(["WAIT SELECT count(*)>0 AND count(*)=sum(state IN ('done','failed','blocked')) FROM assistant_work", null]),
+        person(&format!("POST /api/assistants/work/{{{{faro}}}}/{unknown}/retry"), json!({})),
+        person("POST /api/assistants/cases/dismiss", json!({ "ids": [unknown] })),
+        person("POST /api/assistants/cases/restore", json!({ "ids": [] })),
+        asks(&format!("GET /api/assistants/cases/{unknown}")),
+        person(&format!("POST /api/assistants/slack/{unknown}/approve"), json!({ "revision": 1 })),
+        person("POST /api/assistants/notices/claim", json!({ "consumer": unknown })),
+        asks(&format!("GET /api/assistants/notices/{unknown}")),
+        person(&format!("POST /api/assistants/notices/{unknown}/seen"), json!({ "revision": 1 })),
+        person("POST /api/assistants/projects/{{faro}}/shadow", json!({})),
+        person("POST /api/assistants/automations/{{faro}}/close/compare", json!({})),
+        person("POST /api/assistants/scan", json!({})),
+        person("POST /api/assistants/projects/{{faro}}/scan", json!({})),
+    ]);
+    asked.extend(everything());
+    let kept = json!([
+        "ROWS SELECT role,state,objective,attempts,result FROM assistant_work ORDER BY rowid",
+        null
+    ]);
+    asked.push(kept.clone());
+    let unseen = json!([
+        "SQL UPDATE assistant_profiles SET last_scan=NULL,last_error=NULL",
+        null
+    ]);
+    // A change of a module cuts the review in course, and which one that is depends on the moment.
+    let reviewed = json!([
+        "WAIT SELECT count(*)>0 AND count(*)=count(last_scan) FROM assistant_profiles",
+        null
+    ]);
+    for name in ["assistants", "memory", "connections", "agents", "mcp"] {
+        asked.extend([unseen.clone(), module(name, false)]);
+        if !["assistants", "memory"].contains(&name) {
+            asked.push(reviewed.clone());
+        }
+        asked.extend(everything());
+        asked.push(person(chat, says("¿Y ahora?", json!({}))));
+        asked.extend([unseen.clone(), module(name, true), reviewed.clone()]);
+        asked.push(asks("GET /api/assistants/projects"));
+    }
+    asked.extend([
+        person(chat, says("Delegá esto", json!({}))),
+        json!([
+            "ROWS SELECT role,objective,scope FROM assistant_work ORDER BY rowid",
+            null
+        ]),
+        person(
+            "POST /api/memory/call",
+            json!({ "operation": "delete_entity", "input": { "id": "{{faro}}" } }),
+        ),
+    ]);
+    asked.extend(everything());
+    asked.push(kept);
+    let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
+    let asked = JsValue::Array(asked);
+    let run = |server: Command, name: &str| {
+        let folder = Folder::new(name);
+        let claude = folder.0.join("tmp/claude");
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        let answered = |output: Value| {
+            json!({
+                "type": "result", "subtype": "success", "session_id": "s1",
+                "usage": { "input_tokens": 3, "output_tokens": 6 }, "structured_output": output,
+            })
+        };
+        let plain = answered(json!({ "reply": "Todo en orden" }));
+        let task = json!({ "role": "secretary", "objective": "Seguir con esto" });
+        let handed = answered(json!({ "reply": "Lo delego", "delegate": task }));
+        let worked = answered(json!({
+            "summary": "Ordenado", "criteria": ["Uno"], "missing": [], "citations": [], "delegate": [],
+        }));
+        let script = format!(
+            "#!/bin/sh\necho turn >> \"$HOME/told\"\nasked=$(/bin/cat)\ncase \"$*\" in\n\
+             *'\"summary\"'*) echo '{worked}'; exit ;;\nesac\ncase \"$asked\" in\n\
+             *Delegá*) echo '{handed}' ;;\n*) echo '{plain}' ;;\nesac\n"
+        );
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+        let moments = r#"(?<="lease_pid":)\d+|(?<="snapshot":")\w{64}|(?<=\d\d/\d\d · )\d\d:\d\d"#;
+        let moments = Regex::new(moments).unwrap();
+        let seen = answers(server, &folder.0, &pages.0, &asked);
+        let seen = seen
+            .iter()
+            .map(|answer| moments.replace_all(answer, "MOMENT"));
+        let mut seen: Vec<String> = seen.collect();
+        let told = std::fs::read_to_string(folder.0.join("told")).unwrap_or_default();
+        seen.push(format!("{} turns", told.lines().count()));
+        seen
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "assistants-theirs"));
+        (run(ours(), "assistants-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("ASSISTANTS_TRACE") {
+        let steps = items(&asked).iter().map(stringify);
+        let steps = steps.chain(["turns".to_owned()]);
+        let lines = steps.zip(ours.iter().zip(&theirs));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        std::fs::write(kept, lines.collect::<String>()).unwrap();
+    }
+    assert_eq!(ours.last(), theirs.last());
     let different = compare(&asked, ours, theirs, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));

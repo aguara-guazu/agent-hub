@@ -13,7 +13,7 @@ use hub_store::Transaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ai::NATIVE_EMBEDDING_MODEL;
+use crate::ai::{Infer, NATIVE_EMBEDDING_MODEL};
 use crate::connectors::google_auth::GoogleAuth;
 use crate::connectors::http::Web;
 use crate::data::{js, object};
@@ -26,6 +26,7 @@ use crate::module::{
 use crate::projects::{listing, sources};
 use crate::store::Store;
 use crate::transcriptions::media::{self, Asked, MODELS};
+use crate::transcriptions::recording::Recorder;
 use crate::transcriptions::recordings::{self, RecordingSettings, SETTINGS_PATCH};
 use crate::transcriptions::runtime::MediaEngines;
 use crate::transcriptions::settings::{MEDIA, MediaSettings};
@@ -123,6 +124,7 @@ pub struct Transcriptions {
     engines: Arc<dyn Engines>,
     upcoming: Option<Arc<Upcoming>>,
     runtime: Option<Arc<dyn MediaEngines>>,
+    naming: Option<Arc<dyn Infer>>,
 }
 
 #[derive(Deserialize)]
@@ -164,12 +166,19 @@ impl Transcriptions {
             engines,
             upcoming: None,
             runtime: None,
+            naming: None,
         }
     }
 
     /// Lets the queued files be read with the local models. Without it their jobs stay queued.
     pub fn running(mut self, runtime: Arc<dyn MediaEngines>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    /// Proposes names for the voices of a recorded meeting with the model that extracts.
+    pub fn naming(mut self, infer: Arc<dyn Infer>) -> Self {
+        self.naming = Some(infer);
         self
     }
 
@@ -381,7 +390,7 @@ impl Module for Transcriptions {
 
     fn jobs(&self) -> &'static [&'static str] {
         match self.runtime {
-            Some(_) => &["media"],
+            Some(_) => &["media", "recording"],
             None => &[],
         }
     }
@@ -392,7 +401,19 @@ impl Module for Transcriptions {
                 .runtime
                 .as_deref()
                 .ok_or_else(ContractError::internal)?;
-            let told = processing::run(&self.store, &*self.engines, runtime, job, run).await?;
+            let told = match job.kind.as_str() {
+                "recording" => {
+                    let recorder = Recorder {
+                        store: &self.store,
+                        engines: &*self.engines,
+                        runtime,
+                        infer: self.naming.as_deref(),
+                        run,
+                    };
+                    recorder.process(job).await?
+                }
+                _ => processing::run(&self.store, &*self.engines, runtime, job, run).await?,
+            };
             run.progress(told).await?;
             Ok(JobEnd::Completed)
         })

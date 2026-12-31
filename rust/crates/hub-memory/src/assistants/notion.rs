@@ -399,6 +399,10 @@ impl ContractTracker {
         self.store.context.clock.now_ms()
     }
 
+    pub fn enabled(&self) -> bool {
+        (self.enabled)()
+    }
+
     pub fn invalidate(&self) {
         let mut state = self.state();
         state.abort.0.cancel();

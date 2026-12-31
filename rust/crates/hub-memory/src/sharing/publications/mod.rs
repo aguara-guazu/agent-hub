@@ -224,11 +224,14 @@ impl Book<'_, '_> {
             .enumerate()
             .map(|(at, row)| (text(row, "id"), at))
             .collect();
+        // From its fragments: starting at the facts walks those of the whole memory for each source.
         let facts = self.sql.query(
-            "SELECT DISTINCT e.id,e.data FROM entities e JOIN evidence ev ON ev.entity_id=e.id
-             JOIN fragments f ON f.id=ev.fragment_id WHERE f.version_id=$1 AND e.kind='fact' AND \
-             COALESCE(e.data->>'stale',0) NOT IN(1,'true')
-             AND COALESCE(e.data->>'review_state','pending')<>'rejected'",
+            "SELECT e.id,e.data FROM entities e WHERE +e.kind='fact' AND e.id IN (
+               SELECT ev.entity_id FROM fragments f CROSS JOIN evidence ev ON ev.fragment_id=f.id
+               WHERE f.version_id=$1)
+             AND COALESCE(e.data->>'stale',0) NOT IN(1,'true')
+             AND COALESCE(e.data->>'review_state','pending')<>'rejected'
+             ORDER BY e.data->>'stale',e.rowid",
             &[version.as_str().into()],
         )?;
         let mut shared = Vec::new();
