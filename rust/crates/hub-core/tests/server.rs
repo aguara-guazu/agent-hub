@@ -416,10 +416,20 @@ fn theirs() -> Command {
     server
 }
 
+/// The hub also looks where Homebrew installs, and the program of the person is not for the tests.
+#[cfg(unix)]
+fn stand_in(program: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(program, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 impl Program {
     fn command(mut server: Command, folder: &Path, console: &Path, port: u16) -> Command {
         let temporary = folder.join("tmp");
         std::fs::create_dir_all(&temporary).unwrap();
+        #[cfg(unix)]
+        stand_in(&temporary.join("opencode"));
         server.env_clear();
         // Windows does not start a program without it.
         server.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));

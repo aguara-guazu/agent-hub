@@ -22,6 +22,12 @@ use hub_memory::{
 use hub_store::vault::Vault;
 use hub_store::{Database, DatabaseOptions, Transaction};
 
+/// A folder as it is written inside a JSON text.
+pub fn in_json(path: &Path) -> String {
+    let text = serde_json::Value::from(path.to_str().unwrap()).to_string();
+    text[1..text.len() - 1].to_owned()
+}
+
 pub struct AllOn;
 
 impl Switches for AllOn {

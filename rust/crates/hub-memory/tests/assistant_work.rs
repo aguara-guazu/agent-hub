@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{context, fixtures, repository};
+use common::{context, fixtures, in_json, repository};
 use hub_contracts::ContractError;
 use hub_contracts::assistants::PROFILE;
 use hub_contracts::modules::ModuleId;
@@ -244,6 +244,8 @@ async fn run(
     Ok(JsValue::Null)
 }
 
+const NO_ID: &str = "00000000-0000-4000-8000-000000000000";
+
 fn is_hex(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -278,8 +280,10 @@ fn level(value: &Value, base: &str) -> Value {
                     let bare =
                         word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
                     let rest = &word[bare.len()..];
-                    let random = bare.len() == 36
-                        && uuid::Uuid::parse_str(bare).is_ok()
+                    // The long texts are cut, also in the middle of one.
+                    let whole = format!("{bare}{}", &NO_ID[bare.len().min(36)..]);
+                    let random = bare.len() > 8
+                        && uuid::Uuid::parse_str(&whole).is_ok()
                         && !bare.contains("-1111-4111-8111-");
                     let commit = is_hex(bare) && bare != base;
                     let temp = bare.starts_with("hub-verify-");
@@ -347,13 +351,13 @@ fn placed(steps: &[Value], side: &Path) -> Vec<Value> {
     let repo = side.join("repo");
     let text = serde_json::to_string(steps)
         .unwrap()
-        .replace("$REPO", repo.to_str().unwrap())
-        .replace("$SIDE", side.to_str().unwrap());
+        .replace("$REPO", &in_json(&repo))
+        .replace("$SIDE", &in_json(side));
     serde_json::from_str(&text).unwrap()
 }
 
 fn line(value: &Value, side: &Path, base: &str) -> String {
-    let text = stringify(&JsValue::from(value)).replace(side.to_str().unwrap(), "$SIDE");
+    let text = stringify(&JsValue::from(value)).replace(&in_json(side), "$SIDE");
     stringify(&JsValue::from(&level(
         &parse(&text).unwrap().to_serde(),
         base,
@@ -395,7 +399,7 @@ async fn ours(side: &Path, steps: &[Value], base: &str) -> Vec<String> {
 async fn compare(steps: &[Value]) -> Vec<String> {
     let folder = std::env::temp_dir().join(format!("hub-work-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&folder).unwrap();
-    let folder: PathBuf = folder.canonicalize().unwrap();
+    let folder: PathBuf = hub_js::path::realpath_promises(&folder).unwrap();
     let (mine, theirs) = (folder.join("aaaa"), folder.join("bbbb"));
     let base = checkout(&mine);
     assert_eq!(base, checkout(&theirs));

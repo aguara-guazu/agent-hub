@@ -34,9 +34,11 @@ fn places_things_as_the_reference() {
     );
     let binaries = Path::new("/x/Agent Hub.app/Contents/MacOS");
     let paths = resolve(binaries, resources, "macos");
+    // `node` writes the paths of this system with its own bar.
+    let bars = |path: &str| path.replace('\\', "/");
     assert_eq!(
-        paths.console.join("index.html").to_str().unwrap(),
-        expected["console"]
+        bars(paths.console.join("index.html").to_str().unwrap()),
+        bars(expected["console"].as_str().unwrap())
     );
     let icons = ["macos", "windows", "linux"].map(|system| {
         resolve(binaries, resources, system)
@@ -44,7 +46,10 @@ fn places_things_as_the_reference() {
             .display()
             .to_string()
     });
-    assert_eq!(json!(icons), expected["icons"]);
+    assert_eq!(
+        bars(&json!(icons).to_string()),
+        bars(&expected["icons"].to_string())
+    );
     assert_eq!(paths.core_command, binaries.join("agenthub-core"));
     assert_eq!(
         resolve(binaries, resources, "windows").daemon_command,
