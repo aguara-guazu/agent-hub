@@ -23,6 +23,9 @@ use hub_memory::sql::{jsons, read, write};
 use hub_memory::store::Store;
 use hub_memory::transcriptions::media::MODELS;
 use hub_memory::transcriptions::operations::Transcriptions;
+use hub_memory::transcriptions::recording_audio::{
+    Phrase, Spoken as Heard, has_speech_energy, is_echo, merge, speech_windows,
+};
 use hub_memory::transcriptions::runtime::{
     Chunk, Diarization, Embedded, MediaEngines, PageUse, PdfText, Recognized, Region, Tool, Turn,
     Voiceprint,
@@ -578,4 +581,61 @@ async fn the_same_recordings_become_the_same_meetings_as_1_0_3() {
     assert!(different.is_empty(), "{}", different.join("\n"));
     db.close();
     fs::remove_dir_all(base).unwrap();
+}
+
+fn phrase(start: f64, end: f64, text: &str) -> Phrase {
+    Phrase {
+        start,
+        end,
+        text: text.into(),
+    }
+}
+
+/// The values at which each rule changes what is kept, as the comparisons of 1.0.3 read them.
+#[test]
+fn the_exact_limits_of_the_audio_rules_are_those_of_1_0_3() {
+    // Three tenths of a second of sound are speech; a sample less is not.
+    assert!(has_speech_energy(&vec![0.5; 4_800]));
+    assert!(!has_speech_energy(&vec![0.5; 4_799]));
+
+    // Pauses of three seconds are joined, up to windows of thirty.
+    let region = |start: f64, end: f64| Region { start, end };
+    let windows = |regions: &[Region]| speech_windows(regions, 100.0).len();
+    assert_eq!(windows(&[region(0.0, 0.85), region(4.15, 5.0)]), 1);
+    assert_eq!(windows(&[region(0.0, 0.85), region(4.16, 5.0)]), 2);
+    assert_eq!(windows(&[region(0.0, 9.0), region(10.0, 29.85)]), 1);
+    assert_eq!(windows(&[region(0.0, 9.0), region(10.0, 29.86)]), 2);
+
+    // An echo has three words or more, seven of ten said by the call within three seconds.
+    let echo = |own: &str, other: (f64, f64, &str)| {
+        is_echo(
+            &phrase(10.0, 12.0, own),
+            &[phrase(other.0, other.1, other.2)],
+        )
+    };
+    let said = "uno dos tres";
+    assert!(echo(said, (7.0, 7.0, said)));
+    assert!(echo(said, (15.0, 16.0, said)));
+    assert!(!echo(said, (6.0, 6.99, said)));
+    assert!(!echo(said, (15.01, 16.0, said)));
+    assert!(!echo("uno dos", (10.0, 12.0, said)));
+    let ten = "uno dos tres a b c d e f g";
+    assert!(echo(ten, (10.0, 12.0, "uno dos tres a b c d")));
+    assert!(!echo(ten, (10.0, 12.0, "uno dos tres a b c")));
+
+    // Fragments join across two seconds and while they stay under 700 units.
+    let merged = |first: &str, start: f64, second: &str| {
+        let one = |start: f64, text: &str| Heard {
+            phrase: phrase(start, start + 1.0, text),
+            track: "system",
+            voice: Some(1),
+            owner: None,
+        };
+        merge(vec![one(0.0, first), one(start, second)]).len()
+    };
+    assert_eq!(merged("a", 3.0, "b"), 1);
+    assert_eq!(merged("a", 3.01, "b"), 2);
+    let half = "a".repeat(350);
+    assert_eq!(merged(&half[1..], 1.0, &half), 1);
+    assert_eq!(merged(&half, 1.0, &half), 2);
 }
