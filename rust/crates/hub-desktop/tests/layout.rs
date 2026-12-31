@@ -36,6 +36,7 @@ fn places_things_as_the_reference() {
     let paths = resolve(binaries, resources, "macos");
     // `node` writes the paths of this system with its own bar.
     let bars = |path: &str| path.replace('\\', "/");
+    let written: Vec<String> = serde_json::from_value(expected["icons"].clone()).unwrap();
     assert_eq!(
         bars(paths.console.join("index.html").to_str().unwrap()),
         bars(expected["console"].as_str().unwrap())
@@ -47,8 +48,8 @@ fn places_things_as_the_reference() {
             .to_string()
     });
     assert_eq!(
-        bars(&json!(icons).to_string()),
-        bars(&expected["icons"].to_string())
+        icons.map(|icon| bars(&icon)).to_vec(),
+        written.iter().map(|icon| bars(icon)).collect::<Vec<_>>()
     );
     assert_eq!(paths.core_command, binaries.join("agenthub-core"));
     assert_eq!(

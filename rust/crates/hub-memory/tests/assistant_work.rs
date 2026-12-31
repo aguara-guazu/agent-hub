@@ -346,18 +346,32 @@ fn checkout(side: &Path) -> String {
     git(&repo, &["rev-parse", "HEAD"])
 }
 
-/// The steps of one side: `$REPO` and `$SIDE` are its own folders.
+/// The steps of one side: `$REPO` and `$SIDE` are its own folders, inside a JSON text when they are
+/// in a statement, and `$SHELL` is the side as a shell writes it.
 fn placed(steps: &[Value], side: &Path) -> Vec<Value> {
     let repo = side.join("repo");
-    let text = serde_json::to_string(steps)
+    let steps: Vec<Value> = steps
+        .iter()
+        .map(|step| match step["sql"].as_str() {
+            Some(statement) => json!({ "sql": statement.replace("$REPO", &in_json(&repo)) }),
+            None => step.clone(),
+        })
+        .collect();
+    let shell = side.to_str().unwrap().replace('\\', "/");
+    let text = serde_json::to_string(&steps)
         .unwrap()
+        .replace("$SHELL", &shell)
         .replace("$REPO", &in_json(&repo))
         .replace("$SIDE", &in_json(side));
     serde_json::from_str(&text).unwrap()
 }
 
 fn line(value: &Value, side: &Path, base: &str) -> String {
-    let text = stringify(&JsValue::from(value)).replace(&in_json(side), "$SIDE");
+    let once = in_json(side);
+    let twice = in_json(Path::new(&once));
+    let text = stringify(&JsValue::from(value))
+        .replace(&twice, "$SIDE")
+        .replace(&once, "$SIDE");
     stringify(&JsValue::from(&level(
         &parse(&text).unwrap().to_serde(),
         base,
@@ -693,7 +707,7 @@ fn developer_steps() -> Vec<Value> {
             "escapes",
             config(
                 files.clone(),
-                json!(["sh", "-c", "echo x > $SIDE/outside || exit 7"]),
+                json!(["sh", "-c", "echo x > $SHELL/outside || exit 7"]),
             ),
             proposal(edit.clone()),
         ),

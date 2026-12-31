@@ -821,8 +821,9 @@ fn scenarios() -> Vec<(&'static str, Value)> {
         ] }),
         ),
         (
+            // 1.0.3 asks for the permission only on macOS; here the system of the app does.
             "no microphone",
-            json!({ "answers": answers(&none), "steps": [
+            json!({ "platform": "darwin", "answers": answers(&none), "steps": [
             ["set", "microphone", "denied"], ["start"], ["tray", "recording-start"],
             ["set", "microphone", "not-determined"], ["set", "accepts", false], ["tray", "recording-start"],
             ["set", "accepts", true], ["tray", "recording-start"], ["files"],
@@ -905,9 +906,13 @@ fn the_recordings_do_what_the_reference_does() {
     let (given, taken) = (Scratch::new(), Scratch::new());
     let only = std::env::var("ONLY").ok();
     let mut scenarios = scenarios();
-    scenarios.retain(|(name, _)| {
-        only.as_ref()
-            .is_none_or(|only| name.contains(only.as_str()))
+    // With the name of another system 1.0.3 does not write its files on Windows.
+    let can_run = |scenario: &Value| !cfg!(windows) || scenario["platform"].is_null();
+    scenarios.retain(|(name, scenario)| {
+        can_run(scenario)
+            && only
+                .as_ref()
+                .is_none_or(|only| name.contains(only.as_str()))
     });
     let placed: Vec<Value> = scenarios
         .iter()

@@ -772,8 +772,9 @@ async fn check_originals(store: &Store) {
 async fn steps(world: &World, steps: &[Value]) -> (Vec<Value>, Vec<[bool; 2]>) {
     let (mut answers, mut notices) = (Vec::new(), Vec::new());
     for step in steps {
-        // The lists are ordered by times of one millisecond.
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        // The lists are ordered by times of one millisecond, which Windows moves in steps of 16.
+        let apart = if cfg!(windows) { 20 } else { 2 };
+        tokio::time::sleep(Duration::from_millis(apart)).await;
         let step = step.as_array().unwrap();
         let mut args = Vec::new();
         for arg in &step[1..] {

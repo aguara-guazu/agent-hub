@@ -78,7 +78,7 @@ impl Scratch {
     pub fn new() -> Self {
         let folder = std::env::temp_dir().join(format!("hub-desktop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
-        Self(folder.canonicalize().unwrap())
+        Self(hub_js::path::realpath_promises(&folder).unwrap())
     }
 }
 

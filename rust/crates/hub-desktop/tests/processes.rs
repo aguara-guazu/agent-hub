@@ -179,6 +179,12 @@ async fn supervises_as_the_reference() {
                 side["logs"].as_array_mut().unwrap().dedup();
             }
         }
+        // The second run may be stopped before its first line is read.
+        if number == 6 {
+            for side in [&mut found, &mut expected] {
+                side["logs"].as_array_mut().unwrap().dedup();
+            }
+        }
         // Node names the failure of a start after it took the child as running.
         if number == 3 {
             let events = expected["events"].as_array_mut().unwrap();
