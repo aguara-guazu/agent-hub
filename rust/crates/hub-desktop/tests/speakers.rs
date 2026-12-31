@@ -7,11 +7,22 @@ mod common;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::repository;
 use hub_desktop::modules::transcriptions::speakers::label::speaker_label;
-use hub_desktop::modules::transcriptions::speakers::view::{Frame, Region, View};
+use hub_desktop::modules::transcriptions::speakers::reader::{Reader, Unreadable, png};
+use hub_desktop::modules::transcriptions::speakers::view::{Frame, Region, Sample, View};
+use hub_infer::assets::Asset;
+use hub_infer::download::{Mirror, Source};
+use hub_infer::model::Shared;
+use hub_infer::worker::Program;
+use hub_memory::cancel::Cancel;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 
 const LINES: [&str; 41] = [
     "Ana López",
@@ -251,4 +262,118 @@ fn a_label_and_its_samples_are_those_of_1_0_3() {
             assert_eq!(ours["sides"], json!([drawn[4], drawn[5]]), "sample {at}");
         }
     }
+}
+
+static LANGUAGES: [Asset; 2] = [
+    language("eng.traineddata.gz"),
+    language("spa.traineddata.gz"),
+];
+
+/// A file whose content is `listo`.
+const fn language(name: &'static str) -> Asset {
+    Asset {
+        name,
+        origin: "",
+        path: "/language",
+        bytes: None,
+        sha256: "fee981365e329cbf45bdaecc332777df1aae93ce69e21e223f1bd8b6868f4a95",
+    }
+}
+
+fn find(folder: &Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        match path.is_dir() {
+            true => find(&path, name),
+            false => (entry.file_name() == name).then_some(path),
+        }
+    })
+}
+
+/// Serves `listo` on a port of this computer.
+async fn serve() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                asked.push(stream.read_u8().await.unwrap());
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            let answer = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nlisto";
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    (origin, served)
+}
+
+#[tokio::test]
+async fn a_picture_is_read_once_its_languages_are_here() {
+    let folder = std::env::temp_dir().join(format!("hub-speakers-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (origin, served) = serve().await;
+    let shared = Arc::new(Shared {
+        program: Program {
+            executable: env!("CARGO_BIN_EXE_ocr-stand-in").into(),
+            libraries: folder.clone(),
+        },
+        source: Source {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            mirror: Some(Mirror {
+                origin,
+                model: &[],
+                assets: &LANGUAGES,
+            }),
+        },
+        idle: Duration::from_secs(30),
+    });
+    let reader = Reader::new(&folder, shared.clone());
+    let picture = png(&Sample {
+        picture: Frame {
+            points: vec![255; 4 * 7 * 3],
+            width: 7,
+            height: 3,
+        },
+        tile: true,
+    })
+    .unwrap();
+    let says = |lines: &str| std::fs::write(folder.join("lines"), lines).unwrap();
+    let never = Cancel::never();
+
+    says("75\tAna López\n74\tBruno Díaz\n90\t12:30\n");
+    let name = reader.read(&picture, true, &never).await;
+    assert_eq!(name, Ok(Some("Ana López".to_owned())));
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+    // Without saying that somebody talks, a picture of the whole window names nobody.
+    assert_eq!(reader.read(&picture, false, &never).await, Ok(None));
+    says("99\tSpeaking: Carla\n");
+    let name = reader.read(&picture, false, &never).await;
+    assert_eq!(name, Ok(Some("Carla".to_owned())));
+    says("74\tSpeaking: Carla\n");
+    assert_eq!(reader.read(&picture, false, &never).await, Ok(None));
+    says("refuse");
+    assert_eq!(reader.read(&picture, true, &never).await, Err(Unreadable));
+    let heavy = vec![0; 3_000_001];
+    assert_eq!(reader.read(&heavy, true, &never).await, Ok(None));
+    let asked = std::fs::read_to_string(folder.join("asked")).unwrap();
+    assert_eq!(
+        asked,
+        "Line 7x3\nSparse 7x3\nSparse 7x3\nSparse 7x3\nLine 7x3\n"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+
+    reader.close().await;
+
+    // A language that changed on disk is not opened.
+    let changed = find(&folder, "eng.traineddata.gz").unwrap();
+    std::fs::write(changed, "otro").unwrap();
+    says("99\tAna\n");
+    let another = Reader::new(&folder, shared);
+    assert_eq!(another.read(&picture, true, &never).await, Err(Unreadable));
+    another.close().await;
+    std::fs::remove_dir_all(folder).unwrap();
 }

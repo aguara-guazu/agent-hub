@@ -2,4 +2,5 @@
 //! the picture is dropped where it is read.
 
 pub mod label;
+pub mod reader;
 pub mod view;
