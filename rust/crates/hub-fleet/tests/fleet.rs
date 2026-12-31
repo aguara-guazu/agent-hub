@@ -274,6 +274,16 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     if cfg!(windows) {
         without_the_last(&mut ours["heard"], &mut theirs["heard"]);
     }
+    // What a storm says last may be told before or after its stop is asked.
+    if case.name.starts_with("storm-") {
+        for side in [&mut ours, &mut theirs] {
+            let events = side["events"].as_array_mut().unwrap().iter_mut();
+            for event in events.filter(|event| event["state"] != "stopped") {
+                let fields = event.as_object_mut().unwrap();
+                fields.retain(|name, _| !name.starts_with("hub_signal"));
+            }
+        }
+    }
     let steps = |side: &Value| {
         let event = |event: &Value| {
             let asked = event["questions"].as_array().map(Vec::len);
