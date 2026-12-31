@@ -507,6 +507,7 @@ fn claude_code_is_led_as_in_1_0_3() {
                     ["say", { "type": "control_request", "request_id": "t-1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": {} } }],
                     ["say", { "type": "control_request", "request_id": "t-2", "request": { "subtype": "other" } }],
                     ["wait", { "type": "control_response", "response": { "request_id": "q-1" } }],
+                    ["sleep", TURN_MS],
                     ["say", { "type": "control_cancel_request", "request_id": "q-3" }],
                     ["wait", { "type": "control_request" }],
                 ]),

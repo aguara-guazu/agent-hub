@@ -226,7 +226,15 @@ async fn probes_processes_as_the_reference() {
     let gone = ended.id();
     ended.wait().unwrap();
     let pids = [std::process::id(), 1, gone, 999_999_999];
-    let expected = reference(&json!({ "mode": "probes", "pids": pids }));
+    let asked = json!({ "mode": "probes", "pids": pids });
+    let mut expected = reference(&asked);
+    // On Windows 1.0.3 gives PowerShell 3 s to answer, and the first time may take longer.
+    for _ in 0..5 {
+        if !cfg!(windows) || expected[0]["core"].is_string() {
+            break;
+        }
+        expected = reference(&asked);
+    }
     let expected = expected.as_array().unwrap();
     assert_eq!(expected.len(), pids.len());
     let text = |identity: Identity| match identity {
