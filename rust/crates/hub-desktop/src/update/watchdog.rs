@@ -180,6 +180,15 @@ pub fn list_processes() -> io::Result<Vec<Process>> {
     Ok(output.lines().filter_map(listed).collect())
 }
 
+/// Proven that no `agenthub-swap` runs on this computer. A list that cannot be read proves nothing.
+pub fn no_swap_running() -> bool {
+    list_processes().is_ok_and(|processes| {
+        !processes.iter().any(|process| {
+            Path::new(&process.executable).file_name() == Some("agenthub-swap".as_ref())
+        })
+    })
+}
+
 /// The real executable of a process is inside the tree of the bundle.
 pub fn executable_under(executable: Option<&str>, tree: &Path) -> bool {
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

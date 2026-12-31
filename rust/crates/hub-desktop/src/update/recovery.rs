@@ -4,8 +4,9 @@
 //! the versions of both paths say on which side each one was left. Anything else is ambiguous:
 //! nothing is removed and no health is declared.
 //!
-//! One case differs from 1.0.3, which keeps it for ever and prepares no further update: a
-//! transaction whose exchange never began, found by another version than the one that staged it.
+//! Two cases differ from 1.0.3, which keeps them for ever and prepares no further update: a
+//! transaction whose exchange never began, found by another version than the one that staged it,
+//! and one left in `swap_intent` or `ambiguous` with both bundles as they were before the exchange.
 
 use std::fs;
 use std::io;
@@ -63,6 +64,8 @@ pub struct RecoveryDeps<'a> {
     pub alive: &'a dyn Fn(&Identity) -> bool,
     /// Proven not to exist: a process that could not be inspected is not gone.
     pub gone: &'a dyn Fn(&Identity) -> bool,
+    /// Proven that no `agenthub-swap` runs.
+    pub no_swap: &'a dyn Fn() -> bool,
     pub log: &'a dyn Fn(&str),
 }
 
@@ -147,6 +150,56 @@ impl Pending<'_> {
                 Some(watchdog) => (self.deps.gone)(watchdog),
                 None => self.transaction.phase == Phase::Staged,
             }
+    }
+
+    /// What keeps a stuck transaction from being discarded: only one that left both bundles as they
+    /// were, with nothing of it still running and the new version never opened, is a download.
+    fn still_needed(&self) -> Option<&'static str> {
+        let transaction = self.transaction;
+        if self.deps.version != transaction.from.version {
+            return Some("la app que corre no es la anterior");
+        }
+        if inspect_sides(transaction) != Sides::NotSwapped {
+            return Some("las dos rutas no tienen las versiones de antes del intercambio");
+        }
+        if !transaction
+            .watchdog
+            .as_ref()
+            .is_some_and(|watchdog| (self.deps.gone)(watchdog))
+        {
+            return Some("no se puede dar por terminado al vigía");
+        }
+        if !(self.deps.no_swap)() {
+            return Some("no se puede descartar que haya un intercambio en curso");
+        }
+        // Only the new version migrates data.
+        let update = self.deps.update_dir;
+        let started = started_file(update, &transaction.id);
+        let started_old = read_json(&started)
+            .ok()
+            .and_then(|raw| Started::parse(&raw))
+            .is_some_and(|marker| marker.version == transaction.from.version);
+        if transaction.new_app.is_some()
+            || healthy_file(update, &transaction.id).exists()
+            || (started.exists() && !started_old)
+        {
+            return Some("la versión nueva llegó a abrirse y pudo empezar una migración de datos");
+        }
+        None
+    }
+
+    fn stuck(&self, reason: &str) -> Result<Recovery, String> {
+        let id = &self.transaction.id;
+        if let Some(missing) = self.still_needed() {
+            (self.deps.log)(&format!(
+                "[updater] no se descarta la transacción {id}: {missing}"
+            ));
+            return Ok(self.ambiguous(reason));
+        }
+        (self.deps.log)(&format!(
+            "[updater] el intercambio de la transacción {id} no llegó a hacerse; se descarta la descarga"
+        ));
+        self.cleaned_or_ambiguous()
     }
 
     fn cleaned_or_ambiguous(&self) -> Result<Recovery, String> {
@@ -268,9 +321,7 @@ impl Pending<'_> {
                             "la versión anterior volvió a abrirse después de swap_intent; el vigía fue cancelado",
                         )
                     } else {
-                        self.ambiguous(
-                            "el vigía terminó después de swap_intent; se conserva el stage",
-                        )
+                        self.stuck("el vigía terminó después de swap_intent; se conserva el stage")?
                     }
                 }
                 // Exchanged and cut before recording it: the phase catches up.
@@ -278,9 +329,9 @@ impl Pending<'_> {
                     self.advance(Phase::Swapped)?;
                     Recovery::Monitor
                 }
-                _ => self.ambiguous(
+                _ => self.stuck(
                     "las versiones de las dos rutas no permiten saber cómo quedó el intercambio",
-                ),
+                )?,
             },
             Phase::Swapped | Phase::Launched | Phase::Admitting | Phase::Admitted => {
                 if running == to && inspect_sides(transaction) == Sides::Swapped {
@@ -345,7 +396,7 @@ impl Pending<'_> {
                     self.finish_rollback()?
                 }
             }
-            Phase::Ambiguous => self.ambiguous("el rollback no se completó"),
+            Phase::Ambiguous => self.stuck("el rollback no se completó")?,
         })
     }
 }
