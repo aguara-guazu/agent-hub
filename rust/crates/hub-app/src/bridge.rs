@@ -142,6 +142,11 @@ async fn answer(shell: &Arc<Shell>, name: &str, args: &[Value]) -> Result<Value,
             downloads::write(url, token.expose(), &place).await?;
             Value::Null
         }
+        #[cfg(debug_assertions)]
+        "probe" => {
+            crate::probe::answer(shell, args);
+            Value::Null
+        }
         _ => return Err(format!("unknown call: {name}")),
     })
 }

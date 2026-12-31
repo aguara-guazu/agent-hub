@@ -9,6 +9,12 @@ mod downloads;
 mod facts;
 mod notices;
 mod power;
+#[cfg(debug_assertions)]
+mod probe;
+#[cfg(not(debug_assertions))]
+mod probe {
+    pub fn run(_: &tauri::WebviewWindow) {}
+}
 mod shell;
 mod surface;
 mod system;

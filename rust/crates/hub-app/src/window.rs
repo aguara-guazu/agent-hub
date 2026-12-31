@@ -82,13 +82,14 @@ pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<Web
             open_external(&url);
             NewWindowResponse::Deny
         })
-        .on_page_load(move |_, page| {
+        .on_page_load(move |window, page| {
             let Some(shell) = loading.upgrade() else {
                 return;
             };
             match page.event() {
                 PageLoadEvent::Started => shell.page_leaves(),
                 PageLoadEvent::Finished => {
+                    crate::probe::run(&window);
                     if waits.swap(false, Ordering::SeqCst) {
                         shell.show_window();
                     }
