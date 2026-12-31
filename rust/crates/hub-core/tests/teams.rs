@@ -1985,6 +1985,8 @@ fn an_update_waits_for_a_team_and_the_next_process_tells_it() {
             turn("ana", "UserPromptSubmit"),
             confirms("ana"),
             confirms("ana"),
+            // The copy of the data is made in between.
+            reaches("waiting_members"),
             of_stop("status", json!({})),
             // The door is closed and the work in course goes on.
             control("ana", "uno", "send", json!({ "text": "Terminá" })),
