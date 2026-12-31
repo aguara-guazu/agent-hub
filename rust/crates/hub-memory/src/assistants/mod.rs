@@ -12,6 +12,7 @@ pub mod model;
 pub mod notion;
 pub mod notion_reader;
 pub mod portfolio;
+pub mod project_model;
 pub mod sessions;
 pub mod settings;
 pub mod signal;

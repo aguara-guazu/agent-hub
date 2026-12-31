@@ -284,6 +284,7 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
             cwd: Default::default(),
             prompt: input("prompt"),
             schema: JsValue::Null,
+            accepts: Arc::new(|_| true),
             session: None,
             env: Vec::new(),
             read_tools: Vec::new(),

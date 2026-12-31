@@ -505,6 +505,8 @@ impl Attention {
                 },
                 remote_allowed: remote,
                 owner: instruction.is_some(),
+                conversation: None,
+                team: true,
                 worktree: None,
             }
         };

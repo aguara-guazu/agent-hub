@@ -1,6 +1,7 @@
 //! A turn of an assistant in the terminal client of the person.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use hub_js::JsValue;
 
@@ -8,7 +9,10 @@ use crate::cancel::Cancel;
 use crate::error::Error;
 use crate::module::Reply;
 
-#[derive(Clone, Debug)]
+/// Whether an answer is what the turn asked for.
+pub type Accepts = Arc<dyn Fn(&JsValue) -> bool + Send + Sync>;
+
+#[derive(Clone)]
 pub struct TerminalInput {
     /// `claude_code`, `codex_cli`, `kiro` or `opencode`.
     pub provider: String,
@@ -18,6 +22,7 @@ pub struct TerminalInput {
     pub prompt: String,
     /// The JSON Schema of the answer.
     pub schema: JsValue,
+    pub accepts: Accepts,
     /// The conversation of the program to continue.
     pub session: Option<String>,
     /// Added to the environment of the program.

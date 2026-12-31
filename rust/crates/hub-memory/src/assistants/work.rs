@@ -515,6 +515,8 @@ impl WorkQueue {
                     },
                     remote_allowed,
                     owner: false,
+                    conversation: None,
+                    team: true,
                     worktree: None,
                 };
                 self.model.run(turn, cancel).await?.to_serde()

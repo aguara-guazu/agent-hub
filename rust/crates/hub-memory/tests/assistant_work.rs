@@ -91,7 +91,7 @@ impl AgentModel for World {
                 Expected::Assessment { citations } | Expected::Work { citations } => {
                     citations.clone()
                 }
-                Expected::Edits => Vec::new(),
+                Expected::Edits | Expected::Chat => Vec::new(),
             };
             self.call(
                 "model",
