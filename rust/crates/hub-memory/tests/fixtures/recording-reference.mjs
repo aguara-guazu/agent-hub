@@ -36,7 +36,13 @@ for (const name of ["decoder", "speech", "speech_small", "diarization"]) {
   media[name] = {
     installed: () => states[name] === "ready",
     status: () => ({ state: states[name] }),
-    install: () => { globalThis.calls.push(["install", name]); states[name] = installs[name] ?? states[name] },
+    install: () => {
+      globalThis.calls.push(["install", name])
+      const after = installs[name] ?? states[name]
+      if (!after.startsWith("soon:")) { states[name] = after; return }
+      states[name] = "installing"
+      setTimeout(() => { states[name] = after.slice(5) }, 500)
+    },
     unload: async () => { globalThis.calls.push(["unload", name]) },
     executable: async () => join(root, "fake-decoder.mjs"),
     transcribe: async (samples, _signal, language) => {
@@ -86,6 +92,12 @@ const run = {
   tamper: (id, track, patch) => {
     const path = join(directory(id), `${track}.f32.transcript.json`)
     writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), ...patch }))
+    return null
+  },
+  pad: (id, track, size) => {
+    const path = join(directory(id), `${track}.f32.transcript.json`)
+    const stored = readFileSync(path)
+    writeFileSync(path, Buffer.concat([stored, Buffer.alloc(size - stored.length, " ")]))
     return null
   },
   calls: () => { const all = globalThis.calls; globalThis.calls = []; return all },

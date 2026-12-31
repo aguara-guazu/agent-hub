@@ -104,7 +104,9 @@ pub struct Chunk {
 pub trait MediaEngines: Send + Sync {
     fn executable<'a>(&'a self, tool: Tool, cancel: &'a Cancel) -> Reply<'a, PathBuf, JobFailure>;
 
-    /// `page` counts from one.
+    /// `page` counts from one. The engine refuses a document without pages or with more than 200,
+    /// a page of more than 500,000 characters and a page whose side is not between 0 and 1,000,000.
+    /// The caller bounds the text of the whole document.
     fn pdf_text<'a>(
         &'a self,
         data: &'a [u8],
@@ -135,7 +137,7 @@ pub trait MediaEngines: Send + Sync {
         cancel: &'a Cancel,
     ) -> Reply<'a, Vec<Chunk>, JobFailure>;
 
-    /// Frees the memory of a model until it is used again.
+    /// Frees the memory of a model until it is used again, also when `cancel` already fired.
     fn unload<'a>(&'a self, model: LocalModel, cancel: &'a Cancel) -> Reply<'a, (), JobFailure>;
 
     /// `pcm` holds mono samples at 16 kHz as little-endian `f32`, here and in the two that follow.

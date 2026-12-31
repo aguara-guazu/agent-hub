@@ -11,7 +11,9 @@ use hub_store::{Param, Secret, Transaction};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::connectors::gmail::omitted_key;
 use crate::connectors::google_auth::{self, GMAIL_SCOPE, GMAIL_SEND_SCOPE};
+use crate::connectors::values::items;
 use crate::connectors::{Connections, google_setup};
 use crate::data::{
     Data, canonical, js, new_id, object as value, string as string_of, to_text, truthy,
@@ -266,10 +268,24 @@ impl Connections {
                 });
                 row.put("account_email".into(), account.unwrap_or(JsValue::Null));
                 self.grants(&mut row)?;
+                self.omitted_mail(&mut row).await?;
             }
             listed.push(row.into_value());
         }
         Ok(JsValue::Array(listed))
+    }
+
+    /// Adds the mails Gmail's import left out, when there are any.
+    async fn omitted_mail(&self, row: &mut Data) -> Result<()> {
+        let key = omitted_key(&row.string("id").unwrap_or_default());
+        let omitted = self.store.read(move |sql| {
+            jsons(&sql.query("SELECT value FROM settings WHERE key=$1", &[key.into()])?)
+        });
+        if let Some(omitted) = items(Some(&omitted.await?)).first() {
+            let mails = omitted.get("value").cloned().unwrap_or(JsValue::Null);
+            row.put("gmail_omitted".into(), mails);
+        }
+        Ok(())
     }
 
     async fn sync_all(&self) -> Result<JsValue> {
