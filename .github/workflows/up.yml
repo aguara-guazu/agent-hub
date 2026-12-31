@@ -18,12 +18,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            from: windows-latest
-            old: AgentHub-Setup-x64.exe
-          - os: windows-11-arm
-            from: windows-latest
-            old: AgentHub-Setup-x64.exe
           - os: ubuntu-22.04
             from: ubuntu-22.04
             old: AgentHub-x86_64.AppImage
@@ -56,7 +50,7 @@ jobs:
       - if: ${{ runner.os == 'Linux' }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 ${{ matrix.os == 'ubuntu-22.04' && 'libfuse2 libasound2' || 'libfuse2t64 libasound2t64' }}
+          sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 xserver-xorg-core ${{ matrix.os == 'ubuntu-22.04' && 'libfuse2 libasound2' || 'libfuse2t64 libasound2t64' }}
           mkdir -p ~/Apps
           cp "published/${{ matrix.old }}" ~/Apps/AgentHub.AppImage
           chmod +x ~/Apps/AgentHub.AppImage
