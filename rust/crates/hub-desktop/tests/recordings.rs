@@ -645,6 +645,22 @@ fn scenarios() -> Vec<(&'static str, Value)> {
     let soon = meeting("e1", "Semanal", "12:05", "12:30");
     let long = meeting("e1", "Semanal <&> larga", "11:55", "12:20");
     let other = meeting("e2", "Otra", "11:50", "12:40");
+    let mut invited = soon.clone();
+    invited["attendees"] =
+        json!([{ "self": true }, { "name": "Ana" }, { "self": false }, { "self": false }]);
+    let mut endless = meeting("e3", "Sin fin", "12:05", "12:30");
+    endless.as_object_mut().unwrap().remove("end");
+    endless.as_object_mut().unwrap().remove("platform");
+    let moved = meeting("e1", "Semanal <&> larga", "11:55", "12:30");
+    let over = meeting("e4", "Terminada", "11:30", "11:55");
+    let mut listed = long.clone();
+    listed["connector_id"] = json!("c1");
+    listed["calendar"] = json!("propio");
+    // The calendar that was read well, without the meeting.
+    let read_from = |calendar: &str| {
+        let read = json!([{ "connector_id": "c1", "calendar": calendar }]);
+        json!([{ "body": { "settings": { "enabled": true }, "events": [], "verifiedCalendars": read } }])
+    };
     let old = "11111111-1111-4111-8111-111111111111";
     let cut = "22222222-2222-4222-8222-222222222222";
     let empty = "33333333-3333-4333-8333-333333333333";
@@ -885,6 +901,14 @@ fn scenarios() -> Vec<(&'static str, Value)> {
         ] }),
         ),
         (
+            "a copy of the data with a recording that the core did not take",
+            json!({ "answers": {}, "steps": [
+            ["write", format!("recordings/{old}/meta.json"), meta(old, &json!({}))],
+            ["write", format!("recordings/{old}/mic.webm"), "uno"],
+            ["start"], ["advance", 6000, 100], ["pause", "g1"], ["advance", 2000, 100], ["files"],
+        ] }),
+        ),
+        (
             "a copy that was cut",
             json!({ "answers": answers(&none), "steps": [
             ["write", format!("recordings/{old}/meta.json"), meta(old, &json!({}))],
@@ -904,6 +928,44 @@ fn scenarios() -> Vec<(&'static str, Value)> {
             json!({ "answers": answers(&json!([soon])), "steps": [
             ["start"], ["wake", true], ["wake", false], ["advance", 5000, 5000], ["leave"], ["advance", 60000, 15000],
         ] }),
+        ),
+        (
+            "who is invited and a meeting without an end nor a platform",
+            json!({ "answers": answers(&json!([invited, endless])), "steps": [
+            ["start"], ["advance", 330000, 15000], ["ipc", "recordingStatus"],
+        ] }),
+        ),
+        (
+            "a meeting that is over and one dismissed are of no recording",
+            json!({ "answers": answers(&json!([over, long, other])), "steps": [
+            ["start"], ["advance", 30000, 5000], ["ipc", "recordingDismiss", "e1:11:55"],
+            ["tray", "recording-start"], ["began", "mic", 30100], ["audio", "mic", "uno"],
+            ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
+        ] }),
+        ),
+        (
+            "a meeting that leaves its calendar",
+            json!({ "answers": answers(&json!([listed])), "steps": with(opened(), json!([
+            ["files"], ["answer", "/api/memory/recordings/upcoming", read_from("otro")],
+            ["advance", 60000, 15000], ["ipc", "recordingStatus"], ["files"],
+            ["answer", "/api/memory/recordings/upcoming", read_from("propio")],
+            ["advance", 60000, 15000], ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
+        ])) }),
+        ),
+        (
+            "an answer to a reminder that already left",
+            json!({ "answers": answers(&none), "steps": with(opened(), json!([
+            ["levels", { "mic": 0.2, "system": 0.2 }], ["advance", 360000, 15000],
+            ["levels", { "mic": 0.2, "system": 0.2 }], ["advance", 15000, 15000], ["question", "stop"],
+            ["advance", 15000, 15000], ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
+        ])) }),
+        ),
+        (
+            "the end of the meeting moves",
+            json!({ "answers": answers(&json!([long])), "steps": with(opened(), json!([
+            ["advance", 30000, 15000], ["answer", "/api/memory/recordings/upcoming", upcoming(&json!([moved]))],
+            ["advance", 1200000, 15000], ["files"], ["advance", 600000, 15000], ["question", "stop"], ["files"],
+        ])) }),
         ),
         (
             "the app leaves",
