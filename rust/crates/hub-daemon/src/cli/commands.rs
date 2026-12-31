@@ -552,13 +552,13 @@ fn watch_for_stop(stop: &watch::Sender<bool>) -> Result<(), Error> {
 
 pub(super) async fn run(app: &DaemonApp, arguments: &Arguments) -> Result<i32, Error> {
     if app.config.local && app.state.load_credentials().is_none() {
-        let bootstrap = variable("AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN").unwrap_or_default();
+        let bootstrap = arguments.bootstrap.as_deref().unwrap_or_default();
         if bootstrap.is_empty() {
             return Err(Error(
                 "falta AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN para preparar el hub local".into(),
             ));
         }
-        app.enroll_local(&bootstrap, &hub_gateway::platform::host_name())
+        app.enroll_local(bootstrap, &hub_gateway::platform::host_name())
             .await?;
     }
     let (stop, stopped) = watch::channel(false);

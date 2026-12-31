@@ -2942,6 +2942,25 @@ fn it_says_why_it_does_not_start() {
     assert!(!folder.0.join("without/hub.db").exists());
 }
 
+/// Any program of the person can read what another one began with.
+#[cfg(unix)]
+#[test]
+fn its_secrets_are_not_left_in_its_environment() {
+    let (pages, folder, port) = (Folder::new("env-pages"), Folder::new("env"), free_port());
+    console(&pages.0);
+    let program = Program::start(ours(), &folder.0, &pages.0, port);
+    let shown = Command::new("ps")
+        .args(["eww", "-o", "command=", "-p", &program.0.id().to_string()])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("AGENTHUB_LOCAL_MODE=1"), "{shown}");
+    for secret in [BOOTSTRAP, UPDATE, SECRET] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+    program.leave();
+}
+
 /// The interface works, and says that the memory does not, until it opens.
 #[test]
 fn it_attends_while_the_memory_does_not_open() {
