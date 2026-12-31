@@ -218,7 +218,7 @@ async fn supervises_as_the_reference() {
             }
         }
         // The second run may be stopped before its first line is read.
-        if number == 7 {
+        if scenario["steps"][3] == json!(["state", "restarting"]) {
             for side in [&mut found, &mut expected] {
                 side["logs"].as_array_mut().unwrap().dedup();
             }
