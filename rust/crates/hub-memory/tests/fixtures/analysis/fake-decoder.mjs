@@ -14,9 +14,15 @@ appendFileSync(join(import.meta.dirname, "decoder.log"), JSON.stringify(args.map
 if (probing) process.stdout.write(JSON.stringify(spec.probe))
 else if (args.includes("0:a:0")) {
   if (spec.broken === "audio") process.exit(1)
+  if (spec.gaps) process.stderr.write(`[SWR @ 0x1f] ${spec.gaps} 12 audio samples\n`)
   const samples = new Float32Array(spec.audio.reduce((total, [count]) => total + count, 0))
   let from = 0
-  for (const [count, value] of spec.audio) samples.fill(value, from, (from += count))
+  // A segment with a seed is noise of that level, the same for the same seed and position.
+  for (const [count, value, seed] of spec.audio) {
+    if (seed === undefined) samples.fill(value, from, from + count)
+    else for (let index = from; index < from + count; index++) samples[index] = (Math.imul(index + 1, 2654435761 + seed * 7919) >>> 30) & 1 ? value : -value
+    from += count
+  }
   writeFileSync(args.at(-1), Buffer.from(samples.buffer))
 } else {
   if (spec.broken === "video") process.exit(1)

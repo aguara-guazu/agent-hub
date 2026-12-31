@@ -182,6 +182,7 @@ fn modules(
     ));
     // Without the local models every media file and recording stays queued.
     let transcriptions = Transcriptions::new(store.clone(), Arc::new(Absent));
+    let transcriptions = transcriptions.naming(outside.infer.clone());
     let transcriptions = Arc::new(transcriptions.reading_calendars(google.clone(), web.clone()));
     let fleet = fleet(&chat, wiring, outside, &book);
     let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, &book);

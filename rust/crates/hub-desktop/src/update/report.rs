@@ -9,7 +9,7 @@ use serde::Serialize;
 pub struct UpdateReason {
     pub code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub count: Option<u64>,
+    pub count: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

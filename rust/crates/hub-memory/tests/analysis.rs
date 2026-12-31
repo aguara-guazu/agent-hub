@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use common::{AllOn, context, fixtures, reference};
@@ -22,7 +22,8 @@ use hub_memory::store::Store;
 use hub_memory::transcriptions::media::MODELS;
 use hub_memory::transcriptions::operations::Transcriptions;
 use hub_memory::transcriptions::runtime::{
-    Chunk, Embedded, MediaEngines, PageUse, Paragraph, PdfText, Recognized, Tool,
+    Chunk, Diarization, Embedded, MediaEngines, PageUse, Paragraph, PdfText, Recognized, Region,
+    Tool,
 };
 use hub_memory::{Caller, JobFailure, Scope, Signals};
 use serde_json::{Value, json};
@@ -215,6 +216,32 @@ impl MediaEngines for Fake {
             Vec::new()
         };
         Box::pin(async { Ok(spoken) })
+    }
+
+    fn detect_speech<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a Cancel,
+    ) -> Reply<'a, Vec<Region>, JobFailure> {
+        unreachable!("a stored file is not a recording")
+    }
+
+    fn diarize<'a>(
+        &'a self,
+        _: &'a Path,
+        _: Option<&'a [Region]>,
+        _: &'a Cancel,
+    ) -> Reply<'a, Diarization, JobFailure> {
+        unreachable!("a stored file is not a recording")
+    }
+
+    fn voiceprint<'a>(
+        &'a self,
+        _: &'a Path,
+        _: &'a [(f64, f64)],
+        _: &'a Cancel,
+    ) -> Reply<'a, Option<Vec<f64>>, JobFailure> {
+        unreachable!("a stored file is not a recording")
     }
 
     fn unload<'a>(&'a self, model: LocalModel, _: &'a Cancel) -> Reply<'a, (), JobFailure> {

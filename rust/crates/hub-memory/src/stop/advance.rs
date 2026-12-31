@@ -214,8 +214,10 @@ impl Stops {
             self.block(id, code, detail).await?;
             return Ok(Next::Rest);
         }
-        // Who did not confirm in time does not take back a stop that was forced.
+        // Who did not confirm in time does not take back a stop that was forced, but its door would open
+        // by itself while the application is waited for.
         if now >= force {
+            self.ensure_gate(held, &stop).await?;
             return Ok(Next::Rest);
         }
         let in_grace = stop.text("grace_started_at").is_some() || stop.is(&["ready"]);
