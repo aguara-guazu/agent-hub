@@ -189,7 +189,7 @@ impl Synthesizer for World {
     fn run<'a>(
         &'a self,
         asked: &'a Extraction,
-        _: &'a Cancel,
+        cancel: &'a Cancel,
     ) -> Reply<'a, Synthesized, SynthesisFailure> {
         self.saw(json!([
             "synthesize",
@@ -199,6 +199,10 @@ impl Synthesizer for World {
         ]));
         let mode = self.fake("synthesis");
         Box::pin(async move {
+            if mode["hang"] == true {
+                cancel.cancelled().await;
+                return Err(SynthesisFailure::default());
+            }
             if let Some(code) = mode["fail"].as_str() {
                 return Err(SynthesisFailure {
                     quota_exhausted: code == "quota_exhausted",
@@ -422,6 +426,16 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
                 }
                 runtime.tick().await.unwrap();
             }
+            // Switches the module off once the synthesis of the pass is under way.
+            if let Some(module) = step["off"].as_str() {
+                let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !world.seen.lock().unwrap().iter().any(|seen| seen[0] == "synthesize") {
+                    assert!(std::time::Instant::now() < limit, "no synthesis started");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                world.off.lock().unwrap().insert(module.into());
+                runtime.modules_changed();
+            }
             runtime.idle().await;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             runtime.idle().await;
@@ -522,6 +536,29 @@ async fn compare(steps: &[Value], zone: &'static str) {
 }
 
 const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
+
+#[tokio::test]
+async fn a_run_in_course_stops_with_its_module() {
+    let agent = json!({ "agent_id": "agent-one", "cli_kind": "claude_code", "client": "claude", "session_id": "session-one" });
+    let every = json!({ "type": "interval", "minutes": 60 });
+    let topic = json!({ "project_id": PROJECT, "template": "custom_synthesis", "title": "s", "params": { "topic": "s" }, "recurrence": every, "request_id": "s" });
+    let engine = json!({ "cli": "claude_code", "model": "m" });
+    let steps = [
+        json!({ "clock": "2026-09-04T12:00:00.000Z" }),
+        json!({ "sql": format!("INSERT INTO entities(id,kind,title) VALUES('{PROJECT}','project','Alfa')") }),
+        json!({ "fake": { "engine": engine, "synthesis": { "hang": true } } }),
+        json!({ "tool": "schedule_create", "agent": agent, "args": topic }),
+        json!({ "run": "start" }),
+        json!({ "clock": "2026-09-04T13:00:10.000Z" }),
+        json!({ "run": "tick", "off": "memory" }),
+        json!({ "run": "tick" }),
+        json!({ "module": "memory", "on": true }),
+        json!({ "fake": { "synthesis": { "value": { "summary": "ok" } } } }),
+        json!({ "clock": "2026-09-04T14:00:10.000Z" }),
+        json!({ "run": "tick" }),
+    ];
+    compare(&steps, "UTC").await;
+}
 
 fn steps() -> Vec<Value> {
     let one = json!({ "agent_id": "agent-one", "cli_kind": "claude_code", "client": "claude", "session_id": "session-one", "cwd": "/synthetic/work" });
