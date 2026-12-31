@@ -1,0 +1,56 @@
+name: Upgrade
+
+on:
+  push:
+    branches: ["aguara-guazu/up-*"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: up-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            old: AgentHub-Setup-x64.exe
+          - os: windows-11-arm
+            old: AgentHub-Setup-arm64.exe
+          - os: ubuntu-22.04
+            old: AgentHub-x86_64.AppImage
+          - os: ubuntu-22.04-arm
+            old: AgentHub-arm64.AppImage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TZ: America/Argentina/Buenos_Aires
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - run: gh release download v1.0.1 --pattern ${{ matrix.old }} --dir published
+      - run: gh run download 52977566790 --name rust-${{ matrix.os }} --dir built
+      - if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          Start-Process "published\${{ matrix.old }}" -ArgumentList "/S" -Wait
+          $program = "$env:LOCALAPPDATA\Programs\Agent Hub\Agent Hub.exe"
+          if (-not (Test-Path $program)) { Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Depth 1; throw "It is not in $program" }
+          node packaging/upgrade.mjs $program "built\${{ matrix.old }}"
+          exit $LASTEXITCODE
+      - if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends libfuse2 xvfb dbus-x11 libasound2 libgtk-3-0 libnss3
+          mkdir -p ~/Apps
+          cp "published/${{ matrix.old }}" ~/Apps/AgentHub.AppImage
+          chmod +x ~/Apps/AgentHub.AppImage
+          dbus-run-session -- xvfb-run -a node packaging/upgrade.mjs ~/Apps/AgentHub.AppImage "built/${{ matrix.old }}"
