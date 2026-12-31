@@ -130,7 +130,12 @@ async function run(step) {
   }
   if (step.cut) {
     const waiting = new Promise((resume) => (holding = resume))
-    const turn = resident.chat(step.cut.project, null, step.cut.text, "chat", undefined, undefined).then(
+    const row = await found("assistant_cases", "source_key", step.cut.source)
+    const { project, text, overview } = step.cut
+    const running = overview
+      ? overviewChat(resident, { text, caseId: row?.id ?? null, workId: null, mode: "chat", revision: undefined })
+      : resident.chat(project, row?.id ?? null, text, "chat", undefined, undefined)
+    const turn = running.then(
       (value) => ({ value }),
       (error) => ({ error }),
     )

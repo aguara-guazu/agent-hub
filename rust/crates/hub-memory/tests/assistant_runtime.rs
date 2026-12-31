@@ -556,16 +556,34 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
                 };
                 return resident.chat(message).await;
             } else if let Some(asked) = step.get("cut") {
-                let message = Message {
-                    project: asked["project"].as_str().unwrap().to_owned(),
-                    case: None,
-                    text: asked["text"].as_str().unwrap().to_owned(),
-                    rewrite: false,
-                    revision: None,
-                    request: None,
-                };
-                let running = resident.clone();
-                let turn = tokio::spawn(async move { running.chat(message).await });
+                let case = found(&store, "assistant_cases", "source_key", &asked["source"]).await;
+                let case = case.map(|c| c.0);
+                let project = asked["project"].as_str().unwrap().to_owned();
+                let text = asked["text"].as_str().unwrap().to_owned();
+                let (running, everything) = (resident.clone(), asked["overview"] == true);
+                let turn = tokio::spawn(async move {
+                    if everything {
+                        let (work, revision) = (None, None);
+                        let rewrite = false;
+                        let input = Overview {
+                            text,
+                            case,
+                            work,
+                            rewrite,
+                            revision,
+                        };
+                        return running.overview(Some(input)).await;
+                    }
+                    let message = Message {
+                        project,
+                        case,
+                        text,
+                        rewrite: false,
+                        revision: None,
+                        request: None,
+                    };
+                    running.chat(message).await
+                });
                 let waited = tokio::time::timeout(Duration::from_secs(10), async {
                     while !world.holding.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1452,8 +1470,8 @@ fn chat_edges(profile: &Value, board: &Value, assessment: &Value, done: &Value) 
         chat(ALFA, Some(&jira), "¿Cómo está?", json!({}), &silent),
         chat(ALFA, Some("meeting/g1"), "¿Y esto?", json!({}), &plain),
         overview(json!({ "text": "¿Cómo va?", "source": "meeting/g1" }), &plain),
-        sql(format!("INSERT INTO assistant_work(id,project_id,role,objective,request_key,state,scope,updated_at) VALUES('foreign','{GAMMA}','pm','Ajeno','w/foreign','done','{{}}','{now}')")),
-        overview(json!({ "text": "¿Cómo va?", "source": jira, "work": "w/foreign" }), &plain),
+        sql(format!("INSERT INTO assistant_work(id,project_id,case_id,role,objective,request_key,state,scope,updated_at) VALUES('foreign','{GAMMA}',(SELECT id FROM assistant_cases WHERE source_key='{jira}'),'pm','Ajeno','w/foreign','done','{{}}','{now}')")),
+        overview(json!({ "text": "¿Cómo va?", "work": "w/foreign" }), &plain),
         json!({ "off": ["mcp"] }),
         chat(ALFA, None, "¿Qué está pendiente?", json!({}), &plain),
         overview(json!({ "text": "¿Qué está pendiente?" }), &plain),
@@ -1515,20 +1533,65 @@ fn chat_edges(profile: &Value, board: &Value, assessment: &Value, done: &Value) 
     proposed["delay_minutes"] = json!(10);
     steps.push(json!({ "shadow": { "project": ALFA, "profile": proposed } }));
     // A draft of a channel with a name is sent.
-    steps.push(tick(true, read("3300.1")));
-    let accepted = json!({ "project": ALFA, "source": "slack/T11/C11/3300.1", "text": "enviar", "revision": "current" });
-    let mut sending = read("3300.1");
-    sending["receipt"] = json!("1800.1");
+    let mut cited = assessment.clone();
+    cited["citations"] = json!(["m1"]);
+    let memory = json!([{ "id": "m1", "title": "Nota", "text": "El acceso de Alfa se revisa los lunes", "remote": true }]);
+    let found = |receipt: Value| {
+        script(
+            json!({ "assessment": cited, "memory": memory, "receipt": receipt, "roots": ["3300.1"],
+            "threads": { "3300.1": thread("3300.1", "¿Lo confirmás?", "U5", false, "3300.1") } }),
+        )
+    };
+    steps.push(tick(true, found(Value::Null)));
     steps.push(sql("UPDATE assistant_cases SET source=json_set(source,'$.channel_name','soporte') WHERE source_key='slack/T11/C11/3300.1'"));
-    steps.push(json!({ "chat": accepted, "script": sending }));
+    let accepted = json!({ "project": ALFA, "source": "slack/T11/C11/3300.1", "text": "enviar", "revision": "current" });
+    steps.push(json!({ "overview": accepted, "script": found(json!("1800.1")) }));
+    // An earlier message that stays on this machine keeps the next turn about everything here.
+    steps.push(sql("DELETE FROM assistant_messages"));
+    steps.push(sql("DELETE FROM assistant_overview_messages"));
+    steps.push(sql(format!("UPDATE assistant_cases SET evidence='[]',source=json_remove(source,'$.remote') WHERE project_id='{ALFA}'")));
+    steps.push(sql(format!("INSERT INTO assistant_overview_messages(role,body,projects,remote,created_at) VALUES('owner','privada','[\"{ALFA}\"]',0,'{now}')")));
+    steps.push(overview(json!({ "text": "¿Qué más hay?" }), &plain));
+    // Two earlier messages of one role about one matter.
+    steps.push(overview(
+        json!({ "text": "¿Cómo va?", "source": slack }),
+        &plain,
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Y ahora qué?", "source": slack }),
+        &plain,
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Algo más?", "source": slack }),
+        &plain,
+    ));
+    // A failed answer about a matter whose ticket was verified says why.
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "¿Cómo está ABC-2?",
+        json!({}),
+        &silent,
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(&jira),
+        "¿Cuál es el estado?",
+        json!({}),
+        &silent,
+    ));
     steps.extend(dumps());
     steps.push(json!({ "dump": "SELECT project_id,role,body,evidence FROM assistant_messages ORDER BY seq" }));
     steps.push(json!({ "dump": "SELECT role,body,evidence,remote,projects,jira_key FROM assistant_overview_messages ORDER BY seq" }));
     // A stop while the model answers keeps nothing of the turn, whether it answers or fails.
     for answer in [answered.clone(), Value::Null] {
         let held = script(json!({ "hold": "chat", "chat": answer }));
-        steps.push(json!({ "cut": { "project": ALFA, "text": "¿Seguimos?" }, "script": held }));
+        for (source, everything) in [(None, false), (Some(slack), false), (None, true)] {
+            let asked = json!({ "project": ALFA, "source": source, "text": "¿Seguimos?", "overview": everything });
+            steps.push(json!({ "cut": asked, "script": held }));
+        }
     }
+    steps.push(json!({ "dump": "SELECT role,body FROM assistant_overview_messages ORDER BY seq DESC LIMIT 3" }));
     steps.push(json!({ "dump": "SELECT project_id,role,body FROM assistant_messages ORDER BY seq DESC LIMIT 3" }));
     steps
 }
