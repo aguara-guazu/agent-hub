@@ -56,7 +56,7 @@ La verificación predeterminada de Desarrollo es `git diff --check`. Para probar
 
 ## Ejecutar sin escritorio
 
-Después de `npm ci` y `npm run build`, arrancá el core con la configuración del dueño local. El ejemplo usa un directorio propio. Guardá ambos secretos en el gestor de secretos del servicio para reutilizarlos al reiniciar. El host predeterminado es loopback.
+Después de `npm ci`, `npm run build` y `cargo build --release -p hub-core` dentro de `rust`, arrancá el core con la configuración del dueño local. El ejemplo usa un directorio propio. Guardá ambos secretos en el gestor de secretos del servicio para reutilizarlos al reiniciar. El host predeterminado es loopback.
 
 ```sh
 export AGENTHUB_LOCAL_MODE=1
@@ -66,21 +66,21 @@ umask 077
 mkdir -p "$(dirname "$AGENTHUB_DATABASE_PATH")"
 : "${AGENTHUB_JWT_SECRET:?Configurá el secreto JWT de esta instalación}"
 : "${AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN:?Configurá el bootstrap privado del dueño}"
-node packages/core/dist/server.js
+./rust/target/release/agenthub-core
 ```
 
 El proceso puede administrarse con el supervisor habitual de la máquina. Cada directorio de datos debe tener un solo core propietario. Desde otro terminal con el bootstrap o un `AGENTHUB_ACCESS_TOKEN` del dueño, el cliente usa la misma API autenticada que la ventana. `AGENTHUB_URL` permite elegir otro core.
 
 ```sh
-npm run --silent assistants -- projects
-npm run --silent assistants -- inbox
-npm run --silent assistants -- overview "¿Qué necesita mi atención hoy?"
-npm run --silent assistants -- settings
-npm run --silent assistants -- scan
-npm run --silent assistants -- watch
-npm run --silent assistants -- chat "$PROJECT_ID" "¿Qué está bloqueando mi entrega?"
-npm run --silent assistants -- delegate "$PROJECT_ID" pm "Preparar el seguimiento de la demo"
-npm run --silent assistants -- approve "$CASE_ID" "$REVISION"
+./rust/target/release/agenthub-core assistants projects
+./rust/target/release/agenthub-core assistants inbox
+./rust/target/release/agenthub-core assistants overview "¿Qué necesita mi atención hoy?"
+./rust/target/release/agenthub-core assistants settings
+./rust/target/release/agenthub-core assistants scan
+./rust/target/release/agenthub-core assistants watch
+./rust/target/release/agenthub-core assistants chat "$PROJECT_ID" "¿Qué está bloqueando mi entrega?"
+./rust/target/release/agenthub-core assistants delegate "$PROJECT_ID" pm "Preparar el seguimiento de la demo"
+./rust/target/release/agenthub-core assistants approve "$CASE_ID" "$REVISION"
 ```
 
 `watch` muestra el próximo aviso en JSON con su enlace al Hub. `watch --ack` reserva el aviso y registra su presentación en la bandeja compartida con el escritorio. Se puede consumir el mismo contrato desde otro cliente. En macOS la opción de energía mantiene un `caffeinate -i` ligado al core mientras haya un proyecto activo que lo pida. El cierre de la tapa puede provocar reposo forzado. Para continuidad durante ese reposo, ejecutá el core en un equipo que permanezca encendido. [Documentación de energía de Apple](https://developer.apple.com/library/archive/qa/qa1340/_index.html)

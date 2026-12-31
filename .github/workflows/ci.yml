@@ -1,89 +1,34 @@
 name: CI
 
+# The interface. The rest of the app is in the workflow of Rust.
 on:
   push:
     branches: ["main"]
   pull_request:
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - name: Windows paths, secrets, diagnostics and startup regressions
-        run: npx vitest run packages/gateway/src/secrets.test.ts packages/gateway/src/platform.test.ts packages/daemon/src/secrets/index.test.ts packages/daemon/src/adapters/memory-hooks.test.ts packages/daemon/src/adapters/antigravity.test.ts packages/gateway/src/memory-outbox.test.ts packages/memory/test/vault.test.ts packages/memory/test/report.test.ts desktop/src/session.test.ts desktop/src/clients.test.ts desktop/src/prepare-sharp.test.ts
-      - name: Windows update gating, hook lifetime and npm discovery
-        run: npx vitest run desktop/src/windows-bridges.test.ts desktop/src/silent-updates.test.ts packages/daemon/src/local-chat-hook.test.ts packages/memory/test/extraction-cli-path.test.ts
-      - name: Quota profiles, adapters and orchestration regressions
-        run: npx vitest run packages/daemon/src/usage-quota-adapters.test.ts packages/daemon/src/usage-quota-claude.test.ts packages/daemon/src/usage-quota-other.test.ts packages/daemon/src/usage-quota-hook.test.ts packages/daemon/src/usage-quota-statusline.test.ts packages/daemon/src/usage-quota-recovery.test.ts packages/daemon/src/adapters/usage-statusline.test.ts packages/memory/test/usage-quotas.test.ts packages/memory/test/usage-integration.test.ts packages/memory/test/team-orchestration.test.ts packages/memory/test/team-onboarding.test.ts
-      - name: Build Windows installer
-        run: npx electron-builder --win nsis --x64 --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: false
-      - name: Directory fsync probe
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          node -e 'const fs=require("fs");const fd=fs.openSync(process.env.RUNNER_TEMP,"r");try{fs.fsyncSync(fd);console.log("directory fsync: ok")}catch(e){console.log("directory fsync: "+e.code)}finally{fs.closeSync(fd)}'
-      - name: Install and open twice with a fresh profile
-        shell: pwsh
-        run: |
-          $installDir = Join-Path $env:RUNNER_TEMP 'Agent Hub installed Pérez'
-          $installer = (Resolve-Path 'release/AgentHub-Setup-x64.exe').Path
-          $process = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
-          node scripts/smoke-desktop.mjs (Join-Path $installDir 'Agent Hub.exe')
-          if ($LASTEXITCODE -ne 0) { throw 'Installed desktop smoke failed' }
-        env:
-          SMOKE_LOGS_DIR: ${{ runner.temp }}/smoke-logs
-      - name: Upload desktop smoke logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: windows-smoke-logs
-          path: ${{ runner.temp }}/smoke-logs
-          if-no-files-found: ignore
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         node: [22.18.0, 24]
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: agenthub
-          POSTGRES_PASSWORD: test-only
-          POSTGRES_DB: agenthub_memory_test
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U agenthub -d agenthub_memory_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    env:
-      AGENTHUB_MEMORY_TEST_URL: postgres://agenthub:test-only@localhost:5432/agenthub_memory_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
-        env:
-          # These runners use the bundled CPU runtime. CUDA is an optional download.
-          ONNXRUNTIME_NODE_INSTALL: skip
+      - run: npm ci --ignore-scripts
       - name: Validate release version
         if: startsWith(github.ref, 'refs/tags/v')
-        run: node -e 'if(process.env.GITHUB_REF_NAME !== "v" + require("./package.json").version) process.exit(1)'
+        run: node -e 'for (const file of ["./package.json", "./frontend/package.json"]) if (process.env.GITHUB_REF_NAME !== "v" + require(file).version) process.exit(1)'
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
-      - run: npm run test:e2e
+      - run: npm run build

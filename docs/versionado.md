@@ -1,6 +1,6 @@
 # Versionado
 
-El número de versión sigue `MAYOR.MEDIO.MENOR` y se sube en todos los paquetes a la vez (`package.json` de la raíz, `desktop`, `frontend`, `testdata` y `packages/*`, más `package-lock.json`).
+El número de versión sigue `MAYOR.MEDIO.MENOR` y se sube a la vez en el `package.json` de la raíz, el de `frontend` y `package-lock.json`.
 
 | Nivel | Formato | Cuándo |
 |---|---|---|

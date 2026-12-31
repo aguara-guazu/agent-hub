@@ -4,7 +4,7 @@ on:
   push:
     branches: ["aguara-guazu/rust-*"]
   pull_request:
-    paths: ["rust/**", "packages/**", ".github/workflows/rust.yml"]
+    paths: ["rust/**", "frontend/**", ".github/actions/**", ".github/workflows/rust.yml"]
   workflow_dispatch:
   workflow_call:
 
@@ -111,9 +111,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-        env:
-          ONNXRUNTIME_NODE_INSTALL: skip
+      - run: npm ci --ignore-scripts
       - run: npm run build
       - run: |
           sudo apt-get update

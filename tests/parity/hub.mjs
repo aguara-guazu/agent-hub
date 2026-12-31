@@ -10,8 +10,8 @@ import { fileURLToPath } from "node:url"
 import { digest, firstEvent, zipEntries } from "./payload.mjs"
 
 export const HERE = dirname(fileURLToPath(import.meta.url))
-/** The published version, built: this repository unless another copy is named. */
-export const ROOT = resolve(process.env.AGENTHUB_REFERENCE ?? join(HERE, "../.."))
+/** The last version in TypeScript, built: the one of `npm run reference` unless another copy is named. */
+export const ROOT = resolve(process.env.AGENTHUB_REFERENCE ?? join(HERE, "../../.reference"))
 
 // Fixed credentials of the synthetic hubs: both sides must accept the same requests.
 export const SYNTHETIC = {
