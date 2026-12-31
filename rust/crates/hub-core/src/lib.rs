@@ -1,6 +1,7 @@
 //! Local server of the hub (`packages/core`): who may use what, and the routes over HTTP.
 
 pub mod assembly;
+pub mod assistant_reads;
 pub mod catalog;
 pub mod cli_host;
 pub mod companions;
