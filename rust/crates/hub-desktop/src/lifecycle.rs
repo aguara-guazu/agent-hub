@@ -81,6 +81,8 @@ pub trait Surface: Send + Sync {
     fn ready(&self, hidden: bool);
     /// The state of a process or of the stop of a close changed.
     fn refresh(&self);
+    /// The window comes to the front: the person opened a 1.0.x over this app.
+    fn show(&self) {}
     fn destroy_windows(&self);
     fn release_single_instance(&self);
     /// Starts the app again once it ends, with these arguments or with the current ones.
@@ -737,7 +739,15 @@ impl Desktop {
     #[cfg(unix)]
     fn keep_legacy_out(self: &Arc<Self>) {
         let desktop = Arc::downgrade(self);
-        let staying = move || desktop.upgrade().is_some_and(|desktop| !desktop.quitting());
+        let staying = move |arguments: &[String]| {
+            let Some(desktop) = desktop.upgrade().filter(|desktop| !desktop.quitting()) else {
+                return false;
+            };
+            if !hidden_update_launch(arguments) {
+                desktop.surface.show();
+            }
+            true
+        };
         if let Err(error) = crate::legacy::hold(&self.state_dir, staying) {
             console(&format!(
                 "[desktop] una versión anterior de Agent Hub puede abrirse a la vez: {error}"

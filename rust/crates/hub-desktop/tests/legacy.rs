@@ -13,8 +13,8 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, repository};
@@ -358,10 +358,10 @@ fn answers_the_second_starts_of_1_0_x_while_it_stays() {
     link(&state, "SingletonCookie", "1");
 
     let staying = Arc::new(AtomicBool::new(true));
-    let asked = Arc::new(AtomicUsize::new(0));
-    let (stays, counts) = (staying.clone(), asked.clone());
-    hold(&state, move || {
-        counts.fetch_add(1, Ordering::SeqCst);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (stays, heard) = (staying.clone(), asked.clone());
+    hold(&state, move |arguments| {
+        heard.lock().unwrap().push(arguments.join(" "));
         stays.load(Ordering::SeqCst)
     })
     .unwrap();
@@ -382,10 +382,10 @@ fn answers_the_second_starts_of_1_0_x_while_it_stays() {
     // A connection that only looks, and what is not a start, get nothing.
     assert_eq!(second_start(&state, b""), "");
     assert_eq!(second_start(&state, b"STOP\0"), "");
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(*asked.lock().unwrap(), ["1 app", "1 app"]);
 
     // The next holder takes the folder of this one with it.
-    hold(&state, || true).unwrap();
+    hold(&state, |_| true).unwrap();
     assert!(!folder.exists());
     assert_eq!(second_start(&state, b"START\x00/\x001\x00app"), "ACK");
     let last = fs::read_link(state.join("SingletonSocket")).unwrap();
@@ -401,7 +401,8 @@ fn a_real_electron_ends_over_a_folder_that_is_held() {
     fs::create_dir_all(&home).unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
     let counts = asked.clone();
-    hold(&state, move || {
+    hold(&state, move |arguments| {
+        assert!(arguments.iter().any(|argument| argument == "--hidden"));
         counts.fetch_add(1, Ordering::SeqCst);
         true
     })
@@ -422,6 +423,7 @@ fn a_real_electron_ends_over_a_folder_that_is_held() {
             .arg(&script)
             .arg(&state)
             .arg("--use-mock-keychain")
+            .arg("--hidden")
             .env_clear()
             .env("HOME", &home)
             .env("PATH", "/usr/bin:/bin"),

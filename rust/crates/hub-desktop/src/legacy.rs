@@ -98,10 +98,14 @@ const SOCKET_FOLDER: &str = "agenthub-singleton-";
 
 /// Takes the single instance lock of Chromium over the folder, as `process_singleton_posix.cc`
 /// makes and reads it: a 1.0.x that is opened takes this app as the instance that runs and ends.
-/// `staying` answers each of those starts; `false` lets the other one go on. The lock lasts as the
+/// `staying` answers each of those starts from its command line; `false` lets the other one go
+/// on. The lock lasts as the
 /// process does, and is taken only while [`running`] says that no 1.0.x has it.
 #[cfg(unix)]
-pub fn hold(state_dir: &Path, staying: impl Fn() -> bool + Send + 'static) -> io::Result<()> {
+pub fn hold(
+    state_dir: &Path,
+    staying: impl Fn(&[String]) -> bool + Send + 'static,
+) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, symlink};
 
     let lock = state_dir.join("SingletonLock");
@@ -163,7 +167,7 @@ fn drop_socket_folder(link: &Path) {
 /// Reads one start of 1.0.x, `START\0<folder>\0<arguments>`, closed on its side, and tells it
 /// whether to end.
 #[cfg(unix)]
-fn answer(stream: &std::os::unix::net::UnixStream, staying: &impl Fn() -> bool) {
+fn answer(stream: &std::os::unix::net::UnixStream, staying: &impl Fn(&[String]) -> bool) {
     use std::io::{Read as _, Write as _};
 
     // A second start writes at once; one that does not is not waited for.
@@ -174,7 +178,17 @@ fn answer(stream: &std::os::unix::net::UnixStream, staying: &impl Fn() -> bool) 
     {
         return;
     }
-    let reply: &[u8] = if staying() { b"ACK" } else { b"SHUTDOWN" };
+    // Electron puts how many and, after them, its own data: only the switches are looked for.
+    let arguments: Vec<String> = message
+        .split(|byte| *byte == 0)
+        .skip(2)
+        .map(|token| String::from_utf8_lossy(token).into_owned())
+        .collect();
+    let reply: &[u8] = if staying(&arguments) {
+        b"ACK"
+    } else {
+        b"SHUTDOWN"
+    };
     let mut stream = stream;
     // Unanswered, the other one gives up by itself.
     let _ = stream.write_all(reply);

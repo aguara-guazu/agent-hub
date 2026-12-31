@@ -67,6 +67,10 @@ impl Surface for Shell {
         }
     }
 
+    fn show(&self) {
+        self.show_window();
+    }
+
     fn release_single_instance(&self) {
         tauri_plugin_single_instance::destroy(&self.app);
     }
