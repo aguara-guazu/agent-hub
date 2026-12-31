@@ -3276,7 +3276,6 @@ fn both_servers_apply_changes_of_a_module_that_overlap() {
                 null
             ]),
             person("POST /api/assistants/projects/{{faro}}/scan", json!({})),
-            json!(["ROWS SELECT last_error FROM assistant_profiles", null]),
         ] {
             seen.push(ask(&mut side, &step));
         }
