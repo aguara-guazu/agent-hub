@@ -22,6 +22,8 @@ const { HubStopCoordinator } = await load("hub-stop.js")
 const { UpdateDrain } = await load("update-drain.js")
 const { SnapshotStore } = await load("snapshot.js")
 const { Vault } = await load("config.js")
+const { ScheduleRuntime } = await load("schedules/schedule-runtime.js")
+const { ScheduleStore } = await load("schedules/schedule-store.js")
 
 const [, , directory, file] = process.argv
 const { agents, steps, catalog, forgets } = JSON.parse(readFileSync(file, "utf8"))
@@ -210,6 +212,7 @@ const run = {
     return [await fleet.readiness(session_id), (await fleet.activityAt(session_id))?.turn_id ?? null, fleet.liveCount()]
   },
   wake: async (name, text) => fleet.wake((await member(name)).session_id, text).then(() => "told", error => error.retryLater ? "busy" : error.retryable === false ? "uncertain" : "failed"),
+  orphans: () => new ScheduleRuntime({ store: new ScheduleStore(db), db, zone: () => "UTC" }).reconcileOrphans().then(() => null),
   restart: async arrival => {
     await fleet.close()
     clearTimeout(stop.timer)

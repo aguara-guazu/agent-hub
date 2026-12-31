@@ -19,6 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
+use hub_core::companions::Nearby;
 use hub_fleet::launch::Launcher;
 use hub_js::{JsValue, KeyOrder, canonical, stringify};
 use hub_memory::agents::allowance::Transition;
@@ -34,6 +35,7 @@ use hub_memory::jobs::Wake;
 use hub_memory::log::Log;
 use hub_memory::module::{Body, Module, Request};
 use hub_memory::registry::Registry;
+use hub_memory::schedules::runtime::{Ports, Runtime as Clock};
 use hub_memory::service::Wiring;
 use hub_memory::service::admission::Admission;
 use hub_memory::service::backups::Backups;
@@ -739,6 +741,21 @@ impl Side {
                 };
                 self.within("copied".to_owned(), looked).await
             }
+            "orphans" => {
+                let ports = Ports {
+                    effects: None,
+                    synthesizer: None,
+                    quota: None,
+                    processes: Arc::new(Nearby::here(&self.place.at("home"))),
+                    teams: None,
+                    events: None,
+                    owner_id: "owner".to_owned(),
+                };
+                let (store, zone) = (self.talk.chat.store.clone(), || "UTC".to_owned());
+                let clock = Clock::new(store, Arc::default(), Arc::new(zone), ports);
+                clock.reconcile_orphans().await.unwrap();
+                Value::Null
+            }
             "restart" => {
                 self.life.end().await;
                 let given = |name: &str| {
@@ -820,7 +837,7 @@ fn arguments(name: &str) -> usize {
         "copied" => 1,
         "resident" => 5,
         "order" | "until" | "quota" | "sees" | "wake" | "person" | "git" | "file" => 2,
-        "recover" | "look" | "disk" => 0,
+        "recover" | "look" | "disk" | "orphans" => 0,
         "restart" => 1,
         "stop" | "reaches" | "confirm" => 2,
         "writes" | "base" => 2,
@@ -891,6 +908,8 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
 
 /// Without the processes and the invitations, which are others, and with the path that the name of
 /// a workspace has inside.
+const SAID: &str = "Listo el pollo";
+
 fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     let other = Regex::new(concat!(
         r#"(?<="(?:pid|process_id|expires_in_ms|remaining_ms)":)\d+|(?<="process_started":")[^"]*"#,
@@ -987,7 +1006,12 @@ fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
     }
     let given = json!({ "agents": agents, "steps": steps, "catalog": catalog, "forgets": FORGETS });
     place.clean();
-    let theirs = compared(&steps, theirs(&place, &given));
+    let mut theirs = compared(&steps, theirs(&place, &given));
+    // 1.0.3 may lose the last letter of what Kiro says.
+    for answer in &mut theirs {
+        let cut = format!("{:?}", &SAID[..SAID.len() - 1]);
+        *answer = answer.replace(&cut, &format!("{SAID:?}"));
+    }
     place.clean();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let ours = runtime.block_on(ours(place.clone(), &agents, &catalog, &steps));
@@ -1138,7 +1162,7 @@ fn a_team_from_its_plan_to_its_end() {
         steps.push(json!(["plan", "@plan.id"]));
         for name in ["uno", "dos", "tres"] {
             steps.push(json!(["ready", name]));
-            steps.push(json!(["order", name, ["says", "Listo el pollo"]]));
+            steps.push(json!(["order", name, ["says", SAID]]));
             steps.push(json!(["order", name, ["ends"]]));
             steps.push(json!(["until", name, "idle"]));
             steps.push(json!(["activity", name]));
@@ -1344,6 +1368,7 @@ fn a_leader_answers_the_questions_of_its_members() {
             chat("ana", "chat_inbox", json!({})),
         ]);
         steps.extend(order("dos", json!(["ends"]), "idle"));
+        steps.push(settled("dos"));
         steps.push(json!(["activity", "uno"]));
         steps.push(json!(["activity", "dos"]));
         steps.push(close("ana"));
@@ -1413,7 +1438,7 @@ fn what_does_not_start_is_told_and_starts_later() {
         steps.push(control("ana", "uno", "start", json!({})));
         steps.push(control("ana", "uno", "clear", json!({})));
         // What a start of the hub writes down of the processes that the last one left.
-        steps.push(json!(["sql", "INSERT INTO process_incidents(id,subject_kind,subject_id,generation,cause,action,observed_at) SELECT 'i-'||worktree_name,'fleet_member',id,runtime->>'generation','hub_restart','terminated',now() FROM chat_team_members"]));
+        steps.push(json!(["orphans"]));
         steps.push(control("ana", "uno", "start", json!({})));
         steps.push(json!(["until", "uno", "busy"]));
         steps.push(close("ana"));
@@ -1929,14 +1954,6 @@ fn rests(name: &str) -> Vec<Value> {
     steps
 }
 
-/// Who looks for the processes of before saw that they ended.
-fn seen_gone() -> Value {
-    json!([
-        "sql",
-        "INSERT INTO process_incidents(id,subject_kind,subject_id,generation,cause,action,observed_at) SELECT id,'fleet_member',id,runtime->>'generation','hub_restart','already_exited',now() FROM chat_team_members"
-    ])
-}
-
 const NOTICES: &str = "SELECT * FROM chat_status_notices ORDER BY created_at,rowid";
 
 #[test]
@@ -2000,7 +2017,7 @@ fn an_update_waits_for_a_team_and_the_next_process_tells_it() {
             of_stop("commit", json!({ "transaction_id": "trans-0001" })),
             of_stop("status", json!({})),
             json!(["restart"]),
-            seen_gone(),
+            json!(["orphans"]),
             kept(stop("doors", json!({})), "doors"),
             status("ana"),
             control("ana", "uno", "start", json!({})),
@@ -2118,7 +2135,7 @@ fn a_person_who_leaves_does_not_wait_forever() {
             of_stop("drain", json!({})),
             of_stop("commit", json!({})),
             json!(["restart"]),
-            seen_gone(),
+            json!(["orphans"]),
             stop("status", json!({})),
             of_stop("status", json!({})),
             json!(["rows", NOTICES]),
@@ -2146,6 +2163,7 @@ fn who_leads_changes_while_a_stop_waits() {
         // Another team begins before the door closes.
         steps.extend(launch_in("beto", one("dos"), false));
         steps.push(json!(["until", "dos", "busy"]));
+        steps.push(json!(["copied", "@stop.stop_id"]));
         steps.extend([
             confirms("ana"),
             of_stop("status", json!({})),
@@ -2167,7 +2185,7 @@ fn who_leads_changes_while_a_stop_waits() {
             asks_stop(2, "update"),
             json!(["copied", "@stop.stop_id"]),
             json!(["restart"]),
-            seen_gone(),
+            json!(["orphans"]),
             of_stop("status", json!({})),
             confirms("beto"),
             reaches("ready"),
