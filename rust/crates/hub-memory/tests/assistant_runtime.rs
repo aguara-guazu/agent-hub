@@ -101,6 +101,7 @@ impl AgentModel for World {
         }
         if matches!(turn.expected, Expected::Chat) {
             asked["team"] = json!(turn.team);
+            asked["owner"] = json!(turn.owner);
         }
         self.call("model", asked);
         let name = match turn.expected {
@@ -554,6 +555,25 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
                     request: asked["request"].as_str().map(str::to_owned),
                 };
                 return resident.chat(message).await;
+            } else if let Some(asked) = step.get("cut") {
+                let message = Message {
+                    project: asked["project"].as_str().unwrap().to_owned(),
+                    case: None,
+                    text: asked["text"].as_str().unwrap().to_owned(),
+                    rewrite: false,
+                    revision: None,
+                    request: None,
+                };
+                let running = resident.clone();
+                let turn = tokio::spawn(async move { running.chat(message).await });
+                let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                    while !world.holding.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                assert!(waited.await.is_ok(), "the model is never asked");
+                resident.stop().await;
+                return turn.await.unwrap();
             } else if let Some(asked) = step.get("overview") {
                 let case = found(&store, "assistant_cases", "source_key", &asked["source"]).await;
                 let work = found(&store, "assistant_work", "request_key", &asked["work"]).await;
@@ -1279,6 +1299,7 @@ fn steps() -> Vec<Value> {
     steps.extend(interruptions(&board, &assessment, &done));
     steps.extend(progress(&assessment, &done));
     steps.extend(edges());
+    steps.extend(chat_edges(&profile, &board, &assessment, &done));
     steps.push(json!({ "off": ["assistants"] }));
     steps.push(json!({ "scan": ALFA, "force": true }));
     steps.push(tick(true, script));
@@ -1365,6 +1386,150 @@ fn edges() -> Vec<Value> {
         json!({ "pair": ALFA, "script": script }),
     ]);
     steps.extend(dumps());
+    steps
+}
+
+/// The conversations at the edges of what they read, share, rewrite and cancel.
+fn chat_edges(profile: &Value, board: &Value, assessment: &Value, done: &Value) -> Vec<Value> {
+    let answered = json!({ "reply": "Va bien.", "delegate": null });
+    let script = |more: Value| {
+        let mut script =
+            json!({ "jira": board, "assessment": assessment, "work": done, "chat": answered });
+        for (name, value) in more.as_object().into_iter().flatten() {
+            script[name] = value.clone();
+        }
+        script
+    };
+    let read = |root: &str| {
+        script(
+            json!({ "roots": [root], "threads": { root: thread(root, "¿Confirmás ABC-7?", "U5", false, root) } }),
+        )
+    };
+    let plain = script(json!({}));
+    let outside = script(json!({ "external": true }));
+    let silent = script(json!({ "chat": null }));
+    let chat = |project: &str, source: Option<&str>, text: &str, more: Value, script: &Value| {
+        let mut asked = json!({ "project": project, "source": source, "text": text });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            asked[key] = value.clone();
+        }
+        json!({ "chat": asked, "script": script })
+    };
+    let overview = |asked: Value, script: &Value| json!({ "overview": asked, "script": script });
+    let rows = |count: u32, insert: &str| {
+        sql(format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{count}) {insert} FROM n"
+        ))
+    };
+    let slack = "slack/T11/C11/3100.1";
+    let jira = format!("jira/{SITE}/ABC-7");
+    let now = "2026-09-09T11:00:00.000Z";
+    let mut steps = vec![
+        sql(format!(
+            "UPDATE assistant_profiles SET config=json_set(config,'$.jira_assignee_scope','project'),source_overrides=json_remove(source_overrides,'$.jira_owner') WHERE project_id='{ALFA}'"
+        )),
+        json!({ "clock": now }),
+        sql("DELETE FROM assistant_overview_messages"),
+        sql("DELETE FROM assistant_messages"),
+        sql("DELETE FROM assistant_work"),
+        sql(format!(
+            "UPDATE assistant_cases SET state='open' WHERE source_key='{jira}'"
+        )),
+        tick(true, read("3100.1")),
+    ];
+    // Cases that tie are ordered by the clock of each process: they get one of their own.
+    let settled = sql(
+        "UPDATE assistant_cases SET updated_at=printf('2000-01-01T00:00:00.%03dZ',(SELECT count(*) FROM assistant_cases o WHERE o.source_key<assistant_cases.source_key))",
+    );
+    steps.push(settled.clone());
+    let again = |text: &str| json!({ "project": ALFA, "source": slack, "text": text, "mode": "rewrite", "revision": "current" });
+    steps.extend([
+        chat(ALFA, Some(slack), "Más corto", json!({ "mode": "rewrite", "revision": "current" }), &read("3100.1")),
+        overview(again("Más amable"), &read("3100.1")),
+        overview(json!({ "text": "¿Cómo va?", "source": slack }), &plain),
+        chat(ALFA, Some(slack), "¿Y ABC-10?", json!({}), &plain),
+        chat(ALFA, Some(&jira), "¿Qué le contesto?", json!({}), &silent),
+        chat(ALFA, Some(&jira), "¿Cómo está?", json!({}), &silent),
+        chat(ALFA, Some("meeting/g1"), "¿Y esto?", json!({}), &plain),
+        overview(json!({ "text": "¿Cómo va?", "source": "meeting/g1" }), &plain),
+        sql(format!("INSERT INTO assistant_work(id,project_id,role,objective,request_key,state,scope,updated_at) VALUES('foreign','{GAMMA}','pm','Ajeno','w/foreign','done','{{}}','{now}')")),
+        overview(json!({ "text": "¿Cómo va?", "source": jira, "work": "w/foreign" }), &plain),
+        json!({ "off": ["mcp"] }),
+        chat(ALFA, None, "¿Qué está pendiente?", json!({}), &plain),
+        overview(json!({ "text": "¿Qué está pendiente?" }), &plain),
+        json!({ "off": [] }),
+    ]);
+    // More messages and tasks than one turn reads, of this and of other conversations.
+    steps.push(rows(130, &format!("INSERT INTO assistant_messages(project_id,case_id,role,body,created_at) SELECT '{ALFA}',NULL,'owner','acceso '||i,'{now}'")));
+    steps.push(rows(20, &format!("INSERT INTO assistant_messages(project_id,case_id,role,body,created_at) SELECT '{BETA}',NULL,'owner','acceso ajeno '||i,'{now}'")));
+    steps.push(rows(20, &format!("INSERT INTO assistant_messages(project_id,case_id,role,body,created_at) SELECT '{ALFA}',(SELECT id FROM assistant_cases WHERE source_key='{slack}'),'owner','acceso del hilo '||i,'{now}'")));
+    steps.push(rows(12, &format!("INSERT INTO assistant_work(id,project_id,role,objective,request_key,state,scope,updated_at) SELECT 'n'||i,'{ALFA}','pm','Tarea '||i,'w/n'||i,'done','{{}}',printf('2026-09-09T10:%02d:00.000Z',i)")));
+    steps.push(settled.clone());
+    steps.push(chat(
+        ALFA,
+        None,
+        "¿Qué pasó con el acceso?",
+        json!({}),
+        &plain,
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "¿Qué pasó con el acceso?",
+        json!({}),
+        &plain,
+    ));
+    steps.push(rows(70, &format!("INSERT INTO assistant_overview_messages(role,body,projects,remote,created_at) SELECT 'owner','vieja '||i,'[\"{ALFA}\"]',1,'{now}'")));
+    steps.push(sql(format!(
+        "UPDATE entities SET data=json_set(data,'$.memory_state','archived') WHERE id='{BETA}'"
+    )));
+    steps.push(rows(3, &format!("INSERT INTO assistant_overview_messages(role,body,projects,remote,created_at) SELECT 'owner','archivada '||i,'[\"{BETA}\"]',1,'{now}'")));
+    steps.push(settled.clone());
+    steps.push(overview(json!({}), &plain));
+    // Only the earlier messages of the same matter, and all of them fit to leave, leave.
+    let kept = |body: &str, case: &str, work: &str, key: &str, project: &str, remote: u8| {
+        sql(format!(
+            "INSERT INTO assistant_overview_messages(role,body,case_id,work_id,jira_key,projects,remote,created_at) VALUES('owner','{body}',{case},{work},{key},'[\"{project}\"]',{remote},'{now}')"
+        ))
+    };
+    let of_case = format!("(SELECT id FROM assistant_cases WHERE source_key='{jira}')");
+    steps.extend([
+        kept("del asunto", &of_case, "NULL", "NULL", ALFA, 1),
+        kept("de otro asunto", "'otro'", "NULL", "NULL", ALFA, 1),
+        kept("de una tarea", &of_case, "'otra'", "NULL", ALFA, 1),
+        kept("de un ticket", &of_case, "NULL", "'ABC-99'", ALFA, 1),
+        kept("de otro proyecto", &of_case, "NULL", "NULL", GAMMA, 1),
+        overview(json!({ "text": "¿Cómo va?", "source": jira }), &plain),
+        sql("UPDATE assistant_overview_messages SET remote=0 WHERE body='del asunto'"),
+        overview(json!({ "text": "¿Y ahora?", "source": jira }), &plain),
+        overview(json!({ "text": "¿Qué hay?" }), &plain),
+        sql(format!("UPDATE entities SET data=json_set(data,'$.remote_processing','false') WHERE id='{ALFA}'")),
+        overview(json!({ "text": "¿Qué hay en Alfa?" }), &outside),
+        sql(format!("UPDATE entities SET data=json_remove(data,'$.remote_processing') WHERE id='{ALFA}'")),
+    ]);
+    // The clock and the score exactly at the limits of a notice.
+    let source = json!({ "connector_id": CONNECTOR, "channel": "C11", "team": "T11", "owner": "U11", "root": "3200.1", "ts": "3200.11", "at": "2026-09-09T10:50:00.000Z", "question": true, "channel_name": "soporte" });
+    steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,notify_after,updated_at) VALUES('00000020-1111-4111-8111-111111111111','{ALFA}','slack/T11/C11/3200.1','slack','Justo',5,'Motivo','open','{source}','[]','f','{now}','{now}')")));
+    let mut proposed = profile.clone();
+    proposed["threshold"] = json!(5);
+    proposed["delay_minutes"] = json!(10);
+    steps.push(json!({ "shadow": { "project": ALFA, "profile": proposed } }));
+    // A draft of a channel with a name is sent.
+    steps.push(tick(true, read("3300.1")));
+    let accepted = json!({ "project": ALFA, "source": "slack/T11/C11/3300.1", "text": "enviar", "revision": "current" });
+    let mut sending = read("3300.1");
+    sending["receipt"] = json!("1800.1");
+    steps.push(sql("UPDATE assistant_cases SET source=json_set(source,'$.channel_name','soporte') WHERE source_key='slack/T11/C11/3300.1'"));
+    steps.push(json!({ "chat": accepted, "script": sending }));
+    steps.extend(dumps());
+    steps.push(json!({ "dump": "SELECT project_id,role,body,evidence FROM assistant_messages ORDER BY seq" }));
+    steps.push(json!({ "dump": "SELECT role,body,evidence,remote,projects,jira_key FROM assistant_overview_messages ORDER BY seq" }));
+    // A stop while the model answers keeps nothing of the turn, whether it answers or fails.
+    for answer in [answered.clone(), Value::Null] {
+        let held = script(json!({ "hold": "chat", "chat": answer }));
+        steps.push(json!({ "cut": { "project": ALFA, "text": "¿Seguimos?" }, "script": held }));
+    }
+    steps.push(json!({ "dump": "SELECT project_id,role,body FROM assistant_messages ORDER BY seq DESC LIMIT 3" }));
     steps
 }
 

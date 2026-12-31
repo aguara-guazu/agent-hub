@@ -42,6 +42,7 @@ const model = {
     if (talking) {
       asked.conversation = rest[1]?.conversation ?? null
       asked.team = rest[1]?.team ?? true
+      asked.owner = rest[1]?.owner ?? false
     }
     call("model", asked)
     const name = talking ? "chat" : input.objective === undefined ? "assessment" : "work"
@@ -126,6 +127,19 @@ async function run(step) {
     const asked = step.chat
     const row = await found("assistant_cases", "source_key", asked.source)
     return await resident.chat(asked.project, row?.id ?? null, asked.text, asked.mode ?? "chat", revision(asked, row), asked.request)
+  }
+  if (step.cut) {
+    const waiting = new Promise((resume) => (holding = resume))
+    const turn = resident.chat(step.cut.project, null, step.cut.text, "chat", undefined, undefined).then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    )
+    const asked = await Promise.race([waiting.then(() => true), turn.then(() => false)])
+    if (!asked) throw new Error("the model is never asked")
+    await resident.stop()
+    const { value, error } = await turn
+    if (error) throw error
+    return value
   }
   if (step.overview) {
     const asked = step.overview
