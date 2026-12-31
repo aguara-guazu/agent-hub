@@ -235,14 +235,19 @@ impl Resident {
             .await
     }
 
-    /// The cases of one project or of all, the most urgent first.
-    async fn urgent(&self, project: Option<&str>, view: View, limit: f64) -> Result<Vec<JsValue>> {
+    /// What the meetings ahead add to the urgency of each project.
+    pub(super) async fn weights(&self) -> Result<JsValue> {
         let agenda = self.parts.notifications.agenda(self.now()).await?;
         let weights = agenda
             .upcoming
             .iter()
             .map(|(id, event)| (id.as_str().into(), JsValue::Number(proximity(Some(event)))));
-        let weights = JsValue::Object(weights.collect());
+        Ok(JsValue::Object(weights.collect()))
+    }
+
+    /// The cases of one project or of all, the most urgent first.
+    async fn urgent(&self, project: Option<&str>, view: View, limit: f64) -> Result<Vec<JsValue>> {
+        let weights = self.weights().await?;
         let jira = (self.enabled)("connections") && (self.enabled)("mcp");
         let now = iso_string(self.now()).unwrap_or_default();
         let project = project.map(str::to_owned);

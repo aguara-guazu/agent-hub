@@ -1,0 +1,419 @@
+//! The routes of the assistants against 1.0.3, with the module on, off and on again. Needs `node`
+//! and the compiled packages.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::{Nobody, context, fixtures, repository};
+use hub_contracts::ContractError;
+use hub_contracts::modules::ModuleId;
+use hub_js::{JsValue, parse, parse_date, stringify};
+use hub_memory::ai::QueryVectors;
+use hub_memory::assistants::close_shadow::CloseSources;
+use hub_memory::assistants::model::{AgentModel, Turn};
+use hub_memory::assistants::module::{Assistants, ResidentTeams, Surroundings};
+use hub_memory::assistants::portfolio::Origins;
+use hub_memory::assistants::project_model::Gap;
+use hub_memory::assistants::runtime::{ModelGaps, Wake};
+use hub_memory::assistants::signals::Gh;
+use hub_memory::projects::operations::Tracking;
+use hub_memory::schedules::git::{Git, Probe};
+use hub_memory::sql::write;
+use hub_memory::store::Store;
+use hub_memory::{Cancel, Clock, Error, Module, Reply, Request};
+use hub_store::Database;
+use serde_json::{Value, json};
+
+const ONE: &str = "11111111-1111-4111-8111-111111111111";
+const TWO: &str = "22222222-1111-4111-8111-111111111111";
+const CASE: &str = "33333333-1111-4111-8111-111111111111";
+const OTHER: &str = "44444444-1111-4111-8111-111111111111";
+const ZONE: &str = "America/Argentina/Buenos_Aires";
+const AT: &str = "2026-09-07T10:00:00.000Z";
+
+#[derive(Default)]
+struct World {
+    now: AtomicI64,
+    off: Mutex<HashSet<String>>,
+    closed: Mutex<Vec<Value>>,
+}
+
+impl Clock for World {
+    fn now_ms(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+impl hub_memory::Switches for World {
+    fn enabled(&self, module: ModuleId) -> bool {
+        !self.off.lock().unwrap().contains(module.as_str())
+    }
+    fn collaboration(&self) -> bool {
+        true
+    }
+}
+
+impl hub_memory::Signals for World {
+    fn changed(&self, _: &'static str) {}
+    fn wake_jobs(&self) {}
+    fn sharing_dirty(&self) {}
+}
+
+impl AgentModel for World {
+    fn run<'a>(&'a self, _: Turn<'a>, _: &'a Cancel) -> Reply<'a, JsValue, Error> {
+        Box::pin(async { Err(ContractError::internal().into()) })
+    }
+}
+
+impl ModelGaps for World {
+    fn gap<'a>(&'a self, _: &'a str) -> Reply<'a, Option<Gap>, Error> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+impl Gh for World {
+    fn run<'a>(&'a self, _: &'a [&'a str]) -> Reply<'a, String, Error> {
+        Box::pin(async { Err(ContractError::internal().into()) })
+    }
+}
+
+impl Git for World {
+    fn run<'a>(&'a self, _: &'a [&'a str], _: &'a Path) -> Reply<'a, Probe, Error> {
+        Box::pin(async {
+            Ok(Probe {
+                code: Some(1),
+                stdout: String::new(),
+            })
+        })
+    }
+}
+
+impl Wake for World {
+    fn keep(&self, _: bool) {}
+}
+
+impl ResidentTeams for World {
+    fn close<'a>(&'a self, project: Option<&'a str>) -> Reply<'a, ()> {
+        self.closed.lock().unwrap().push(json!(project));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn sql(query: String) -> Value {
+    json!({ "sql": query })
+}
+
+fn get(url: impl AsRef<str>) -> Value {
+    json!({ "method": "GET", "url": url.as_ref() })
+}
+
+fn post(url: impl AsRef<str>, body: Value) -> Value {
+    json!({ "method": "POST", "url": url.as_ref(), "body": body })
+}
+
+fn put(url: impl AsRef<str>, body: Value) -> Value {
+    json!({ "method": "PUT", "url": url.as_ref(), "body": body })
+}
+
+fn steps() -> Vec<Value> {
+    let mut steps = vec![json!({ "clock": "2026-09-07T13:00:00.000Z" })];
+    for (id, title) in [(ONE, "Uno"), (TWO, "Dos")] {
+        steps.push(sql(format!("INSERT INTO entities(id,kind,title,data,created_at,updated_at) VALUES('{id}','project','{title}','{{}}','{AT}','{AT}')")));
+        steps.push(sql(format!("INSERT INTO assistant_profiles(project_id,config,version) VALUES('{id}','{{\"active\":false,\"timezone\":\"{ZONE}\"}}',0)")));
+    }
+    for (id, key, state, score) in [(CASE, "a", "open", 8), (OTHER, "b", "closed", 5)] {
+        steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,draft,revision,updated_at,notify_after) VALUES('{id}','{ONE}','pr/{key}','pr','Asunto {key}',{score},'Motivo','{state}','{{}}','[]','f','',1,'{AT}','{AT}')")));
+    }
+    steps.push(sql(format!("INSERT INTO assistant_messages(project_id,case_id,role,body,evidence,created_at) VALUES('{ONE}','{CASE}','owner','hola','[]','{AT}')")));
+    steps.push(sql(format!("INSERT INTO connectors(id,provider,name,config,project_ids,enabled,updated_at) VALUES('{OTHER}','slack','Canales','{{\"channel_ids\":[\"C11\"]}}','[]',1,'{AT}')")));
+
+    let project = format!("/api/assistants/projects/{ONE}");
+    let work = format!("/api/assistants/work/{ONE}");
+    steps.extend([
+        get("/api/assistants/settings"),
+        put("/api/assistants/settings", json!({ "version": 9, "config": {} })),
+        put("/api/assistants/settings", json!({ "version": 0, "config": { "threshold": 7, "timezone": ZONE } })),
+        put("/api/assistants/settings", json!({ "version": 1, "config": { "threshold": 11 } })),
+        post("/api/assistants/scan", json!({})),
+        get("/api/assistants/projects"),
+        get(&project),
+        get("/api/assistants/projects/no"),
+        get(format!("/api/assistants/projects/{CASE}")),
+        post(&work, json!({ "role": "pm", "objective": "x", "request_id": OTHER })),
+        put(&project, json!({ "version": 4, "config": { "active": true, "timezone": ZONE } })),
+        put(&project, json!({ "version": 1, "config": { "active": true, "timezone": ZONE, "threshold": 7 } })),
+        sql(format!("INSERT INTO assistant_work(id,project_id,request_key,role,objective,state,scope,updated_at) VALUES('{CASE}','{ONE}','k1','pm','o','blocked','{{\"version\":2}}','{AT}')")),
+        get("/api/assistants/inbox"),
+        get("/api/assistants/inbox?limit=1&state=all"),
+        get("/api/assistants/inbox?limit=1&offset=1&state=history"),
+        get("/api/assistants/inbox?limit=0"),
+        get("/api/assistants/inbox?q=asunto%20a&state=attention"),
+        get(format!("/api/assistants/cases/{CASE}")),
+        get(format!("/api/assistants/cases/{TWO}")),
+        get(format!("{project}/chat")),
+        post(format!("{project}/chat"), json!({ "text": " " })),
+        post(format!("{project}/chat"), json!({ "text": "a", "extra": 1 })),
+        post("/api/assistants/chat", json!({ "text": "a", "mode": "rewrite" })),
+        post("/api/assistants/cases/dismiss", json!({ "ids": [] })),
+        post("/api/assistants/cases/dismiss", json!({ "ids": [CASE] })),
+        get("/api/assistants/inbox?state=history"),
+        post("/api/assistants/cases/restore", json!({ "ids": [CASE] })),
+        post(format!("/api/assistants/slack/{CASE}/approve"), json!({ "revision": 0 })),
+        get("/api/assistants/work"),
+        get(&work),
+        post(format!("{work}/{CASE}/retry"), json!({})),
+        post(format!("{work}/{CASE}/retry"), json!({})),
+        post(&work, json!({ "role": "pm", "objective": "Revisar", "request_id": OTHER })),
+        post(&work, json!({ "role": "boss", "objective": "x", "request_id": OTHER })),
+        get("/api/assistants/notices"),
+        post("/api/assistants/notices/claim", json!({ "consumer": OTHER })),
+        post("/api/assistants/notices/claim", json!({})),
+        get(format!("/api/assistants/notices/{TWO}")),
+        post(format!("/api/assistants/notices/{TWO}/seen"), json!({ "revision": 1 })),
+        post(format!("/api/assistants/automations/{ONE}/close/compare"), json!({ "other": 1 })),
+        json!({ "off": ["connections"], "changed": "connections" }),
+        get(&project),
+        post(format!("{project}/chat"), json!({ "text": "a", "mode": "rewrite" })),
+        post(format!("/api/assistants/slack/{CASE}/approve"), json!({ "revision": 1 })),
+        json!({ "off": ["schedules"], "changed": "schedules" }),
+        post(format!("/api/assistants/automations/{ONE}/close/compare"), json!({})),
+        json!({ "off": ["assistants"], "changed": "assistants" }),
+        get("/api/assistants/settings"),
+        get("/api/assistants/inbox"),
+        post("/api/assistants/scan", json!({})),
+        json!({ "off": [], "changed": "assistants" }),
+        get("/api/assistants/settings"),
+        get("/api/assistants/inbox"),
+        put(&project, json!({ "version": 2, "config": { "active": false, "timezone": ZONE, "threshold": 7 } })),
+        json!({ "tracking": ONE }),
+        sql(format!("INSERT INTO project_archive_state(project_id,archived_at,version) VALUES('{TWO}','{AT}',1)")),
+        json!({ "tracking": TWO }),
+    ]);
+    steps
+}
+
+/// The route of a path and the values of its parameters; a literal segment wins over a parameter.
+fn matched(
+    assistants: &Assistants,
+    method: &str,
+    path: &str,
+) -> (&'static hub_memory::Route, Vec<(String, String)>) {
+    let parts: Vec<_> = path.split('/').collect();
+    let mut found: Vec<_> = assistants
+        .routes()
+        .iter()
+        .filter(|route| route.method == method)
+        .filter_map(|route| {
+            let wanted: Vec<_> = route.path.split('/').collect();
+            let mut params = Vec::new();
+            let fits = wanted.len() == parts.len()
+                && wanted.iter().zip(&parts).all(|(want, part)| {
+                    let name = want.strip_prefix(':');
+                    if let Some(name) = name {
+                        params.push((name.to_owned(), (*part).to_owned()));
+                    }
+                    name.is_some() || want == part
+                });
+            fits.then_some((route, params))
+        })
+        .collect();
+    found.sort_by_key(|(_, params)| params.len());
+    found.into_iter().next().unwrap()
+}
+
+fn request(step: &Value) -> (String, Request) {
+    let url = step["url"].as_str().unwrap();
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let query = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(key, value)| (key.as_ref().into(), JsValue::from(&json!(value))))
+        .collect();
+    let request = Request {
+        params: Vec::new(),
+        query: JsValue::Object(query),
+        headers: Vec::new(),
+        body: step.get("body").map(JsValue::from),
+        actor: Some("owner".to_owned()),
+        cancel: Cancel::never(),
+    };
+    (path.to_owned(), request)
+}
+
+fn assembled(memory: &Path, world: &Arc<World>) -> (Assistants, Database) {
+    let mut context = context(memory, world.clone(), world.clone());
+    context.clock = world.clone();
+    let db = context.db.clone();
+    let store = Store::new(context);
+    let close = CloseSources {
+        store: store.clone(),
+        zone: Arc::new(|| ZONE.to_owned()),
+        automation: None,
+        jira: None,
+    };
+    let surroundings = Surroundings {
+        model: world.clone(),
+        gaps: world.clone(),
+        web: Arc::new(Nobody),
+        queries: Arc::new(QueryVectors::new(Arc::new(Nobody))),
+        jira_reader: None,
+        notion: None,
+        calendar: None,
+        gh: world.clone(),
+        origins: Origins::new(world.clone(), world.clone()),
+        wake: world.clone(),
+        teams: world.clone(),
+        close,
+    };
+    (Assistants::new(store, surroundings), db)
+}
+
+async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
+    let world = Arc::new(World::default());
+    let (assistants, db) = assembled(memory, &world);
+    let mut answers = Vec::new();
+    for step in steps {
+        world.closed.lock().unwrap().clear();
+        let answer = if let Some(time) = step["clock"].as_str() {
+            world.now.store(parse_date(time).unwrap(), Ordering::SeqCst);
+            Value::Null
+        } else if let Some(query) = step["sql"].as_str() {
+            let query = query.to_owned();
+            write(&db, move |sql| Ok(sql.query(&query, &[]).map(drop)?))
+                .await
+                .unwrap();
+            Value::Null
+        } else if let Some(off) = step["off"].as_array() {
+            let off = off.iter().map(|id| id.as_str().unwrap().to_owned());
+            *world.off.lock().unwrap() = off.collect();
+            let changed = ModuleId::parse(step["changed"].as_str().unwrap()).unwrap();
+            assistants.modules_changed(changed).await.unwrap();
+            Value::Null
+        } else if let Some(project) = step["tracking"].as_str() {
+            assistants.changed(project).await.unwrap();
+            Value::Null
+        } else {
+            let (path, mut request) = request(step);
+            let method = step["method"].as_str().unwrap();
+            let (route, params) = matched(&assistants, method, &path);
+            request.params = params;
+            match assistants.handle(route, request).await {
+                Ok(response) => {
+                    let hub_memory::Body::Json(body) = response.body else {
+                        panic!("a body that is not JSON")
+                    };
+                    let body = parse(&stringify(&body)).unwrap();
+                    json!([response.status, body.to_serde()])
+                }
+                Err(error) => json!([error.status, { "detail": error.message }]),
+            }
+        };
+        let closed = world.closed.lock().unwrap().clone();
+        answers.push(stringify(&JsValue::from(&json!([answer, closed]))));
+    }
+    assistants.close().await.unwrap();
+    db.close();
+    answers
+}
+
+/// A text without the identifiers drawn at random and the instants of the wall clock.
+fn blanked(text: &str) -> String {
+    let ids = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+    let instants = r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?Z?";
+    let mut plain = text.to_owned();
+    for pattern in [ids, instants] {
+        let pattern = regress::Regex::new(pattern).unwrap();
+        for found in pattern.find_iter(text) {
+            let found = &text[found.range()];
+            if !found.contains("-1111-4111-8111-") && !found.starts_with("2026-09") {
+                plain = plain.replace(found, "*");
+            }
+        }
+    }
+    plain
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routes_answer_as_1_0_3() {
+    let folder = std::env::temp_dir().join(format!("hub-routes-{}", uuid::Uuid::new_v4()));
+    let (mine, theirs) = (folder.join("rust"), folder.join("reference"));
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&theirs).unwrap();
+    let steps = steps();
+    let file = folder.join("steps.json");
+    std::fs::write(&file, serde_json::to_vec(&steps).unwrap()).unwrap();
+    let output = Command::new("node")
+        .arg(fixtures().join("assistant-routes-reference.mjs"))
+        .arg(&theirs)
+        .arg(&file)
+        .env("REPOSITORY", repository())
+        .env("TZ", ZONE)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|text| stringify(&parse(text).unwrap()))
+        .collect();
+    let ours = ours(&mine, &steps).await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(ours.len(), expected.len());
+    for ((step, ours), theirs) in steps.iter().zip(&ours).zip(&expected) {
+        assert_eq!(blanked(ours), blanked(theirs), "{step}");
+    }
+}
+
+/// The status a read of the settings answers with.
+async fn status(assistants: &Assistants) -> u16 {
+    let step = get("/api/assistants/settings");
+    let (path, request) = request(&step);
+    let (route, _) = matched(assistants, "GET", &path);
+    match assistants.handle(route, request).await {
+        Ok(response) => response.status,
+        Err(error) => error.status,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_and_a_close_stop_the_clock_and_the_requests() {
+    let folder = std::env::temp_dir().join(format!("hub-life-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let world = Arc::new(World::default());
+    let now = parse_date("2026-09-07T13:00:00.000Z").unwrap();
+    world.now.store(now, Ordering::SeqCst);
+    let (assistants, db) = assembled(&folder, &world);
+    write(&db, |sql| Ok(sql.query("SELECT 1", &[]).map(drop)?))
+        .await
+        .unwrap();
+    let steps = async {
+        assistants.start();
+        assert_eq!(status(&assistants).await, 200);
+        assistants.pause().await.unwrap();
+        assert_eq!(status(&assistants).await, 409);
+        assistants.resume().await.unwrap();
+        assert_eq!(status(&assistants).await, 200);
+        assistants
+            .modules_changed(ModuleId::Connections)
+            .await
+            .unwrap();
+        assert_eq!(status(&assistants).await, 200);
+        assistants.close().await.unwrap();
+        assistants.close().await.unwrap();
+        assert_eq!(status(&assistants).await, 409);
+        assert_eq!(assistants.busy().await.unwrap().work, 0);
+        assert!(world.closed.lock().unwrap().is_empty());
+    };
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, steps).await.unwrap();
+    db.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
