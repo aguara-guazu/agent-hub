@@ -367,6 +367,211 @@ fn turns(cwd: &Path) -> Vec<Value> {
         json!({ "env": team, "session": "sess_1", "model": "absent" }),
         json!({ "acp": v3 }),
     );
+    turns.extend(edges(cwd));
+    turns
+}
+
+/// The turns at the limits of what each client may say and of what it is started with.
+fn edges(cwd: &Path) -> Vec<Value> {
+    let mut turns: Vec<Value> = Vec::new();
+    let mut add = |provider: &str, changes: Value, script: Value| {
+        turns.push(json!({ "input": input(provider, cwd, changes), "script": script }));
+    };
+    let answered = json!({ "type": "result", "subtype": "success", "session_id": "s1", "structured_output": { "reply": "sí" } });
+    let refused =
+        json!({ "type": "result", "subtype": "error", "is_error": true, "result": "rate limit" });
+    let gone = |id: &str, lines: Value| json!({ "lines": lines, "stderr": format!("Session {id} not found"), "code": 1 });
+
+    add(
+        "claude_code",
+        json!({ "readTools": ["search", "memory_search", "a-b"], "effort": "x-high" }),
+        json!({ "lines": [answered.clone()] }),
+    );
+    let mut dialect = schema();
+    dialect["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+    add(
+        "claude_code",
+        json!({ "schema": dialect }),
+        json!({ "lines": [answered.clone()] }),
+    );
+    for size in [128, 129] {
+        add(
+            "claude_code",
+            json!({ "session": "s".repeat(size) }),
+            json!({ "lines": [answered.clone()] }),
+        );
+    }
+    for size in [80, 81] {
+        add(
+            "claude_code",
+            json!({ "effort": "e".repeat(size) }),
+            json!({ "lines": [answered.clone()] }),
+        );
+    }
+    for model in ["a b", "a\u{1}b", "a\u{feff}b", "a\u{85}b"] {
+        add(
+            "claude_code",
+            json!({ "model": model }),
+            json!({ "lines": [answered.clone()] }),
+        );
+    }
+    add(
+        "claude_code",
+        json!({ "env": { "AGENTHUB_RESIDENT_TEAM_NODE": "/usr/bin/node", "AGENTHUB_RESIDENT_TEAM_URL": "u" } }),
+        json!({ "lines": [answered.clone()] }),
+    );
+    add(
+        "claude_code",
+        json!({}),
+        json!({ "lines": [{ "jsonrpc": "2.0", "id": 0, "error": { "message": "algo" } }, answered.clone()] }),
+    );
+    add(
+        "claude_code",
+        json!({}),
+        json!({ "lines": [answered.clone(), refused] }),
+    );
+    add(
+        "claude_code",
+        json!({ "session": "s9" }),
+        gone("s9", json!([{ "type": "assistant" }])),
+    );
+    add(
+        "codex_cli",
+        json!({ "session": "t9" }),
+        json!({ "lines": [{ "type": "turn.started" }], "stderr": "Thread t9 not found", "code": 1 }),
+    );
+    add(
+        "kiro",
+        json!({ "session": "k9" }),
+        gone("k9", json!([{ "type": "runStarted", "data": {} }])),
+    );
+    add(
+        "opencode",
+        json!({ "session": "o9" }),
+        gone("o9", json!([{ "type": "step_start", "sessionID": "o9" }])),
+    );
+    add(
+        "claude_code",
+        json!({}),
+        json!({ "early": "notice", "lines": [answered.clone()] }),
+    );
+    add(
+        "claude_code",
+        json!({}),
+        json!({ "tail": answered.clone() }),
+    );
+
+    // A client that stays after saying its turn ended is closed.
+    let thread = json!({ "type": "thread.started", "thread_id": "t1" });
+    let message = json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "{\"reply\":\"c\"}" } });
+    let completed = json!({ "type": "turn.completed" });
+    let failed = json!({ "type": "turn.failed", "error": { "message": "algo" } });
+    let finished = json!({ "type": "runFinished", "data": { "sessionId": "k1", "status": "success", "stopReason": "end_turn", "finalText": "{\"reply\":\"k\"}" } });
+    let broken = json!({ "type": "runError", "data": { "message": "algo" } });
+    let part = |kind: &str, part: Value| json!({ "type": kind, "sessionID": "o1", "part": part });
+    let said = |text: &str| part("text", json!({ "text": text }));
+    let stopped = part("step_finish", json!({ "reason": "stop" }));
+    let error =
+        json!({ "type": "error", "sessionID": "o1", "error": { "data": { "message": "algo" } } });
+    for (provider, lines) in [
+        ("codex_cli", json!([thread, message, completed])),
+        ("codex_cli", json!([thread, failed])),
+        ("kiro", json!([finished])),
+        ("kiro", json!([broken])),
+        ("opencode", json!([said("{\"reply\":\"o\"}"), stopped])),
+        ("opencode", json!([error])),
+    ] {
+        add(provider, json!({}), json!({ "lines": lines, "hang": true }));
+    }
+    add("kiro", json!({}), json!({ "lines": [finished, broken] }));
+    add(
+        "opencode",
+        json!({}),
+        json!({ "lines": [said("{\"reply\":\"o\"}"), stopped, error] }),
+    );
+    add(
+        "opencode",
+        json!({}),
+        json!({ "lines": [part("step_start", json!({})), said("{\"reply\":\"o\"}")] }),
+    );
+
+    // The output of one line, of the text of a turn and of a line with no end.
+    add(
+        "claude_code",
+        json!({}),
+        json!({ "tail": "<fill:8000000>" }),
+    );
+    add(
+        "claude_code",
+        json!({}),
+        json!({ "tail": "<fill:7999999>" }),
+    );
+    add(
+        "opencode",
+        json!({}),
+        json!({ "lines": [said("<fill:4000000>"), said("<fill:4000000>"), stopped] }),
+    );
+
+    let team = json!({ "AGENTHUB_RESIDENT_TEAM_NODE": "/usr/bin/node", "AGENTHUB_RESIDENT_TEAM_CLI": "/opt/bridge.js", "AGENTHUB_RESIDENT_TEAM_URL": "http://127.0.0.1:1", "AGENTHUB_RESIDENT_TEAM_TOKEN": "synthetic" });
+    for extra in [
+        json!({ "OPENCODE_CONFIG": "/x.json" }),
+        json!({ "OPENCODE_CONFIG": "/x.json", "OPENCODE_CONFIG_DIR": "/x" }),
+    ] {
+        let mut env = team.clone();
+        env["OPENCODE_CONFIG_CONTENT"] = json!("{ // jsonc\n}");
+        for (name, value) in extra.as_object().unwrap() {
+            env[name] = value.clone();
+        }
+        add(
+            "opencode",
+            json!({ "env": env }),
+            json!({ "lines": [said("{\"reply\":\"o\"}"), stopped] }),
+        );
+    }
+
+    let reply = |id: u8, result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let update = |update: Value| json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "u1", "update": update } });
+    let chunk = |text: &str| {
+        update(
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }),
+        )
+    };
+    let initialize = json!([reply(
+        0,
+        json!({ "agentCapabilities": { "loadSession": true } })
+    )]);
+    let end = reply(4, json!({ "stopReason": "end_turn" }));
+    let thought = update(
+        json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "pienso" } }),
+    );
+    add(
+        "kiro",
+        json!({ "env": team, "session": "u1" }),
+        json!({ "acp": { "initialize": initialize, "session/load": [chunk("viejo"), reply(1, json!({}))], "session/prompt": [chunk("{\"reply\":"), thought, chunk("\"a\"}"), end] } }),
+    );
+    add(
+        "kiro",
+        json!({ "env": team, "session": "u1" }),
+        json!({ "acp": { "initialize": initialize, "session/load": [reply(1, json!({}))], "session/prompt": [chunk("{\"reply\":\"a\"}"), end, { "jsonrpc": "2.0", "id": 2, "error": { "message": "algo" } }] } }),
+    );
+    let options = json!({ "sessionId": "sess_1", "configOptions": [{ "id": "model", "currentValue": "m0", "options": [{ "value": "m1" }, { "value": "m0" }] }] });
+    add(
+        "kiro",
+        json!({ "env": team, "session": "sess_1", "effort": "" }),
+        json!({ "acp": { "initialize": initialize, "session/load": [reply(1, options.clone())], "session/set_config_option": [reply(2, options.clone())] } }),
+    );
+    // What the conversation says while its model is being set belongs to no turn.
+    let mut stale = chunk("viejo");
+    stale["params"]["sessionId"] = json!("sess_1");
+    let mut said_v3 = chunk("{\"reply\":\"v3\"}");
+    said_v3["params"]["sessionId"] = json!("sess_1");
+    let chosen = json!({ "sessionId": "sess_1", "configOptions": [{ "id": "model", "currentValue": "m1", "options": [{ "value": "m1" }] }] });
+    add(
+        "kiro",
+        json!({ "env": team, "session": "sess_1", "effort": "" }),
+        json!({ "acp": { "initialize": initialize, "session/load": [reply(1, options.clone())], "session/set_config_option": [stale, reply(2, chosen)], "session/prompt": [said_v3, end] } }),
+    );
+    turns.push(json!({ "input": input("claude_code", cwd, json!({})), "script": { "hang": true }, "cancel": 1500 }));
     turns
 }
 
@@ -422,7 +627,14 @@ async fn ours(programs: &Path, environment: &Value, turns: &[Value]) -> Vec<Valu
                 .map(|name| name.as_str().unwrap().to_owned())
                 .collect(),
         };
-        let answer = match terminal.run(input, &Cancel::never()).await {
+        let (stop, cancel) = Cancel::pair();
+        if let Some(after) = turn["cancel"].as_u64() {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+                stop.cancel();
+            });
+        }
+        let answer = match terminal.run(input, &cancel).await {
             Ok(answer) => json!({
                 "value": answer.value.to_serde(), "session": answer.session,
                 "input": answer.input_tokens, "output": answer.output_tokens,
@@ -499,7 +711,12 @@ async fn turns_of_the_terminal_match() {
     std::fs::remove_dir_all(&folder).unwrap();
     for (at, (ours, expected)) in ours.iter().zip(&expected).enumerate() {
         let turn = &turns[at];
-        assert_eq!(normal(ours), normal(expected), "turn {at}: {turn}");
+        let mut expected = expected.clone();
+        // The abort of Node carries the number of its `DOMException`, which is no code of the Hub.
+        if expected["answer"]["error"] == "This operation was aborted" {
+            expected["answer"]["code"] = Value::Null;
+        }
+        assert_eq!(normal(ours), normal(&expected), "turn {at}: {turn}");
     }
     assert_eq!(ours.len(), expected.len());
 }

@@ -12,17 +12,20 @@ const load = (path) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/
 const { runAssistantTerminal } = await load("assistants/terminal.js")
 
 const record = join(programs, "record.json")
-for (const { input, script } of turns) {
+for (const { input, script, cancel } of turns) {
   writeFileSync(join(programs, "script.json"), JSON.stringify(script))
   rmSync(record, { force: true })
   const { session, ...given } = input
+  const stop = new AbortController()
+  const timer = cancel ? setTimeout(() => stop.abort(), cancel) : undefined
   let answer
   try {
-    const result = await runAssistantTerminal({ ...given, ...(session ? { sessionId: session } : {}), signal: new AbortController().signal })
+    const result = await runAssistantTerminal({ ...given, ...(session ? { sessionId: session } : {}), signal: stop.signal })
     answer = { value: result.value, session: result.sessionId ?? null, input: result.inputTokens, output: result.outputTokens }
   } catch (error) {
     answer = { error: error.message, code: error.code ?? null, transient: error.transient ?? false }
   }
+  clearTimeout(timer)
   const ran = existsSync(record) ? JSON.parse(readFileSync(record, "utf8")) : null
   process.stdout.write(`${JSON.stringify({ answer, ran })}\n`)
 }

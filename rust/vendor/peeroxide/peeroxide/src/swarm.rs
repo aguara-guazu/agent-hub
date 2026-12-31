@@ -1659,16 +1659,19 @@ impl SwarmActor {
                 );
                 let slot = self.connections.add(pk);
 
-                let topics = if let Some(info) = self.peers.get_mut(&pk) {
-                    info.connected();
-                    // As Node's `_connected`, which only dials call.
-                    if outgoing_attempt {
-                        info.proven = true;
-                    }
-                    info.live_topics.clone()
-                } else {
-                    PeerTopics::default()
-                };
+                // The dial back of a tie-break may have failed, and the peer been
+                // forgotten, while its connection was coming up. Node's
+                // `_handleServerConnection` adds it again.
+                let info = self
+                    .peers
+                    .entry(pk)
+                    .or_insert_with(|| PeerInfo::new(pk, Vec::new()));
+                info.connected();
+                // As Node's `_connected`, which only dials call.
+                if outgoing_attempt {
+                    info.proven = true;
+                }
+                let topics = info.live_topics.clone();
 
                 if let Some(swarm_conn) = SwarmConnection::new(conn, is_initiator, topics, runtime, slot) {
                     match self.conn_tx.try_send(swarm_conn) {

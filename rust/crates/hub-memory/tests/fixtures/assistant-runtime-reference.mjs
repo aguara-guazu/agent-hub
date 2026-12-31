@@ -119,6 +119,8 @@ async function run(step) {
   }
   if (step.tick !== undefined) return void (await resident.tick(step.tick))
   if (step.scan) return void (await resident.scan(step.scan, step.force))
+  if (step.now) return void (await resident.scanNow())
+  if (step.pair) return void (await Promise.all([resident.scan(step.pair, false), resident.scan(step.pair, true)]))
   if (step.changed) return void resident.trackingChanged(step.changed)
   if (step.chat) {
     const asked = step.chat

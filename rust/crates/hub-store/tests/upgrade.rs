@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use flate2::read::ZlibDecoder;
 use hub_js::{JsValue, stringify};
 use hub_store::migrations::{apply, migration_count};
+use hub_store::restore::restore_marker_path;
 use hub_store::snapshot::SnapshotOptions;
 use hub_store::upgrade::{
     Action, clean_legacy_backup_temporaries, needs_startup_upgrade, previous_data,
@@ -267,6 +268,49 @@ impl Profile {
         ));
     }
 
+    /// The hub of 1.0 leaves its last changes in the log of the published memory.
+    fn write_published(&self, title: &str) {
+        self.write_into_the_log("memory-v1.sqlite", title);
+    }
+
+    fn write_into_the_log(&self, name: &str, title: &str) {
+        let file = self.file(name);
+        let log = self.file(&format!("{name}-wal"));
+        let kept = self.root.join("kept-wal");
+        // Its triggers call functions that only this engine registers.
+        let engine = Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT).unwrap();
+        engine.exec("PRAGMA mmap_size=0").unwrap();
+        engine.exec("PRAGMA wal_autocheckpoint=0").unwrap();
+        engine
+            .exec(&format!(
+                "UPDATE entities SET title='{title}' WHERE kind='note'"
+            ))
+            .unwrap();
+        fs::copy(&log, &kept).unwrap();
+        let base = fs::read(&file).unwrap();
+        drop(engine);
+        fs::write(&file, base).unwrap();
+        fs::rename(kept, log).unwrap();
+    }
+
+    /// The memory has the name and the receipt does not say it yet.
+    fn forget_the_publication(&self) {
+        self.change_receipt(|receipt| {
+            let fields = receipt.as_object_mut().unwrap();
+            fields.remove("published");
+            fields.remove("published_at");
+        });
+        // The folder of the attempt is there until the receipt says so.
+        let attempt = self.receipt()["attempt"].as_str().unwrap().to_owned();
+        fs::create_dir(self.file(&format!(".upgrade-{attempt}"))).unwrap();
+    }
+
+    fn abandoned(&self) -> Vec<String> {
+        let mut names = self.names();
+        names.retain(|name| name.starts_with("memory-abandoned-"));
+        names
+    }
+
     fn title(&self, file: &str) -> String {
         let copy = self.root.join("read.sqlite");
         for suffix in ["", "-wal"] {
@@ -313,6 +357,44 @@ fn anonymous(text: &str) -> String {
     out
 }
 
+/// What someone else does between the preparation of the copy and its publication. Only the hub
+/// of this crate can be held at that point.
+fn meanwhile(what: &str, directory: &Path, stage: &Path) {
+    let source = directory.join("memory.sqlite");
+    let target = directory.join("memory-v1.sqlite");
+    let beside = |file: &Path| {
+        let mut name = file.as_os_str().to_owned();
+        name.push("-wal");
+        PathBuf::from(name)
+    };
+    match what {
+        "older_writes" => sql(
+            &source,
+            "UPDATE entities SET title='durante' WHERE kind='note'",
+        ),
+        "older_opens" => {
+            let open = Connection::open(source).unwrap();
+            open.query_row("SELECT count(*) FROM entities", [], |_| Ok(()))
+                .unwrap();
+            std::mem::forget(open);
+        }
+        "a_log_beside_the_memory" => fs::write(beside(&target), "x").unwrap(),
+        "a_log_beside_the_copy" => fs::write(beside(stage), "x").unwrap(),
+        "a_restore" => fs::write(restore_marker_path(&target).unwrap(), "x").unwrap(),
+        "another_memory" => fs::write(target, "x").unwrap(),
+        "the_copy_named_twice" => fs::hard_link(stage, stage.with_file_name("other")).unwrap(),
+        #[cfg(unix)]
+        "the_folder_closed" => mode(stage.parent().unwrap(), 0o500),
+        other => panic!("{other}"),
+    }
+}
+
+#[cfg(unix)]
+fn mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 fn action(argument: &str) -> Action {
     let value: Value = serde_json::from_str(argument).unwrap();
     let text = |name: &str| value[name].as_str().map(str::to_owned);
@@ -354,8 +436,15 @@ fn child_process() {
                 ..SnapshotOptions::default()
             };
             let said = said.clone();
-            let report = Arc::new(move |phase: &str, percent: u8, _: Option<&Path>| {
+            let (hook, folder) = (argument.clone(), directory.clone());
+            let report = Arc::new(move |phase: &str, percent: u8, work: Option<&Path>| {
                 said.lock().unwrap().push(json!([phase, percent]));
+                if let Some(stage) = work
+                    && phase == "Publicando tus datos"
+                    && !hook.is_empty()
+                {
+                    meanwhile(&hook, &folder, stage);
+                }
             });
             upgrade_memory(&directory, &root.join("vault"), &options, report).map(|()| Value::Null)
         }
@@ -651,6 +740,192 @@ fn what_cannot_be_upgraded_is_refused_the_same() {
     }
 }
 
+/// A first publication stops, without a receipt, when the data or the destination change after the
+/// copy was made. The next start publishes.
+#[test]
+fn what_changes_while_publishing_stops_a_first_migration() {
+    let cases = [
+        ("older_writes", "upgrade_cut_changed", "durante"),
+        ("older_opens", "upgrade_legacy_busy", "dos"),
+        ("a_log_beside_the_memory", "upgrade_cut_changed", "dos"),
+        ("a_log_beside_the_copy", "upgrade_cut_changed", "dos"),
+        ("a_restore", "upgrade_cut_changed", "dos"),
+        ("another_memory", "upgrade_destination_conflict", "dos"),
+        (
+            "the_copy_named_twice",
+            "upgrade_destination_conflict",
+            "dos",
+        ),
+    ];
+    for (what, expected, title) in cases {
+        let profile = Profile::new(48);
+        assert_eq!(
+            profile.result(Hub::Rust, "upgrade", what),
+            expected,
+            "{what}"
+        );
+        assert!(!profile.file(".upgrade-v1.json").exists(), "{what}");
+        match what {
+            "another_memory" => {
+                assert_eq!(fs::read(profile.file("memory-v1.sqlite")).unwrap(), b"x");
+                fs::remove_file(profile.file("memory-v1.sqlite")).unwrap();
+            }
+            _ => assert!(!profile.file("memory-v1.sqlite").exists(), "{what}"),
+        }
+        if what == "a_log_beside_the_memory" {
+            fs::remove_file(profile.file("memory-v1.sqlite-wal")).unwrap();
+        }
+        if what == "a_restore" {
+            fs::remove_file(restore_marker_path(&profile.file("memory-v1.sqlite")).unwrap())
+                .unwrap();
+        }
+        profile.upgrade(Hub::Rust);
+        assert_eq!(profile.title("memory-v1.sqlite"), title, "{what}");
+    }
+}
+
+/// A second migration that cannot be published leaves the published memory with its name, its log
+/// and its receipt.
+#[test]
+fn what_changes_while_publishing_leaves_the_published_memory() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases = vec![
+        "older_writes",
+        "older_opens",
+        "a_log_beside_the_copy",
+        "a_restore",
+        "the_copy_named_twice",
+    ];
+    // It fails at the rename of the copy, with the published memory already set aside. Root writes
+    // in a closed folder.
+    #[cfg(unix)]
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|user| user.stdout != b"0\n")
+    {
+        cases.push("the_folder_closed");
+    }
+    for what in cases {
+        let profile = Profile::new(48);
+        profile.upgrade(Hub::Rust);
+        profile.write_older("tres");
+        profile.write_published("publicado");
+        // With the log already there, opening the older data does not change their identity.
+        if what == "older_opens" {
+            profile.write_into_the_log("memory.sqlite", "tres");
+        }
+        let found = profile.result(Hub::Rust, "upgrade", what);
+        #[cfg(unix)]
+        for entry in fs::read_dir(profile.file("")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                mode(&path, 0o700);
+            }
+        }
+        assert_eq!(found, Value::Null, "{what}");
+        let receipt = profile.receipt();
+        assert_eq!(receipt["published"], true, "{what}");
+        assert_eq!(receipt.get("replacing"), None, "{what} {receipt}");
+        assert!(receipt["failed_sha256"].is_string(), "{what} {receipt}");
+        assert_eq!(profile.title("memory-v1.sqlite"), "publicado", "{what}");
+        assert_eq!(profile.abandoned(), Vec::<String>::new(), "{what}");
+        if what == "a_restore" {
+            fs::remove_file(restore_marker_path(&profile.file("memory-v1.sqlite")).unwrap())
+                .unwrap();
+        }
+        let needs = profile.result(Hub::Rust, "needs", "");
+        assert_eq!(needs, what == "older_writes", "{what}");
+        if what == "older_writes" {
+            profile.upgrade(Hub::Rust);
+            assert_eq!(profile.title("memory-v1.sqlite"), "durante");
+        }
+    }
+}
+
+/// The memory that loses the name keeps what was only in its log.
+#[test]
+fn the_log_of_the_published_memory_goes_with_it() {
+    for writer in hubs() {
+        for resumer in hubs() {
+            let context = format!("{writer:?} {resumer:?}");
+            let profile = Profile::new(48);
+            profile.upgrade(writer);
+            profile.write_older("tres");
+            profile.write_published("publicado");
+            profile.upgrade(resumer);
+            assert_eq!(profile.title("memory-v1.sqlite"), "tres", "{context}");
+            let receipt = profile.receipt();
+            let name = receipt["abandoned"][0]["name"].as_str().unwrap();
+            assert_eq!(profile.title(name), "publicado", "{context}");
+            assert!(!profile.file("memory-v1.sqlite-wal").exists(), "{context}");
+        }
+    }
+}
+
+/// A second migration does not take the name from a memory that someone has open.
+#[test]
+fn a_published_memory_in_use_is_not_replaced() {
+    for hub in hubs() {
+        let profile = Profile::new(48);
+        profile.upgrade(hub);
+        profile.write_older("tres");
+        let open = Connection::open(profile.file("memory-v1.sqlite")).unwrap();
+        open.query_row("SELECT count(*) FROM entities", [], |_| Ok(()))
+            .unwrap();
+        profile.upgrade(hub);
+        drop(open);
+        assert_eq!(profile.title("memory-v1.sqlite"), "dos", "{hub:?}");
+        assert_eq!(profile.abandoned(), Vec::<String>::new(), "{hub:?}");
+    }
+}
+
+/// With the name already given, only the copy that was sealed and the backup that was made of the
+/// same data let the publication end.
+#[test]
+fn a_publication_ends_only_over_what_it_sealed() {
+    let cases: [(&str, Break, &str); 4] = [
+        ("as it was", |_| {}, ""),
+        (
+            "a log beside it",
+            |p| p.write_published("publicado"),
+            "upgrade_cut_changed",
+        ),
+        (
+            "a written copy",
+            |p| {
+                let file = p.file("memory-v1.sqlite");
+                let engine = Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT).unwrap();
+                engine
+                    .exec("UPDATE entities SET title='publicado' WHERE kind='note'")
+                    .unwrap();
+            },
+            "upgrade_stage_changed",
+        ),
+        (
+            "a backup of other data",
+            |p| p.change_receipt(|receipt| receipt["backupSource"] = "0".repeat(64).into()),
+            "upgrade_backup_changed",
+        ),
+    ];
+    for (name, damage, expected) in cases {
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            profile.upgrade(hub);
+            profile.forget_the_publication();
+            damage(&profile);
+            let found = profile.result(hub, "upgrade", "");
+            assert_eq!(
+                found.as_str().unwrap_or_default(),
+                expected,
+                "{hub:?} {name}"
+            );
+            let is_published = profile.receipt()["published"] == true;
+            assert_eq!(is_published, expected.is_empty(), "{hub:?} {name}");
+        }
+    }
+}
+
 #[test]
 fn data_in_use_wait() {
     for hub in hubs() {
@@ -874,6 +1149,66 @@ fn a_second_migration_goes_on_after_any_interruption() {
 #[cfg(all(unix, feature = "crash-points"))]
 #[test]
 #[ignore = "takes minutes"]
+fn a_second_migration_with_a_log_goes_on_after_any_interruption() {
+    interruptions("logged");
+}
+
+/// Kills a second migration with the change of memories recorded and not begun.
+#[cfg(all(unix, feature = "crash-points"))]
+fn stopped_before_the_exchange(writer: Hub) -> Profile {
+    for step in 1.. {
+        let profile = Profile::new(48);
+        profile.upgrade(writer);
+        profile.write_older("tres");
+        let done = profile.try_step(writer, "upgrade", "", step);
+        assert!(
+            done.is_none(),
+            "{writer:?}: the exchange was never recorded"
+        );
+        if profile.receipt()["replacing"] == true && profile.abandoned().is_empty() {
+            return profile;
+        }
+    }
+    unreachable!()
+}
+
+/// What was recorded is not gone on with while someone has the memory open, or once it has a log
+/// that was not there.
+#[cfg(all(unix, feature = "crash-points"))]
+#[test]
+#[ignore = "takes minutes"]
+fn a_change_of_memories_left_halfway_waits() {
+    for writer in hubs() {
+        for resumer in hubs() {
+            let context = format!("{writer:?} {resumer:?}");
+            let profile = stopped_before_the_exchange(writer);
+            let open = Connection::open(profile.file("memory-v1.sqlite")).unwrap();
+            open.query_row("SELECT count(*) FROM entities", [], |_| Ok(()))
+                .unwrap();
+            let found = profile.result(resumer, "upgrade", "");
+            assert_eq!(found, "upgrade_legacy_busy", "{context}");
+            assert_eq!(profile.abandoned(), Vec::<String>::new(), "{context}");
+            drop(open);
+            profile.upgrade(resumer);
+            assert_eq!(profile.title("memory-v1.sqlite"), "tres", "{context}");
+
+            let profile = stopped_before_the_exchange(writer);
+            let log = profile.file("memory-v1.sqlite-wal");
+            fs::write(&log, "x").unwrap();
+            let found = profile.result(resumer, "upgrade", "");
+            assert_eq!(found, "upgrade_archive_changed", "{context}");
+            assert_eq!(profile.title("memory-v1.sqlite"), "dos", "{context}");
+            assert!(log.exists(), "{context}");
+            fs::remove_file(log).unwrap();
+            profile.upgrade(resumer);
+            assert_eq!(profile.title("memory-v1.sqlite"), "tres", "{context}");
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "crash-points"))]
+#[test]
+#[ignore = "takes minutes"]
 fn a_removal_goes_on_after_any_interruption() {
     interruptions("retire");
 }
@@ -888,6 +1223,9 @@ fn interrupted(scenario: &str, writer: Hub, resumer: Hub, step: u64) -> bool {
         profile.upgrade(writer);
         profile.write_older("tres");
         expected = "tres";
+    }
+    if scenario == "logged" {
+        profile.write_published("publicado");
     }
     if scenario == "retire" {
         profile.upgrade(writer);
@@ -922,6 +1260,10 @@ fn interrupted(scenario: &str, writer: Hub, resumer: Hub, step: u64) -> bool {
     }
     let receipt = profile.receipt();
     assert_eq!(receipt["published"], true, "{context}");
+    if scenario == "logged" {
+        let name = receipt["abandoned"][0]["name"].as_str().unwrap();
+        assert_eq!(profile.title(name), "publicado", "{context}");
+    }
     for name in ["replacing", "provisional", "deferred_backups"] {
         assert_eq!(receipt.get(name), None, "{context} {receipt}");
     }

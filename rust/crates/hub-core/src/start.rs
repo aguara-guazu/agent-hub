@@ -368,9 +368,15 @@ pub async fn run(
         note("[core] ", "el proceso padre terminó; apagado ordenado");
         end_after(ORPHAN_LIMIT, 1);
     }
+    // Whoever asks twice does not wait. The parent that is gone may have asked too.
+    let again = async {
+        if is_orphan {
+            asked_to_leave().await;
+        }
+        asked_to_leave().await;
+    };
     tokio::select! {
         stopped = running.stop() => stopped.map_err(|error| error.to_string()),
-        // Whoever asks twice does not wait.
-        () = asked_to_leave() => Err("se pidió salir otra vez antes del cierre".to_owned()),
+        () = again => Err("se pidió salir otra vez antes del cierre".to_owned()),
     }
 }
