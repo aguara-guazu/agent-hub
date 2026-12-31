@@ -175,6 +175,15 @@ impl Pending<'_> {
         true
     }
 
+    /// What may still move the bundles. The watchdog is asked for first, because it starts the
+    /// exchange; what the bundles hold is only true once neither is left.
+    fn moving(&self) -> Option<&'static str> {
+        if !self.watchdog_gone() {
+            return Some("no se puede dar por terminado al vigía");
+        }
+        (!(self.deps.no_swap)()).then_some("no se puede descartar que haya un intercambio en curso")
+    }
+
     fn new_version_opened(&self) -> bool {
         let (update, transaction) = (self.deps.update_dir, self.transaction);
         let started = started_file(update, &transaction.id);
@@ -190,15 +199,11 @@ impl Pending<'_> {
     /// What keeps a stuck transaction from being discarded: only one that left both bundles as they
     /// were, with nothing of it still running and the new version never opened, is a download.
     fn still_needed(&self) -> Option<&'static str> {
-        let transaction = self.transaction;
-        if inspect_sides(transaction) != Sides::NotSwapped {
+        if let Some(moving) = self.moving() {
+            return Some(moving);
+        }
+        if inspect_sides(self.transaction) != Sides::NotSwapped {
             return Some("las dos rutas no tienen las versiones de antes del intercambio");
-        }
-        if !self.watchdog_gone() {
-            return Some("no se puede dar por terminado al vigía");
-        }
-        if !(self.deps.no_swap)() {
-            return Some("no se puede descartar que haya un intercambio en curso");
         }
         // Only the new version migrates data.
         self.new_version_opened()
@@ -209,15 +214,12 @@ impl Pending<'_> {
     /// to be the download and never the backup of an exchange.
     fn still_needed_after_replacement(&self) -> Option<&'static str> {
         let transaction = self.transaction;
+        if let Some(moving) = self.moving() {
+            return Some(moving);
+        }
         let installed = Path::new(&transaction.paths.installed);
         if bundle_version(installed).as_deref() != Some(self.deps.version) {
             return Some("la app instalada no es la que corre");
-        }
-        if !self.watchdog_gone() {
-            return Some("no se puede dar por terminado al vigía");
-        }
-        if !(self.deps.no_swap)() {
-            return Some("no se puede descartar que haya un intercambio en curso");
         }
         let incoming = Path::new(&transaction.paths.incoming);
         // Nothing beside the bundle leaves nothing to remove; any other failure to look keeps it.
@@ -266,12 +268,15 @@ impl Pending<'_> {
     fn unresolved(&self) -> Result<Recovery, String> {
         let transaction = self.transaction;
         let (running, id) = (self.deps.version, &transaction.id);
+        if self.moving().is_some() {
+            return self.stuck("el rollback no se completó");
+        }
         let sides = inspect_sides(transaction);
         let exchanged = sides == Sides::Swapped && running == transaction.to.version;
         let undone = sides == Sides::NotSwapped
             && running == transaction.from.version
             && self.new_version_opened();
-        if !(exchanged || undone) || !self.watchdog_gone() || !(self.deps.no_swap)() {
+        if !(exchanged || undone) {
             return self.stuck("el rollback no se completó");
         }
         journal::reopen_exchanged(self.deps.update_dir, id)?;
