@@ -1,4 +1,4 @@
-//! `interhub/transport.ts`: the channels between hubs on the connections of the shared projects.
+//! The channels between hubs on the connections of the shared projects.
 //!
 //! Every member hub joins the topic of its channel, so members form a mesh; each one also keeps the
 //! whole signed log and serves it to any member. The protocols are the ones of `hub-net`; here they

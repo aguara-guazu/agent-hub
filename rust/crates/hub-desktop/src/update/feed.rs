@@ -1,4 +1,4 @@
-//! Where `updater.ts` asks and downloads from: the releases of the fixed repository or, in tests, a
+//! Where the updater asks and downloads from: the releases of the fixed repository or, in tests, a
 //! server on loopback. Every redirect is followed by hand and checked.
 
 use std::fs;

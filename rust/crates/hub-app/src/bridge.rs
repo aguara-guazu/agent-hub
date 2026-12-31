@@ -1,4 +1,4 @@
-//! `ipc.ts`: what the interface asks of the app. `bridge.js` names the calls.
+//! What the interface asks of the app. `bridge.js` names the calls.
 
 use std::path::Path;
 use std::sync::Arc;

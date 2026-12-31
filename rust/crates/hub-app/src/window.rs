@@ -1,4 +1,4 @@
-//! `window.ts` and `upgrade-window.ts`: the window of the interface and the one of a migration.
+//! The window of the interface and the one of a migration.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -1,4 +1,4 @@
-//! `update-recovery.ts`: the recovery, at the start of any version, of an update that was cut.
+//! The recovery, at the start of any version, of an update that was cut.
 //!
 //! It only removes what a valid journal points at, `<bundle>.incoming-<transaction>`, and only when
 //! the versions of both paths say on which side each one was left. Anything else is ambiguous:

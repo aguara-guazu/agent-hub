@@ -6,7 +6,7 @@ import type { Channel, Message, Thread } from "./chatTypes"
 import type { InterhubAgentRole, InterhubMessageOrigin } from "../../sharing/project/interhubData"
 
 /**
- * Campos de lectura que colab-back suma a chat_channels / chat_threads / chat_read (packages/shared/src/collaboration.ts).
+ * Campos de lectura de chat_channels / chat_threads / chat_read (`rust/crates/hub-contracts/src/collaboration.rs`).
  * La colaboración es solo para ver: no hay escrituras de la persona. Todos son opcionales para tolerar un backend anterior.
  */
 export type MessageKind = "proposal" | "objection" | "fact" | "agreement" | "question"

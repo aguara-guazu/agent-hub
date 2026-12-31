@@ -1,5 +1,4 @@
-//! The native `get_usage` of the Claude CLI, without a user prompt nor a transcript read
-//! (`usage-quota-claude.ts`).
+//! The native `get_usage` of the Claude CLI, without a user prompt nor a transcript read.
 
 use std::path::Path;
 use std::process::Stdio;

@@ -7,7 +7,7 @@ import { useT } from "../../i18n"
 
 /**
  * Formas de las rutas humanas del scheduler (`/api/memory/schedules/*`) y de los ajustes de automatizaciones.
- * `ScheduleView` espeja `packages/memory/src/schedules/schedule-contract.ts`; las respuestas de runs se normalizan abajo
+ * `ScheduleView` espeja `rust/crates/hub-memory/src/schedules`; las respuestas de runs se normalizan abajo
  * (`normalizeRunList`, `normalizeRunDetail`) porque el backend las entrega como filas planas.
  */
 

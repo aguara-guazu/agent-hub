@@ -1,4 +1,4 @@
-//! `packages/shared/src/assistants.ts`: settings, project profiles and the cases of the resident assistants.
+//! Settings, project profiles and the cases of the resident assistants.
 
 use std::sync::LazyLock;
 

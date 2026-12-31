@@ -1,4 +1,4 @@
-//! Codex rollouts (`usage-consumption/codex.ts`).
+//! Codex rollouts.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

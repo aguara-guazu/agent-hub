@@ -1,4 +1,4 @@
-//! `sharing/processing.ts`: the people of a project split the extraction of its sources.
+//! The people of a project split the extraction of its sources.
 //! The claims are advisory; the identity of a publication makes a double attempt harmless.
 
 use std::path::Path;

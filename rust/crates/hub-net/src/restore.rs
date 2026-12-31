@@ -1,4 +1,4 @@
-//! The answer to `positions_request` (`sharing/network.ts`), which a hub sends after restoring a
+//! The answer to `positions_request`, which a hub sends after restoring a
 //! backup to be told everything again.
 
 use hub_js::JsValue;

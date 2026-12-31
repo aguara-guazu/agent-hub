@@ -1,4 +1,4 @@
-//! `secrets.ts`: secret references, local backends and the caching resolver.
+//! Secret references, local backends and the caching resolver.
 //!
 //! A reference is `<backend>://<path>` and names a secret; the catalog never carries values.
 //! Errors name the reference and the reason, never the value. A reference without a scheme may be

@@ -1,4 +1,4 @@
-//! `SharedProjects` of `sharing/projects.ts`: the identity of this hub, the policies of each shared
+//! The identity of this hub, the policies of each shared
 //! project, its invitations and its recovery.
 
 use std::path::Path;

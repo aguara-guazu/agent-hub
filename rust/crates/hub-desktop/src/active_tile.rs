@@ -1,4 +1,4 @@
-//! `active-tile.ts`: finds the participant who talks in the picture of a call, by the colored outline
+//! Finds the participant who talks in the picture of a call, by the colored outline
 //! of the tile.
 
 /// Red, green, blue and opacity of each point, by rows.

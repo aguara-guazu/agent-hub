@@ -1,4 +1,4 @@
-//! `modules/agents/desktop.ts`: tells the person, once each time, that the session of Claude Code of
+//! Tells the person, once each time, that the session of Claude Code of
 //! the agents ended.
 
 use std::collections::HashSet;

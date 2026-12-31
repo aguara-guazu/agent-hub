@@ -1,4 +1,4 @@
-//! `update-rollback.ts`: when a new version is healthy. The watchdog and the recovery at the start
+//! When a new version is healthy. The watchdog and the recovery at the start
 //! are in their own modules.
 
 use std::path::{Path, PathBuf};

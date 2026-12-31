@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api } from "../../lib/api"
 
-/** Contrato de `/memory/sharing/call` (packages/memory/src/sharing/routes.ts), igual que pages/MemorySharing.tsx. */
+/** Contrato de `/memory/sharing/call` (`rust/crates/hub-memory/src/sharing/routes.rs`). */
 export type SharingRole = "owner" | "maintainer" | "reader"
 export interface SharingIdentity { id: string; name: string; signing: string; encryption: string }
 export interface SharingMember { identity: SharingIdentity; role: SharingRole; invite: boolean; revoked: boolean; expires_at: string | null }

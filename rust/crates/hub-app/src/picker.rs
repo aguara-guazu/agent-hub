@@ -1,5 +1,5 @@
-//! The menu of windows and the selection over a picture of `recorder-window.ts` and
-//! `speaker-view.ts`, each one in a small window of its own.
+//! The menu of windows and the selection over a picture of the call, each
+//! one in a small window of its own.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

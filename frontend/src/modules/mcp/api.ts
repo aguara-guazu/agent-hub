@@ -64,7 +64,7 @@ export function looksLikeSecret(value: string): SecretReason | null {
   return null
 }
 
-/** Esquemas que el daemon resuelve. Espeja `SECRET_SCHEMES` de `packages/core/src/serialize.ts`. */
+/** Esquemas que el daemon resuelve. Son los de `rust/crates/hub-contracts/src/secret.rs`. */
 export const SECRET_SCHEMES = ["env", "file", "keychain"] as const
 
 /** `format`: no tiene la forma `<backend>://<ruta>`; `scheme`: backend que el daemon no resuelve. */

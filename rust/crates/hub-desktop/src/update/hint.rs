@@ -1,4 +1,4 @@
-//! `update-hint.ts`: listens to the hints of update that other hubs leave at the core, one long
+//! Listens to the hints of update that other hubs leave at the core, one long
 //! poll at a time.
 
 use std::sync::{Arc, Mutex};

@@ -1,4 +1,4 @@
-//! `main.ts`, `recordDesktopVisibility`: tells the hooks of the clients whether the person sees the
+//! Tells the hooks of the clients whether the person sees the
 //! window.
 
 use std::io::Write as _;

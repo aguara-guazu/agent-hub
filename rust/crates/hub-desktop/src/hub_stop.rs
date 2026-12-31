@@ -1,4 +1,4 @@
-//! `hub-stop.ts`: client and run of the coordinated stop of the hub (`/api/internal/hub-stop`), for
+//! Client and run of the coordinated stop of the hub (`/api/internal/hub-stop`), for
 //! an update or for the person closing the app. The core keeps the times; here the stop is asked
 //! for, polled, leased when it is `ready` and committed.
 
@@ -17,7 +17,7 @@ use crate::session::{Answered, Call, Core, Method};
 use crate::supervisor::{State, Supervisor};
 use crate::{BoxFuture, Log, lock};
 
-// From `update-lease.ts`: the contract of the drain lease of the core.
+// The contract of the drain lease of the core.
 
 /// Margin with which the desktop takes a lease as lost before the core frees it by itself.
 pub const LEASE_SAFETY_MS: i64 = 60_000;

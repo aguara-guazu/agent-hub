@@ -1,4 +1,4 @@
-//! `platform.ts`: the operating system differences shared by every Hub process.
+//! The operating system differences shared by every Hub process.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

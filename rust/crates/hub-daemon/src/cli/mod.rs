@@ -1,4 +1,4 @@
-//! Command line of the daemon (`cli.ts`): arguments and terminal output. Behavior lives in the
+//! Command line of the daemon: arguments and terminal output. Behavior lives in the
 //! modules of the crate.
 
 mod clients;

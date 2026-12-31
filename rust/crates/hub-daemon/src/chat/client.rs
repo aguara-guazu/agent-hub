@@ -1,4 +1,4 @@
-//! The connection to the local broker owned by one native conversation (`local-chat-client.ts`).
+//! The connection to the local broker owned by one native conversation.
 //! Dropping a request future cancels it.
 
 use std::future::Future;

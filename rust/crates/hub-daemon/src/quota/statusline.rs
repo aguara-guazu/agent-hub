@@ -1,4 +1,4 @@
-//! The quota of the statusline of a client (`usage-quota-statusline.ts`). No transcript,
+//! The quota of the statusline of a client. No transcript,
 //! credential or prompt leaves the process.
 
 use std::path::Path;

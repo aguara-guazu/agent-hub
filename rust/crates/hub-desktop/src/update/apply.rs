@@ -1,4 +1,4 @@
-//! `main.ts`, from a check of updates to the exit that lets a downloaded one be installed.
+//! From a check of updates to the exit that lets a downloaded one be installed.
 //!
 //! Every update waits for the coordinated stop. On macOS the app then records the intent of the
 //! exchange and leaves: the watchdog exchanges the bundles and launches the next one. Elsewhere

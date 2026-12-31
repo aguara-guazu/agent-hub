@@ -1,4 +1,4 @@
-//! `interhub/chat.ts`: what the envelopes of other hubs write in the chat of this one, and the
+//! What the envelopes of other hubs write in the chat of this one, and the
 //! questions that move from the leader of one hub to the leader of another.
 //!
 //! Nothing here trusts a payload about who sent it: the hub is the one of the verified envelope,

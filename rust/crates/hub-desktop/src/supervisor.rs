@@ -1,4 +1,4 @@
-//! `supervisor.ts`: keeps a process of the app alive while the app runs.
+//! Keeps a process of the app alive while the app runs.
 //!
 //! The child keeps its standard input open as a life line: when this process dies, the child reads
 //! its end and leaves. Stopping it asks first (SIGTERM, or the end of its input on Windows) and

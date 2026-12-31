@@ -1,4 +1,4 @@
-//! `main.ts`: Claude Desktop reads its tools once, so it may go on with an old list. The person is
+//! Claude Desktop reads its tools once, so it may go on with an old list. The person is
 //! told when it happened on its own, and starts it again from the tray, the notice or the interface.
 
 use std::collections::{HashMap, HashSet};

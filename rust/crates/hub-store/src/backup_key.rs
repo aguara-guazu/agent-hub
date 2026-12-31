@@ -1,4 +1,4 @@
-//! Signing keys of the backups, as `os-secret.ts` keeps them in the system credential store.
+//! Signing keys of the backups, kept in the credential store of the system.
 //!
 //! `AGENTHUB_BACKUP_AUTH_KEY` overrides the store. The Windows credential store is not ported.
 

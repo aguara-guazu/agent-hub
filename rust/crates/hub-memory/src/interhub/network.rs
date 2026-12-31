@@ -1,4 +1,4 @@
-//! `interhub/network.ts`: codes, membership, the signed log of each channel and the project its
+//! Codes, membership, the signed log of each channel and the project its
 //! creator grants. Every function runs inside one transaction.
 
 use std::sync::LazyLock;

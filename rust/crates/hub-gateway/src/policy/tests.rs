@@ -1,5 +1,3 @@
-//! Cases of `policy.test.ts`.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;

@@ -1,4 +1,4 @@
-//! `gateway-runtime.ts` (macOS): a versioned copy of the bundle that the MCP gateways, the hooks
+//! On macOS, a versioned copy of the bundle that the MCP gateways, the hooks
 //! and the launchers run from, apart from the one in `/Applications` that an update replaces.
 //!
 //! ```text

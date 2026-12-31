@@ -1,4 +1,4 @@
-//! The part of `main.ts` that the core and the daemon depend on: their variables, the secrets of
+//! What the core and the daemon depend on: their variables, the secrets of
 //! the session and the port of the core.
 
 use std::ffi::OsString;

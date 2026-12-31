@@ -1,4 +1,4 @@
-//! `interhub/routes.ts`, what the console reads of the channels between hubs. Nothing here logs a
+//! What the console reads of the channels between hubs. Nothing here logs a
 //! body, and no answer is cached.
 
 use std::sync::LazyLock;

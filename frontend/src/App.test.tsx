@@ -126,7 +126,7 @@ describe('hub local de escritorio', () => {
     expect(view.container.querySelector('input[type="password"]')).toBeNull()
     view.unmount()
   })
-  it('consume la sesión de Electron y retira el token de la dirección', async () => {
+  it('consume la sesión de la app y retira el token de la dirección', async () => {
     stubApi(member)
     window.history.replaceState(null, '', '/?sso_token=desktop-session#/skills')
     const view = await mount()

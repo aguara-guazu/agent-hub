@@ -1,4 +1,4 @@
-//! `stop-intent.ts`: what survives a restart of the desktop about a coordinated stop
+//! What survives a restart of the desktop about a coordinated stop
 //! (`update/stop-intent.json`). It keeps the `source_id` the stop was asked with, the transaction
 //! of an update that the new core has to admit, and the wait after a stop without commit.
 

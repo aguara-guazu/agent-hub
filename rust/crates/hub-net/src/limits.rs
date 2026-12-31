@@ -1,4 +1,4 @@
-//! Per-type and per-peer bounds of the inter-hub protocol, as in `interhub/transport.ts`.
+//! Per-type and per-peer bounds of the inter-hub protocol.
 
 use hub_js::JsValue;
 

@@ -1,4 +1,4 @@
-//! `update-watchdog.ts`: the watchdog of the rollback (macOS). It runs from its own copy of the
+//! The watchdog of the rollback (macOS). It runs from its own copy of the
 //! binary of the version in force, so it does not depend on the bundle that the exchange replaces.
 //!
 //! The exact old app is never killed nor replaced while it lives; a missing or damaged journal with

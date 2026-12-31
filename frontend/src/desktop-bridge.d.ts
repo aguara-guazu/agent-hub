@@ -1,7 +1,7 @@
 /**
- * Tipos del puente Electron expuesto por el preload de `@agenthub/desktop`.
+ * Tipos del puente con la app de escritorio, que arma `rust/crates/hub-app/src/bridge.js`.
  *
- * El renderer sólo debe usar `window.agentHub` cuando corre dentro de Electron;
+ * La interfaz sólo debe usar `window.agentHub` cuando corre dentro de la app;
  * en el navegador (dev server puro) es `undefined`. Este archivo es un ambiente
  * de tipos: no emite código.
  */
@@ -89,7 +89,7 @@ export interface AgentHubBridge {
   getAutostart(): Promise<boolean>
   setAutostart(enabled: boolean): Promise<boolean>
   onCoreStateChanged(listener: (status: CoreStatus) => void): () => void
-  /** Visibilidad real de la ventana Electron; ausente en versiones anteriores del escritorio. */
+  /** Visibilidad real de la ventana; ausente en versiones anteriores del escritorio. */
   getWindowVisibility?(): Promise<boolean>
   onWindowVisibilityChanged?(listener: (visible: boolean) => void): () => void
   readonly platform: NodeJS.Platform
@@ -126,7 +126,7 @@ export interface AgentHubBridge {
 
 declare global {
   interface Window {
-    /** Presente sólo cuando la consola corre dentro de la app Electron. */
+    /** Presente sólo cuando la consola corre dentro de la app. */
     agentHub?: AgentHubBridge
   }
 }

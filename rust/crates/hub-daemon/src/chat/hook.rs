@@ -1,4 +1,4 @@
-//! Lifecycle hooks of the native clients (`local-chat-hook.ts`).
+//! Lifecycle hooks of the native clients.
 
 use std::time::Duration;
 

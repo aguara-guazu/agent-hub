@@ -1,4 +1,4 @@
-//! `sharing/routes.ts`, the console of the shared projects, and the routes of the update hints.
+//! The console of the shared projects, and the routes of the update hints.
 //!
 //! Plaintext recovery secrets leave only through the console: never through the tools, the prompts
 //! or the peers.

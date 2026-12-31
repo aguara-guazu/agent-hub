@@ -1,4 +1,4 @@
-//! Upstream connections and their pool (`runtime.ts`).
+//! Upstream connections and their pool.
 //!
 //! One connection per agent and server, reused until the snapshot stops carrying the server, its
 //! fingerprint changes or it drops. A failing upstream never breaks a listing, and one that did

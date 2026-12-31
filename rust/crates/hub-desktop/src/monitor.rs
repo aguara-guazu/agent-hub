@@ -1,4 +1,4 @@
-//! `linux-monitor.ts`: records what the computer plays on Linux, without opening the microphone. With
+//! Records what the computer plays on Linux, without opening the microphone. With
 //! PulseAudio or, without it, with PipeWire.
 
 use std::path::PathBuf;

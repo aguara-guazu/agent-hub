@@ -1,4 +1,4 @@
-//! `packages/memory/src/contracts.ts`: inputs of the memory service.
+//! Inputs of the memory service.
 
 use std::sync::LazyLock;
 

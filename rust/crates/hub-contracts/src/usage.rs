@@ -1,4 +1,4 @@
-//! `usage-consumption.ts` and `usage-quota.ts`: token and credit accounting of the agent CLIs and their quota pools.
+//! Token and credit accounting of the agent CLIs and their quota pools.
 
 use std::sync::LazyLock;
 

@@ -1,4 +1,4 @@
-//! The client of the control plane and the degraded mode (`sync.ts`): without an answer the last
+//! The client of the control plane and the degraded mode: without an answer the last
 //! snapshot on disk keeps being served. Only the digest of a tool call ever travels.
 
 use std::collections::{BTreeMap, VecDeque};

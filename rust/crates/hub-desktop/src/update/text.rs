@@ -1,4 +1,4 @@
-//! The `updater` texts of `i18n.ts`, in the two languages of the app.
+//! The texts of the updater, in the two languages of the app.
 
 /// The language of what the person reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

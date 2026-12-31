@@ -1,4 +1,4 @@
-//! Where the daemon lives and how it behaves (`config.ts`), from arguments, `AGENTHUBD_*`
+//! Where the daemon lives and how it behaves, from arguments, `AGENTHUBD_*`
 //! variables and defaults, in that order. The machine token is not held here, except
 //! `AGENTHUBD_TOKEN`, which is read into memory and never written.
 

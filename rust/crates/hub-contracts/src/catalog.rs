@@ -1,4 +1,4 @@
-//! `catalog-restore.ts`, `entity-summary.ts`, `unmanaged.ts` and the skill archive limits of `skill-files.ts`.
+//! What the catalog tells: windows to restore, summaries, entries outside the hub and the limits of a skill archive.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
