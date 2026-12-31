@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use hub_infer::wire::{Ask, Told};
-use pdfium_render::prelude::{PdfColor, PdfDocument, PdfRenderConfig, Pdfium};
+use pdfium_render::prelude::{
+    PdfColor, PdfDocument, PdfPageText, PdfPageTextChar, PdfRenderConfig, Pdfium, PdfiumError,
+};
 
 use crate::{Answer, Failure, Model};
 
@@ -17,6 +19,45 @@ const MOST_SCALE: f64 = 2.0;
 const MOST_POINTS: f64 = 1_000_000.0;
 
 const UNREAD: &str = "No se pudo abrir el PDF. Verificá que sea válido y no requiera contraseña.";
+
+/// The part of its size that is between two words, at least.
+const APART: f32 = 0.19;
+
+/// Everything that the page says, in its order. This version of the library loses the spaces of
+/// the texts that place each word by itself; those come back.
+fn said(text: &PdfPageText) -> String {
+    let characters = text.chars();
+    let mut said = String::new();
+    let mut before = None;
+    for character in characters.iter() {
+        let letter = match character.is_hyphen() {
+            Ok(true) => Some('\u{fffe}'),
+            _ => character.unicode_char().filter(|letter| *letter != '\0'),
+        };
+        let Some(letter) = letter else {
+            continue;
+        };
+        let word = !letter.is_whitespace();
+        if word && before.is_some_and(|before| are_apart(&before, &character).is_ok_and(|it| it)) {
+            said.push(' ');
+        }
+        said.push(letter);
+        before = word.then_some(character);
+    }
+    said
+}
+
+/// Whether two letters of one text leave a space between them.
+fn are_apart(one: &PdfPageTextChar, other: &PdfPageTextChar) -> Result<bool, PdfiumError> {
+    let ((_, line), (start, other_line)) = (one.origin()?, other.origin()?);
+    let size = one.scaled_font_size().max(other.scaled_font_size()).value;
+    let gap = start.value - one.loose_bounds()?.right().value;
+    let together = (line.value - other_line.value).abs() < size * 0.3;
+    // Each text has its own place, and what is between two of them is known to the library.
+    Ok(together
+        && gap >= size * APART
+        && one.text_object()?.matrix()? == other.text_object()?.matrix()?)
+}
 
 pub struct Reader {
     library: &'static Pdfium,
@@ -71,7 +112,7 @@ impl Reader {
         let document = self.document.as_ref().ok_or(NOT_HERE)?;
         let index = index.try_into().map_err(|_| NOT_HERE)?;
         let page = document.pages().get(index).map_err(|_| NOT_HERE)?;
-        let text = page.text().map_err(failed)?.all();
+        let text = said(&page.text().map_err(failed)?);
         let text = text.trim_matches(is_blank).to_owned();
         let units = hub_js::utf16_len(&text);
         if units > MOST_UNITS {

@@ -52,7 +52,15 @@ fn libraries(folder: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The library of the models tells its maker how it is used, unless this is here before it begins.
+#[allow(unsafe_code)]
+fn keep_to_itself() {
+    // SAFETY: the process has a single thread yet.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
+}
+
 fn main() -> ExitCode {
+    keep_to_itself();
     let mut arguments = std::env::args_os().skip(1);
     let role = arguments.next();
     if role.as_deref() == Some("libraries".as_ref()) {

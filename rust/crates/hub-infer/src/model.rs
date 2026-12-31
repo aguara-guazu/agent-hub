@@ -302,7 +302,7 @@ impl Model {
             false => ANSWER,
         };
         // Out of its place, so that dropping this future ends the process too.
-        let worker = turn.take();
+        let worker = turn.take().and_then(Worker::alive);
         self.state().loaded = false;
         let work = async {
             let mut worker = match worker {
