@@ -654,6 +654,7 @@ fn scenarios() -> Vec<(&'static str, Value)> {
     endless.as_object_mut().unwrap().remove("end");
     endless.as_object_mut().unwrap().remove("platform");
     let moved = meeting("e1", "Semanal <&> larga", "11:55", "12:30");
+    let beside = meeting("e5", "Al lado", "12:05", "12:40");
     let over = meeting("e4", "Terminada", "11:30", "11:55");
     let mut listed = long.clone();
     listed["connector_id"] = json!("c1");
@@ -754,6 +755,34 @@ fn scenarios() -> Vec<(&'static str, Value)> {
             ["ipc", "recordingStatus"], ["advance", 30000, 15000], ["ipc", "recordingCalendar", "@id", "e2:11:50"],
             ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
         ])) }),
+        ),
+        (
+            "the meeting that was chosen stays when the calendar is read again",
+            json!({ "answers": answers(&json!([long, other])), "steps": with(opened(), json!([
+            ["ipc", "recordingCalendar", "@id", "e2:11:50"], ["advance", 120000, 15000],
+            ["ipc", "recordingStatus"], ["files"],
+        ])) }),
+        ),
+        (
+            "the meeting of the offer that was taken stays beside another",
+            json!({ "answers": answers(&json!([soon, beside])), "steps": [
+            ["start"], ["advance", 315000, 15000], ["ipc", "recordingStart", "e1:12:05"],
+            ["began", "mic", 315100], ["audio", "mic", "uno"], ["advance", 120000, 15000],
+            ["ipc", "recordingStatus"], ["files"],
+        ] }),
+        ),
+        (
+            "where the names are read is not asked with the module off",
+            json!({ "answers": { "/api/memory/recordings/settings": settings(false) }, "steps": [
+            ["start"], ["tray", "recording-window"], ["tray", "recording-tab"], ["advance", 5000, 5000],
+        ] }),
+        ),
+        (
+            "a recording with nothing in it",
+            json!({ "answers": answers(&none), "steps": [
+            ["start"], ["tray", "recording-start"], ["advance", 5000, 5000], ["tray", "recording-stop"],
+            ["advance", 5000, 5000], ["files"],
+        ] }),
         ),
         (
             "it goes on after the end",
