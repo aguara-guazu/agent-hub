@@ -16,7 +16,7 @@ use tokio::process::Command;
 
 use super::model::{AgentModel, Expected, Turn};
 use super::trimmed;
-use super::verify::{completed, real_path, verify_worktree};
+use super::verify::{Tree, completed, real_path, verify_worktree};
 use crate::cancel::Cancel;
 use crate::data::{js, truthy};
 use crate::error::{Error, Result};
@@ -27,6 +27,8 @@ use crate::sql::{text, write};
 const GIT_LIMIT: Duration = Duration::from_secs(45);
 const GIT_OUTPUT: usize = 1_000_000;
 const SHOW_OUTPUT: usize = 160_000;
+/// Of every file of the repository.
+const LIST_OUTPUT: usize = 256 * 1024 * 1024;
 const MOST_FILE_UNITS: usize = 55_000;
 const MOST_SCOPE_UNITS: usize = 160_000;
 /// The proposal of the developer for one task.
@@ -133,6 +135,16 @@ async fn run_git(
 async fn git(directory: &Path, args: &[&str], cancel: &Cancel) -> Result<String> {
     let told = run_git(directory, &hooks_off(args), GIT_OUTPUT, cancel).await?;
     Ok(trimmed(&told).to_owned())
+}
+
+async fn submodules(directory: &Path, cancel: &Cancel) -> Result<Vec<String>> {
+    let list = hooks_off(&["ls-files", "--stage", "-z"]);
+    let listed = run_git(directory, &list, LIST_OUTPUT, cancel).await?;
+    let entries = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'));
+    let linked = entries.filter(|(about, _)| about.starts_with("160000 "));
+    Ok(linked.map(|(_, path)| path.to_owned()).collect())
 }
 
 fn resolved(path: &Path) -> Result<PathBuf> {
@@ -498,7 +510,11 @@ pub fn develop<'a>(
         if checkpoint.get("verified") != Some(&Value::Bool(true)) {
             git(&directory, &["diff", "--check", &scope.base, &sha], cancel).await?;
             if !scope.verify.is_empty() {
-                verify_worktree(&scope.verify, &directory, input.home, cancel).await?;
+                let tree = Tree {
+                    directory: &directory,
+                    submodules: &submodules(&directory, cancel).await?,
+                };
+                verify_worktree(&scope.verify, &tree, input.home, cancel).await?;
             }
             // The commit of a submodule counts and its files do not: looking at them runs git with
             // the configuration that the verification left there.

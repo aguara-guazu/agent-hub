@@ -14,12 +14,16 @@ use hub_gateway::platform::{Signal, kill_tree};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::lock;
 
 /// Length in UTF-16 units at which a line without end is given as it is.
 const LONGEST_LINE: usize = 64_000;
+
+/// How long the end of a process waits for what it left written.
+const LAST_WORDS: Duration = Duration::from_millis(200);
 
 /// Variables laid over the ones of this process. `None` removes one.
 pub type Variables = Vec<(String, Option<OsString>)>;
@@ -248,15 +252,16 @@ impl Supervisor {
         });
         machine.set(State::Running, events);
         // Both outputs are always read: a pipe without a reader fills and blocks the child.
+        let mut said = JoinSet::new();
         if let Some(output) = child.stdout.take() {
-            tokio::spawn(self.clone().read(output));
+            said.spawn(self.clone().read(output));
         }
         if let Some(output) = child.stderr.take() {
-            tokio::spawn(self.clone().read(output));
+            said.spawn(self.clone().read(output));
         }
         // Taken out: `Child::wait` closes the input that it still holds.
         let input = child.stdin.take();
-        tokio::spawn(self.clone().attend(child, input, taken, gone));
+        tokio::spawn(self.clone().attend(child, input, said, taken, gone));
     }
 
     async fn read(self, mut output: impl AsyncRead + Unpin) {
@@ -282,6 +287,7 @@ impl Supervisor {
         self,
         mut child: Child,
         mut input: Option<ChildStdin>,
+        mut said: JoinSet<()>,
         mut orders: mpsc::UnboundedReceiver<Order>,
         gone: watch::Sender<bool>,
     ) {
@@ -304,6 +310,10 @@ impl Supervisor {
                 },
             }
         };
+        // What it said last goes before its end. Somebody it started may still hold the pipes.
+        let all = async { while said.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(LAST_WORDS, all).await;
+        said.detach_all();
         let (code, signal) = ending(status.ok());
         self.change(|machine, events| {
             machine.process = None;
