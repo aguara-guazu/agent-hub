@@ -378,6 +378,7 @@ impl Shell {
                 let token = desktop.session().await.map_err(|error| error.to_string())?;
                 let address = shell.address(token.expose());
                 let address = address.ok_or("the address of the interface is not valid")?;
+                window::settled(&shell.app).await;
                 window::open(&shell, address, hidden).map_err(|error| error.to_string())
             };
             match opened.await {

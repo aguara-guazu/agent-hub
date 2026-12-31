@@ -281,7 +281,7 @@ impl Upgrading for Upgrade {
 impl Drop for Upgrade {
     fn drop(&mut self) {
         if let Some(window) = self.0.get_webview_window(UPGRADE) {
-            let _ = window.destroy();
+            destroy(&window);
         }
     }
 }
