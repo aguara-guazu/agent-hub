@@ -1,5 +1,6 @@
 //! Runs a verification command of a project in a sandbox. It executes project code, so only the
-//! worktree and a fresh temporary directory are writable.
+//! worktree and a fresh temporary directory are writable. Not its `.git`: git runs in the worktree
+//! afterwards, outside, and the configuration of a repository names programs to run.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -211,10 +212,14 @@ fn sandboxed(
     let mut read: Vec<&Path> = system.iter().map(Path::new).collect();
     read.extend(node);
     read.extend([folder(executable), directory, temp]);
+    // The last rule that names a path decides. The worktree itself stays where it is: moved away,
+    // another one with its own `.git` could take its place.
     let policy = format!(
-        "(version 1) (deny default) (import \"system.sb\") (deny network*) (allow process*) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {}) (allow file-write* {} (literal \"/dev/null\"))",
+        "(version 1) (deny default) (import \"system.sb\") (deny network*) (allow process*) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {}) (allow file-write* {} (literal \"/dev/null\")) (deny file-write* (literal {}) {})",
         paths(&read),
-        paths(&[directory, temp])
+        paths(&[directory, temp]),
+        serde_json::json!(directory.to_string_lossy()),
+        paths(&[&directory.join(".git")])
     );
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(policy).arg(executable).args(args);
@@ -245,6 +250,10 @@ fn sandboxed(
     }
     command.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
     command.arg("--bind").arg(directory).arg(directory);
+    let repository = directory.join(".git");
+    if repository.exists() {
+        command.arg("--ro-bind").arg(&repository).arg(&repository);
+    }
     command.arg("--bind").arg(temp).arg(temp);
     command.arg("--chdir").arg(directory).arg("--");
     command.arg(executable).args(args);
@@ -351,6 +360,34 @@ mod tests {
             let ran = tokio::time::timeout(Duration::from_secs(10), ran).await;
             let error = ran.unwrap().unwrap_err().to_string();
             assert_eq!(error, format!("{stream} maxBuffer length exceeded"));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_command_does_not_reach_the_repository() {
+        let folder = real_path(&scratch()).unwrap();
+        let (home, cancel) = (std::env::home_dir().unwrap(), Cancel::never());
+        let attempts = [
+            "echo other > .git",
+            "echo other > new; mv -f new .git",
+            "mv .git old; echo other > .git",
+            "ln .git \"$HOME/link\" && echo other > \"$HOME/link\"",
+            "mkdir \"$HOME/w\"; echo other > \"$HOME/w/.git\"; mv \"$W\" \"$HOME/old\" && mv \"$HOME/w\" \"$W\"",
+        ];
+        for (at, attempt) in attempts.iter().enumerate() {
+            let work = folder.join(at.to_string());
+            std::fs::create_dir(&work).unwrap();
+            std::fs::write(work.join(".git"), "gitdir: own").unwrap();
+            let script = format!("W='{}'\n{attempt}\necho told > \"$W/told\"", work.display());
+            let argv = ["sh".to_owned(), "-c".to_owned(), script];
+            verify_worktree(&argv, &work, &home, &cancel).await.unwrap();
+            let read = |name: &str| std::fs::read_to_string(work.join(name)).unwrap();
+            assert_eq!(
+                (read(".git"), read("told")),
+                ("gitdir: own".into(), "told\n".into()),
+                "{attempt}"
+            );
         }
         std::fs::remove_dir_all(folder).unwrap();
     }

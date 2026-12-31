@@ -92,7 +92,7 @@ pub fn is_trusted_download(url: &Url, feed: &Feed) -> bool {
 
 /// A client that follows no redirect by itself and leaves the bytes as they come.
 fn client(decode: bool) -> Result<reqwest::Client, Message> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = hub_mcp::network::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
         .user_agent(USER_AGENT);

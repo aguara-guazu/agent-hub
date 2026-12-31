@@ -77,6 +77,13 @@ fn end_after(limit: Duration, code: i32) {
     });
 }
 
+/// What the environment brings that no other program has to know.
+pub const SECRETS: [&str; 3] = [
+    "AGENTHUB_JWT_SECRET",
+    "AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN",
+    "AGENTHUB_UPDATE_DRAIN_SECRET",
+];
+
 impl Settings {
     /// From the variables of the environment. One that is empty or only spaces is absent.
     pub fn read(variable: impl Fn(&str) -> Option<String>) -> Result<Self, String> {

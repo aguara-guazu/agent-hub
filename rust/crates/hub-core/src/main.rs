@@ -8,7 +8,7 @@ use std::sync::Arc;
 use hub_core::assembly::Outside;
 use hub_core::assistants_client;
 use hub_core::companions::Nearby;
-use hub_core::start::{Settings, run};
+use hub_core::start::{SECRETS, Settings, run};
 use hub_core::team_client;
 use hub_core::web::Network;
 use hub_engines::{Key, OpenCode, Person, Programs, Services, TeamCatalog};
@@ -64,8 +64,21 @@ fn key(settings: &Settings, service: &'static str) -> Key {
     })
 }
 
+/// The settings, whose secrets do not stay in the environment.
+#[allow(unsafe_code)]
+fn settings() -> Result<Settings, String> {
+    let secrets = SECRETS.map(|name| {
+        // SAFETY: the only other thread is the first one, which waits for this one to end.
+        (name, unsafe { hub_js::process::take_variable(name) })
+    });
+    Settings::read(|name| {
+        let secret = secrets.iter().find(|(secret, _)| *secret == name);
+        secret.map_or_else(|| std::env::var(name).ok(), |(_, value)| value.clone())
+    })
+}
+
 fn attend() -> Result<(), String> {
-    let settings = Settings::read(|name| std::env::var(name).ok())?;
+    let settings = settings()?;
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
     let native = Local::new(&settings.memory, models(&own)?);
     let own = OsString::from(own);

@@ -168,6 +168,10 @@ async fn run(
         let connections = asked["connections"] == true;
         let found =
             portfolio::discover_bindings(store, world.as_ref(), origins, connections).await?;
+        if asked["moved"] == true {
+            let query = "UPDATE assistant_profiles SET version=version+1";
+            write(db, move |sql| Ok(sql.query(query, &[]).map(drop)?)).await?;
+        }
         let mut stored = Vec::new();
         for binding in &found {
             let asked = binding.clone();
@@ -541,6 +545,112 @@ fn steps(checkout: &str) -> Vec<Value> {
     let narrow = json!({ "project": id(1), "view": "all", "search": "ASUNTO j", "jira": true, "limit": 2, "offset": 1 });
     steps.push(json!({ "inbox": narrow }));
     steps.push(json!({ "totals": narrow }));
+    steps.extend(edges());
+    steps
+}
+
+/// Delegation reads what the history of a project may share: each project is private through one
+/// thing only, its flag written as text, and one has nothing private of its own.
+fn shared_history() -> Vec<Value> {
+    let private = json!({ "remote_processing": "false" });
+    let entity = |name: &str, data: &Value| {
+        sql(format!(
+            "INSERT INTO entities(id,kind,title,data) VALUES('{name}','note','{name}','{data}')"
+        ))
+    };
+    let link = |from: &str, to: &str, kind: &str| {
+        sql(format!(
+            "INSERT INTO links(id,from_id,to_id,type) VALUES('{from}-{kind}','{from}','{to}','{kind}')"
+        ))
+    };
+    let mut steps = vec![
+        project(20, "Propio", private.clone()),
+        project(21, "Con nota", json!({})),
+        project(23, "Con origen", json!({})),
+        project(24, "Con conexion", json!({})),
+        project(25, "Sin nada", json!({})),
+        entity("hn1", &private),
+        link("hn1", &id(21), "project"),
+        entity("hn2", &json!({})),
+        entity("hn3", &private),
+        link("hn2", &id(23), "project"),
+        link("hn2", "hn3", "derived_from"),
+        connector("privada", "drive", private.clone(), &[24]),
+        entity("hn4", &json!({})),
+        link("hn4", &id(25), "project"),
+        // Private evidence of the conversation of another project.
+        sql(format!(
+            "INSERT INTO assistant_messages(project_id,case_id,role,body,evidence,created_at) VALUES('{}',NULL,'owner','b','[{{\"remote\":false}}]','2026-09-06T14:00:00.000Z')",
+            id(20)
+        )),
+    ];
+    for number in [20, 21, 23, 24, 25] {
+        steps.push(json!({ "settings": id(number) }));
+        steps.push(json!({ "require": { "project": id(number), "delegates": true } }));
+    }
+    steps
+}
+
+/// The edges of who may be followed: an archived project, delegation with remote processing off,
+/// flags written as text, and the sources a saved profile no longer watches.
+fn edges() -> Vec<Value> {
+    let slack = "aaaaaaaa-1111-4111-8111-111111111111";
+    let watch = json!({ "connector_id": slack, "channel": "C0ALAMO", "owner": "U11", "team": "T11", "colleagues": [] });
+    let save = |number: u32, extra: Value, version: u32| {
+        let mut config = json!({ "active": true, "timezone": "America/Santiago" });
+        for (key, value) in extra.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        json!({ "save": { "project": id(number), "config": config, "version": version } })
+    };
+    let seen = |channel: &str, connector: &str, team: &str| json!({ "channel": channel, "connector_id": connector, "team": team });
+    let mut steps = vec![
+        save(4, json!({}), 0),
+        sql(r#"INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{"remote_processing_enabled":false}')"#.to_owned()),
+    ];
+    for number in [1, 2, 7] {
+        steps.push(json!({ "require": { "project": id(number), "delegates": true } }));
+    }
+    steps.push(sql(r#"INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{"remote_processing_enabled":true}')"#.to_owned()));
+    steps.extend(shared_history());
+    steps.extend([
+        project(12, "Con texto", json!({ "homebrew": "true" })),
+        project(13, "Sin texto", json!({ "homebrew": "false" })),
+        json!({ "settings": id(12) }),
+        json!({ "settings": id(13) }),
+        json!({ "require": { "project": id(12), "delegates": false } }),
+        json!({ "require": { "project": id(13), "delegates": false } }),
+        json!({ "homebrew": true }),
+        sql("DELETE FROM assistant_cases".to_owned()),
+        case("e1", 1, "slack", 5, "open", seen("C0ALAMO", slack, "T11")),
+        case("e2", 1, "slack", 5, "open", seen("C0ALAMO", "otra", "T11")),
+        case("e3", 1, "slack", 5, "open", seen("C0ALAMO", slack, "T99")),
+        case("e4", 1, "slack", 5, "open", seen("C0OTRO", slack, "T11")),
+        case("e5", 1, "contract", 5, "open", json!({ "contract_id": "c" })),
+        sql(format!(
+            "UPDATE entities SET data=json_set(data,'$.notion_contracts',json('{{}}')) WHERE id='{}'",
+            id(1)
+        )),
+    ]);
+    for version in 0..30 {
+        steps.push(save(
+            1,
+            json!({ "slack": [watch], "style": "de borde", "notion_project": "0123456789abcdef0123456789abcdef" }),
+            version,
+        ));
+    }
+    steps.extend(dumps());
+    steps.push(json!({ "dump": format!("SELECT data FROM entities WHERE id='{}'", id(1)) }));
+    // Bindings found for a profile that another session saved meanwhile are not stored.
+    steps.push(connector(
+        "dddddddd-1111-4111-8111-111111111111",
+        "jira",
+        json!({ "site_url": "https://a.atlassian.net" }),
+        &[1],
+    ));
+    steps.push(json!({ "identities": { "slack": {}, "names": {}, "jira": "acct-9" } }));
+    steps.push(json!({ "discover": { "connections": true, "moved": true } }));
+    steps.extend(dumps());
     steps
 }
 

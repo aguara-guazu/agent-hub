@@ -1,7 +1,7 @@
-//! What Node does to its process before the program begins.
+//! What is done to the process before the program begins.
 
-/// Let the process, and those it starts, open as many files as the system gives. An app opened
-/// from the desktop of macOS begins with 256.
+/// Let the process, and those it starts, open as many files as the system gives, as Node does. An
+/// app opened from the desktop of macOS begins with 256.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn raise_open_files() {
@@ -41,3 +41,30 @@ pub fn raise_open_files() {
 /// Windows has no such limit.
 #[cfg(not(unix))]
 pub fn raise_open_files() {}
+
+/// Take a variable out of the environment, which the programs started later would inherit. Other
+/// programs of the same user can read the text that a process began with, even from inside a
+/// sandbox of macOS, and taking the variable out leaves it there: it is written over.
+///
+/// # Safety
+///
+/// No other thread uses the environment meanwhile.
+#[allow(unsafe_code)]
+pub unsafe fn take_variable(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok();
+    #[cfg(unix)]
+    if let Ok(name) = std::ffi::CString::new(name) {
+        // SAFETY: the caller gives the environment to this function alone, so the text stays where
+        // it is, and what is written goes up to its end.
+        unsafe {
+            let mut at = libc::getenv(name.as_ptr()).cast::<u8>();
+            while !at.is_null() && *at != 0 {
+                at.write_volatile(b'*');
+                at = at.add(1);
+            }
+        }
+    }
+    // SAFETY: the same.
+    unsafe { std::env::remove_var(name) };
+    value
+}

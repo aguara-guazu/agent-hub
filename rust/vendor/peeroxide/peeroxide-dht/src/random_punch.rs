@@ -45,9 +45,10 @@ pub struct RandomPunch {
 }
 
 impl RandomPunch {
-    /// The probes start.
-    pub fn punches(&self) {
-        self.punched.store(true, Ordering::Relaxed);
+    /// Whether it sends probes: said before the first one, and taken back
+    /// when there was none to send.
+    pub fn punches(&self, probing: bool) {
+        self.punched.store(probing, Ordering::Relaxed);
     }
 }
 
@@ -74,7 +75,11 @@ mod tests {
 
         drop(turn);
         let turn = punches.begin().expect("the one before did not punch");
-        turn.punches();
+        turn.punches(true);
+        turn.punches(false);
+        drop(turn);
+        let turn = punches.begin().expect("the one before had nothing to send");
+        turn.punches(true);
         drop(turn);
         assert!(punches.begin().is_none(), "right after one ended");
         tokio::time::advance(INTERVAL - Duration::from_millis(1)).await;
