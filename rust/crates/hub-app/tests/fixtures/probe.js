@@ -11,6 +11,20 @@
     }
     throw new Error(`waited too long: ${ready}`)
   }
+  // Windows has a list of its own for them, in the folder of the person.
+  const saved = async contents => {
+    if (navigator.userAgent.includes("Windows")) return contents
+    const link = document.createElement("a")
+    link.href = URL.createObjectURL(new Blob([contents]))
+    link.download = "informe.txt"
+    link.click()
+    let found
+    for (let turn = 0; turn < 200 && found !== contents; turn += 1) {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      found = await invoke("bridge", { name: "probe", args: ["saved"] })
+    }
+    return found
+  }
   const failure = asked => asked.then(value => ({ value }), error => ({ name: error.name, message: error.message }))
   try {
     const hub = window.agentHub
@@ -52,6 +66,7 @@
           recordings.at(-1),
         ],
         question: await invoke("bridge", { name: "probe", args: ["question"] }),
+        saved: [await saved("primero"), await saved("segundo")],
         opens: window.open("file:///etc/hosts"),
         api: await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status),
       }

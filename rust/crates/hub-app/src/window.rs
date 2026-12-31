@@ -5,17 +5,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hub_contracts::core::UpgradeStatus;
 use hub_desktop::BoxFuture;
+#[cfg(not(windows))]
+use hub_desktop::lifecycle::Dialog;
 use hub_desktop::session::Upgrading;
 use hub_desktop::upgrade_text;
 use serde_json::Value;
 use tauri::ipc::CapabilityBuilder;
 use tauri::utils::config::BackgroundThrottlingPolicy;
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Manager as _, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 
+#[cfg(not(windows))]
+use crate::downloads::{self, Part};
 use crate::facts::{self, APP_NAME};
 use crate::shell::Shell;
+#[cfg(not(windows))]
+use crate::{dialogs, shell::lock};
 
 pub const MAIN: &str = "main";
 const UPGRADE: &str = "upgrade";
@@ -115,23 +121,70 @@ pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<Web
         });
     // WebView2 has a list of downloads of its own.
     #[cfg(not(windows))]
-    let builder = builder.on_download(|_, event| {
-        if let DownloadEvent::Requested { destination, .. } = event {
-            let name = destination
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let asked = rfd::FileDialog::new().set_file_name(name).save_file();
-            let Some(place) = asked else {
-                return false;
-            };
-            *destination = place;
-        }
-        true
-    });
-    #[cfg(windows)]
-    let _ = |event: DownloadEvent<'_>| drop(event);
+    let builder = keeps_downloads(shell, builder);
     builder.build()
+}
+
+/// Where the person wants what the page makes. The web view neither writes over a file nor says why
+/// it could not.
+#[cfg(not(windows))]
+fn keeps_downloads<'a>(shell: &Arc<Shell>, builder: Builder<'a>) -> Builder<'a> {
+    use tauri::webview::DownloadEvent;
+
+    let shell = Arc::downgrade(shell);
+    let parts = std::sync::Mutex::new(Vec::<(Url, Part)>::new());
+    builder.on_download(move |_, event| {
+        let Some(shell) = shell.upgrade() else {
+            return false;
+        };
+        let told = match event {
+            DownloadEvent::Requested { url, destination } => {
+                let name = destination.file_name().unwrap_or_default();
+                let Some(place) = downloads::choose_now(&name.to_string_lossy()) else {
+                    return false;
+                };
+                match Part::new(place.clone()) {
+                    Ok(part) => {
+                        *destination = part.file().to_owned();
+                        lock(&parts).push((url, part));
+                        return true;
+                    }
+                    Err(error) => (place, error.to_string()),
+                }
+            }
+            DownloadEvent::Finished { url, success, .. } => {
+                let mut parts = lock(&parts);
+                // One that the person did not want ends too.
+                let Some(at) = parts.iter().position(|(of, _)| *of == url) else {
+                    return true;
+                };
+                let (_, part) = parts.remove(at);
+                let kept = match success {
+                    true => part.keep().map_err(|error| error.to_string()),
+                    false => Err(String::new()),
+                };
+                match kept {
+                    Ok(()) => return true,
+                    Err(why) => (part.place().to_owned(), why),
+                }
+            }
+            _ => return true,
+        };
+        let (place, why) = told;
+        tauri::async_runtime::spawn(async move {
+            let message = shell.texts.text("download.failedTitle", &[]);
+            let dialog = Dialog {
+                title: message.clone(),
+                message,
+                detail: format!("{}\n{why}", place.display()).trim().to_owned(),
+                buttons: Vec::new(),
+                default: 0,
+                cancel: 0,
+            };
+            dialogs::ask(&shell.app, dialog).await;
+        });
+        false
+    })
 }
 
 /// What a page is told, by the name that `bridge.js` gives it.

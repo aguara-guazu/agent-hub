@@ -17,14 +17,20 @@ fn file() -> Option<PathBuf> {
     facts::variable("AGENTHUB_APP_PROBE").map(PathBuf::from)
 }
 
+/// Where a test keeps what the page downloads.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn saved() -> Option<PathBuf> {
+    file().map(|file| file.with_extension("saved"))
+}
+
 pub fn run(window: &WebviewWindow) {
     if let Some(script) = file().and_then(|file| std::fs::read_to_string(file).ok()) {
         let _ = window.eval(script);
     }
 }
 
-/// `keep` writes a value, `choose` is a choice of the tray, and `question` opens one, answers it
-/// and tells what came of it.
+/// `keep` writes a value, `saved` is what was downloaded, `choose` is a choice of the tray, and
+/// `question` opens one, answers it and tells what came of it.
 pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
     match args {
         [Value::String(what), Value::String(choice)] if what == "choose" => shell.choose(choice),
@@ -32,6 +38,10 @@ pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
             if let Some(file) = file() {
                 let _ = std::fs::write(file.with_extension("json"), value.to_string());
             }
+        }
+        [Value::String(what)] if what == "saved" => {
+            let saved = saved().and_then(|place| std::fs::read_to_string(place).ok());
+            return saved.into();
         }
         [Value::String(what)] if what == "question" => return question(shell).await,
         _ => {}
