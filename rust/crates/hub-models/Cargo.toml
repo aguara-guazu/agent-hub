@@ -23,6 +23,12 @@ serde_json.workspace = true
 tesseract-rs.workspace = true
 tokenizers.workspace = true
 
+[dev-dependencies]
+hub-mcp.workspace = true
+hub-memory.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["stdio"] }
 

@@ -1,6 +1,7 @@
 //! `desktop/src`: what the desktop app does without showing anything.
 
 pub mod active_tile;
+pub mod appimage;
 pub mod autostart;
 pub mod autostart_offer;
 pub mod clients;
@@ -15,6 +16,7 @@ pub mod hub_stop;
 pub mod i18n;
 pub mod language;
 pub mod legacy;
+mod leveldb;
 pub mod lifecycle;
 pub mod login_item;
 pub mod modules;

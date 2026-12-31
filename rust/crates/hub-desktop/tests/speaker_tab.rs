@@ -500,7 +500,12 @@ async fn the_page_of_the_tab_answers_as_1_0_3() {
 #[test]
 fn the_script_is_the_one_of_1_0_3() {
     let repository = repository();
-    let built = Command::new(repository.join("node_modules/.bin/esbuild"))
+    let program = if cfg!(windows) {
+        "node_modules/.bin/esbuild.cmd"
+    } else {
+        "node_modules/.bin/esbuild"
+    };
+    let built = Command::new(repository.join(program))
         .current_dir(&repository)
         .args([
             "desktop/src/modules/transcriptions/speaker-tab-page.ts",
@@ -514,10 +519,6 @@ fn the_script_is_the_one_of_1_0_3() {
         .unwrap();
     assert!(built.status.success());
     let ours = std::fs::read_to_string(script()).unwrap();
-    assert_eq!(
-        ours,
-        String::from_utf8(built.stdout)
-            .unwrap()
-            .replace("\r\n", "\n")
-    );
+    let theirs = String::from_utf8(built.stdout).unwrap();
+    assert_eq!(ours.replace("\r\n", "\n"), theirs.replace("\r\n", "\n"));
 }

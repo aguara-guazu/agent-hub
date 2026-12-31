@@ -17,7 +17,7 @@
     ["POST /api/internal/update-admit", {"transaction_id": "x"}, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["POST /api/internal/update-admit", {"transaction_id": "x", "boot_id": "y"}, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["POST /api/memory/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"headers": {"Authorization": "{{memory}}", "Accept": "application/json, text/event-stream"}, "only": "/result/tools/0/name"}],
-    ["POST /api/internal/update-drain/shutdown", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
+    ["POST /api/internal/update-drain/shutdown", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}, "idle": true}],
     ["POST /api/internal/update-drain/shutdown", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["GET /api/internal/update-drain/status", null, {"headers": {"X-AgentHub-Update-Secret": "{{update}}"}}],
     ["POST /api/memory/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"headers": {"Authorization": "{{memory}}", "Accept": "application/json, text/event-stream"}}],

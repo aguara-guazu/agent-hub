@@ -548,6 +548,11 @@ impl Desktop {
         self.core.pid()
     }
 
+    /// What the window runs before the page, so it starts from what 1.0.x had chosen.
+    pub fn seed_script(&self) -> String {
+        crate::legacy::seed_script(&self.state_dir)
+    }
+
     pub fn texts(&self) -> &Arc<Texts> {
         &self.texts
     }
@@ -731,6 +736,12 @@ impl Desktop {
     async fn open(self: &Arc<Self>) -> Result<(), Error> {
         if !self.without_legacy_instance().await {
             return Ok(());
+        }
+        // Before the window exists, and with no 1.0.x writing the folder.
+        if let Err(error) = crate::legacy::keep_choices(&self.state_dir) {
+            console(&format!(
+                "[desktop] no se pudieron leer las preferencias de la versión anterior: {error}"
+            ));
         }
         let inherited_update = self
             .variable("AGENTHUB_UPDATE_TX")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Instala Agent Hub en /Applications a partir del bundle que genera `npm run package`
-# (electron-builder --dir, en release/).
+# (packaging/package.mjs --dir, en release/).
 #
 #   make install-app            # empaqueta e instala
 #   SKIP_PACKAGE=1 make install-app   # reutiliza release/ sin volver a empaquetar
@@ -21,14 +21,11 @@ log() { printf '%s\n' "$*" >&2; }
 [[ "$(uname -s)" == "Darwin" ]] || { log "este instalador es sólo para macOS"; exit 1; }
 
 if [[ "${SKIP_PACKAGE:-0}" != "1" ]]; then
-  log "== Empaquetando (npm run package: electron-builder --dir)"
+  log "== Empaquetando (npm run package)"
   (cd "$ROOT" && npm run package)
 fi
-# electron-builder deja el bundle en release/mac/ (x64) o release/mac-arm64/ (Apple Silicon).
-# Con builds de las dos arquitecturas en release/, se instala sólo el de esta máquina.
-if [[ "$(uname -m)" == "arm64" ]]; then BUNDLE_DIR="mac-arm64"; else BUNDLE_DIR="mac"; fi
-BUNDLE="$ROOT/release/$BUNDLE_DIR/${APP_NAME}.app"
-[[ -n "$BUNDLE" && -d "$BUNDLE" ]] || { log "no se encontró el bundle en $ROOT/release (¿falló npm run package?)"; exit 1; }
+BUNDLE="$ROOT/release/mac-arm64/${APP_NAME}.app"
+[[ -d "$BUNDLE" ]] || { log "no se encontró el bundle en $ROOT/release (¿falló npm run package?)"; exit 1; }
 
 # Ad-hoc identities bind TCC permissions to each build's cdhash. Local installs
 # reuse a private code-signing identity; verify it before stopping the working app.
@@ -59,8 +56,7 @@ fi
 
 # 2. Reemplazar el bundle instalado. Sólo se borra si es un Agent Hub.
 if [[ -e "$TARGET" ]]; then
-  if [[ -f "$TARGET/Contents/Resources/app/package.json" ]] \
-     && grep -q '"name": *"agent-hub"' "$TARGET/Contents/Resources/app/package.json"; then
+  if [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$TARGET/Contents/Info.plist" 2>/dev/null)" == "io.craftech.agenthub" ]]; then
     log "== Reemplazando $TARGET"
     rm -rf "$TARGET"
   else

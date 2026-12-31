@@ -209,6 +209,7 @@ impl Supervisor {
         machine.set(starting, events);
         let options = &self.0.options;
         let mut command = Command::new(&options.command);
+        crate::appimage::clean(command.as_std_mut());
         command.args(&options.args);
         for (name, value) in (options.environment)() {
             match value {

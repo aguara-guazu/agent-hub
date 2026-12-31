@@ -51,8 +51,51 @@ pub fn copy(text: &str) {
 }
 
 /// Opens an address or a file in its program.
+#[cfg(not(target_os = "linux"))]
 pub fn open(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
     open::that_detached(target).map_err(|error| error.to_string())
+}
+
+/// Opens an address or a file in its program, which does not take the libraries of an AppImage.
+#[cfg(target_os = "linux")]
+pub fn open(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    use std::process::Stdio;
+    let mut failure = "xdg-open".to_owned();
+    for mut command in open::commands(target) {
+        hub_desktop::appimage::clean(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                failure = error.to_string();
+                continue;
+            }
+        };
+        // One that has nothing to open it with says so at once; the others may last as long as
+        // the program they open.
+        let limit = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let ended = loop {
+            match child.try_wait() {
+                Ok(None) if std::time::Instant::now() < limit => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                ended => break ended.ok().flatten(),
+            }
+        };
+        match ended {
+            Some(status) if !status.success() => failure = status.to_string(),
+            Some(_) => return Ok(()),
+            None => {
+                std::thread::spawn(move || child.wait());
+                return Ok(());
+            }
+        }
+    }
+    Err(failure)
 }
 
 #[cfg(target_os = "macos")]

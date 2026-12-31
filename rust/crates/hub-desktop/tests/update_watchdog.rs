@@ -117,7 +117,20 @@ mod app {
             self.note(&format!("recovery {}", found.unwrap().name()));
         }
 
+        /// As the app does, it goes on once the watchdog has recorded this process.
+        fn wait_for_the_record(&self) {
+            let phase = || {
+                let found = journal::read_transaction(self.update_dir()).found();
+                found.map(|found| found.phase)
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while phase() == Some(Phase::Swapped) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
         fn confirm(&self) {
+            self.wait_for_the_record();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()

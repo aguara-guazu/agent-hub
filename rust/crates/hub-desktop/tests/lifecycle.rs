@@ -727,6 +727,7 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
         let scenario = json!({ "core": {}, "args": arguments, "steps": [] });
         let side = side(&scenario);
         let _running = locked(&side.state);
+        std::fs::write(side.state.join("Local State"), "{}").unwrap();
         let port = free_port();
         let since = Instant::now();
         run(&scenario, &side, port).await;
@@ -744,12 +745,14 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
             !side.state.join("logs").exists(),
             "nothing is written over it"
         );
+        assert!(!side.state.join("interface-preferences.json").exists());
     }
 
     // The app of an update can still be ending: it is waited for.
     let scenario = json!({ "core": {}, "args": ["--updated"], "steps": [started(), ["force"]] });
     let side = side(&scenario);
     let running = locked(&side.state);
+    std::fs::write(side.state.join("Local State"), "{}").unwrap();
     let ending = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
         drop(running);
@@ -764,6 +767,8 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
             .to_string()
             .contains("modules start")
     );
+    // What the page had is copied once nobody writes the folder.
+    assert!(side.state.join("interface-preferences.json").exists());
 }
 
 fn found<'a>(arguments: &[&'a str]) -> Option<Vec<&'a str>> {

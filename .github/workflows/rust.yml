@@ -6,9 +6,10 @@ on:
   pull_request:
     paths: ["rust/**", "packages/**", ".github/workflows/rust.yml"]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: rust-${{ github.ref }}
+  group: rust-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -54,6 +55,34 @@ jobs:
         working-directory: rust
       - run: cargo test --workspace --exclude hub-app --exclude hub-capture --all-features --locked --no-fail-fast
         if: ${{ !cancelled() }}
+        working-directory: rust
+
+  # What the rest does not share: the peer-to-peer stack, and the cuts and copies of an upgrade.
+  store:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      TZ: America/Argentina/Buenos_Aires
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The differential tests assemble the reference version from its commit.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+      # The differential tests run the compiled TypeScript packages as their reference.
+      - run: npm run build
+      - run: rustup toolchain install
         working-directory: rust
       # The vendored peer-to-peer stack is its own workspace.
       - run: cargo test -p peeroxide --locked --no-fail-fast

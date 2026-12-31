@@ -950,7 +950,7 @@ fn codex_is_led_as_in_1_0_3() {
                 replies("initialize", json!({})),
                 json!([
                     ["warn", "unauthorized: please login"],
-                    ["sleep", 60],
+                    ["wait", { "method": "thread/start" }],
                     ["exit", 1]
                 ]),
             ]),
@@ -995,7 +995,7 @@ fn codex_is_led_as_in_1_0_3() {
                     json!({ "questions": [{ "id": "a", "header": "a", "question": "b" }, { "id": "a", "header": "a", "question": "b" }] })
                 ),
                 json!([["wait", { "id": 11 }], ["say", { "method": "serverRequest/resolved", "params": { "threadId": "T1", "requestId": 11 } }]]),
-                json!([["wait", { "id": "twelve" }]]),
+                json!([["wait", { "id": "twelve" }], ["sleep", 400]]),
                 item(
                     "item/completed",
                     "t1",

@@ -750,7 +750,7 @@ fn blocker(reason: &'static str) -> Blocker {
 }
 
 /// `app.getLocale()`.
-fn system_locale() -> String {
+pub fn system_locale() -> String {
     #[cfg(target_os = "macos")]
     {
         let languages = objc2_foundation::NSLocale::preferredLanguages();

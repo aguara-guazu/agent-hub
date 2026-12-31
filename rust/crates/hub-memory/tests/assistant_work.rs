@@ -358,13 +358,16 @@ fn placed(steps: &[Value], side: &Path) -> Vec<Value> {
             None => step.clone(),
         })
         .collect();
-    let shell = side.to_str().unwrap().replace('\\', "/");
     let text = serde_json::to_string(&steps)
         .unwrap()
-        .replace("$SHELL", &shell)
+        .replace("$SHELL", &for_a_shell(side))
         .replace("$REPO", &in_json(&repo))
         .replace("$SIDE", &in_json(side));
     serde_json::from_str(&text).unwrap()
+}
+
+fn for_a_shell(side: &Path) -> String {
+    side.to_str().unwrap().replace('\\', "/")
 }
 
 fn line(value: &Value, side: &Path, base: &str) -> String {
@@ -372,7 +375,8 @@ fn line(value: &Value, side: &Path, base: &str) -> String {
     let twice = in_json(Path::new(&once));
     let text = stringify(&JsValue::from(value))
         .replace(&twice, "$SIDE")
-        .replace(&once, "$SIDE");
+        .replace(&once, "$SIDE")
+        .replace(&for_a_shell(side), "$SHELL");
     stringify(&JsValue::from(&level(
         &parse(&text).unwrap().to_serde(),
         base,

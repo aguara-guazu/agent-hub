@@ -2705,6 +2705,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "snap",
  "tokio",
  "url",
  "uuid",
@@ -2841,6 +2842,8 @@ dependencies = [
  "flate2",
  "hub-infer",
  "hub-js",
+ "hub-mcp",
+ "hub-memory",
  "libloading",
  "ort",
  "pdfium-render",
@@ -2850,6 +2853,8 @@ dependencies = [
  "serde_json",
  "tesseract-rs",
  "tokenizers",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -5987,6 +5992,12 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"

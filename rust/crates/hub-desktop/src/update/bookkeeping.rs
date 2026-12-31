@@ -12,6 +12,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::hub_stop::{self, Quitting};
+#[cfg(unix)]
+use crate::process_identity::{self, Identity as Probe};
 use crate::session::{Call, Method};
 use crate::stop_intent::{self, StopIntent};
 use crate::update::apply::Application;
@@ -39,6 +41,10 @@ use crate::update::updater::real_bundle_of;
 #[cfg(unix)]
 use crate::update::watchdog::{self, Settled, settled};
 use crate::{Error, lock};
+
+/// More than what a watchdog takes to identify the app that it opened.
+#[cfg(unix)]
+const RECORD_LIMIT: Duration = Duration::from_secs(10);
 
 /// The windows of the observations of health.
 #[derive(Clone, Copy, Debug)]
@@ -476,22 +482,22 @@ impl Application {
         });
     }
 
-    /// Removes the caches of the Electron app, once this one is known to stay.
-    fn drop_legacy_caches(self: &Arc<Self>) {
+    /// Removes what the Electron app left in the data folder, once this one is known to stay.
+    fn drop_legacy_leftovers(self: &Arc<Self>) {
         if !self.setup.drop_legacy {
             return;
         }
         let application = self.clone();
         tokio::task::spawn_blocking(move || {
             let state = Path::new(&application.setup.state_dir);
-            match crate::legacy::remove_caches(state) {
+            match crate::legacy::remove_leftovers(state) {
                 Ok(removed) if removed.is_empty() => {}
                 Ok(removed) => application.log(&format!(
-                    "[updater] cachés de 1.0.x eliminadas: {}",
+                    "[updater] restos de 1.0.x eliminados: {}",
                     removed.join(", ")
                 )),
                 Err(error) => application.log(&format!(
-                    "[updater] no se pudieron borrar las cachés de 1.0.x: {error}"
+                    "[updater] no se pudieron borrar los restos de 1.0.x: {error}"
                 )),
             }
         });
@@ -629,7 +635,7 @@ impl Application {
                 #[cfg(not(unix))]
                 let pending = false;
                 if !pending {
-                    application.drop_legacy_caches();
+                    application.drop_legacy_leftovers();
                 }
                 if let Err(error) = application.require_signature() {
                     application.log(&format!(
@@ -675,10 +681,10 @@ impl Application {
             if application.bundle().is_some() {
                 application.collect_runtimes(false, keep);
             }
-            application.drop_legacy_caches();
             Ok(())
         };
         let completed = self.clone();
+        self.wait_for_the_record(&transaction).await;
         let armed = confirm_when_healthy(HealthDeps {
             update_dir: setup.store.dir.clone(),
             transaction,
@@ -694,11 +700,38 @@ impl Application {
                 })
             }),
             on_confirmed: Box::new(on_confirmed),
-            on_completed: Box::new(move || completed.stop_observing()),
+            // With the healthy mark written nothing goes back to 1.0.x, which would miss its state.
+            on_completed: Box::new(move || {
+                completed.stop_observing();
+                completed.drop_legacy_leftovers();
+            }),
             log: setup.log.clone(),
         });
         if let Err(error) = armed {
             self.log(&format!("[updater] arranque: {error}"));
+        }
+    }
+
+    /// The watchdog records this process a moment after it opens it. The one of 1.0.x takes for a
+    /// failed start that the app was admitted before that, and brings the old version back.
+    #[cfg(unix)]
+    async fn wait_for_the_record(&self, transaction: &Transaction) {
+        let Some(watchdog) = &transaction.watchdog else {
+            return;
+        };
+        let setup = &self.setup;
+        let limit = tokio::time::Instant::now() + RECORD_LIMIT;
+        let waits = || {
+            let found = read_transaction(&setup.store.dir).found();
+            found.is_some_and(|found| found.id == transaction.id && found.phase == Phase::Swapped)
+        };
+        while waits() && tokio::time::Instant::now() < limit {
+            match process_identity::probe(setup.runner.as_ref(), watchdog.pid).await {
+                Probe::Alive(start) if start == watchdog.start => {}
+                Probe::Unknown => {}
+                Probe::Alive(_) | Probe::Gone => return,
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
