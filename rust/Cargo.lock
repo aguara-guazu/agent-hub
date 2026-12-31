@@ -2553,6 +2553,7 @@ dependencies = [
  "hub-mcp",
  "keepawake",
  "libc",
+ "libloading",
  "notify-rust",
  "objc2",
  "objc2-app-kit",
