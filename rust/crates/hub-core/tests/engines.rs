@@ -615,7 +615,20 @@ fn check(name: &str, steps: Vec<Value>) {
             _ => output.stdout,
         };
         let pids = std::fs::read_to_string(folder.join("pids")).unwrap_or_default();
-        let left: Vec<_> = pids.lines().filter(|pid| stand_in::is_alive(pid)).collect();
+        let still = || -> Vec<String> {
+            let noted = pids.lines().map(|line| line.split_once(' ').unwrap());
+            noted
+                .filter_map(|(pid, at)| stand_in::still(pid, at.parse().unwrap()))
+                .collect()
+        };
+        let mut left = still();
+        for _ in 0..50 {
+            if left.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            left = still();
+        }
         // `taskkill` does not reach all of them.
         let may_leave = cfg!(windows) && side == "theirs";
         assert!(left.is_empty() || may_leave, "{side} left {left:?} running");

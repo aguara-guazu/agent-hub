@@ -19,7 +19,7 @@ const env = Object.fromEntries(NAMES.filter((name) => name in process.env).map((
 const cwd = [basename(dirname(process.cwd())), basename(process.cwd()).slice(0, 4)]
 const profile = ".kiro/agents/agenthub-memory.json"
 record({ args, env, cwd, ...(existsSync(profile) ? { profile: JSON.parse(readFileSync(profile, "utf8")) } : {}) })
-appendFileSync(join(folder, "pids"), `${process.pid}\n`)
+appendFileSync(join(folder, "pids"), `${process.pid} ${Date.now()}\n`)
 
 if (program === "opencode") serve()
 else {

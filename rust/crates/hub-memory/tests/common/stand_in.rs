@@ -126,3 +126,29 @@ pub fn is_alive(process: &str) -> bool {
     let told = told.unwrap();
     told.status.success() && (cfg!(unix) || String::from_utf8_lossy(&told.stdout).contains(process))
 }
+
+/// What is known of the process that noted its number at this instant, while it runs.
+#[cfg(unix)]
+pub fn still(process: &str, _: i64) -> Option<String> {
+    is_alive(process).then(|| process.to_owned())
+}
+
+/// Windows gives the number of a process that is gone to another one soon after.
+#[cfg(windows)]
+pub fn still(process: &str, noted: i64) -> Option<String> {
+    if !is_alive(process) {
+        return None;
+    }
+    let asked = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {process}'; if ($p) {{ \
+         $at = [DateTimeOffset]$p.CreationDate; \
+         \"$($at.ToUnixTimeMilliseconds()) $($p.ParentProcessId) $($p.CommandLine)\" }}"
+    );
+    let told = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &asked])
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&told.stdout).trim().to_owned();
+    let (began, _) = told.split_once(' ')?;
+    (began.parse::<i64>().unwrap() <= noted).then(|| format!("{process}: {told}"))
+}
