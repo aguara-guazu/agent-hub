@@ -1301,6 +1301,7 @@ impl SwarmActor {
                 relay_addresses,
                 topic,
                 join,
+                after_loss,
             } => {
                 if public_key == self.key_pair.public_key {
                     return;
@@ -1328,7 +1329,15 @@ impl SwarmActor {
                     return;
                 }
 
-                if !info.queued && !info.connecting && !info.banned && !info.is_waiting() {
+                // Node's `_handlePeer` queues a found peer whether or not it is
+                // waiting out a retry. It makes no lookup when a connection is
+                // lost, so the one made here then leaves the wait to run:
+                // otherwise a peer that closes every connection is dialled
+                // again as fast as the lookups answer.
+                let held = after_loss && info.is_waiting();
+                if !info.queued && !info.connecting && !info.banned && !held {
+                    info.set_waiting(false);
+                    self.retry_tokens.remove(&public_key);
                     // Found again: its failed attempts start over, as Node's
                     // `_handlePeer` resets a peer not joined by hand.
                     if !info.explicit {
@@ -1651,6 +1660,10 @@ impl SwarmActor {
 
                 let topics = if let Some(info) = self.peers.get_mut(&pk) {
                     info.connected();
+                    // As Node's `_connected`, which only dials call.
+                    if outgoing_attempt {
+                        info.proven = true;
+                    }
                     info.live_topics.clone()
                 } else {
                     PeerTopics::default()
