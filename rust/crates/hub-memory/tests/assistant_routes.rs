@@ -5,10 +5,11 @@
 mod common;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{Nobody, context, fixtures, repository};
 use hub_contracts::ContractError;
@@ -29,6 +30,7 @@ use hub_memory::store::Store;
 use hub_memory::{Cancel, Clock, Error, Module, Reply, Request};
 use hub_store::Database;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 const ONE: &str = "11111111-1111-4111-8111-111111111111";
 const TWO: &str = "22222222-1111-4111-8111-111111111111";
@@ -42,6 +44,11 @@ struct World {
     now: AtomicI64,
     off: Mutex<HashSet<String>>,
     closed: Mutex<Vec<Value>>,
+    /// Cycles that asked to stay awake.
+    cycles: AtomicUsize,
+    /// While set, a scan waits on it before reading anything.
+    hold: Mutex<Option<Arc<Semaphore>>>,
+    held: AtomicUsize,
 }
 
 impl Clock for World {
@@ -73,7 +80,14 @@ impl AgentModel for World {
 
 impl ModelGaps for World {
     fn gap<'a>(&'a self, _: &'a str) -> Reply<'a, Option<Gap>, Error> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async {
+            let hold = self.hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                self.held.fetch_add(1, Ordering::SeqCst);
+                hold.acquire().await.unwrap().forget();
+            }
+            Ok(None)
+        })
     }
 }
 
@@ -95,7 +109,11 @@ impl Git for World {
 }
 
 impl Wake for World {
-    fn keep(&self, _: bool) {}
+    fn keep(&self, awake: bool) {
+        if awake {
+            self.cycles.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ResidentTeams for World {
@@ -414,6 +432,154 @@ async fn a_pause_and_a_close_stop_the_clock_and_the_requests() {
     };
     let limit = std::time::Duration::from_secs(20);
     tokio::time::timeout(limit, steps).await.unwrap();
+    db.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Waits without leaving the runtime idle, so that a paused clock does not move on its own.
+async fn until(mut done: impl FnMut() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < limit, "it never happened");
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Lets whatever was woken run to its end.
+async fn settle(assistants: &Assistants) {
+    let mut quiet = 0;
+    let limit = Instant::now() + Duration::from_secs(20);
+    while quiet < 100 {
+        assert!(Instant::now() < limit, "it never settled");
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+        quiet = match assistants.busy().await.unwrap().work {
+            0 => quiet + 1,
+            _ => 0,
+        };
+    }
+}
+
+async fn elapse(assistants: &Assistants, seconds: u64) {
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    settle(assistants).await;
+}
+
+/// The first cycle of a clock just started. Timers round up to the millisecond, so a paused clock
+/// has to move for the first one to be due.
+async fn begun(assistants: &Assistants) {
+    settle(assistants).await;
+    tokio::time::advance(Duration::from_millis(2)).await;
+    settle(assistants).await;
+}
+
+/// The assistants over one followed project that asks to keep the machine awake.
+async fn following(name: &str) -> (Arc<World>, Assistants, Database, PathBuf) {
+    let folder = std::env::temp_dir().join(format!("hub-{name}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let world = Arc::new(World::default());
+    let now = parse_date("2026-09-07T13:00:00.000Z").unwrap();
+    world.now.store(now, Ordering::SeqCst);
+    let (assistants, db) = assembled(&folder, &world);
+    for query in [
+        format!(
+            "INSERT INTO entities(id,kind,title,data,created_at,updated_at) VALUES('{ONE}','project','Uno','{{}}','{AT}','{AT}')"
+        ),
+        format!(
+            "INSERT INTO assistant_profiles(project_id,config,version) VALUES('{ONE}','{{\"active\":true,\"keep_awake\":true,\"timezone\":\"{ZONE}\"}}',0)"
+        ),
+    ] {
+        write(&db, move |sql| Ok(sql.query(&query, &[]).map(drop)?))
+            .await
+            .unwrap();
+    }
+    (world, assistants, db, folder)
+}
+
+#[tokio::test]
+async fn the_clock_runs_a_cycle_every_45_seconds() {
+    let (world, assistants, db, folder) = following("clock").await;
+    let cycles = || world.cycles.load(Ordering::SeqCst);
+    tokio::time::pause();
+    assistants.start();
+    begun(&assistants).await;
+    assert_eq!(cycles(), 1);
+    elapse(&assistants, 44).await;
+    assert_eq!(cycles(), 1);
+    elapse(&assistants, 1).await;
+    assert_eq!(cycles(), 2);
+    elapse(&assistants, 45).await;
+    assert_eq!(cycles(), 3);
+
+    assistants.pause().await.unwrap();
+    elapse(&assistants, 90).await;
+    assert_eq!(cycles(), 3);
+    assistants.resume().await.unwrap();
+    begun(&assistants).await;
+    assert_eq!(cycles(), 4);
+
+    world.off.lock().unwrap().insert("assistants".to_owned());
+    assistants
+        .modules_changed(ModuleId::Assistants)
+        .await
+        .unwrap();
+    elapse(&assistants, 90).await;
+    assert_eq!(cycles(), 4);
+    world.off.lock().unwrap().clear();
+    assistants
+        .modules_changed(ModuleId::Assistants)
+        .await
+        .unwrap();
+    begun(&assistants).await;
+    assert_eq!(cycles(), 5);
+
+    assistants.close().await.unwrap();
+    elapse(&assistants, 90).await;
+    assert_eq!(cycles(), 5);
+    db.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_in_course_counts_as_busy_and_holds_a_close() {
+    let (world, assistants, db, folder) = following("busy").await;
+    let held = || world.held.load(Ordering::SeqCst);
+    let hold = Arc::new(Semaphore::new(0));
+    *world.hold.lock().unwrap() = Some(hold.clone());
+    let busy = async || assistants.busy().await.unwrap().work;
+
+    // A request that scans.
+    let asking = assistants.clone();
+    let request_of_scan = tokio::spawn(async move {
+        let step = post(format!("/api/assistants/projects/{ONE}/scan"), json!({}));
+        let (path, mut request) = request(&step);
+        let (route, params) = matched(&asking, "POST", &path);
+        request.params = params;
+        asking
+            .handle(route, request)
+            .await
+            .map(|answer| answer.status)
+    });
+    until(|| held() == 1).await;
+    assert_eq!(busy().await, 1);
+    hold.add_permits(1);
+    assert_eq!(request_of_scan.await.unwrap().unwrap(), 200);
+    assert_eq!(busy().await, 0);
+
+    // A cycle of the clock.
+    assistants.start();
+    until(|| held() == 2).await;
+    assert_eq!(busy().await, 1);
+    assistants.pause().await.unwrap();
+    assert_eq!(busy().await, 1);
+    let closing = assistants.clone();
+    let closing = tokio::spawn(async move { closing.close().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!closing.is_finished());
+    hold.add_permits(1);
+    closing.await.unwrap().unwrap();
+    assert_eq!(busy().await, 0);
     db.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }
