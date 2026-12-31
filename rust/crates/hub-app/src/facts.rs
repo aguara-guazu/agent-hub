@@ -11,8 +11,12 @@ use hub_desktop::{Clock, Log};
 
 pub const APP_NAME: &str = "Agent Hub";
 
+/// Without the image of another program, whose terminal opened this one.
 pub fn variable(name: &str) -> Option<String> {
-    let value = std::env::var_os(name)?;
+    let value = match name {
+        "APPIMAGE" => hub_desktop::appimage::image(),
+        _ => std::env::var_os(name),
+    }?;
     Some(value.to_string_lossy().into_owned())
 }
 

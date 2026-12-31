@@ -78,6 +78,8 @@ jobs:
       - run: cargo test -p peeroxide --locked --no-fail-fast
         if: ${{ !cancelled() }}
         working-directory: rust/vendor/peeroxide
+        env:
+          NODE_PATH: ${{ env.AGENTHUB_REFERENCE }}/node_modules
       # Kill points and backups of the upgrade, against the TypeScript build.
       - run: cargo test -p hub-store --features crash-points --locked --test restore_crash --test upgrade -- --ignored
         if: ${{ !cancelled() && runner.os != 'Windows' }}

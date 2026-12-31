@@ -12,8 +12,12 @@ const CHOICES: [(&str, [&str; 2]); 2] = [
     ("agenthub.language", ["es", "en"]),
     ("agenthub.theme", ["dark", "light"]),
 ];
-/// The copy of those choices: it is taken once, and while it is missing the state of Chromium stays.
+/// The copy of those choices: while it is missing the state of Chromium stays.
 const KEPT: &str = "interface-preferences.json";
+/// Where the page of 1.0.x has them, and the name that it takes to be removed: half of it would be
+/// read as other choices.
+const STORAGE: &str = "Local Storage/leveldb";
+const REMOVED: &str = "Local Storage/removed";
 
 /// The choices of the page by their key of `localStorage`.
 pub type Choices = BTreeMap<String, String>;
@@ -198,6 +202,10 @@ fn kind(path: &Path) -> io::Result<fs::FileType> {
     fs::symlink_metadata(path).map(|found| found.file_type())
 }
 
+fn is_folder(path: &Path) -> bool {
+    kind(path).is_ok_and(|found| found.is_dir())
+}
+
 /// Whether Electron used the folder: it writes its `Local State` there.
 fn of_electron(state_dir: &Path) -> bool {
     kind(&state_dir.join("Local State")).is_ok_and(|found| found.is_file())
@@ -214,7 +222,10 @@ pub fn remove_leftovers(state_dir: &Path) -> io::Result<Vec<&'static str>> {
     let folders: &[&str] = if copied { &FOLDERS } else { &[] };
     for name in CACHES.iter().chain(folders) {
         let path = state_dir.join(name);
-        if kind(&path).is_ok_and(|found| found.is_dir()) {
+        if is_folder(&path) {
+            if *name == "Local Storage" {
+                retire_storage(state_dir)?;
+            }
             fs::remove_dir_all(&path)?;
             removed.push(*name);
         }
@@ -230,11 +241,22 @@ pub fn remove_leftovers(state_dir: &Path) -> io::Result<Vec<&'static str>> {
     Ok(removed)
 }
 
+fn retire_storage(state_dir: &Path) -> io::Result<()> {
+    let (storage, removed) = (state_dir.join(STORAGE), state_dir.join(REMOVED));
+    if !is_folder(&storage) {
+        return Ok(());
+    }
+    if is_folder(&removed) {
+        fs::remove_dir_all(&removed)?;
+    }
+    fs::rename(storage, removed)
+}
+
 /// The choices in the Local Storage of 1.0.x, of the loopback origin that was written last: the
 /// page changes of origin when the port does.
 fn read_choices(state_dir: &Path) -> io::Result<Choices> {
-    let folder = state_dir.join("Local Storage/leveldb");
-    if !kind(&folder).is_ok_and(|found| found.is_dir()) {
+    let folder = state_dir.join(STORAGE);
+    if !is_folder(&folder) {
         return Ok(Choices::new());
     }
     // `_<origin>\0<encoding><name>`, as Chromium keys the Local Storage.
@@ -260,14 +282,21 @@ fn read_choices(state_dir: &Path) -> io::Result<Choices> {
     Ok(choices.collect())
 }
 
-/// Copies the choices of the page of 1.0.x the first time that this app opens over its folder.
-/// It has to run while no 1.0.x does.
+/// Copies the choices of the page of 1.0.x while its state is there: after an update that was taken
+/// back they may have changed. It has to run while no 1.0.x does.
 pub fn keep_choices(state_dir: &Path) -> io::Result<()> {
+    if !of_electron(state_dir) {
+        return Ok(());
+    }
     let kept = state_dir.join(KEPT);
-    if !of_electron(state_dir) || kind(&kept).is_ok() {
+    let known = fs::read(&kept).ok();
+    if known.is_some() && !is_folder(&state_dir.join(STORAGE)) {
         return Ok(());
     }
     let choices = serde_json::to_vec(&read_choices(state_dir)?)?;
+    if known.is_some_and(|known| known == choices) {
+        return Ok(());
+    }
     // Whole or missing: a copy cut in half would let the original be removed.
     let temporary = state_dir.join(format!("{KEPT}.tmp"));
     let mut file = fs::File::create(&temporary)?;
@@ -277,30 +306,35 @@ pub fn keep_choices(state_dir: &Path) -> io::Result<()> {
     fs::rename(&temporary, kept)
 }
 
-/// The script that gives the page the copied choices, only once and only the ones it has not. It
-/// goes before the scripts of the page and ends its statement, so another script may follow it;
-/// empty when there is nothing to give.
+/// The script that gives the page each copy of the choices once: of the first, only the ones it has
+/// not; a later one is newer than the page. It goes before the scripts of the page and ends its
+/// statement, so another script may follow it; empty without a copy.
 pub fn seed_script(state_dir: &Path) -> String {
-    let stored = fs::read(state_dir.join(KEPT)).unwrap_or_default();
+    let Ok(stored) = fs::read(state_dir.join(KEPT)) else {
+        return String::new();
+    };
     let mut choices: Choices = serde_json::from_slice(&stored).unwrap_or_default();
     choices.retain(|name, value| {
         CHOICES
             .iter()
             .any(|(known, allowed)| known == name && allowed.contains(&value.as_str()))
     });
-    if choices.is_empty() {
-        return String::new();
-    }
     let choices = serde_json::json!(choices);
+    let names = serde_json::json!(CHOICES.map(|(name, _)| name));
     // The mark stays in the page: whoever chooses the system later, which removes the key, keeps it.
     format!(
         r#"(() => {{
   try {{
-    if (localStorage.getItem("agenthub.imported")) return
-    for (const [key, value] of Object.entries({choices})) {{
-      if (localStorage.getItem(key) === null) localStorage.setItem(key, value)
+    const choices = {choices}
+    const copy = JSON.stringify(choices), taken = localStorage.getItem("agenthub.imported")
+    if (taken === copy) return
+    for (const key of {names}) {{
+      const value = choices[key] ?? null
+      if (taken === null && (value === null || localStorage.getItem(key) !== null)) continue
+      if (value === null) localStorage.removeItem(key)
+      else localStorage.setItem(key, value)
     }}
-    localStorage.setItem("agenthub.imported", "1")
+    localStorage.setItem("agenthub.imported", copy)
   }} catch {{}}
 }})();
 "#

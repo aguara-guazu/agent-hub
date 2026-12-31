@@ -873,6 +873,7 @@ fn the_programs_of_the_person_do_not_take_the_libraries_of_the_image() {
         changed("GTK_PATH", None),
         changed("XDG_DATA_DIRS", Some("/usr/share")),
         changed("GDK_BACKEND", None),
+        changed("APPIMAGE", None),
     ];
     assert_eq!(with("/tmp/.mount_x"), expected);
     assert_eq!(with("/tmp/.mount_x/"), expected);
@@ -881,4 +882,22 @@ fn the_programs_of_the_person_do_not_take_the_libraries_of_the_image() {
         changes(&[("GDK_BACKEND", "wayland"), ("PATH", "/usr/bin")]),
         []
     );
+}
+
+#[test]
+fn the_image_of_another_program_is_not_the_one_of_this_app() {
+    let image = |folder: &str, image: &str| {
+        let program = Path::new("/tmp/.mount_x/usr/bin/Agent Hub");
+        hub_desktop::appimage::image_of(program, folder.into(), image.into())
+    };
+    let ours = "/home/a/AgentHub.AppImage";
+    assert_eq!(image("/tmp/.mount_x", ours), Some(ours.into()));
+    for (folder, file) in [
+        ("/tmp/.mount_other", "/home/a/Terminal.AppImage"),
+        ("/tmp/.mount_xy", "/home/a/Terminal.AppImage"),
+        ("", ours),
+        ("/tmp/.mount_x", ""),
+    ] {
+        assert_eq!(image(folder, file), None, "{folder} {file}");
+    }
 }

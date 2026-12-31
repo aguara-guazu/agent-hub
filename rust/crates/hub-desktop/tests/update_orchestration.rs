@@ -740,7 +740,7 @@ async fn port(scenario: &Scenario, side: &Side) -> Value {
 }
 
 /// What both sides have to agree on. The observations of a start poll a number of times that
-/// depends on the clock, so their calls are compared as a set.
+/// depends on the clock, so what they call, note and report counts once.
 fn outcome(scenario: &Scenario, side: &Side, mut found: Value) -> Value {
     let calls: Vec<String> = found["calls"]
         .as_array()
@@ -766,7 +766,7 @@ fn outcome(scenario: &Scenario, side: &Side, mut found: Value) -> Value {
             .collect()
     };
     found["logs"] = gathered(lines(&found["logs"]));
-    found["reports"] = json!(lines(&found["reports"]));
+    found["reports"] = gathered(lines(&found["reports"]));
     found["calls"] = calls;
     found["files"] = json!(side.files());
     // The collection of runtimes is the one of `gateway_runtime`, which has its own tests.

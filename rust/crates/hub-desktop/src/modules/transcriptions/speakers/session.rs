@@ -347,13 +347,18 @@ impl Names {
     }
 
     /// The recording ends: nothing else is taken or told.
-    pub async fn close(&self) {
+    pub fn end(&self) {
         {
             let mut state = self.state();
             state.over = true;
             state.reset();
         }
         self.cancel.0.cancel();
+    }
+
+    /// Waits for the reader too, which may be in the middle of a picture.
+    pub async fn close(&self) {
+        self.end();
         self.parts.reader.close().await;
     }
 }

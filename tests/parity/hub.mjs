@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url"
 import { digest, firstEvent, zipEntries } from "./payload.mjs"
 
 export const HERE = dirname(fileURLToPath(import.meta.url))
-export const ROOT = resolve(HERE, "../..")
+/** The published version, built: this repository unless another copy is named. */
+export const ROOT = resolve(process.env.AGENTHUB_REFERENCE ?? join(HERE, "../.."))
 
 // Fixed credentials of the synthetic hubs: both sides must accept the same requests.
 export const SYNTHETIC = {
@@ -82,6 +83,7 @@ function sandboxArguments(port) {
     REAL_CODEX: join(home, ".codex"),
     REAL_KIRO: join(home, ".kiro"),
     REPO: ROOT,
+    PARITY: HERE,
     NODE: realpathSync(process.execPath),
     HUB_PORT: String(port),
   }

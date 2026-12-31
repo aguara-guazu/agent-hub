@@ -99,7 +99,7 @@ fn electron_folder(state: &Path, case: &str) {
     let folder = state.join("Local Storage/leveldb");
     fs::create_dir_all(&folder).unwrap();
     fs::write(state.join("Local State"), "{}").unwrap();
-    let written = repository().join("rust/crates/hub-desktop/tests/fixtures/local-storage");
+    let written = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/local-storage");
     for entry in fs::read_dir(written.join(case)).unwrap() {
         let entry = entry.unwrap();
         fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
@@ -129,7 +129,7 @@ fn copies_the_choices_of_the_origin_written_last() {
 }
 
 #[test]
-fn copies_the_choices_once_and_only_from_a_folder_of_electron() {
+fn copies_the_choices_only_while_the_folder_is_of_electron() {
     let scratch = Scratch::new();
     let state = &scratch.0;
     keep_choices(state).unwrap();
@@ -139,11 +139,27 @@ fn copies_the_choices_once_and_only_from_a_folder_of_electron() {
     fs::write(state.join("Local State"), "{}").unwrap();
     keep_choices(state).unwrap();
     assert_eq!(kept(state), serde_json::json!({}));
-    assert_eq!(seed_script(state), "");
 
     electron_folder(state, "a");
     keep_choices(state).unwrap();
-    assert_eq!(kept(state), serde_json::json!({}));
+    let first = kept(state);
+    assert_ne!(first, serde_json::json!({}));
+    // An update that was taken back, with other choices made meanwhile.
+    fs::remove_dir_all(state.join("Local Storage")).unwrap();
+    electron_folder(state, "c");
+    keep_choices(state).unwrap();
+    let later = kept(state);
+    assert_ne!(later, first);
+
+    // A removal that was cut leaves nothing to read, and the copy stays.
+    let storage = state.join("Local Storage");
+    fs::rename(storage.join("leveldb"), storage.join("removed")).unwrap();
+    keep_choices(state).unwrap();
+    assert_eq!(kept(state), later);
+    remove_leftovers(state).unwrap();
+    assert!(!storage.exists());
+    keep_choices(state).unwrap();
+    assert_eq!(kept(state), later);
 }
 
 #[test]
@@ -204,7 +220,8 @@ fn gives_the_page_only_the_values_that_1_0_x_writes() {
         stored.to_string(),
     )
     .unwrap();
-    assert_eq!(seed_script(&scratch.0), "");
+    let script = seed_script(&scratch.0);
+    assert!(script.contains("const choices = {}\n"), "{script}");
 }
 
 #[test]
@@ -297,26 +314,40 @@ fn removes_the_state_of_chromium_once_the_choices_are_copied() {
 }
 
 #[test]
-fn the_page_takes_each_choice_once_and_keeps_its_own() {
+fn the_page_takes_each_copy_once_and_keeps_its_own() {
     let scratch = Scratch::new();
+    assert_eq!(seed_script(&scratch.0), "");
     electron_folder(&scratch.0, "a");
     keep_choices(&scratch.0).unwrap();
+    let first = seed_script(&scratch.0);
+    let stored = serde_json::json!({ "agenthub.theme": "light" });
+    fs::write(
+        scratch.0.join("interface-preferences.json"),
+        stored.to_string(),
+    )
+    .unwrap();
     let page = r#"
 const stored = new Map([["agenthub.theme", "dark"]])
 globalThis.localStorage = {
   getItem: key => stored.get(key) ?? null,
   setItem: (key, value) => stored.set(key, String(value)),
+  removeItem: key => stored.delete(key),
 }
 // The window joins the seed with the script of the bridge, which starts with a parenthesis.
-const seed = process.argv[1] + "\n(() => { globalThis.bridged = (globalThis.bridged ?? 0) + 1 })()"
-eval(seed)
-const first = Object.fromEntries(stored)
+const seed = script => eval(script + "\n(() => { globalThis.bridged = (globalThis.bridged ?? 0) + 1 })()")
+const seen = () => { const { "agenthub.imported": taken, ...own } = Object.fromEntries(stored); return [own, JSON.parse(taken)] }
+const [, first, later] = process.argv
+seed(first)
+const given = seen()
 stored.delete("agenthub.language")
-eval(seed)
-console.log(JSON.stringify([first, Object.fromEntries(stored), globalThis.bridged]))
+seed(first)
+const kept = seen()
+stored.set("agenthub.language", "es")
+seed(later)
+console.log(JSON.stringify([given, kept, seen(), globalThis.bridged]))
 "#;
     let run = Command::new("node")
-        .args(["-e", page, &seed_script(&scratch.0)])
+        .args(["-e", page, &first, &seed_script(&scratch.0)])
         .output()
         .unwrap();
     assert!(run.status.success(), "{run:?}");
@@ -324,9 +355,16 @@ console.log(JSON.stringify([first, Object.fromEntries(stored), globalThis.bridge
     assert_eq!(
         pages,
         serde_json::json!([
-            { "agenthub.theme": "dark", "agenthub.language": "en", "agenthub.imported": "1" },
-            { "agenthub.theme": "dark", "agenthub.imported": "1" },
-            2,
+            [
+                { "agenthub.theme": "dark", "agenthub.language": "en" },
+                { "agenthub.theme": "light", "agenthub.language": "en" },
+            ],
+            [
+                { "agenthub.theme": "dark" },
+                { "agenthub.theme": "light", "agenthub.language": "en" },
+            ],
+            [{ "agenthub.theme": "light" }, { "agenthub.theme": "light" }],
+            3,
         ])
     );
 }

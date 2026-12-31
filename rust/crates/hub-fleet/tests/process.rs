@@ -104,8 +104,14 @@ fn a_worker_that_stops_takes_everything_it_started() {
         assert!(fleet.is_gone("uno"));
         assert!(fleet.close().await.is_empty());
     });
-    let left: Vec<i32> = processes(&folder, "uno");
-    assert!(!left.iter().any(|process| is_there(*process)), "{left:?}");
+    // Linux keeps a killed process until whoever took it in attends to it.
+    let limit = Instant::now() + Duration::from_secs(5);
+    let mut left = processes(&folder, "uno");
+    while !left.is_empty() {
+        assert!(Instant::now() < limit, "{left:?}");
+        left.retain(|process| is_there(*process));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     drop(runtime);
     fs::remove_dir_all(folder).unwrap();
 }
