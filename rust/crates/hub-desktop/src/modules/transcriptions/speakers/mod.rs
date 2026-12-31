@@ -4,5 +4,6 @@
 pub mod label;
 pub mod reader;
 pub mod screens;
+pub mod session;
 pub mod tab;
 pub mod view;

@@ -40,5 +40,8 @@ objc2-core-video.workspace = true
 objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSProcessInfo", "NSUUID", "NSValue"] }
 objc2-screen-capture-kit.workspace = true
 
+[dev-dependencies]
+hub-memory.workspace = true
+
 [lints]
 workspace = true

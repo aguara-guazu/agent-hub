@@ -13,6 +13,7 @@ use crate::Listener;
 use crate::voice::Voice;
 
 const TICK: Duration = Duration::from_millis(100);
+const PLAYED_FOR: Duration = Duration::from_millis(300);
 /// `CHUNK_MS` of 1.0.3: what a cut of the computer may lose.
 const CUT_EVERY: Duration = Duration::from_secs(5);
 /// In seconds. What arrives later than this was not late: nothing was heard before it.
@@ -67,6 +68,8 @@ pub struct Shared {
     pub stopping: AtomicBool,
     /// The loudest moment of each track since it was read; `None` before it opens.
     levels: Mutex<[Option<f64>; 2]>,
+    /// The last level of what the computer played, and when it was measured.
+    played: Mutex<Option<(Instant, f64)>>,
 }
 
 impl Shared {
@@ -74,6 +77,18 @@ impl Shared {
         let mut levels = self.levels.lock().unwrap_or_else(PoisonError::into_inner);
         let known = &mut levels[track as usize];
         *known = Some(known.unwrap_or_default().max(level));
+        if matches!(track, Track::System) {
+            *self.played.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((Instant::now(), level));
+        }
+    }
+
+    /// Zero once nothing was measured for a while: a level covers 100 ms of sound, that do not
+    /// arrive at an exact pace.
+    pub fn played(&self) -> f64 {
+        let played = *self.played.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = played.filter(|(at, _)| at.elapsed() < PLAYED_FOR);
+        fresh.map_or(0.0, |(_, level)| level)
     }
 
     /// Of the microphone and of the system.
