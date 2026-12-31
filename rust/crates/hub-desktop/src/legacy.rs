@@ -1,4 +1,4 @@
-//! What 1.0.x, the Electron app, has in the data folder: the lock of an instance that runs, what
+//! What 1.0.x, the Electron app, has in the data folder: the lock of its single instance, what
 //! its page chose and, once this one is confirmed, what Chromium and Node left.
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,10 +36,12 @@ const FOLDERS: [&str; 4] = [
     "compile-cache",
 ];
 /// The files of Chromium. `Local State` goes last: without it nothing here is taken as its own.
-const FILES: [&str; 10] = [
+const FILES: [&str; 12] = [
     "Cookies",
     "Cookies-journal",
     "DIPS",
+    "DIPS-shm",
+    "DIPS-wal",
     "Network Persistent State",
     "Preferences",
     "Trust Tokens",
@@ -88,6 +90,108 @@ pub fn running(state_dir: &Path, _executable: &Path) -> bool {
         .write(true)
         .open(state_dir.join("lockfile"))
         .is_err_and(|error| error.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
+/// The start of the name of the folders of the socket, which only [`hold`] makes.
+#[cfg(unix)]
+const SOCKET_FOLDER: &str = "agenthub-singleton-";
+
+/// Takes the single instance lock of Chromium over the folder, as `process_singleton_posix.cc`
+/// makes and reads it: a 1.0.x that is opened takes this app as the instance that runs and ends.
+/// `staying` answers each of those starts from its command line; `false` lets the other one go
+/// on. The lock lasts as the
+/// process does, and is taken only while [`running`] says that no 1.0.x has it.
+#[cfg(unix)]
+pub fn hold(
+    state_dir: &Path,
+    staying: impl Fn(&[String]) -> bool + Send + 'static,
+) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, symlink};
+
+    let lock = state_dir.join("SingletonLock");
+    let socket = state_dir.join("SingletonSocket");
+    let cookie = state_dir.join("SingletonCookie");
+    fs::create_dir_all(state_dir)?;
+    drop_socket_folder(&socket);
+    // The lock goes first, as in Chromium: whoever makes it owns the rest.
+    for link in [&lock, &socket, &cookie] {
+        if kind(link).is_ok_and(|found| found.is_symlink()) {
+            fs::remove_file(link)?;
+        }
+    }
+    let host = hub_gateway::platform::host_name();
+    symlink(format!("{host}-{}", std::process::id()), lock)?;
+
+    // In `/tmp`, as the address of a socket takes about a hundred bytes.
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let (name, token) = id.split_at(16);
+    let folder = Path::new("/tmp").join(format!("{SOCKET_FOLDER}{name}"));
+    fs::DirBuilder::new().mode(0o700).create(&folder)?;
+    let listener = std::os::unix::net::UnixListener::bind(folder.join("SingletonSocket"))?;
+    // The other side connects only if both cookies say the same.
+    symlink(token, folder.join("SingletonCookie"))?;
+    symlink(token, cookie)?;
+    symlink(folder.join("SingletonSocket"), socket)?;
+    std::thread::Builder::new()
+        .name("legacy-instance".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                answer(&stream, &staying);
+            }
+        })?;
+    Ok(())
+}
+
+/// Removes the folder of the socket of an earlier holder, when the link says it was one.
+#[cfg(unix)]
+fn drop_socket_folder(link: &Path) {
+    let Ok(socket) = fs::read_link(link) else {
+        return;
+    };
+    let Some(folder) = socket.parent() else {
+        return;
+    };
+    let ours = folder.parent() == Some(Path::new("/tmp"))
+        && folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(SOCKET_FOLDER));
+    if ours {
+        // What is not there is left as it is.
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_file(folder.join("SingletonCookie"));
+        let _ = fs::remove_dir(folder);
+    }
+}
+
+/// Reads one start of 1.0.x, `START\0<folder>\0<arguments>`, closed on its side, and tells it
+/// whether to end.
+#[cfg(unix)]
+fn answer(stream: &std::os::unix::net::UnixStream, staying: &impl Fn(&[String]) -> bool) {
+    use std::io::{Read as _, Write as _};
+
+    // A second start writes at once; one that does not is not waited for.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut message = Vec::new();
+    // [`running`] connects and sends nothing.
+    if stream.take(64 << 10).read_to_end(&mut message).is_err() || !message.starts_with(b"START\0")
+    {
+        return;
+    }
+    // Electron puts how many and, after them, its own data: only the switches are looked for.
+    let arguments: Vec<String> = message
+        .split(|byte| *byte == 0)
+        .skip(2)
+        .map(|token| String::from_utf8_lossy(token).into_owned())
+        .collect();
+    let reply: &[u8] = if staying(&arguments) {
+        b"ACK"
+    } else {
+        b"SHUTDOWN"
+    };
+    let mut stream = stream;
+    // Unanswered, the other one gives up by itself.
+    let _ = stream.write_all(reply);
 }
 
 fn kind(path: &Path) -> io::Result<fs::FileType> {

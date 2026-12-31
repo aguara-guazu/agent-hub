@@ -81,6 +81,8 @@ pub trait Surface: Send + Sync {
     fn ready(&self, hidden: bool);
     /// The state of a process or of the stop of a close changed.
     fn refresh(&self);
+    /// The window comes to the front: the person opened a 1.0.x over this app.
+    fn show(&self) {}
     fn destroy_windows(&self);
     fn release_single_instance(&self);
     /// Starts the app again once it ends, with these arguments or with the current ones.
@@ -733,10 +735,32 @@ impl Desktop {
         true
     }
 
+    /// A 1.0.x opened from now on ends on its own: the two would share the data folder.
+    #[cfg(unix)]
+    fn keep_legacy_out(self: &Arc<Self>) {
+        let desktop = Arc::downgrade(self);
+        let staying = move |arguments: &[String]| {
+            let Some(desktop) = desktop.upgrade().filter(|desktop| !desktop.quitting()) else {
+                return false;
+            };
+            if !hidden_update_launch(arguments) {
+                desktop.surface.show();
+            }
+            true
+        };
+        if let Err(error) = crate::legacy::hold(&self.state_dir, staying) {
+            console(&format!(
+                "[desktop] una versión anterior de Agent Hub puede abrirse a la vez: {error}"
+            ));
+        }
+    }
+
     async fn open(self: &Arc<Self>) -> Result<(), Error> {
         if !self.without_legacy_instance().await {
             return Ok(());
         }
+        #[cfg(unix)]
+        self.keep_legacy_out();
         // Before the window exists, and with no 1.0.x writing the folder.
         if let Err(error) = crate::legacy::keep_choices(&self.state_dir) {
             console(&format!(
