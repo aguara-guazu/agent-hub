@@ -733,10 +733,24 @@ impl Desktop {
         true
     }
 
+    /// A 1.0.x opened from now on ends on its own: the two would share the data folder.
+    #[cfg(unix)]
+    fn keep_legacy_out(self: &Arc<Self>) {
+        let desktop = Arc::downgrade(self);
+        let staying = move || desktop.upgrade().is_some_and(|desktop| !desktop.quitting());
+        if let Err(error) = crate::legacy::hold(&self.state_dir, staying) {
+            console(&format!(
+                "[desktop] una versión anterior de Agent Hub puede abrirse a la vez: {error}"
+            ));
+        }
+    }
+
     async fn open(self: &Arc<Self>) -> Result<(), Error> {
         if !self.without_legacy_instance().await {
             return Ok(());
         }
+        #[cfg(unix)]
+        self.keep_legacy_out();
         // Before the window exists, and with no 1.0.x writing the folder.
         if let Err(error) = crate::legacy::keep_choices(&self.state_dir) {
             console(&format!(

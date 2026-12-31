@@ -189,6 +189,23 @@ struct Side {
     fake: PathBuf,
 }
 
+/// The folder of the socket of the single instance, which the app leaves in `/tmp`.
+fn socket_folder(state: &Path) -> Option<PathBuf> {
+    let socket = fs::read_link(state.join("SingletonSocket")).ok()?;
+    let folder = socket.parent()?;
+    let name = folder.file_name()?.to_str()?;
+    name.starts_with("agenthub-singleton-")
+        .then(|| folder.to_owned())
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        if let Some(folder) = socket_folder(&self.state) {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
 fn side(scenario: &Value) -> Side {
     let scratch = Scratch::new();
     let root = scratch.0.clone();
@@ -766,6 +783,9 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
             .to_string()
             .contains("modules start")
     );
+    // A 1.0.x opened after this start finds the lock taken.
+    #[cfg(unix)]
+    assert!(socket_folder(&side.state).is_some());
     // What the page had is copied once nobody writes the folder.
     assert!(side.state.join("interface-preferences.json").exists());
 }
