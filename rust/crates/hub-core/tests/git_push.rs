@@ -337,7 +337,8 @@ async fn run(case: &Value, directory: PathBuf, home: PathBuf) -> Value {
 
 /// The folders of each side and of the guard of each push differ by design.
 fn masked(answer: &Value, root: &Path) -> Value {
-    let text = answer.to_string().replace(root.to_str().unwrap(), "<root>");
+    let root = Value::from(root.to_str().unwrap()).to_string();
+    let text = answer.to_string().replace(root.trim_matches('"'), "<root>");
     let hooks = regress::Regex::new(r#"core\.hooksPath=[^"]+"#).unwrap();
     let mut text = text;
     let found: Vec<_> = hooks.find_iter(&text).map(|found| found.range()).collect();
