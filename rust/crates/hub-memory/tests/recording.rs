@@ -24,7 +24,7 @@ use hub_memory::store::Store;
 use hub_memory::transcriptions::media::MODELS;
 use hub_memory::transcriptions::operations::Transcriptions;
 use hub_memory::transcriptions::recording_audio::{
-    Phrase, Spoken as Heard, has_speech_energy, is_echo, merge, speech_windows,
+    Phrase, Spoken as Heard, attribute, has_speech_energy, is_echo, merge, speech_windows,
 };
 use hub_memory::transcriptions::runtime::{
     Chunk, Diarization, Embedded, MediaEngines, PageUse, PdfText, Recognized, Region, Tool, Turn,
@@ -638,4 +638,20 @@ fn the_exact_limits_of_the_audio_rules_are_those_of_1_0_3() {
     let half = "a".repeat(350);
     assert_eq!(merged(&half[1..], 1.0, &half), 1);
     assert_eq!(merged(&half, 1.0, &half), 2);
+
+    // A phrase takes the voice of a turn up to a second away, and is nobody's when another voice
+    // is heard in it for longer than the margin of that voice.
+    let voice = |turns: &[(f64, f64, u32)]| {
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|&(start, end, voice)| Turn { start, end, voice })
+            .collect();
+        attribute(&phrase(10.0, 20.0, "a"), &turns).1
+    };
+    assert_eq!(voice(&[(21.0, 22.0, 1)]), Some(1));
+    assert_eq!(voice(&[(21.01, 22.0, 1)]), None);
+    assert_eq!(voice(&[(10.0, 19.0, 1), (19.75, 20.0, 2)]), Some(1));
+    assert_eq!(voice(&[(10.0, 19.0, 1), (19.5, 20.0, 2)]), None);
+    assert_eq!(voice(&[(10.0, 17.0, 1), (18.0, 20.0, 0)]), Some(1));
+    assert_eq!(voice(&[(10.0, 17.0, 1), (17.5, 20.0, 0)]), None);
 }
