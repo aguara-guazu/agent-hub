@@ -6,7 +6,8 @@
 //!
 //! Two cases differ from 1.0.3, which keeps them for ever and prepares no further update: a
 //! transaction whose exchange never began, found by another version than the one that staged it,
-//! and one left in `swap_intent` or `ambiguous` with both bundles as they were before the exchange.
+//! and one left in `swap_intent` or `ambiguous` that holds nothing but a download: both bundles as
+//! they were before the exchange, or the app replaced by hand with the download still beside it.
 
 use std::fs;
 use std::io;
@@ -156,9 +157,6 @@ impl Pending<'_> {
     /// were, with nothing of it still running and the new version never opened, is a download.
     fn still_needed(&self) -> Option<&'static str> {
         let transaction = self.transaction;
-        if self.deps.version != transaction.from.version {
-            return Some("la app que corre no es la anterior");
-        }
         if inspect_sides(transaction) != Sides::NotSwapped {
             return Some("las dos rutas no tienen las versiones de antes del intercambio");
         }
@@ -188,16 +186,54 @@ impl Pending<'_> {
         None
     }
 
+    /// The same for one found by another version, installed by hand: what is beside the bundle has
+    /// to be the download and never the backup of an exchange.
+    fn still_needed_after_replacement(&self) -> Option<&'static str> {
+        let transaction = self.transaction;
+        let installed = Path::new(&transaction.paths.installed);
+        if bundle_version(installed).as_deref() != Some(self.deps.version) {
+            return Some("la app instalada no es la que corre");
+        }
+        if !transaction
+            .watchdog
+            .as_ref()
+            .is_some_and(|watchdog| (self.deps.gone)(watchdog))
+        {
+            return Some("no se puede dar por terminado al vigía");
+        }
+        if !(self.deps.no_swap)() {
+            return Some("no se puede descartar que haya un intercambio en curso");
+        }
+        match bundle_version(Path::new(&transaction.paths.incoming)) {
+            None => Some("no se puede leer la versión de lo que está junto al bundle"),
+            Some(version) if version != transaction.to.version => {
+                Some("lo que está junto al bundle no es la descarga")
+            }
+            Some(_) => None,
+        }
+    }
+
     fn stuck(&self, reason: &str) -> Result<Recovery, String> {
         let id = &self.transaction.id;
-        if let Some(missing) = self.still_needed() {
+        let replaced = self.deps.version != self.transaction.from.version;
+        let missing = if replaced {
+            self.still_needed_after_replacement()
+        } else {
+            self.still_needed()
+        };
+        if let Some(missing) = missing {
             (self.deps.log)(&format!(
                 "[updater] no se descarta la transacción {id}: {missing}"
             ));
             return Ok(self.ambiguous(reason));
         }
+        let found = if replaced {
+            "la app se reemplazó sin el actualizador"
+        } else {
+            "el intercambio no llegó a hacerse"
+        };
         (self.deps.log)(&format!(
-            "[updater] el intercambio de la transacción {id} no llegó a hacerse; se descarta la descarga"
+            "[updater] transacción {id}: {found}; se descarta la descarga"
         ));
         self.cleaned_or_ambiguous()
     }
