@@ -1,4 +1,4 @@
-//! `packages/memory/src/interhub`: channels whose members are leaders of agents on other hubs.
+//! Channels whose members are leaders of agents on other hubs.
 
 mod chat;
 mod network;

@@ -1,4 +1,4 @@
-//! `desktop/src`: what the desktop app does without showing anything.
+//! What the desktop app does without showing anything.
 
 pub mod active_tile;
 pub mod appimage;

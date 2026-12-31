@@ -1,4 +1,4 @@
-//! `packages/gateway`: the MCP gateway between a client and its upstream servers.
+//! The MCP gateway between a client and its upstream servers.
 
 pub mod audit;
 pub mod error;

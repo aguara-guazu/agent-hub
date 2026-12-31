@@ -40,6 +40,6 @@ La sesión, el almacenamiento común, los diagnósticos, las actualizaciones y l
 
 ## Verificación
 
-Las pruebas comparan con la última versión en TypeScript. Desde la raíz, instalá las dependencias con `npm ci` y prepará esa versión una vez con `npm run reference`, que la compila en `.reference`. Ejecutá `npm run test:module -- <identificador>` con el identificador de la tabla. Por ejemplo, `npm run test:module -- transcriptions` cubre la captura de escritorio y el procesamiento en memoria. Al crear una suite del módulo, incluí su ruta en `scripts/test-module.mjs` si todavía no coincide con ninguno de sus filtros.
+Las pruebas comparan con la última versión en TypeScript. Desde la raíz, instalá las dependencias con `npm ci` y prepará esa versión una vez con `npm run reference`, que la compila en `.reference`. Ejecutá `npm run test:module -- <identificador>` con el identificador de la tabla. Por ejemplo, `npm run test:module -- transcriptions` cubre la captura de escritorio y el procesamiento en memoria. Al crear una suite del módulo, agregala en `scripts/test-module.mjs` si ninguno de sus nombres la incluye.
 
 Para verificar el contrato entre módulos ejecutá, dentro de `rust`, `cargo test -p hub-core --test server both_servers_switch_every_module`. El cierre de un cambio transversal incluye `npm run typecheck`, `npm run lint` y `npm test`.

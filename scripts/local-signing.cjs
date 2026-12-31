@@ -60,7 +60,7 @@ function signLocalApp(appPath) {
   const bundleId = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print CFBundleIdentifier', join(app, 'Contents', 'Info.plist')], { encoding: 'utf8' }).trim()
   if (bundleId !== 'io.craftech.agenthub') throw new Error('Sólo se admite el bundle de Agent Hub.')
   const { fingerprint, keychain, run } = localIdentity()
-  run('/usr/bin/codesign', ['--force', '--deep', '--sign', fingerprint, '--keychain', keychain, '--timestamp=none', app])
+  run('/usr/bin/codesign', ['--force', '--deep', '--preserve-metadata=identifier', '--sign', fingerprint, '--keychain', keychain, '--timestamp=none', app])
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app])
   console.log('Firma local persistente verificada. Las próximas instalaciones reutilizarán esta identidad.')
 }

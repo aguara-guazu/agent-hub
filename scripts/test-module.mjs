@@ -2,17 +2,17 @@ import { spawnSync } from "node:child_process"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-/** The tests of each module: those inside `hub-memory/src`, the ones of each crate, and the folder of the interface. */
+/** The tests of each module: the ones of each crate, and the folder of the interface. */
 const suites = {
-  agents: { inside: "agents::", crates: { "hub-memory": ["chat", "usage"], "hub-core": ["teams", "team_client"], "hub-fleet": ["*"], "hub-daemon": ["chat", "consumption", "quota", "session", "tui_detect"] } },
-  assistants: { inside: "assistants::", crates: { "hub-memory": ["assistant*"], "hub-core": ["assistant_*"] } },
-  connections: { inside: "connectors::", crates: { "hub-memory": ["connectors"], "hub-core": ["connected"] } },
-  mcp: { crates: { "hub-mcp": ["*"], "hub-gateway": ["*"] } },
-  memory: { inside: "projects::", crates: { "hub-memory": ["analysis", "archive", "extraction", "jobs", "search", "store"] } },
-  schedules: { inside: "schedules::", crates: { "hub-memory": ["schedule*", "decision*", "upcoming"], "hub-core": ["delivery", "effects", "git_push", "jira_guard", "wiring"] } },
-  sharing: { inside: "sharing::", crates: { "hub-memory": ["console", "hostile_peer", "interhub", "publications", "shared_network", "sharing"], "hub-net": ["*"] } },
-  skills: { inside: "skills::", crates: { "hub-daemon": ["adapters", "inventory", "person_files"] } },
-  transcriptions: { inside: "transcriptions::", crates: { "hub-memory": ["media", "recording*"], "hub-desktop": ["recordings", "speaker*"], "hub-infer": ["*"] } },
+  agents: { "hub-memory": ["chat", "usage"], "hub-core": ["teams", "team_client"], "hub-fleet": ["*"], "hub-daemon": ["chat", "consumption", "protocol", "quota", "session", "tui_detect"] },
+  assistants: { "hub-memory": ["assistant*"], "hub-core": ["assistant*"] },
+  connections: { "hub-memory": ["connectors"], "hub-core": ["connected"] },
+  mcp: { "hub-mcp": ["*"], "hub-gateway": ["*"], "hub-core": ["routes"] },
+  memory: { "hub-memory": ["analysis", "archive", "diagnostics", "extraction", "jobs", "registry", "search", "service", "store", "text"], "hub-core": ["cli_host", "engines"] },
+  schedules: { "hub-memory": ["schedule*", "decision*", "upcoming"], "hub-core": ["delivery", "effects", "git_push", "jira_guard", "wiring"] },
+  sharing: { "hub-memory": ["console", "hostile_peer", "interhub", "publications", "shared_network", "sharing"], "hub-net": ["*"] },
+  skills: { "hub-core": ["routes"], "hub-daemon": ["adapters", "inventory", "person_files"] },
+  transcriptions: { "hub-memory": ["media", "recording*"], "hub-desktop": ["recordings", "speaker*"], "hub-capture": ["*"], "hub-infer": ["*"] },
 }
 
 const [id, ...options] = process.argv.slice(2)
@@ -29,8 +29,6 @@ const run = (command, args, more) => {
   failed ||= status !== 0
 }
 const cargo = args => run("cargo", ["test", "--no-fail-fast", ...args, "--", ...options], { cwd: join(root, "rust") })
-const { inside, crates } = suites[id]
-if (inside) cargo(["-p", "hub-memory", "--lib", inside])
-for (const [name, tests] of Object.entries(crates)) cargo(["-p", name, ...tests.flatMap(test => ["--test", test])])
+for (const [name, tests] of Object.entries(suites[id])) cargo(["-p", name, ...tests.flatMap(test => ["--test", test])])
 run(windows ? "npx.cmd" : "npx", ["vitest", "run", "--passWithNoTests", `src/modules/${id}/`], { cwd: join(root, "frontend"), shell: windows })
 process.exitCode = failed ? 1 : 0

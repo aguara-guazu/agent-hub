@@ -1,5 +1,7 @@
 # Agent Hub: entrega de mejoras colaborativas
 
+> Registro histórico. Las rutas de `packages/` son de la versión en TypeScript, hasta la 1.0.x.
+
 Estado al 20 de octubre de 2026. Luciano definió tres cambios y autorizó al equipo
 a implementarlos bajo coordinación de Faro Austral.
 

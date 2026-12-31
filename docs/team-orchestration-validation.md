@@ -1,5 +1,7 @@
 # Validación de equipos mixtos
 
+> Registro histórico. Las rutas de `packages/` son de la versión en TypeScript, hasta la 1.0.x.
+
 Fecha: 2026-10-20. Integración: `aguara-guazu/hub-team-orchestration`.
 
 ## Prueba local con Orca y Kiro

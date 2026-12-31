@@ -1,4 +1,4 @@
-//! What the hub writes outside on its own, and what it reads right before (`packages/core/effects`).
+//! What the hub writes outside on its own, and what it reads right before.
 
 pub mod delivery;
 pub mod executor;
