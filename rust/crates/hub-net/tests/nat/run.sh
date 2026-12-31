@@ -116,6 +116,12 @@ table inet filter {
     iifname "lan0" oifname "lan1" ip daddr 10.1.0.3 accept
     iifname "lan1" oifname "lan0" ip daddr 10.1.0.2 accept
   }
+  # What nobody asked for is dropped, as a router does: taken in, it would keep the port that the way out needs.
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname { "lan0", "lan1", "lo" } accept
+    ct state established,related accept
+  }
 }
 table ip nat {
   chain postrouting {
