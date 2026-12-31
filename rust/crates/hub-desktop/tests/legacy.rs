@@ -99,7 +99,7 @@ fn electron_folder(state: &Path, case: &str) {
     let folder = state.join("Local Storage/leveldb");
     fs::create_dir_all(&folder).unwrap();
     fs::write(state.join("Local State"), "{}").unwrap();
-    let written = repository().join("rust/crates/hub-desktop/tests/fixtures/local-storage");
+    let written = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/local-storage");
     for entry in fs::read_dir(written.join(case)).unwrap() {
         let entry = entry.unwrap();
         fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();

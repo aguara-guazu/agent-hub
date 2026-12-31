@@ -24,4 +24,4 @@
   (subpath (param "REAL_KIRO")))
 ; The repository may live under the application data directory.
 (allow file-read-metadata (subpath (param "REAL_APP_STATE")))
-(allow file-read* (subpath (param "REPO")))
+(allow file-read* (subpath (param "REPO")) (subpath (param "PARITY")))
