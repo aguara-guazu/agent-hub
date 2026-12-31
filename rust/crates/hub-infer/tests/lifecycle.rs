@@ -18,7 +18,7 @@ use hub_js::{JsValue, stringify};
 use hub_memory::JobFailure;
 use hub_memory::ai::{AiConfig, Infer as _};
 use hub_memory::cancel::Cancel;
-use hub_memory::engines::{Engines as _, LocalModel};
+use hub_memory::engines::{Engines, LocalModel};
 use hub_memory::transcriptions::runtime::{Embedded, MediaEngines, PageUse, Region, Tool};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -526,6 +526,36 @@ async fn a_process_leaves_after_a_while_without_requests() {
         (refused.status, refused.message.as_str()),
         (503, "El Hub está cerrado")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_unloaded_leaves_once_its_request_ends() {
+    let here = Here::installed().await;
+    let never = Cancel::never();
+    Engines::unload(&here.local, TEXT).await.unwrap();
+    assert_eq!(
+        (here.starts(), &here.status(TEXT)["loaded"]),
+        (0, &false.into())
+    );
+    assert_eq!(here.first("hola", &never).await.unwrap(), 0.5);
+    assert_eq!(here.status(TEXT)["loaded"], true);
+
+    let unload = async {
+        here.until(TEXT, |status| status["active_requests"] == 1)
+            .await;
+        Engines::unload(&here.local, TEXT).await.unwrap();
+        here.status(TEXT)
+    };
+    let (slow, left) = tokio::join!(here.first("slow", &never), unload);
+    // The same process answered what it had, and only then it left.
+    assert_eq!(slow.unwrap(), 0.5);
+    assert_eq!(
+        (&left["loaded"], &left["state"]),
+        (&false.into(), &"ready".into())
+    );
+
+    assert_eq!(here.first("hola", &never).await.unwrap(), 1000.5);
+    assert_eq!(here.starts(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

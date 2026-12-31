@@ -190,6 +190,8 @@ const environment = {
   schedules: { start: () => {}, wake: () => {}, close: () => {} },
   assistants: { start: () => {}, poll: async () => {}, close: () => {} },
   claudeSession: { start: () => {}, close: () => record("modules close") },
+  // On Windows it is asked before the start, and an instance with folders of its own has none.
+  skipLoginItems: () => true,
   registerIpc: () => {},
   createTray: () => {},
   createWindow: (_token, hidden) => {
