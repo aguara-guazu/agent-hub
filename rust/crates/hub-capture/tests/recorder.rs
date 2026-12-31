@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hub_capture::track::{Input, Line, Source};
 use hub_capture::{Inputs, Listener, Recorder};
@@ -196,25 +196,36 @@ async fn both_tracks_are_written_as_they_sound() {
 /// The place of what is heard is the time when it was, although nothing was heard before.
 #[tokio::test]
 async fn what_is_heard_later_keeps_its_place() {
-    let late = |line: Line| {
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
-            line.hear(tone(16_000, 0, 3200));
-            std::thread::sleep(Duration::from_millis(1800));
-            line.hear(tone(16_000, 0, 3200));
-        });
-        Ok(Box::new(Rate(16_000)) as Box<dyn Source>)
+    // When each one was opened, and when each of its pieces was said: a thread may wake up late.
+    let said: Arc<Mutex<Vec<Vec<Instant>>>> = Arc::default();
+    let late = |of: usize| {
+        let said = said.clone();
+        move |line: Line| {
+            said.lock().unwrap()[of].push(Instant::now());
+            let said = said.clone();
+            std::thread::spawn(move || {
+                for wait in [700, 1800] {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    said.lock().unwrap()[of].push(Instant::now());
+                    line.hear(tone(16_000, 0, 3200));
+                }
+            });
+            Ok(Box::new(Rate(16_000)) as Box<dyn Source>)
+        }
     };
+    said.lock().unwrap().resize(2, Vec::new());
     let mic = Input {
-        open: Box::new(late),
+        open: Box::new(late(0)),
         waits: false,
     };
     let system = Input {
-        open: Box::new(late),
+        open: Box::new(late(1)),
         waits: true,
     };
     let notes = recorded(mic, system, Duration::from_millis(2900)).await;
 
+    let said = said.lock().unwrap();
+    let between = |from: Instant, to: Instant| (to - from).as_secs_f64();
     let first = |sound: &[f32], from: usize| {
         let mut pieces = sound[from..].chunks(480);
         from + 480 * pieces.position(|some| loudness(some) > 0.05).unwrap()
@@ -222,20 +233,21 @@ async fn what_is_heard_later_keeps_its_place() {
     let near = |at: usize, second: f64| (at as f64 / OPUS as f64 - second).abs() < 0.12;
     let (mic, _) = decoded(&notes.file(Track::Mic));
     // Each piece lasts 0.2 seconds, and it ends when it is said.
-    assert!(near(first(&mic, 0), 0.5), "{}", first(&mic, 0));
-    assert!(near(first(&mic, OPUS), 2.3), "{}", first(&mic, OPUS));
+    for (from, turn) in [(0, 1), (OPUS, 2)] {
+        let at = between(said[0][0], said[0][turn]) - 0.2;
+        assert!(near(first(&mic, from), at), "{at} {}", first(&mic, from));
+    }
     // The one that waits begins with the first sound, and says so.
     let (system, _) = decoded(&notes.file(Track::System));
     assert!(near(first(&system, 0), 0.0), "{}", first(&system, 0));
-    assert!(
-        near(first(&system, OPUS / 2), 1.8),
-        "{}",
-        first(&system, OPUS / 2)
-    );
+    let later = first(&system, OPUS / 2);
+    let at = between(said[1][1], said[1][2]);
+    assert!(near(later, at), "{at} {later}");
     let told = notes.0.lock().unwrap();
     let began = |of: Track| told.began.iter().find(|(track, _)| *track == of).unwrap().1;
     let apart = began(Track::System) - began(Track::Mic);
-    assert!((400.0..650.0).contains(&apart), "{apart}");
+    let expected = (between(said[0][0], said[1][1]) - 0.2) * 1000.0;
+    assert!((apart - expected).abs() < 120.0, "{expected} {apart}");
 }
 
 #[tokio::test]
