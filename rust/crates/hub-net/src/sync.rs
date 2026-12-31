@@ -150,6 +150,28 @@ struct State {
     cursors: HashMap<(String, String), u64>,
     /// Number of calls to `reset_cursors`.
     resets: u64,
+    /// By peer and channel, how far its requests were answered.
+    served: HashMap<(String, String), u64>,
+}
+
+impl State {
+    /// 1.0.x may ask twice for the same events, and what a page brings after one that it already
+    /// has is lost there: a repeated request is answered with no more than the first time.
+    fn serve(
+        &mut self,
+        key: (String, String),
+        after: u64,
+        cursor: u64,
+        events: &mut Vec<StoredEvent>,
+    ) -> u64 {
+        let served = self.served.entry(key).or_default();
+        if after >= *served {
+            *served = cursor;
+            return cursor;
+        }
+        events.retain(|event| event.seq <= *served);
+        cursor.min(*served)
+    }
 }
 
 pub struct SyncEngine<S: SyncStore> {
@@ -436,6 +458,8 @@ impl<S: SyncStore> SyncEngine<S> {
                 bytes += size;
                 events.push(row);
             }
+            let key = (peer.identity.id.clone(), channel_id.clone());
+            let cursor = self.state().serve(key, after, cursor, &mut events);
             let voided = after.saturating_add(1);
             let voided = (peer.positions && self.store.is_voided(voided).await?).then_some(voided);
             let last = self.store.last_sequence(&channel_id).await?;
@@ -491,7 +515,11 @@ impl<S: SyncStore> SyncEngine<S> {
         }
         let mut cursor = before;
         for event in page.events {
-            if event.seq <= cursor || event.seq > page.cursor {
+            // Two connections of the same peer read with one cursor, so a page may begin before it.
+            if event.seq <= cursor {
+                continue;
+            }
+            if event.seq > page.cursor {
                 break;
             }
             match self.receive(&event.envelope, peer).await {

@@ -45,6 +45,8 @@ const sequences = {
   "exchange forgets what the peer said": [have(3), page([at(1)], 1, 3), "exchange", "tick", page([at(2), at(3)], 3, 3)],
   "cursors emptied after a restore": [have(2), page([at(1), at(2)], 2, 2), "exchange", have(2), "reset", "exchange", have(2), page([at(1), at(2)], 2, 2)],
   "exchange announces the same head again": ["announce", "announce", "exchange", "announce"],
+  "a page that begins before the cursor": [have(2), page([at(1), at(2)], 2, 2), have(4), page([at(1), at(2), at(3), at(4)], 4, 4), have(4)],
+  "a request repeated after the log grew": [have(2), page([at(1), at(2)], 2, 2), pull(0), have(4), page([at(3), at(4)], 4, 4), pull(0), pull(2), pull(0)],
   "history of a removed hub for a newcomer": [have(5), page([at(1, event(X)), at(2), at(3, event(X)), at(4, event(B)), at(5, event(X))], 5, 5), "reconnect", have(5)],
 }
 
@@ -80,7 +82,13 @@ for (let index = 0; index < 400; index++) {
 
 // The accepted differences from 1.0.x: the page of a request made before `resetCursors` is applied
 // and moves no cursor, and a page after an `exchange` does not spare the next `ih_have` the
-// comparison of positions.
+// comparison of positions. A page that begins before the cursor is not lost from there on, and a
+// repeated request gets no more than the first time.
+function fromTheCursor(T, peer, step) {
+  let cursor = T.cursors.get(`${peer.identity.id}:${step.channel_id}`) ?? 0
+  return { ...step, events: step.events.filter((event) => event.seq > cursor && ((cursor = event.seq), true)) }
+}
+
 async function stalePage(T, peer, step) {
   const channel = step.channel_id, key = `${peer.identity.id}:${channel}`
   const cursor = T.cursors.get(key)
@@ -127,9 +135,15 @@ async function reference({ positions, local, voided, steps }, corrected) {
   let peer = connect()
   const stale = new Set(), uncompared = new Set()
   const markStale = () => { for (const channel of T.state(peer).pulling) stale.add(channel) }
-  const answers = []
-  for (const step of steps) {
+  const answers = [], used = new Set()
+  let served = 0
+  for (let step of steps) {
     sent = []
+    if (corrected && step.type === "ih_page" && T.state(peer).pulling.has(step.channel_id)) {
+      const whole = step
+      step = fromTheCursor(T, peer, step)
+      if (step.events.length < whole.events.length) used.add("overlap")
+    }
     try {
       if (step === "reconnect") { peer = connect(); stale.clear(); uncompared.clear() }
       else if (step === "announce") await T.announce(peer)
@@ -147,12 +161,21 @@ async function reference({ positions, local, voided, steps }, corrected) {
         T.state(peer).remote.delete(step.channel_id)
         await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
       } else await T.frame(peer, structuredClone(step), JSON.stringify(step).length)
+      const answer = sent.at(-1)
+      if (corrected && step.type === "ih_pull" && answer?.type === "ih_page") {
+        if (step.after >= served) served = answer.cursor
+        else if (answer.cursor > served) {
+          used.add("repeated")
+          answer.events = answer.events.filter((event) => event.seq <= served)
+          answer.cursor = served
+        }
+      }
       answers.push(JSON.parse(JSON.stringify(sent)))
     } catch {
       answers.push("error")
     }
   }
-  return { steps: answers, stored, cursor: [...T.cursors.values()][0] ?? 0 }
+  return { steps: answers, stored, used: [...used], cursor: [...T.cursors.values()][0] ?? 0 }
 }
 
 for (const item of cases) {

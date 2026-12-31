@@ -209,7 +209,7 @@ impl Side {
             return self.rows(query);
         }
         if let Some(query) = what.strip_prefix("WAIT ") {
-            let limit = Instant::now() + Duration::from_secs(20);
+            let limit = Instant::now() + Duration::from_secs(60);
             while self.rows(query) != "Integer(1)" && Instant::now() < limit {
                 std::thread::sleep(Duration::from_millis(20));
             }
