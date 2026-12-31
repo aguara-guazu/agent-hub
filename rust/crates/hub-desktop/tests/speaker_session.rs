@@ -39,6 +39,8 @@ struct World {
     waits: AtomicBool,
     /// What was asked was dropped.
     left: Arc<AtomicBool>,
+    /// The system does not open the page of the tab.
+    refuses: AtomicBool,
 }
 
 struct Left(Arc<AtomicBool>);
@@ -106,7 +108,10 @@ impl Chooser for World {
 
     fn open(&self, url: &str) -> Result<(), String> {
         self.opened.lock().unwrap().push(url.to_owned());
-        Ok(())
+        match self.refuses.load(Ordering::SeqCst) {
+            true => Err("refused".to_owned()),
+            false => Ok(()),
+        }
     }
 }
 
@@ -189,34 +194,73 @@ const AUTOMATIC: Choice = Choice::Window {
 };
 const MARKED: Choice = Choice::Window { id: 0, marks: true };
 
-/// Sends a picture as the page of the tab does and gives the status line.
-async fn post_picture(url: &str, at: i64) -> String {
-    let (host, path) = url
-        .strip_prefix("http://")
-        .unwrap()
-        .split_once('/')
+/// The page of a tab, with its turn to send.
+struct Page {
+    host: String,
+    path: String,
+    lease: String,
+    /// Kept open: the turn is of the page that listens.
+    _events: TcpStream,
+}
+
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x04";
+
+/// The host and the path of the page at `url`.
+fn parts(url: &str) -> (&str, &str) {
+    let address = url.strip_prefix("http://").unwrap();
+    address.split_once('/').unwrap()
+}
+
+impl Page {
+    async fn open(url: &str) -> Self {
+        let (host, path) = parts(url);
+        let mut events = TcpStream::connect(host).await.unwrap();
+        let asked = format!("GET /{path}events HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        events.write_all(asked.as_bytes()).await.unwrap();
+        let mut heard = vec![0; 4096];
+        let length = events.read(&mut heard).await.unwrap();
+        let heard = String::from_utf8_lossy(&heard[..length]).into_owned();
+        let lease = heard.split("data: ").nth(1).unwrap();
+        Self {
+            host: host.to_owned(),
+            path: path.to_owned(),
+            lease: lease.split('\n').next().unwrap().to_owned(),
+            _events: events,
+        }
+    }
+
+    /// Sends a picture and gives the status line.
+    async fn send(&self, at: i64, picture: &[u8]) -> String {
+        let (host, path, lease) = (&self.host, &self.path, &self.lease);
+        let mut post = TcpStream::connect(host).await.unwrap();
+        let head = format!(
+            "POST /{path}frame?at={at}&tile=0 HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Hub-Session: {lease}\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+            picture.len()
+        );
+        post.write_all(head.as_bytes()).await.unwrap();
+        post.write_all(picture).await.unwrap();
+        let mut answer = vec![0; 4096];
+        let length = post.read(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer[..length]).into_owned();
+        answer.lines().next().unwrap().to_owned()
+    }
+}
+
+async fn open_tab(world: &World, names: &Names) -> String {
+    names.choose(Source::Tab).await.unwrap();
+    world.opened.lock().unwrap().last().unwrap().clone()
+}
+
+async fn is_gone(url: &str) {
+    let address = parts(url).0;
+    let gone = async {
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), gone)
+        .await
         .unwrap();
-    let mut page = TcpStream::connect(host).await.unwrap();
-    let asked = format!("GET /{path}events HTTP/1.1\r\nHost: {host}\r\n\r\n");
-    page.write_all(asked.as_bytes()).await.unwrap();
-    let mut heard = vec![0; 4096];
-    let length = page.read(&mut heard).await.unwrap();
-    let heard = String::from_utf8_lossy(&heard[..length]).into_owned();
-    let lease = heard.split("data: ").nth(1).unwrap();
-    let lease = lease.split('\n').next().unwrap();
-    let mut picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-    picture.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 4]);
-    let mut post = TcpStream::connect(host).await.unwrap();
-    let head = format!(
-        "POST /{path}frame?at={at}&tile=0 HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Hub-Session: {lease}\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
-        picture.len()
-    );
-    post.write_all(head.as_bytes()).await.unwrap();
-    post.write_all(&picture).await.unwrap();
-    let mut answer = vec![0; 4096];
-    let length = post.read(&mut answer).await.unwrap();
-    let answer = String::from_utf8_lossy(&answer[..length]).into_owned();
-    answer.lines().next().unwrap().to_owned()
 }
 
 #[tokio::test]
@@ -349,29 +393,83 @@ async fn the_tab_takes_the_place_of_the_window_until_the_end() {
     talk(&world, &names, 11_000).await;
     names.choose(Source::Tab).await.unwrap();
     let url = world.opened.lock().unwrap()[1].clone();
-    assert_eq!(post_picture(&url, 11_000).await, "HTTP/1.1 204 No Content");
+    let page = Page::open(&url).await;
+    assert_eq!(page.send(11_000, PICTURE).await, "HTTP/1.1 204 No Content");
     tokio::time::sleep(Duration::from_millis(400)).await;
     world.reads();
 
     names.close().await;
     assert!(world.closed.load(Ordering::SeqCst));
-    let address = url
-        .strip_prefix("http://")
-        .unwrap()
-        .split('/')
-        .next()
-        .unwrap();
-    let gone = async {
-        while TcpStream::connect(address).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), gone)
-        .await
-        .unwrap();
+    is_gone(&url).await;
     choose(&world, &names, AUTOMATIC).await;
     talk(&world, &names, 20_000).await;
     assert_eq!(world.reads(), []);
+    // Nor a tab is opened or anything offered once the recording ended.
+    names.choose(Source::Tab).await.unwrap();
+    assert_eq!(world.opened.lock().unwrap().len(), 2);
+    world.told();
+    talk(&world, &names, 30_000).await;
+    assert_eq!(world.told(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn what_the_tab_sends_is_read_one_at_a_time_until_it_cannot_be() {
+    let (world, names) = world();
+    let first = open_tab(&world, &names).await;
+    let url = open_tab(&world, &names).await;
+    // The address of each tab cannot be guessed from another.
+    assert_ne!(parts(&first).1, parts(&url).1);
+    let page = Page::open(&url).await;
+    for wrong in [
+        &b"\x89PNG\r\n\x1a\n\0\0\0\rIDAT\0\0\0\x04\0\0\0\x04"[..],
+        &b"GIF89a\0\0\0\0\0\rIHDR\0\0\0\x04\0\0\0\x04"[..],
+    ] {
+        assert_eq!(page.send(0, wrong).await, "HTTP/1.1 400 Bad Request");
+    }
+    world.slow.store(true, Ordering::SeqCst);
+    tokio::join!(page.send(0, PICTURE), page.send(0, PICTURE));
+    assert_eq!(world.reads().len(), 1);
+    world.slow.store(false, Ordering::SeqCst);
+
+    *world.answer.lock().unwrap() = Some(Err(Unreadable));
+    let refused = "HTTP/1.1 503 Service Unavailable";
+    assert_eq!(page.send(0, PICTURE).await, refused);
+    *world.answer.lock().unwrap() = Some(Ok(Some("Ana")));
+    world.told();
+    world.reads();
+    assert_eq!(page.send(0, PICTURE).await, refused);
+    assert_eq!((world.told().len(), world.reads().len()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_source_that_was_left_takes_nothing_of_the_next_one() {
+    let (world, names) = world();
+    // Who goes without a window before anybody talked is still offered to choose one.
+    choose(&world, &names, Choice::Without).await;
+    talk(&world, &names, 1_000).await;
+    assert_eq!(world.told(), ["readable"]);
+
+    // Closing the question without an answer keeps the window that was chosen.
+    choose(&world, &names, AUTOMATIC).await;
+    choose(&world, &names, Choice::Nothing).await;
+    talk(&world, &names, 10_000).await;
+    assert_eq!(world.reads().len(), 1);
+    world.told();
+
+    // What fails of a window that was left is not told.
+    *world.answer.lock().unwrap() = Some(Err(Unreadable));
+    world.slow.store(true, Ordering::SeqCst);
+    *world.shade.lock().unwrap() = Some(40);
+    talk(&world, &names, 20_000).await;
+    choose(&world, &names, Choice::Without).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(world.told(), Vec::<String>::new());
+
+    // A tab that the system does not open does not stay.
+    world.refuses.store(true, Ordering::SeqCst);
+    assert!(names.choose(Source::Tab).await.is_err());
+    let url = world.opened.lock().unwrap().last().unwrap().clone();
+    is_gone(&url).await;
 }
 
 #[tokio::test]

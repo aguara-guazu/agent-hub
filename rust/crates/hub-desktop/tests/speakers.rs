@@ -453,3 +453,48 @@ fn the_points_of_a_window_are_those_of_its_rows() {
         [below, below, below, 255]
     );
 }
+
+/// A marked part is drawn twice as big, with the colors between those of its points.
+#[test]
+fn a_marked_part_is_drawn_between_its_points_and_kept_in_its_file() {
+    let (width, height) = (64, 32);
+    let mut points = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            points.extend([4 * x, 8 * y, 0, 255].map(|value| u8::try_from(value).unwrap()));
+        }
+    }
+    let frame = Frame {
+        points,
+        width,
+        height,
+    };
+    let mut view = View::default();
+    view.mark(Region {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    });
+    let sample = view.inspect(&frame, 1_000).unwrap();
+    assert_eq!(
+        (sample.picture.width, sample.picture.height),
+        (2 * width, 2 * height)
+    );
+    let mut expected = Vec::new();
+    for y in 0..2 * height {
+        for x in 0..2 * width {
+            let red = (2 * x).saturating_sub(1).min(4 * (width - 1));
+            let green = (4 * y).saturating_sub(2).min(8 * (height - 1));
+            expected.extend([red, green, 0, 255].map(|value| u8::try_from(value).unwrap()));
+        }
+    }
+    assert!(sample.picture.points == expected);
+
+    let file = png(&sample).unwrap();
+    let decoder = ::png::Decoder::new(std::io::Cursor::new(file));
+    let mut reader = decoder.read_info().unwrap();
+    let mut read = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut read).unwrap();
+    assert!(read == expected);
+}

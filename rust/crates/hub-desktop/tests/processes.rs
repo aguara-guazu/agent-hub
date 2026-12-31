@@ -20,6 +20,7 @@ use hub_desktop::process_identity::{self, Identity};
 use hub_desktop::session::{
     Call, Core, Login, Method, SessionCore, Upgrading, wait_for_desktop_session,
 };
+use hub_desktop::stored_pdf::Files as _;
 use hub_desktop::supervisor::{Event, Hold, Options, Supervisor};
 use hub_js::JsValue;
 use serde_json::{Value, json};
@@ -171,6 +172,20 @@ async fn supervises_as_the_reference() {
                 ["stop"]
             ]),
         ),
+        // Nothing was waiting for the hold to be released.
+        program(
+            "echo ready; cat >/dev/null",
+            "console.log('ready'); process.stdin.resume()",
+            fast.clone(),
+            json!([
+                ["start"],
+                ["log", "ready"],
+                ["hold"],
+                ["release"],
+                ["sleep", 200],
+                ["stop"]
+            ]),
+        ),
         program(
             "exit 1",
             "process.exitCode = 1",
@@ -203,7 +218,7 @@ async fn supervises_as_the_reference() {
             }
         }
         // The second run may be stopped before its first line is read.
-        if number == 6 {
+        if number == 7 {
             for side in [&mut found, &mut expected] {
                 side["logs"].as_array_mut().unwrap().dedup();
             }
@@ -414,6 +429,23 @@ async fn renews_the_session_and_keeps_the_port_of_a_hub() {
     let answered = core.call(post("/api/auth/desktop-session")).await.unwrap();
     assert_eq!((answered.status, logins.load(Ordering::Relaxed)), (401, 3));
 
+    // A file asked with a session that expired is asked again with a new one.
+    let (files, served) = serve(json!({
+        "/file": [{ "status": 401 }, { "raw": "data" }, { "status": 500 }],
+    }))
+    .await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let renew: Login = Arc::new(move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(Secret::new("new")) })
+    });
+    let core = SessionCore::new(files, Some(Secret::new("old")), renew).unwrap();
+    let file = core.file("/file".to_owned()).await.unwrap();
+    assert_eq!((file.status, file.data.as_slice()), (200, &b"data"[..]));
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    served.abort();
+
     let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
     let scratch = Scratch::new();
     let decision = choose_port(&scratch.0, port).await.unwrap();
@@ -471,6 +503,15 @@ async fn gets_the_session_as_the_reference() {
             None,
         ),
         ("closed core", ready.clone(), 5000, Some(0)),
+        (
+            "an upgrade that tells why it is stuck",
+            health(
+                json!([upgrading("boot-secret", 1, Some("no hay espacio"))]),
+                token.clone(),
+            ),
+            5000,
+            Some(3),
+        ),
         (
             "upgrades",
             health(
@@ -552,4 +593,29 @@ async fn gets_the_session_as_the_reference() {
     let input = json!({ "baseUrl": base, "bootstrap": "boot-secret", "timeout": 5000,
         "failedAfter": 2 });
     assert_eq!(ask(&input).await, ask_the_reference(&input).await);
+}
+
+/// Somebody that the process started may say its last words after it ended.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_said_last_is_noted_before_the_end() {
+    let script = "exec >&-; (sleep 0.05; echo late >&2) & exit 0";
+    let mut options = Options::new("/bin/sh".into(), vec!["-c".into(), script.into()]);
+    options.max_restarts = 0;
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let noted = heard.clone();
+    let supervisor = Supervisor::new(
+        options,
+        Arc::new(move |event| match event {
+            Event::Log(line) => noted.lock().unwrap().push(line.clone()),
+            Event::Exit { .. } => noted.lock().unwrap().push("exit".to_owned()),
+            _ => {}
+        }),
+    );
+    supervisor.start();
+    while supervisor.state().name() != "failed" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let heard = heard.lock().unwrap().clone();
+    assert_eq!(heard, ["late", "exit"]);
 }
