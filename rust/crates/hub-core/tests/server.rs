@@ -223,8 +223,11 @@ impl Side {
             let waiting = std::thread::spawn(move || send(port, &request, false));
             std::thread::sleep(Duration::from_millis(300));
             let second = self.ask(&second);
-            let first = self.seen(&what, waiting.join().unwrap(), item(&first, 2));
-            return format!("{first}\n{second}");
+            let changed = Instant::now();
+            let waiting = waiting.join().unwrap();
+            let late = changed.elapsed() > Duration::from_secs(2);
+            let first = self.seen(&what, waiting, item(&first, 2));
+            return format!("{first}\n{second}\nlate: {late}");
         }
         let (more, port) = (item(&step, 2), self.port);
         let request = self.request(&step);
@@ -1241,6 +1244,13 @@ fn both_servers_let_the_agents_talk() {
         call("clau", "chat_inbox", json!({}), nothing()),
         call("clau", "chat_inbox", json!({ "unread_only": true }), nothing()),
     ]);
+    // Who waits for something to be told is let go.
+    for what in ["PUT /api/modules/agents", "PUT /api/collaboration"] {
+        let waits = hook("clau", "Watch", nothing());
+        let off = person(what, json!({ "enabled": false }));
+        asked.push(json!(["MEANWHILE", [waits, off]]));
+        asked.push(person(what, json!({ "enabled": true })));
+    }
     for path in ["kick", "coordinator", "channels/delete", "channels/restore"] {
         let what = format!("POST /api/memory/chat/{path}");
         let unknown = "00000000-0000-4000-8000-000000000009";
@@ -1598,12 +1608,16 @@ fn both_servers_run_what_is_scheduled() {
     ]);
     // While it is off nothing runs, and what is due waits.
     for on in [false, true] {
+        asked.extend([owner(
+            "PUT /api/automations",
+            json!({ "automations_enabled": on }),
+            json!({}),
+        )]);
+        // What was due runs by itself.
+        if on {
+            asked.push(json!(["WAIT SELECT count(*)=2 FROM schedule_runs WHERE schedule_id='{{status}}' AND finished_at IS NOT NULL", null]));
+        }
         asked.extend([
-            owner(
-                "PUT /api/automations",
-                json!({ "automations_enabled": on }),
-                json!({}),
-            ),
             call(
                 "clau",
                 "schedule_create",
@@ -1613,9 +1627,6 @@ fn both_servers_run_what_is_scheduled() {
         ]);
         if !on {
             asked.push(due("status"));
-        }
-        if on {
-            asked.push(json!(["WAIT SELECT count(*)=2 FROM schedule_runs WHERE schedule_id='{{status}}' AND finished_at IS NOT NULL", null]));
         }
         asked.push(asks("GET /api/memory/schedules?limit=2"));
         asked.push(runs.clone());
