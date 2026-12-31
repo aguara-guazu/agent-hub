@@ -1,6 +1,5 @@
 //! The supervisor and the session against `supervisor.ts` and `session.ts` of 1.0.3.
 
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -109,12 +108,19 @@ async fn supervise(scenario: &Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn supervises_as_the_reference() {
-    let shell = |script: &str, options: Value, steps: Value| json!({ "command": "/bin/sh", "args": ["-c", script], "options": options, "steps": steps });
+    // The same program for a shell and, where there is none, for Node.
+    let program = |script: &str, node: &str, options: Value, steps: Value| {
+        let (command, args) = match cfg!(windows) {
+            true => ("node.exe", ["-e", node]),
+            false => ("/bin/sh", ["-c", script]),
+        };
+        json!({ "command": command, "args": args, "options": options, "steps": steps })
+    };
     let fast = json!({ "restartBackoffMs": 10, "maxRestarts": 2, "stopGraceMs": 300 });
     let until_failed = json!([["start"], ["state", "failed"]]);
-    let serve = "echo ready; cat >/dev/null; echo bye";
-    let mut named = shell(
+    let mut named = program(
         "echo \"$FOO $AGENTHUB_STDIN_LIFELINE ${CARGO_MANIFEST_DIR-unset}\"; printf 'a\\r\\nb\\n\\n  \\nlast'; echo err >&2",
+        "const { FOO, AGENTHUB_STDIN_LIFELINE: line, CARGO_MANIFEST_DIR = 'unset' } = process.env; process.stdout.write(`${FOO} ${line} ${CARGO_MANIFEST_DIR}\\na\\r\\nb\\n\\n  \\nlast`); console.error('err')",
         json!({ "maxRestarts": 0 }),
         json!([["start"], ["state", "failed"]]),
     );
@@ -122,24 +128,37 @@ async fn supervises_as_the_reference() {
     named["env"] = json!({ "FOO": "bar", "CARGO_MANIFEST_DIR": null });
     let cases = [
         named,
-        shell("echo out; exit 3", fast.clone(), until_failed.clone()),
-        shell("kill -9 $$", fast.clone(), until_failed.clone()),
-        json!({ "command": "/nonexistent/core", "args": [], "options": fast, "steps":
+        program(
+            "echo out; exit 3",
+            "console.log('out'); process.exitCode = 3",
+            fast.clone(),
+            until_failed.clone(),
+        ),
+        program(
+            "kill -9 $$",
+            "process.kill(process.pid, 'SIGKILL')",
+            fast.clone(),
+            until_failed.clone(),
+        ),
+        json!({ "command": if cfg!(windows) { "C:\\nonexistent\\core.exe" } else { "/nonexistent/core" }, "args": [], "options": fast, "steps":
             [["start"], ["state", "failed"], ["stop"]] }),
-        shell(
-            serve,
+        program(
+            "echo ready; cat >/dev/null; echo bye",
+            "console.log('ready'); process.stdin.resume().on('end', () => console.log('bye'))",
             fast.clone(),
             json!([["start"], ["log", "ready"], ["start"], ["stop"], ["stop"]]),
         ),
         // It ignores the termination, so only the forced kill of `stop` ends it early; the
         // count ends it when the test is cut before that.
-        shell(
+        program(
             "trap '' TERM; echo ready; i=0; while [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done",
+            "console.log('ready'); setTimeout(() => {}, 30000)",
             fast.clone(),
             json!([["start"], ["log", "ready"], ["stop"]]),
         ),
-        shell(
+        program(
             "echo ready; exec sleep 0.2",
+            "console.log('ready'); setTimeout(() => {}, 200)",
             fast.clone(),
             json!([
                 ["start"],
@@ -152,13 +171,15 @@ async fn supervises_as_the_reference() {
                 ["stop"]
             ]),
         ),
-        shell(
+        program(
             "exit 1",
+            "process.exitCode = 1",
             json!({ "restartBackoffMs": 10_000, "stopGraceMs": 100 }),
             json!([["start"], ["state", "restarting"], ["stop"]]),
         ),
-        shell(
+        program(
             "echo ready; exec sleep 0.3",
+            "console.log('ready'); setTimeout(() => {}, 300)",
             json!({ "restartBackoffMs": 10, "maxRestarts": 1, "restartWindowMs": 100 }),
             json!([["start"], ["sleep", 1000], ["stop"]]),
         ),
@@ -198,8 +219,8 @@ async fn supervises_as_the_reference() {
 
 #[tokio::test]
 async fn probes_processes_as_the_reference() {
-    let mut ended = std::process::Command::new("/bin/sleep")
-        .arg("0")
+    let mut ended = std::process::Command::new("node")
+        .args(["-e", "0"])
         .spawn()
         .unwrap();
     let gone = ended.id();

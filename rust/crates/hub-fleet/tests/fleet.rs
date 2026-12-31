@@ -272,8 +272,21 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     if cfg!(windows) {
         without_the_last(&mut ours["heard"], &mut theirs["heard"]);
     }
-    let different = difference(&ours, &theirs, "");
-    different.map(|different| format!("{}: {different}", case.name))
+    let steps = |side: &Value| {
+        let event = |event: &Value| {
+            let asked = event["questions"].as_array().map(Vec::len);
+            let known = ["state", "error_code", "hub_signal", "cleanup_state"];
+            format!("{:?} {asked:?}", known.map(|name| &event[name]))
+        };
+        let events = side["events"].as_array().unwrap().iter().map(event);
+        events.collect::<Vec<_>>().join("\n      ")
+    };
+    let different = difference(&ours, &theirs, "")?;
+    let (ours, theirs) = (steps(&ours), steps(&theirs));
+    Some(format!(
+        "{}: {different}\n    ours:\n      {ours}\n    theirs:\n      {theirs}",
+        case.name
+    ))
 }
 
 /// One group at a time: each case is two programs and one more for 1.0.3.
