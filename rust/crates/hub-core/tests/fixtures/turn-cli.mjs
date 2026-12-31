@@ -1,5 +1,6 @@
 // Stands in for Claude Code in a turn: it calls the team tool it is given and records what it got.
-// The test writes it as `claude`, after the line that names `node`.
+// The test writes it as `claude`, after the line that names `node`, or as the script of its npm
+// package.
 import { spawn } from "node:child_process"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -19,6 +20,14 @@ async function asked({ url, token }) {
   return [response.status, await response.text(), response.headers.get("cache-control")]
 }
 
+const absent = "00000000-0000-4000-8000-000000000009"
+const probes = [
+  { operation: "list" },
+  { operation: "status", input: { plan_id: absent } },
+  { operation: "status" },
+  { operation: "boss" },
+]
+
 /** What the team server of the turn lists and answers. */
 async function team(server) {
   const child = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ["pipe", "pipe", "inherit"] })
@@ -32,14 +41,9 @@ async function team(server) {
   await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "stand-in", version: "1" } })
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`)
   const tools = (await request("tools/list", {})).tools
-  const calls = [
-    { operation: "list" },
-    { operation: "status", input: { plan_id: "00000000-0000-4000-8000-000000000009" } },
-    { operation: "status" },
-    { operation: "boss" },
-  ]
+  const call = (asked) => request("tools/call", { name: "team", arguments: asked })
   const answers = []
-  for (const call of calls) answers.push(await request("tools/call", { name: "team", arguments: call }))
+  for (const asked of probes) answers.push(await call(asked))
   child.stdin.end()
   await new Promise((done) => child.on("close", done))
   return { tools, answers }
