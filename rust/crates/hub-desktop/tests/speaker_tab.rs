@@ -496,7 +496,8 @@ async fn the_page_of_the_tab_answers_as_1_0_3() {
     }
 }
 
-/// The script of the page is the one that 1.0.3 builds from its sources.
+/// The script of the page is the one that 1.0.3 builds from its sources, without the comments that
+/// name them.
 #[test]
 fn the_script_is_the_one_of_1_0_3() {
     let repository = repository();
@@ -520,5 +521,7 @@ fn the_script_is_the_one_of_1_0_3() {
     assert!(built.status.success());
     let ours = std::fs::read_to_string(script()).unwrap();
     let theirs = String::from_utf8(built.stdout).unwrap();
-    assert_eq!(ours.replace("\r\n", "\n"), theirs.replace("\r\n", "\n"));
+    let source = |line: &&str| line.trim_start().starts_with("// desktop/src/");
+    let theirs: Vec<&str> = theirs.lines().filter(|line| !source(line)).collect();
+    assert_eq!(ours.lines().collect::<Vec<_>>(), theirs);
 }
