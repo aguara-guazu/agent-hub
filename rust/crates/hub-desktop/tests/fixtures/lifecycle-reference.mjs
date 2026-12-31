@@ -92,6 +92,10 @@ const { UpdateStore, UpdateStateCorruptError } = await load("update-state.js")
 const transactions = await load("update-transaction.js")
 const rollback = await load("update-rollback.js")
 const { coreStartTime } = await load("process-identity.js")
+// The first answer of PowerShell may take longer than 1.0.3 waits for it.
+if (process.platform === "win32") {
+  for (let left = 5; left > 0 && typeof await coreStartTime(process.pid) !== "string"; left--);
+}
 const { recoverTransaction, settled } = await load("update-recovery.js")
 const { parseTrustSet } = await load("update-trust.js")
 const { postponedLine } = await load("update-report.js")
