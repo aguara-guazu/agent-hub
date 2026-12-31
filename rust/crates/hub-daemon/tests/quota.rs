@@ -444,6 +444,7 @@ impl Stage {
         let (home, bin) = (self.home.clone(), self.bin.clone());
         move |name: &str| match name {
             "HOME" => Some(home.to_string_lossy().into_owned()),
+            "USERPROFILE" if cfg!(windows) => Some(home.to_string_lossy().into_owned()),
             "PATH" => Some(bin.to_string_lossy().into_owned()),
             _ => None,
         }
@@ -708,20 +709,22 @@ async fn the_hook_probe_as_in_1_0_x() {
         };
         let payload = json!({"native_id": "n", "cwd": stage.home, "process_id": id, "process_started": process.started});
         let before = stage.state(&format!("{name}-reference"), "codex_cli");
-        stage.drive("hook", &before, &payload.to_string());
-        let mut expected = stage.hub.log().await;
-        // 1.0.3 gives PowerShell three seconds to say what process it is.
-        for _ in 0..5 {
-            if cfg!(unix) || !probed || !expected.as_array().unwrap().is_empty() {
-                break;
-            }
-            stage.drive("hook", &before, &payload.to_string());
-            expected = stage.hub.log().await;
-        }
-        assert_eq!(!expected.as_array().unwrap().is_empty(), probed, "{name}");
+        let told = stage.drive("hook", &before, &payload.to_string());
+        let told: Value = serde_json::from_slice(&told).unwrap();
+        let expected = stage.hub.log().await;
         let state = DaemonState::new(stage.state(name, "codex_cli"));
         probe.run(&state, "agent", &js(&payload)).await.unwrap();
-        assert_eq!(stage.hub.log().await, expected, "{name}");
+        let found = stage.hub.log().await;
+        assert_eq!(!found.as_array().unwrap().is_empty(), probed, "{name}");
+        // 1.0.3 gives PowerShell three seconds to say what process it is, and without that it does
+        // not probe.
+        if cfg!(unix) || !told["known"].is_null() {
+            assert_eq!(
+                told["known"]["started"], payload["process_started"],
+                "{told}"
+            );
+            assert_eq!(found, expected, "{name} {told}");
+        }
         #[cfg(windows)]
         Command::new("taskkill")
             .args(["/T", "/F", "/PID", &session.id().to_string()])

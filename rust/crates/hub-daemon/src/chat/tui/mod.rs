@@ -54,8 +54,6 @@ pub struct Host {
     pub errors: Bytes,
     pub cols: u16,
     pub rows: u16,
-    /// Whether the standard input is put in raw mode while the interface runs.
-    pub raw: bool,
 }
 
 pub struct TuiOptions {
@@ -483,11 +481,6 @@ pub async fn run_chat_tui(
     for (name, value) in &env {
         command.env(name, value);
     }
-    let _raw = host
-        .raw
-        .then(console::RawMode::enter)
-        .transpose()
-        .map_err(failed)?;
     let mut reader = pair.master.try_clone_reader().map_err(failed)?;
     let mut writer = pair.master.take_writer().map_err(failed)?;
     let mut child = pair.slave.spawn_command(command).map_err(failed)?;

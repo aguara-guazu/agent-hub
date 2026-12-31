@@ -43,5 +43,6 @@ jobs:
         shell: pwsh
       - run: rustup toolchain install
         working-directory: rust
+      - run: node -e "const { open } = require('node:fs/promises'); open('.', 'r').then(it => it.sync()).then(() => console.log('FOLDER SYNC fine'), error => console.log('FOLDER SYNC', error.code, error.syscall))"
       - run: cargo test ${{ matrix.tests }} --all-features --locked --no-fail-fast
         working-directory: rust

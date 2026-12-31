@@ -96,10 +96,13 @@ pub fn heard(folder: &Path, side: &str) -> Value {
         .collect();
     let mut notes = lines.clone();
     lines.retain(|line| line["started"].is_string() || line["heard"].is_object());
-    // Both are told right before it is ended, and Windows does that at once.
+    // They are told right before it is ended, and Windows does that at once.
     lines.retain(|line| {
         let told = &line["heard"];
-        cfg!(unix) || told["error"]["code"] != -32601 && !told["result"]["outcome"].is_object()
+        cfg!(unix)
+            || told["error"]["code"] != -32601
+                && !told["result"]["outcome"].is_object()
+                && told["response"]["subtype"] != "error"
     });
     notes.retain(|line| line["asked"].is_string());
     json!([lines, notes])

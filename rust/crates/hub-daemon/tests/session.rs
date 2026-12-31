@@ -775,10 +775,16 @@ async fn bridges_match_the_reference() {
         let (mut node, mut rust) = (results.remove(0), results.remove(0));
         let events = |record: &mut Value| split(record["log"].take().as_array().unwrap().clone()).0;
         let (mut ours, theirs) = (events(&mut rust), events(&mut node));
-        // In the runs on Windows 1.0.3 does not tell the end of the session that is open. The cause
-        // is not known.
+        // In the runs on Windows 1.0.3 says that it could not register the end of the session that
+        // is open, and does not tell it to the hub.
         if cfg!(windows) && ours.len() == theirs.len() + 1 {
             assert_eq!(ours.pop().unwrap()["body"]["event"], "SessionEnd", "{name}");
+            let said = node["output"].as_array_mut().unwrap().pop().unwrap();
+            assert!(said["error"].is_string(), "{name} {said}");
+            let kept = node["left"].take();
+            let more = kept.as_array().unwrap().len() - rust["left"].as_array().unwrap().len();
+            assert_eq!(more, 1, "{name} {kept} {}", rust["left"]);
+            node["left"] = rust["left"].clone();
         }
         assert_eq!(ours, theirs, "{name} events");
         for part in ["output", "errors", "code", "left"] {
@@ -1010,7 +1016,6 @@ async fn tui(directory: &Path, broker: &Broker, bin: &Path, keys: &[Key]) -> i32
         errors: Arc::new(|data: &[u8]| unreachable!("{}", String::from_utf8_lossy(data))),
         cols: 80,
         rows: 24,
-        raw: false,
     };
     let running = tokio::spawn(async move { run_chat_tui(&state, options, host).await });
     for key in keys {

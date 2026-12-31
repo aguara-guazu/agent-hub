@@ -233,9 +233,9 @@ fn window() -> (u16, u16) {
     (or(cols, 100), or(rows, 30))
 }
 
-/// Feeds `events` with what the terminal of the person sends to this process.
-fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
-    let typed = events.clone();
+/// Feeds `typed` with the keys of the person. In Windows a read that waits keeps the mode the
+/// console had when it began: the raw mode has to be set before.
+fn hear(typed: mpsc::Sender<HostEvent>) -> Result<(), Error> {
     std::thread::Builder::new()
         .name("keyboard".to_owned())
         .spawn(move || {
@@ -248,7 +248,12 @@ fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
                 }
             }
         })
-        .map_err(|error| Error(error.to_string()))?;
+        .map(drop)
+        .map_err(|error| Error(error.to_string()))
+}
+
+/// Tells `events` the size of the terminal and the signals of this process.
+fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use crate::chat::tui::console::Cooked;
@@ -315,8 +320,13 @@ pub(super) fn chat(arguments: &Arguments) -> Result<i32, Error> {
         if passes_through(&options.args, interactive) {
             return run_native(&state, &options).await;
         }
+        let failed = |error: std::io::Error| Error(error.to_string());
         let (sender, events) = mpsc::channel(64);
-        attend(sender)?;
+        // It keeps the modes to restore, so it goes before the raw one.
+        attend(sender.clone())?;
+        let _output = VirtualOutput::enter().map_err(failed)?;
+        let _raw = RawMode::enter().map_err(failed)?;
+        hear(sender)?;
         let (cols, rows) = window();
         let host = Host {
             events,
@@ -324,9 +334,7 @@ pub(super) fn chat(arguments: &Arguments) -> Result<i32, Error> {
             errors: Arc::new(|bytes| write_to(std::io::stderr().lock(), bytes)),
             cols,
             rows,
-            raw: true,
         };
-        let _output = VirtualOutput::enter().map_err(|error| Error(error.to_string()))?;
         run_chat_tui(&state, options, host).await
     })
 }
