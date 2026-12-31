@@ -26,7 +26,9 @@ use crate::ai::CLAUDE_LOGIN_EXPIRED;
 use crate::cancel::Cancel;
 use crate::data::js;
 use crate::error::Result;
-use crate::module::{Access, Busy, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::module::{
+    Access, Busy, Call, Module, Operation, Reply, Request, Response, Route, uncached,
+};
 use crate::service::Wiring;
 
 const OPERATIONS: &[Operation] = &[
@@ -240,10 +242,14 @@ impl Fleet {
         let session = session["sessionId"].as_str().unwrap_or_default().to_owned();
         let id = session.clone();
         let there = self.teams.read(move |_, room| room.session(&id));
-        check(there.await?.is_some(), "Sesión inexistente.", 404)?;
+        let there = there.await?.is_some();
         let after = after["after"].as_f64().unwrap_or_default();
-        let activity = self.runtime().activity(&session, after as u64).await?;
-        Ok(private(Value::Object(activity)))
+        let answer = async {
+            check(there, "Sesión inexistente.", 404)?;
+            let activity = self.runtime().activity(&session, after as u64).await?;
+            Ok(told(Value::Object(activity)))
+        };
+        uncached(answer.await)
     }
 
     /// The quota may have come back while the hub was not there.

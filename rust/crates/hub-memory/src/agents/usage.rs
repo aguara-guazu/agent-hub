@@ -2,6 +2,7 @@
 //! with, what the programs of this computer tell, and what the interface shows. No model may tell
 //! an observation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use crate::caller::AgentContext;
 use crate::cancel::{Cancel, CancelHandle};
 use crate::data::{Data, js, object as value};
 use crate::error::Result;
-use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route, uncached};
 use crate::sql::exists;
 
 const CLIS: &[&str] = &[
@@ -446,7 +447,7 @@ impl Usage {
         looked.await
     }
 
-    async fn report(&self, session: bool, request: &Request) -> Result<JsValue> {
+    async fn report(&self, session: bool, request: &Request) -> Result<Response> {
         let schema = match session {
             true => &BY_SESSION,
             false => &BY_PROGRAM,
@@ -469,16 +470,22 @@ impl Usage {
             agent,
             session,
         };
+        let identified = Arc::new(AtomicBool::new(false));
+        let passed = identified.clone();
         let done = self.chat.write(move |room| {
             if report.session {
                 report.own_session(room)?;
             }
+            passed.store(true, Ordering::Release);
             match report.of("action") {
                 "bind" => Ok((report.bind(room, provider)?, Vec::new())),
                 _ => report.observe(room, provider, sources),
             }
         });
-        let (answer, moved) = done.await?;
+        let (answer, moved) = match done.await {
+            Err(error) if identified.load(Ordering::Acquire) => return uncached(Err(error)),
+            done => done?,
+        };
         if !moved.is_empty() {
             self.chat.changed();
             // Whoever tells what it uses does not wait for the agents that go on because of it.
@@ -490,7 +497,7 @@ impl Usage {
                 }
             });
         }
-        Ok(answer)
+        Ok(private(answer))
     }
 
     /// The program that tells what its sessions used.
@@ -512,7 +519,7 @@ impl Usage {
         Ok(value([("items", found.await?)]))
     }
 
-    async fn ingest(&self, request: &Request) -> Result<JsValue> {
+    async fn ingest(&self, request: &Request) -> Result<Response> {
         let batch: Batch = parse(&BATCH, body(request).as_ref())?;
         let cli = self.teller(request, &batch.agent_id).await?;
         let own = batch.events.iter().all(|event| event.cli_kind == cli);
@@ -520,10 +527,15 @@ impl Usage {
         let inserted = self.chat.write(move |room| {
             consumption::ingest(room.sql, &cli, &batch.events, batch.cursor.as_ref())
         });
-        Ok(value([("inserted", JsValue::Number(inserted.await?))]))
+        let told = |inserted| value([("inserted", JsValue::Number(inserted))]);
+        uncached(
+            inserted
+                .await
+                .map(|inserted| Response::json(200, told(inserted))),
+        )
     }
 
-    async fn show(&self, path: &str, request: &Request) -> Result<JsValue> {
+    async fn show(&self, path: &str, request: &Request) -> Result<Response> {
         let now = self.chat.store.context.clock.now_ms();
         let query = request.query.to_serde();
         let schema = match path {
@@ -589,7 +601,7 @@ impl Usage {
                 Ok(told.into_value())
             }
         });
-        shown.await
+        uncached(shown.await.map(|shown| Response::json(200, shown)))
     }
 
     /// At the start and then once a day.
@@ -637,14 +649,13 @@ impl Module for Usage {
 
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
         Box::pin(async move {
-            let answer = match route.path {
+            Ok(match route.path {
                 OF_SESSION => self.report(true, &request).await?,
                 OF_PROGRAM => self.report(false, &request).await?,
-                LINKS => self.links(&request).await?,
+                LINKS => self.links(&request).await.map(private)?,
                 INGEST => self.ingest(&request).await?,
                 path => self.show(path, &request).await?,
-            };
-            Ok(private(answer))
+            })
         })
     }
 

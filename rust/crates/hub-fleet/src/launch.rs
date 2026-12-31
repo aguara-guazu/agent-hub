@@ -263,11 +263,9 @@ mod system {
 #[cfg(windows)]
 mod system {
     use super::*;
-    use crate::job::Job;
+    use crate::job::{Job, SUSPENDED};
     use crate::programs::executable;
 
-    /// The program does not run until the job has it.
-    const SUSPENDED: u32 = 0x4;
     const NO_WINDOW: u32 = 0x0800_0000;
 
     pub(super) struct Link(Job);
@@ -293,10 +291,7 @@ mod system {
     impl Link {
         /// A program that cannot join the job never begins.
         pub(super) fn hold(self, child: &Child) -> io::Result<Hold> {
-            let (Some(process), Some(id)) = (child.raw_handle(), child.id()) else {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
-            };
-            self.0.take(process, id)?;
+            self.0.take(child)?;
             Ok(Hold(self.0))
         }
     }

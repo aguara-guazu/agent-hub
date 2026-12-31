@@ -264,8 +264,10 @@ impl Switches for Store {
         self.on(module.definition().setting)
     }
 
+    /// The gate of the collaboration of the memory: without the agents there is none. What the
+    /// settings and the catalog read is the switch alone.
     fn collaboration(&self) -> bool {
-        self.on(COLLABORATION)
+        self.enabled(ModuleId::Agents) && self.on(COLLABORATION)
     }
 }
 
