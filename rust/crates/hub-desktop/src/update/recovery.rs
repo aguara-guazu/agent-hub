@@ -184,6 +184,14 @@ impl Pending<'_> {
         (!(self.deps.no_swap)()).then_some("no se puede descartar que haya un intercambio en curso")
     }
 
+    /// Whether `installed` is in its place and what is beside it is `beside`, or what a removal that
+    /// was cut left of it.
+    fn leaves(&self, installed: &str, beside: &str) -> bool {
+        let paths = &self.transaction.paths;
+        bundle_version(Path::new(&paths.installed)).as_deref() == Some(installed)
+            && bundle_version(Path::new(&paths.incoming)).is_none_or(|found| found == beside)
+    }
+
     fn new_version_opened(&self) -> bool {
         let (update, transaction) = (self.deps.update_dir, self.transaction);
         let started = started_file(update, &transaction.id);
@@ -202,7 +210,8 @@ impl Pending<'_> {
         if let Some(moving) = self.moving() {
             return Some(moving);
         }
-        if inspect_sides(self.transaction) != Sides::NotSwapped {
+        let (from, to) = (&self.transaction.from.version, &self.transaction.to.version);
+        if !self.leaves(from, to) {
             return Some("las dos rutas no tienen las versiones de antes del intercambio");
         }
         // Only the new version migrates data.
@@ -448,7 +457,14 @@ impl Pending<'_> {
                 if running != to || bundle_version(installed).as_ref() != Some(to) {
                     return Ok(self.ambiguous("la app que corre no es la confirmada"));
                 }
-                if inspect_sides(transaction) == Sides::Swapped {
+                let marker = read_json(&healthy_file(deps.update_dir, &transaction.id))
+                    .ok()
+                    .and_then(|raw| Healthy::parse(&raw));
+                let proven = marker
+                    .is_some_and(|marker| marker.id == transaction.id && marker.version == *to);
+                if inspect_sides(transaction) == Sides::Swapped
+                    || (proven && incoming.exists() && self.leaves(to, from))
+                {
                     let backup = &transaction.paths.incoming;
                     if let Err(error) = remove_tree_durable(deps, backup) {
                         (deps.log)(&format!(
@@ -456,17 +472,8 @@ impl Pending<'_> {
                         ));
                         return Ok(Recovery::Ambiguous);
                     }
-                } else {
-                    let marker = read_json(&healthy_file(deps.update_dir, &transaction.id))
-                        .ok()
-                        .and_then(|raw| Healthy::parse(&raw));
-                    let proven = marker
-                        .is_some_and(|marker| marker.id == transaction.id && marker.version == *to);
-                    if incoming.exists() || !proven {
-                        return Ok(
-                            self.ambiguous("falta el respaldo sin evidencia durable de salud")
-                        );
-                    }
+                } else if incoming.exists() || !proven {
+                    return Ok(self.ambiguous("falta el respaldo sin evidencia durable de salud"));
                 }
                 self.advance(Phase::Done)?;
                 self.complete_cleanup()
@@ -474,16 +481,16 @@ impl Pending<'_> {
             Phase::Done => {
                 if running != to || bundle_version(installed).as_ref() != Some(to) {
                     self.ambiguous("la app que corre no es la confirmada")
-                } else if inspect_sides(transaction) == Sides::Swapped {
-                    self.cleaned_or_ambiguous()?
-                } else if incoming.exists() {
+                } else if !self.leaves(to, from) {
                     self.ambiguous("la fase done conserva un respaldo inesperado")
+                } else if incoming.exists() {
+                    self.cleaned_or_ambiguous()?
                 } else {
                     self.complete_cleanup()
                 }
             }
             Phase::RolledBack => {
-                if running != from || inspect_sides(transaction) != Sides::NotSwapped {
+                if running != from || !self.leaves(from, to) {
                     self.ambiguous("la app que corre no es la versión restaurada")
                 } else {
                     self.finish_rollback()?
