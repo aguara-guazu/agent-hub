@@ -92,13 +92,7 @@ fn chosen(shell: &Arc<Shell>, id: &str) {
 
 #[cfg(target_os = "macos")]
 fn chosen(shell: &Arc<Shell>, id: &str) {
-    match (id, shell.window()) {
-        ("reload", Some(window)) => {
-            let _ = window.reload();
-        }
-        ("zoom-reset" | "zoom-in" | "zoom-out", Some(window)) => shell.zoom(&window, id),
-        _ => shell.choose(id),
-    }
+    shell.press(id);
 }
 
 fn open(app: &mut tauri::App, facts: Facts) -> Result<(), Box<dyn std::error::Error>> {

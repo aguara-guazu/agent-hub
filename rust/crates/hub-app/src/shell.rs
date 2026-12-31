@@ -1,7 +1,7 @@
 //! The app that runs: its window, its tray and the modules of the desktop.
 
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(not(windows))]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -77,7 +77,7 @@ pub struct Shell {
     seen: AtomicBool,
     over: AtomicBool,
     /// In steps, as the ones of Chromium.
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     zoom: AtomicI32,
     /// What the tray shows, so that an open menu is only replaced by another one.
     drawn: Mutex<Option<(Vec<Item>, String)>>,
@@ -135,7 +135,7 @@ impl Shell {
                 shortcut: AtomicBool::new(false),
                 seen: AtomicBool::new(false),
                 over: AtomicBool::new(false),
-                #[cfg(target_os = "macos")]
+                #[cfg(not(windows))]
                 zoom: AtomicI32::new(0),
                 drawn: Mutex::default(),
                 recording: Mutex::default(),
@@ -302,8 +302,30 @@ impl Shell {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn zoom(&self, window: &WebviewWindow, how: &str) {
+    /// A key of the menu of the window.
+    #[cfg(not(windows))]
+    pub fn press(self: &Arc<Self>, name: &str) {
+        let Some(window) = self.window() else {
+            self.choose(name);
+            return;
+        };
+        let _ = match name {
+            "reload" => window.reload(),
+            "zoom-reset" | "zoom-in" | "zoom-out" => self.zoom(&window, name),
+            "close" => window.close(),
+            "fullscreen" => {
+                let full = window.is_fullscreen();
+                full.and_then(|full| window.set_fullscreen(!full))
+            }
+            _ => {
+                self.choose(name);
+                Ok(())
+            }
+        };
+    }
+
+    #[cfg(not(windows))]
+    fn zoom(&self, window: &WebviewWindow, how: &str) -> tauri::Result<()> {
         let step = match how {
             "zoom-in" => self.zoom.load(Ordering::SeqCst) + 1,
             "zoom-out" => self.zoom.load(Ordering::SeqCst) - 1,
@@ -311,7 +333,7 @@ impl Shell {
         };
         let step = step.clamp(-8, 9);
         self.zoom.store(step, Ordering::SeqCst);
-        let _ = window.set_zoom(1.2_f64.powi(step));
+        window.set_zoom(1.2_f64.powi(step))
     }
 
     /// The address of the interface with a session.
