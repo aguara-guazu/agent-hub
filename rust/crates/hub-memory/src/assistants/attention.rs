@@ -404,19 +404,21 @@ impl Attention {
         Ok(())
     }
 
-    async fn shared_jira(
-        &self,
-        project: &str,
-        case: &JsValue,
-        query: &str,
-        cancel: &Cancel,
-    ) -> Result<LiveEvidence> {
-        let mut live = self
-            .desk
-            .live_evidence(project, case, query, cancel)
-            .await?;
-        live.evidence = shareable(self.model.as_ref(), live.evidence).await?;
-        Ok(live)
+    fn shared_jira<'a>(
+        &'a self,
+        project: &'a str,
+        case: &'a JsValue,
+        query: &'a str,
+        cancel: &'a Cancel,
+    ) -> Reply<'a, LiveEvidence, Error> {
+        Box::pin(async move {
+            let mut live = self
+                .desk
+                .live_evidence(project, case, query, cancel)
+                .await?;
+            live.evidence = shareable(self.model.as_ref(), live.evidence).await?;
+            Ok(live)
+        })
     }
 
     /// Whether nothing about the channel or the thread forbids an external model.
@@ -569,241 +571,243 @@ impl Attention {
     }
 
     /// Creates or updates the case of a signal; nothing when there is nothing new to say.
-    pub async fn observe(
-        &self,
-        observation: Observation<'_>,
-        cancel: &Cancel,
-    ) -> Result<Option<JsValue>> {
-        let Observation {
-            project,
-            profile,
-            version,
-            signal,
-            thread,
-            defer,
-            expected,
-            ..
-        } = observation;
-        let instruction = observation.instruction.filter(|i| !i.is_empty());
-        let existing = self.saved(project, &signal.key).await?;
-        if let Some(expected) = expected {
-            let holds = existing.as_ref().is_some_and(|row| {
-                number(row, "revision") == expected && part(row, "state").as_deref() == Some("open")
+    pub fn observe<'a>(
+        &'a self,
+        observation: Observation<'a>,
+        cancel: &'a Cancel,
+    ) -> Reply<'a, Option<JsValue>, Error> {
+        Box::pin(async move {
+            let Observation {
+                project,
+                profile,
+                version,
+                signal,
+                thread,
+                defer,
+                expected,
+                ..
+            } = observation;
+            let instruction = observation.instruction.filter(|i| !i.is_empty());
+            let existing = self.saved(project, &signal.key).await?;
+            if let Some(expected) = expected {
+                let holds = existing.as_ref().is_some_and(|row| {
+                    number(row, "revision") == expected
+                        && part(row, "state").as_deref() == Some("open")
+                });
+                require(holds, 409, SAME_CASE)?;
+            }
+            let slack = signal.kind == Kind::Slack;
+            let state = existing.as_ref().and_then(|row| part(row, "state"));
+            let state = state.as_deref();
+            if matches!(state, Some("sending" | "uncertain")) {
+                return Ok(None);
+            }
+            let before = Data::new(existing.as_ref().and_then(|row| row.get("source")));
+            if state == Some("sent") && slack {
+                let stamp = |data: &Data| {
+                    let ts = data.string("ts").and_then(|ts| ts.parse::<f64>().ok());
+                    ts.unwrap_or(f64::NAN)
+                };
+                if stamp(&before) >= stamp(&signal.source) {
+                    return Ok(None);
+                }
+            }
+            let same = existing.as_ref().is_some_and(|row| {
+                part(row, "fingerprint").as_deref() == Some(signal.fingerprint.as_str())
+                    && before.string("jira_verification").as_deref() != Some("out_of_scope")
             });
-            require(holds, 409, SAME_CASE)?;
-        }
-        let slack = signal.kind == Kind::Slack;
-        let state = existing.as_ref().and_then(|row| part(row, "state"));
-        let state = state.as_deref();
-        if matches!(state, Some("sending" | "uncertain")) {
-            return Ok(None);
-        }
-        let before = Data::new(existing.as_ref().and_then(|row| row.get("source")));
-        if state == Some("sent") && slack {
-            let stamp = |data: &Data| {
-                let ts = data.string("ts").and_then(|ts| ts.parse::<f64>().ok());
-                ts.unwrap_or(f64::NAN)
-            };
-            if stamp(&before) >= stamp(&signal.source) {
+            if same && state != Some("open") && !before.truthy("dismissed") {
                 return Ok(None);
             }
-        }
-        let same = existing.as_ref().is_some_and(|row| {
-            part(row, "fingerprint").as_deref() == Some(signal.fingerprint.as_str())
-                && before.string("jira_verification").as_deref() != Some("out_of_scope")
-        });
-        if same && state != Some("open") && !before.truthy("dismissed") {
-            return Ok(None);
-        }
-        if !slack && same && state == Some("open") && !before.truthy("refresh") {
-            return Ok(None);
-        }
-        let now = self.now();
-        let after = if slack {
-            let at = parse_date(&signal.at).ok_or_else(ContractError::internal)?;
-            let delay = profile["delay_minutes"].as_f64().unwrap_or_default();
-            at.saturating_add((delay * 60_000.0) as i64)
-        } else {
-            now
-        };
-        if now < after && existing.is_none() {
-            return Ok(None);
-        }
-        let asked_text = match thread.filter(|_| slack) {
-            Some(thread) => {
-                let ts = signal.source.string("ts");
-                let others: Vec<&JsValue> = thread
-                    .messages
-                    .iter()
-                    .filter(|m| part(m, "ts") != ts)
-                    .collect();
-                let recent = others.iter().rev().take(4);
-                let mut said = vec![signal.text.clone()];
-                said.extend(recent.map(|m| part(m, "text").unwrap_or_default()));
-                head(&said.join("\n"), QUERY_UNITS).to_string_lossy()
-            }
-            None => signal.text.clone(),
-        };
-        let query = match instruction {
-            Some(instruction) => format!("{asked_text}\n{instruction}"),
-            None => asked_text,
-        };
-        let live = if slack {
-            let mut case = signal.to_js();
-            if let JsValue::Object(entries) = &mut case {
-                entries.push(("source_key".into(), string(&signal.key)));
-            }
-            Some(self.shared_jira(project, &case, &query, cancel).await?)
-        } else {
-            None
-        };
-        let live = live.as_ref();
-        let jira_hash = live.map(|live| context_hash(&live.evidence, Some(live)));
-        let exclude = Exclude {
-            channel: signal.source.string("channel"),
-            root: signal.source.string("root"),
-            key: Some(signal.key.clone()),
-            jira: true,
-        };
-        let observation = Observation {
-            instruction,
-            ..observation
-        };
-        let mut asked = Asked {
-            observation: &observation,
-            live,
-            query: &query,
-            watch: &Value::Null,
-            remote: false,
-            exclude,
-        };
-        let used_memory = signal.kind != Kind::Jira
-            && (live.is_none_or(|live| live.evidence.is_empty())
-                || (existing.as_ref().is_some_and(|row| {
-                    part(row, "fingerprint").as_deref() == Some(signal.fingerprint.as_str())
-                }) && before.string("jira_hash") == jira_hash
-                    && before.value().get("used_memory") == Some(&JsValue::Bool(true))));
-        let contracts = if slack {
-            let found = self.desk.contract_evidence(project).await?;
-            shareable(self.model.as_ref(), found).await?
-        } else {
-            Vec::new()
-        };
-        let mut evidence = signal
-            .evidence
-            .clone()
-            .or_else(|| live.map(|live| live.evidence.clone()))
-            .unwrap_or_default();
-        evidence.extend(contracts);
-        if used_memory {
-            evidence.extend(self.recall(&asked).await?);
-        }
-        let hash = context_hash(&evidence, live);
-        let unchanged = same && before.string("context_hash").as_deref() == Some(hash.as_str());
-        if unchanged
-            && instruction.is_none()
-            && !(before.truthy("deferred") && !defer)
-            && (!before.truthy("retry") || {
-                let updated = existing.as_ref().and_then(|row| part(row, "updated_at"));
-                let updated = updated.as_deref().and_then(parse_date);
-                updated.is_some_and(|updated| now - updated < HOUR)
-            })
-        {
-            return Ok(None);
-        }
-        let mut judged = Judged {
-            evidence,
-            context_hash: hash,
-            used_memory,
-            reason: signal.reasons.join(". "),
-            score: signal.score,
-            draft: None,
-            retry: false,
-            relevant: true,
-        };
-        let remote = if slack {
-            live.is_none_or(|live| live.remote != Some(false))
-                && self.permits_remote(&signal.source).await?
-        } else {
-            judged.evidence.iter().all(|e| held(e, "remote"))
-        };
-        if slack && !defer {
-            let watched = |watch: &&Value| {
-                ["connector_id", "channel"]
-                    .iter()
-                    .all(|key| signal.source.string(key).as_deref() == watch[*key].as_str())
-            };
-            let watch = profile["slack"]
-                .as_array()
-                .and_then(|watches| watches.iter().find(watched))
-                .ok_or_else(|| refused(409, "Canal fuera del perfil"))?;
-            let asked_directly =
-                signal.source.truthy("mention") || signal.source.truthy("question");
-            if !asked_directly && judged.evidence.is_empty() {
+            if !slack && same && state == Some("open") && !before.truthy("refresh") {
                 return Ok(None);
             }
-            asked.watch = watch;
-            asked.remote = remote;
-            if let Err(error) = self.judge(&asked, &mut judged, cancel).await {
-                going(cancel)?;
-                judged.retry = true;
-                judged.relevant = signal.source.truthy("mention")
-                    || (signal.source.truthy("question")
-                        && (signal.score >= 6.0 || !judged.evidence.is_empty()));
-                judged.reason.push_str(&format!(". {error}"));
+            let now = self.now();
+            let after = if slack {
+                let at = parse_date(&signal.at).ok_or_else(ContractError::internal)?;
+                let delay = profile["delay_minutes"].as_f64().unwrap_or_default();
+                at.saturating_add((delay * 60_000.0) as i64)
+            } else {
+                now
+            };
+            if now < after && existing.is_none() {
+                return Ok(None);
             }
-        }
-        going(cancel)?;
-        let current = self.desk.current(project, version).await?;
-        require(current, 409, "El perfil cambió")?;
+            let asked_text = match thread.filter(|_| slack) {
+                Some(thread) => {
+                    let ts = signal.source.string("ts");
+                    let others: Vec<&JsValue> = thread
+                        .messages
+                        .iter()
+                        .filter(|m| part(m, "ts") != ts)
+                        .collect();
+                    let recent = others.iter().rev().take(4);
+                    let mut said = vec![signal.text.clone()];
+                    said.extend(recent.map(|m| part(m, "text").unwrap_or_default()));
+                    head(&said.join("\n"), QUERY_UNITS).to_string_lossy()
+                }
+                None => signal.text.clone(),
+            };
+            let query = match instruction {
+                Some(instruction) => format!("{asked_text}\n{instruction}"),
+                None => asked_text,
+            };
+            let live = if slack {
+                let mut case = signal.to_js();
+                if let JsValue::Object(entries) = &mut case {
+                    entries.push(("source_key".into(), string(&signal.key)));
+                }
+                Some(self.shared_jira(project, &case, &query, cancel).await?)
+            } else {
+                None
+            };
+            let live = live.as_ref();
+            let jira_hash = live.map(|live| context_hash(&live.evidence, Some(live)));
+            let exclude = Exclude {
+                channel: signal.source.string("channel"),
+                root: signal.source.string("root"),
+                key: Some(signal.key.clone()),
+                jira: true,
+            };
+            let observation = Observation {
+                instruction,
+                ..observation
+            };
+            let mut asked = Asked {
+                observation: &observation,
+                live,
+                query: &query,
+                watch: &Value::Null,
+                remote: false,
+                exclude,
+            };
+            let used_memory = signal.kind != Kind::Jira
+                && (live.is_none_or(|live| live.evidence.is_empty())
+                    || (existing.as_ref().is_some_and(|row| {
+                        part(row, "fingerprint").as_deref() == Some(signal.fingerprint.as_str())
+                    }) && before.string("jira_hash") == jira_hash
+                        && before.value().get("used_memory") == Some(&JsValue::Bool(true))));
+            let contracts = if slack {
+                let found = self.desk.contract_evidence(project).await?;
+                shareable(self.model.as_ref(), found).await?
+            } else {
+                Vec::new()
+            };
+            let mut evidence = signal
+                .evidence
+                .clone()
+                .or_else(|| live.map(|live| live.evidence.clone()))
+                .unwrap_or_default();
+            evidence.extend(contracts);
+            if used_memory {
+                evidence.extend(self.recall(&asked).await?);
+            }
+            let hash = context_hash(&evidence, live);
+            let unchanged = same && before.string("context_hash").as_deref() == Some(hash.as_str());
+            if unchanged
+                && instruction.is_none()
+                && !(before.truthy("deferred") && !defer)
+                && (!before.truthy("retry") || {
+                    let updated = existing.as_ref().and_then(|row| part(row, "updated_at"));
+                    let updated = updated.as_deref().and_then(parse_date);
+                    updated.is_some_and(|updated| now - updated < HOUR)
+                })
+            {
+                return Ok(None);
+            }
+            let mut judged = Judged {
+                evidence,
+                context_hash: hash,
+                used_memory,
+                reason: signal.reasons.join(". "),
+                score: signal.score,
+                draft: None,
+                retry: false,
+                relevant: true,
+            };
+            let remote = if slack {
+                live.is_none_or(|live| live.remote != Some(false))
+                    && self.permits_remote(&signal.source).await?
+            } else {
+                judged.evidence.iter().all(|e| held(e, "remote"))
+            };
+            if slack && !defer {
+                let watched = |watch: &&Value| {
+                    ["connector_id", "channel"]
+                        .iter()
+                        .all(|key| signal.source.string(key).as_deref() == watch[*key].as_str())
+                };
+                let watch = profile["slack"]
+                    .as_array()
+                    .and_then(|watches| watches.iter().find(watched))
+                    .ok_or_else(|| refused(409, "Canal fuera del perfil"))?;
+                let asked_directly =
+                    signal.source.truthy("mention") || signal.source.truthy("question");
+                if !asked_directly && judged.evidence.is_empty() {
+                    return Ok(None);
+                }
+                asked.watch = watch;
+                asked.remote = remote;
+                if let Err(error) = self.judge(&asked, &mut judged, cancel).await {
+                    going(cancel)?;
+                    judged.retry = true;
+                    judged.relevant = signal.source.truthy("mention")
+                        || (signal.source.truthy("question")
+                            && (signal.score >= 6.0 || !judged.evidence.is_empty()));
+                    judged.reason.push_str(&format!(". {error}"));
+                }
+            }
+            going(cancel)?;
+            let current = self.desk.current(project, version).await?;
+            require(current, 409, "El perfil cambió")?;
 
-        let mut source = signal.source.clone();
-        source.put("text".into(), string(&signal.text));
-        source.put("at".into(), string(&signal.at));
-        source.put("query".into(), string(&query));
-        source.put("context_hash".into(), string(&judged.context_hash));
-        match &jira_hash {
-            Some(hash) => source.put("jira_hash".into(), string(hash)),
-            None => drop(source.remove("jira_hash")),
-        }
-        for (name, value) in [
-            ("used_memory", judged.used_memory),
-            ("retry", judged.retry),
-            ("deferred", defer),
-            ("remote", remote),
-            ("dismissed", !judged.relevant),
-        ] {
-            source.put(name.into(), JsValue::Bool(value));
-        }
-        let revision = existing.as_ref().map_or(0.0, |row| number(row, "revision"));
-        let evidence = JsValue::Array(judged.evidence);
-        let draft = judged.draft.clone().map_or(Param::Null, Param::from);
-        let params = vec![
-            project.into(),
-            signal.key.as_str().into(),
-            signal.kind.name().into(),
-            signal.title.as_str().into(),
-            Param::Number(judged.score),
-            judged.reason.as_str().into(),
-            if judged.relevant { "open" } else { "closed" }.into(),
-            Param::Json(source.into_value()),
-            Param::Json(evidence.clone()),
-            signal.fingerprint.as_str().into(),
-            draft,
-            self.iso(after)?.into(),
-            self.iso(self.now())?.into(),
-            new_id().into(),
-            Param::Number(revision),
-            Param::Number(version),
-        ];
-        let message = (judged.relevant && slack && !defer && instruction.is_none()).then(|| {
-            match &judged.draft {
-                Some(draft) => format!("{}\n\n{draft}", judged.reason),
-                None => judged.reason.clone(),
+            let mut source = signal.source.clone();
+            source.put("text".into(), string(&signal.text));
+            source.put("at".into(), string(&signal.at));
+            source.put("query".into(), string(&query));
+            source.put("context_hash".into(), string(&judged.context_hash));
+            match &jira_hash {
+                Some(hash) => source.put("jira_hash".into(), string(hash)),
+                None => drop(source.remove("jira_hash")),
             }
-        });
-        let project = project.to_owned();
-        self.write(move |sql| {
+            for (name, value) in [
+                ("used_memory", judged.used_memory),
+                ("retry", judged.retry),
+                ("deferred", defer),
+                ("remote", remote),
+                ("dismissed", !judged.relevant),
+            ] {
+                source.put(name.into(), JsValue::Bool(value));
+            }
+            let revision = existing.as_ref().map_or(0.0, |row| number(row, "revision"));
+            let evidence = JsValue::Array(judged.evidence);
+            let draft = judged.draft.clone().map_or(Param::Null, Param::from);
+            let params = vec![
+                project.into(),
+                signal.key.as_str().into(),
+                signal.kind.name().into(),
+                signal.title.as_str().into(),
+                Param::Number(judged.score),
+                judged.reason.as_str().into(),
+                if judged.relevant { "open" } else { "closed" }.into(),
+                Param::Json(source.into_value()),
+                Param::Json(evidence.clone()),
+                signal.fingerprint.as_str().into(),
+                draft,
+                self.iso(after)?.into(),
+                self.iso(self.now())?.into(),
+                new_id().into(),
+                Param::Number(revision),
+                Param::Number(version),
+            ];
+            let message = (judged.relevant && slack && !defer && instruction.is_none()).then(
+                || match &judged.draft {
+                    Some(draft) => format!("{}\n\n{draft}", judged.reason),
+                    None => judged.reason.clone(),
+                },
+            );
+            let project = project.to_owned();
+            self.write(move |sql| {
             let row = one(
                 sql,
                 "INSERT INTO assistant_cases(project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,draft,notify_after,updated_at,id)
@@ -831,6 +835,7 @@ impl Attention {
             Ok(Some(json(&row)?))
         })
         .await
+        })
     }
 
     /// The channel and the thread of a case as they are now.

@@ -267,7 +267,7 @@ impl DailyClose {
 
     /// Only activated projects and only issues the mirror assigns to the person. Without their Jira
     /// identity no write candidate is produced and the gap is told.
-    async fn package(&self, run: &RunContext) -> Result<Value> {
+    pub(crate) async fn package(&self, run: &RunContext) -> Result<Value> {
         let zone = (self.zone)();
         let mut gaps = Vec::new();
         let now = self.store.context.clock.now_ms();

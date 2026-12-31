@@ -183,13 +183,17 @@ async fn source(read: &dyn NotionRead, reference: &str, cancel: &Cancel) -> Resu
     let args = json!({ "id": reference });
     let result = read.read(Tool::Fetch, &args, cancel).await?;
     let document = coerced(&result["text"]);
-    let mut declared = DECLARED.iter().flat_map(|p| p.find_iter(&document));
-    let (only, more) = (declared.next(), declared.next());
-    let part = |group| {
-        let found = only.as_ref().filter(|_| more.is_none())?;
-        document.get(found.group(group)?)
+    // The iterator of the matches is not `Send`: it is dropped before the next read.
+    let (url, body) = {
+        let mut declared = DECLARED.iter().flat_map(|p| p.find_iter(&document));
+        let (only, more) = (declared.next(), declared.next());
+        let part = |group| {
+            let found = only.as_ref().filter(|_| more.is_none())?;
+            document.get(found.group(group)?)
+        };
+        (part(1), part(2))
     };
-    let (Some(url), Some(body)) = (part(1), part(2)) else {
+    let (Some(url), Some(body)) = (url, body) else {
         return Err(refused(
             422,
             "Notion requiere una base con una sola fuente o el enlace collection:// de la fuente de contratos",
