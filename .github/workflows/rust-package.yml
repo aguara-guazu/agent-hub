@@ -118,4 +118,4 @@ jobs:
           "./$image" --appimage-extract > /dev/null
           find squashfs-root -maxdepth 3 -not -path "*/share/*"
           export APPIMAGE_EXTRACT_AND_RUN=1
-          dbus-run-session -- xvfb-run -a node packaging/check.mjs "$image"
+          dbus-run-session -- xvfb-run -a node packaging/check.mjs "$image" squashfs-root/usr/bin

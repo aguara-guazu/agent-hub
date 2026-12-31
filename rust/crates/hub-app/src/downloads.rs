@@ -37,10 +37,11 @@ pub struct Part {
 impl Part {
     pub fn new(place: PathBuf) -> io::Result<Self> {
         let folder = std::env::temp_dir().join(format!("agent-hub-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&folder)?;
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&folder)?;
+        #[cfg(windows)]
+        std::fs::create_dir(&folder)?;
         Ok(Self {
             file: folder.join("download"),
             folder,
@@ -52,6 +53,7 @@ impl Part {
         &self.file
     }
 
+    #[cfg(not(windows))]
     pub fn place(&self) -> &Path {
         &self.place
     }
