@@ -40,7 +40,7 @@ for (const name of ["ocr", "decoder", "vision", "audio", "speech", "speech_small
   runtime[name].status = () => ({ state: states[name] })
   runtime[name].unload = async () => { globalThis.calls.push(["unload", name]) }
 }
-runtime.decoder.executable = async () => join(root, "fake-decoder.mjs")
+runtime.decoder.executable = async () => join(root, process.platform === "win32" ? "fake-decoder.exe" : "fake-decoder")
 runtime.speech.transcribe = async (samples, _signal, language) => {
   const code = Math.round(samples[0] * 1000)
   globalThis.calls.push(["transcribe", samples.length, code, language])

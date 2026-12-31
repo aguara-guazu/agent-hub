@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{
-    difference, environment, fixtures, heard, is_there, joined, launcher, plain, prepare, processes,
+    difference, environment, fixtures, heard, in_json, is_there, joined, launcher, plain, prepare,
+    processes,
 };
 use hub_fleet::fleet::{Fleet, KiroInfo, Observer, Start, Timing, Unopened};
 use hub_fleet::launch::Environment;
@@ -193,7 +194,7 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     prepare(&folder);
     fs::write(folder.join("steps.json"), case.steps.to_string()).unwrap();
     let orders = json!({ "orders": case.orders, "timing": case.timing }).to_string();
-    let orders = orders.replace("$FOLDER", folder.join("work").to_str().unwrap());
+    let orders = orders.replace("$FOLDER", &in_json(&folder.join("work")));
     fs::write(folder.join("orders.json"), &orders).unwrap();
 
     let mut reference = tokio::process::Command::new("node");
@@ -261,7 +262,7 @@ fn check(cases: Vec<Case>) {
     let base = std::env::temp_dir().join(format!("hub-fleet-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&base).unwrap();
     // The programs see the folder without its links.
-    let base = Arc::new(base.canonicalize().unwrap());
+    let base = Arc::new(hub_js::path::realpath_promises(&base).unwrap());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

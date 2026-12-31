@@ -2,10 +2,11 @@
 //! `packages/daemon/dist`.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
 
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -23,6 +24,7 @@ fn reference(request: &Value) -> Value {
         .arg(manifest.join("tests/fixtures/adapters-reference.mjs"))
         .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("HOME", "/nonexistent")
+        .env("USERPROFILE", "/nonexistent")
         .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -58,7 +60,7 @@ fn tree(root: &Path) -> Value {
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
-                .into_owned();
+                .replace('\\', "/");
             let info = std::fs::symlink_metadata(&path).unwrap();
             if info.file_type().is_symlink() {
                 let target = std::fs::read_link(&path).unwrap();
@@ -69,7 +71,7 @@ fn tree(root: &Path) -> Value {
                     pending.push(path);
                 }
             } else {
-                let mode = info.permissions().mode() & 0o777;
+                let mode = files::mode(&path);
                 let content = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
                 found.insert(name, json!({ "mode": mode, "text": content }));
             }
@@ -103,7 +105,7 @@ fn person_writes(home: &Path, relative: &str, content: &str) {
     let created = !path.exists();
     std::fs::write(&path, content).unwrap();
     if created {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        files::permit(&path, 0o600);
     }
 }
 

@@ -218,7 +218,7 @@ impl Ours {
             }
             "away" | "back" => {
                 let (there, away) = (
-                    self.folder.join("bin").join(file_of(text(1))),
+                    self.folder.join("bin").join(stand_in::file(text(1))),
                     self.folder.join(text(1)),
                 );
                 let (from, to) = if text(0) == "away" {
@@ -483,10 +483,6 @@ const NAMES: [(&str, &str); 3] = [
 
 /// Whether this computer has the program where both sides look for it besides `PATH`: without its
 /// stand-in, the one of the person would run.
-fn file_of(program: &str) -> String {
-    format!("{program}{}", if cfg!(windows) { ".cmd" } else { "" })
-}
-
 fn is_here(program: &str) -> bool {
     let mut folders = ["/opt/homebrew/bin", "/usr/local/bin"].iter();
     folders.any(|folder| Path::new(folder).join(program).exists())
@@ -593,7 +589,7 @@ fn check(name: &str, steps: Vec<Value>) {
     let run = |side: &str, program: &Path, arguments: &[&std::ffi::OsStr]| {
         let place = Folder::new(&format!("engines-{name}-{side}"));
         // The home of a process on macOS is told without its links.
-        let folder = place.0.canonicalize().unwrap();
+        let folder = hub_js::path::realpath_promises(&place.0).unwrap();
         prepare(&folder);
         leave(&folder);
         std::fs::write(folder.join("steps.json"), json!(steps).to_string()).unwrap();

@@ -9,6 +9,7 @@ use hub_store::snapshot::*;
 use hub_store::{Database, DatabaseOptions};
 use rusqlite::Connection;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -95,6 +96,7 @@ fn indeterminate(root: &Path, reason: &str) {
     fs::write(path, next).unwrap();
 }
 
+#[cfg(unix)]
 fn unreadable_staged(root: &Path) {
     let backups = root.join("memory/backups");
     let staging = fs::read_dir(&backups)
@@ -157,7 +159,7 @@ fn recovery_errors_carry_the_code_of_1_0_1() {
     };
     let runner = std::env::var_os("HUB_REF_RUNNER").map(PathBuf::from);
     type Case = (&'static str, fn(&Path), &'static str);
-    let cases: [Case; 4] = [
+    let cases: Vec<Case> = vec![
         (
             "indeterminate",
             |root| indeterminate(root, "restore_saved_missing:hub.db"),
@@ -168,6 +170,7 @@ fn recovery_errors_carry_the_code_of_1_0_1() {
             |root| indeterminate(root, ""),
             "snapshot_restore_indeterminate ",
         ),
+        #[cfg(unix)]
         ("unreadable staged file", unreadable_staged, "EACCES "),
         ("damaged staged file", damaged_staged, "- "),
     ];

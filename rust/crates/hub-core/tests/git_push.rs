@@ -369,7 +369,7 @@ fn node(crate_: &Path, home: &Path, mode: &str, root: &Path, file: &Path) -> Vec
 async fn the_pushes_are_those_of_1_0_3() {
     let base = std::env::temp_dir().join(format!("hub-effects-push-{}", std::process::id()));
     std::fs::create_dir_all(base.join("home")).unwrap();
-    let base = base.canonicalize().unwrap();
+    let base = hub_js::path::realpath_promises(&base).unwrap();
     let home = base.join("home");
     let (ours, theirs) = (base.join("ours"), base.join("theirs"));
     let crate_ = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -7,28 +7,70 @@ use std::path::{Path, PathBuf};
 /// Where the folders of the person have this program.
 pub fn found(program: &str) -> PathBuf {
     let path = std::env::var_os("PATH").unwrap();
-    let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    let name = file(program);
     let mut files = std::env::split_paths(&path).map(|folder| folder.join(&name));
     files.find(|file| file.is_file()).unwrap()
 }
 
+/// The name of the file of a program.
+pub fn file(program: &str) -> String {
+    format!("{program}{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// `name` in the folder runs the script with its own name first.
-pub fn stand_in(folder: &Path, name: &str, script: &Path) {
-    let (node, script) = (found("node"), script.display());
-    let node = node.display();
-    #[cfg(windows)]
-    {
-        let text = format!("@\"{node}\" \"{script}\" {name} %*\r\n");
-        std::fs::write(folder.join(name).with_extension("cmd"), text).unwrap();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let file = folder.join(name);
-        let text = format!("#!/bin/sh\nexec '{node}' '{script}' {name} \"$@\"\n");
-        std::fs::write(&file, text).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+pub fn stand_in(folder: &Path, name: &str, script: &Path) -> PathBuf {
+    runs(&folder.join(name), &[script.to_str().unwrap(), name])
+}
+
+/// The program that runs `node` with these words before its own. Windows looks for some programs
+/// only as `.exe` and does not start a script by itself.
+#[cfg(windows)]
+pub fn runs(file: &Path, words: &[&str]) -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    const SOURCE: &str = r#"
+        fn main() {
+            let program = std::env::current_exe().unwrap();
+            let words = std::fs::read_to_string(program.with_extension("words")).unwrap();
+            let mut words = words.lines();
+            let mut command = std::process::Command::new(words.next().unwrap());
+            command.args(words).args(std::env::args_os().skip(1));
+            std::process::exit(command.status().unwrap().code().unwrap_or(1));
+        }
+    "#;
+    let built = BUILT.get_or_init(|| {
+        let folder = std::env::temp_dir().join(format!("hub-stand-in-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (source, program) = (folder.join("main.rs"), folder.join("main.exe"));
+        std::fs::write(&source, SOURCE).unwrap();
+        let mut rustc = std::process::Command::new("rustc");
+        rustc
+            .args(["--edition", "2024", "-o"])
+            .arg(&program)
+            .arg(&source);
+        let told = rustc.output().unwrap();
+        assert!(told.status.success(), "{told:?}");
+        program
+    });
+    let node = found("node");
+    let words = [&[node.to_str().unwrap()], words].concat().join("\n");
+    std::fs::write(file.with_extension("words"), words).unwrap();
+    let program = file.with_extension("exe");
+    std::fs::copy(built, &program).unwrap();
+    program
+}
+
+/// The program that runs `node` with these words before its own.
+#[cfg(unix)]
+pub fn runs(file: &Path, words: &[&str]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let words = words.join("' '");
+    let text = format!(
+        "#!/bin/sh\nexec '{}' '{words}' \"$@\"\n",
+        found("node").display()
+    );
+    std::fs::write(file, text).unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    file.to_owned()
 }
 
 /// The programs of the folder and those of the system.

@@ -885,7 +885,10 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
     let repository = Path::new(env!("AGENTHUB_REFERENCE"));
     let output = command
         .envs(place.environment())
-        .env("REPOSITORY", repository.canonicalize().unwrap())
+        .env(
+            "REPOSITORY",
+            hub_js::path::realpath_promises(repository).unwrap(),
+        )
         .env(COPIES, std::env::var_os(COPIES).unwrap())
         .output()
         .unwrap();

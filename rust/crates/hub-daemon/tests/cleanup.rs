@@ -1,10 +1,11 @@
 //! What is left of the files of the person once clients are disconnected.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use hub_daemon::adapters::{
@@ -98,7 +99,12 @@ fn files(home: &Path) -> BTreeMap<String, Vec<u8>> {
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory).unwrap().flatten() {
             let path = entry.path();
-            let name = path.strip_prefix(home).unwrap().display().to_string();
+            let name = path
+                .strip_prefix(home)
+                .unwrap()
+                .display()
+                .to_string()
+                .replace('\\', "/");
             let kind = entry.file_type().unwrap();
             if name == ".agenthub" {
                 continue;
@@ -260,23 +266,25 @@ fn a_link_without_record_is_of_the_person() {
     let target = home.join(".agenthub/skills/alpha");
     let link = home.join(".claude/skills/alpha");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    files::link(&target, &link);
     assert!(sync(&home, "claude_code", &["alpha"]).is_empty());
     assert!(remove_all(&home, &[]).is_empty());
     assert!(std::fs::symlink_metadata(&link).is_ok());
     std::fs::remove_dir_all(home).unwrap();
 }
 
+// Windows writes in a folder whose attributes are of only reading.
+#[cfg(unix)]
 #[test]
 fn a_write_that_fails_is_not_left_in_course() {
     let home = fresh("failed");
     let directory = home.join(".gemini");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    files::permit(&directory, 0o500);
     let drift = sync(&home, "gemini_cli", &[]);
     assert!(!drift.is_empty());
     assert!(!home.join(".agenthub/pending.json").exists());
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    files::permit(&directory, 0o700);
     std::fs::remove_dir_all(home).unwrap();
 }
 

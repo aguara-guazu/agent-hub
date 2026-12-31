@@ -356,7 +356,7 @@ fn a_session_that_expires_begins_again_as_in_1_0_3() {
     ];
     let base = std::env::temp_dir().join(format!("hub-fleet-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&base).unwrap();
-    let base = base.canonicalize().unwrap();
+    let base = hub_js::path::realpath_promises(&base).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

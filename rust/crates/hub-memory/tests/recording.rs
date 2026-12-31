@@ -1,9 +1,11 @@
 //! The job that turns a recording into a meeting, with this crate and with 1.0.3, each on a memory
 //! of its own. The models and the decoder answer what the files say. Needs `node` and the compiled
-//! packages; the decoder of the steps is a script, which Windows does not run.
+//! packages.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "common/stand_in.rs"]
+mod stand_in;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -395,6 +397,8 @@ async fn the_same_recordings_become_the_same_meetings_as_1_0_3() {
         fs::create_dir_all(side.join("memory")).unwrap();
         let script = fixtures().join("analysis/fake-decoder.mjs");
         fs::copy(script, side.join("fake-decoder.mjs")).unwrap();
+        let script = side.join("fake-decoder.mjs");
+        stand_in::runs(&side.join("fake-decoder"), &[script.to_str().unwrap()]);
     }
     let file = fixtures().join("recording-steps.json");
     let steps: Vec<Value> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -408,7 +412,7 @@ async fn the_same_recordings_become_the_same_meetings_as_1_0_3() {
     ));
     let fake = Arc::new(Fake {
         state: Mutex::default(),
-        decoder: ours.join("fake-decoder.mjs"),
+        decoder: ours.join(stand_in::file("fake-decoder")),
     });
     let plain = Transcriptions::new(store.clone(), fake.clone()).running(fake.clone());
     let naming = Transcriptions::new(store.clone(), fake.clone())

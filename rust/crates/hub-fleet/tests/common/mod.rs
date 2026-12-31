@@ -24,6 +24,12 @@ pub fn joined(parts: impl IntoIterator<Item = Value>) -> Value {
     )
 }
 
+/// A folder as it is written inside a JSON text.
+pub fn in_json(path: &Path) -> String {
+    let text = Value::from(path.to_str().unwrap()).to_string();
+    text[1..text.len() - 1].to_owned()
+}
+
 pub fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
