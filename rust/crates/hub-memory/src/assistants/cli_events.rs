@@ -249,7 +249,9 @@ pub(super) struct Reading {
     bridge: Option<Bridge>,
     pub session: Option<String>,
     pub value: Option<Value>,
-    pub text: String,
+    text: String,
+    /// Of `text`, as JavaScript counts it.
+    text_length: usize,
     pub input_tokens: f64,
     pub output_tokens: f64,
     pub completed: bool,
@@ -278,6 +280,7 @@ impl Reading {
             session: None,
             value: None,
             text: String::new(),
+            text_length: 0,
             input_tokens: 0.0,
             output_tokens: 0.0,
             completed: false,
@@ -371,7 +374,7 @@ impl Reading {
         self.observe(&event["session_id"])?;
         self.completed = true;
         self.value = event.get("structured_output").cloned();
-        self.text = event["result"].as_str().unwrap_or_default().to_owned();
+        self.retell(event["result"].as_str().unwrap_or_default());
         let usage = &event["usage"];
         self.input_tokens = [
             "input_tokens",
@@ -397,7 +400,7 @@ impl Reading {
             && item["type"] == "agent_message"
             && let Some(text) = item["text"].as_str()
         {
-            self.text = text.to_owned();
+            self.retell(text);
         }
         match kind {
             "turn.completed" => {
@@ -437,7 +440,7 @@ impl Reading {
         self.completed = data["status"] == "success"
             && data["stopReason"] == "end_turn"
             && !crate::data::truthy(Some(&JsValue::from(&data["finalTextTruncated"])));
-        self.text = data["finalText"].as_str().unwrap_or_default().to_owned();
+        self.retell(data["finalText"].as_str().unwrap_or_default());
         Ok(())
     }
 
@@ -453,14 +456,14 @@ impl Reading {
             self.started = true;
         }
         if kind == "step_start" {
-            self.text.clear();
+            self.retell("");
             self.completed = false;
         }
         let part = &event["part"];
         if kind == "text"
             && let Some(text) = part["text"].as_str()
         {
-            self.text.push_str(text);
+            self.tell(text);
         }
         if kind != "step_finish" {
             return Ok(());
@@ -530,12 +533,12 @@ impl Reading {
                 return Ok(());
             }
             if update["sessionUpdate"] == "tool_call" {
-                self.text.clear();
+                self.retell("");
             }
             if update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["type"] == "text"
             {
-                self.text.push_str(&told(&update["content"]["text"]));
+                self.tell(&told(&update["content"]["text"]));
             }
             return Ok(());
         }
@@ -632,9 +635,23 @@ impl Reading {
         Ok(())
     }
 
-    /// The length of the text so far, as JavaScript counts it.
+    fn retell(&mut self, text: &str) {
+        self.text.clear();
+        self.text_length = 0;
+        self.tell(text);
+    }
+
+    fn tell(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.text_length += utf16_len(text);
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     pub fn text_length(&self) -> usize {
-        utf16_len(&self.text)
+        self.text_length
     }
 }
 
