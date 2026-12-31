@@ -1,4 +1,4 @@
-# Agent Hub — atajos del monorepo TypeScript/Electron
+# Agent Hub — atajos del repositorio
 
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
@@ -12,7 +12,7 @@ help: ## muestra esta ayuda
 install: ## instala exactamente lo fijado en package-lock.json
 	npm ci
 
-dev: ## compila y abre la aplicación Electron
+dev: ## compila y abre la aplicación, sin optimizar
 	npm run dev
 
 test: ## unitarias, integración, renderer y E2E de procesos reales
@@ -28,16 +28,16 @@ lint: ## ESLint sobre TypeScript/JavaScript
 typecheck: ## TypeScript estricto de todos los workspaces
 	npm run typecheck
 
-build: ## compila paquetes, renderer y proceso Electron
+build: ## compila los paquetes de TypeScript y la interfaz
 	npm run build
 
-package: ## bundle Electron sin instalador para esta máquina (release/<plataforma>/)
+package: ## la aplicación sin instalador para esta máquina (release/<plataforma>/)
 	npm run package
 
 dist: ## instaladores para esta plataforma (dmg, exe, AppImage/deb) en release/
 	npm run dist
 
-install-app: ## empaqueta e instala Agent Hub en /Applications (macOS); SKIP_PACKAGE=1 reutiliza desktop/out
+install-app: ## empaqueta e instala Agent Hub en /Applications (macOS); SKIP_PACKAGE=1 reutiliza release/
 	bash scripts/install-macos.sh
 
 seed: ## siembra el SQLite de desarrollo
