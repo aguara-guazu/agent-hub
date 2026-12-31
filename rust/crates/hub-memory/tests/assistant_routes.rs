@@ -50,6 +50,8 @@ struct World {
     /// While set, a scan waits on it before reading anything.
     hold: Mutex<Option<Arc<Semaphore>>>,
     held: AtomicUsize,
+    /// The next answer of the model, and the modules turned off while it was thinking.
+    thought: Mutex<Option<(Vec<&'static str>, Value)>>,
 }
 
 impl Clock for World {
@@ -75,7 +77,14 @@ impl hub_memory::Signals for World {
 
 impl AgentModel for World {
     fn run<'a>(&'a self, _: Turn<'a>, _: &'a Cancel) -> Reply<'a, JsValue, Error> {
-        Box::pin(async { Err(ContractError::internal().into()) })
+        Box::pin(async {
+            let Some((off, answer)) = self.thought.lock().unwrap().take() else {
+                return Err(ContractError::internal().into());
+            };
+            let mut turned = self.off.lock().unwrap();
+            turned.extend(off.iter().map(|module| (*module).to_owned()));
+            Ok(JsValue::from(&answer))
+        })
     }
 }
 
@@ -679,6 +688,39 @@ async fn work_in_course_counts_as_busy_and_holds_a_close() {
     hold.add_permits(1);
     closing.await.unwrap().unwrap();
     assert_eq!(busy().await, 0);
+    db.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_in_course_does_not_use_a_module_turned_off_meanwhile() {
+    let (world, assistants, db, folder) = following("meanwhile").await;
+    let answer =
+        json!({ "reply": "Lo encargo.", "delegate": { "role": "pm", "objective": "Revisar" } });
+    let queued = || async {
+        write(&db, |sql| {
+            let rows = sql.query("SELECT count(*) AS n FROM assistant_work", &[])?;
+            Ok(rows[0].number("n"))
+        })
+        .await
+        .unwrap()
+    };
+    for (off, tasks) in [(vec!["agents"], 0.0), (Vec::new(), 1.0)] {
+        *world.thought.lock().unwrap() = Some((off, answer.clone()));
+        let step = post(
+            format!("/api/assistants/projects/{ONE}/chat"),
+            json!({ "text": "Encargalo" }),
+        );
+        let (path, mut request) = request(&step);
+        let (route, params) = matched(&assistants, "POST", &path);
+        request.params = params;
+        let status = assistants.handle(route, request).await.map(|a| a.status);
+        assert_eq!(status.unwrap(), 200);
+        assert!(world.thought.lock().unwrap().is_none());
+        assert_eq!(queued().await, Some(tasks));
+        world.off.lock().unwrap().clear();
+    }
+    assistants.close().await.unwrap();
     db.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }
