@@ -7,7 +7,7 @@ mod common;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -389,7 +389,8 @@ fn free_port() -> u16 {
         let port = 15_000 + (std::process::id() * 37 + turn) % 15_000;
         let port = u16::try_from(port).unwrap();
         let file = File::create(taken.join(port.to_string())).unwrap();
-        if file.try_lock().is_ok() && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        // Without listening on it: a program that starts meanwhile would keep it open.
+        if file.try_lock().is_ok() && TcpStream::connect(("127.0.0.1", port)).is_err() {
             TAKEN.lock().unwrap().push(file);
             return port;
         }
@@ -1316,7 +1317,7 @@ fn both_servers_let_the_agents_talk() {
 /// Without what depends on the moment or on the system: the minute, which of the targets of a
 /// delivery is first, and the name of the zone, that 1.0.3 takes from ICU.
 fn scheduled(answer: &str) -> String {
-    let minute = Regex::new(r"(?<=\d\d/\d\d · )\d\d:\d\d").unwrap();
+    let minute = Regex::new(r"(?<=(?:\d\d/\d\d ·|datos al) )\d\d:\d\d").unwrap();
     let deliveries = Regex::new(r#"(?<="deliveries":)\[[^\]]*\]"#).unwrap();
     let answer = answer.replace("America/Buenos_Aires", "America/Argentina/Buenos_Aires");
     let answer = minute.replace_all(&answer, "MINUTE");
@@ -1568,7 +1569,6 @@ fn both_servers_run_what_is_scheduled() {
                 json!({ "automations_enabled": on }),
                 json!({}),
             ),
-            asks("GET /api/memory/schedules?limit=2"),
             call(
                 "clau",
                 "schedule_create",
@@ -1582,6 +1582,7 @@ fn both_servers_run_what_is_scheduled() {
         if on {
             asked.push(json!(["WAIT SELECT count(*)=2 FROM schedule_runs WHERE schedule_id='{{status}}' AND finished_at IS NOT NULL", null]));
         }
+        asked.push(asks("GET /api/memory/schedules?limit=2"));
         asked.push(runs.clone());
     }
     asked.extend([
