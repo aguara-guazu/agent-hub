@@ -1326,16 +1326,15 @@ fn a_quota_that_runs_out_stops_a_team_and_its_return_resumes_it() {
             quota_of("sees", "claude_code", Some("opus"), 100),
         ]);
         // One that cannot go on with its conversation starts another one, once.
-        steps.push(json!(["settings", { "help": { "claude": "--print --input-format --output-format --verbose --dangerously-skip-permissions --model --session-id --effort" } }]));
         steps.extend(order("uno", json!(["fails"]), "failed"));
         steps.push(json!(["rest", 2000]));
         steps.extend(long_ago());
+        steps.push(json!(["sql", "UPDATE chat_team_members SET runtime=json_set(runtime,'$.native_id','a b') WHERE worktree_name='uno'"]));
         steps.push(quota_of("sees", "claude_code", Some("opus"), 10));
         steps.push(json!(["recover"]));
         steps.push(json!(["recover"]));
         steps.push(json!(["until", "uno", "busy"]));
         steps.push(json!(["heard", "uno"]));
-        steps.push(json!(["settings", {}]));
         steps.push(status("ana"));
         // The second time that it runs out in the same conversation.
         steps.push(quota_of("quota", "codex_cli", None, 100));
