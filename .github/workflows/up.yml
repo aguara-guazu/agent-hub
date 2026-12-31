@@ -32,7 +32,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf file xvfb dbus-x11 clang gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa gstreamer1.0-gl gstreamer1.0-pulseaudio
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf file xvfb dbus-x11 clang gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa gstreamer1.0-gl gstreamer1.0-pulseaudio libgles2
           sudo apt-get install -y --no-install-recommends gstreamer1.0-tools ffmpeg
       - run: rustup toolchain install
         working-directory: rust
@@ -108,3 +108,38 @@ jobs:
           cp "published/${{ matrix.old }}" ~/Apps/AgentHub.AppImage
           chmod +x ~/Apps/AgentHub.AppImage
           dbus-run-session -- xvfb-run -a node packaging/upgrade.mjs ~/Apps/AgentHub.AppImage "built/release/${{ matrix.old }}"
+
+  elsewhere:
+    needs: image
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", install: "apt-get update -q && apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof" }
+          - { image: "debian:13", install: "apt-get update -q && apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof" }
+          - { image: "fedora:latest", install: "dnf install -yq xorg-x11-server-Xvfb xorg-x11-server-Xorg dbus-daemon procps-ng lsof which" }
+          - { image: "archlinux:latest", install: "pacman -Syu --noconfirm --needed xorg-server xorg-server-xvfb dbus procps-ng lsof which" }
+          - { image: "opensuse/tumbleweed:latest", install: "zypper -nq install xorg-x11-server xorg-x11-server-Xvfb dbus-1 dbus-1-daemon procps lsof which xauth gzip tar" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: image-x64
+          path: built
+      - env:
+          INSTALL: ${{ matrix.install }}
+        run: |
+          chmod +x built/release/*.AppImage
+          (cd built && ./release/AgentHub-x86_64.AppImage --appimage-extract > /dev/null)
+          docker run --rm --shm-size=1g -v "$PWD:/w:ro" -v "$(dirname "$(dirname "$(which node)")"):/node:ro" -e INSTALL "${{ matrix.image }}" sh -c '
+            sh -c "$INSTALL" > /tmp/install.log 2>&1 || { tail -30 /tmp/install.log; exit 1; }
+            export PATH="$PATH:/node/bin" DISPLAY=:77
+            Xvfb :77 -screen 0 1280x800x24 > /dev/null 2>&1 &
+            sleep 3
+            dbus-run-session -- node /w/packaging/check.mjs /w/built/squashfs-root/AppRun /w/built/squashfs-root/usr/bin'
