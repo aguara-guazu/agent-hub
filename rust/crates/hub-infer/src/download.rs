@@ -60,6 +60,13 @@ impl Source {
             None => profile.files().collect(),
         }
     }
+
+    fn companions(&self, profile: Profile) -> &'static [File] {
+        match self.mirror {
+            Some(_) => &[],
+            None => profile.companions(),
+        }
+    }
 }
 
 async fn apart<T: Send + 'static>(
@@ -115,7 +122,8 @@ pub async fn fetch(
     tell: Tell<'_>,
 ) -> Result<(), String> {
     let folder = profile.folder(cache);
-    for file in source.files(profile) {
+    let files = source.files(profile).into_iter();
+    for file in files.chain(source.companions(profile)) {
         let path = folder.join(file.name);
         let here = size(&path).await.unwrap_or_default();
         if here == file.bytes && digest(&path).await? == file.sha256 {
