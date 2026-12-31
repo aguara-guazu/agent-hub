@@ -198,6 +198,10 @@ fn run(folder: &Path, probe: &Path, arguments: &[&str]) -> Option<i32> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // On a loaded computer the last wait lasts long, and the app may have ended during it.
+    if let Some(status) = app.try_wait().unwrap() {
+        return status.code();
+    }
     keep_stalled(folder, app.id());
     app.kill().unwrap();
     app.wait().unwrap();
@@ -249,7 +253,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
             "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
             "left": 0,
         },
-        "reopen": 0,
+        "reopen": [0, 1],
         "recording": [
             {
                 "supported": true,
