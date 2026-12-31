@@ -116,11 +116,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { image: "debian:12", install: "apt-get update -q && apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof" }
-          - { image: "debian:13", install: "apt-get update -q && apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof" }
-          - { image: "fedora:latest", install: "dnf install -yq xorg-x11-server-Xvfb xorg-x11-server-Xorg dbus-daemon procps-ng lsof which" }
-          - { image: "archlinux:latest", install: "pacman -Syu --noconfirm --needed xorg-server xorg-server-xvfb dbus procps-ng lsof which" }
-          - { image: "opensuse/tumbleweed:latest", install: "zypper -nq install xorg-x11-server xorg-x11-server-Xvfb dbus-1 dbus-1-daemon procps lsof which xauth gzip tar" }
+          - { image: "debian:12", install: "apt-get update -q && apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof", sound: "apt-get install -yq --no-install-recommends libasound2t64 || apt-get install -yq --no-install-recommends libasound2" }
+          - { image: "debian:13", install: "apt-get update -q && apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof", sound: "apt-get install -yq --no-install-recommends libasound2t64 || apt-get install -yq --no-install-recommends libasound2" }
+          - { image: "fedora:latest", install: "dnf install -yq xorg-x11-server-Xvfb xorg-x11-server-Xorg dbus-daemon procps-ng lsof which", sound: "dnf install -yq alsa-lib" }
+          - { image: "archlinux:latest", install: "pacman -Syu --noconfirm --needed xorg-server xorg-server-xvfb dbus procps-ng lsof which", sound: "pacman -S --noconfirm --needed alsa-lib" }
+          - { image: "opensuse/tumbleweed:latest", install: "zypper -nq install xorg-x11-server xorg-x11-server-Xvfb dbus-1 dbus-1-daemon procps lsof which xauth gzip tar", sound: "zypper -nq install libasound2" }
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -134,11 +134,18 @@ jobs:
           path: built
       - env:
           INSTALL: ${{ matrix.install }}
+          SOUND: ${{ matrix.sound }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           chmod +x built/release/*.AppImage
           (cd built && ./release/AgentHub-x86_64.AppImage --appimage-extract > /dev/null)
-          docker run --rm --shm-size=1g -v "$PWD:/w:ro" -v "$(dirname "$(dirname "$(which node)")"):/node:ro" -e INSTALL "${{ matrix.image }}" sh -c '
+          mkdir before && (cd before && gh release download v1.0.1 -R "$GITHUB_REPOSITORY" -p AgentHub-x86_64.AppImage && chmod +x *.AppImage && ./AgentHub-x86_64.AppImage --appimage-extract > /dev/null)
+          docker run --rm --shm-size=1g -v "$PWD:/w:ro" -v "$(dirname "$(dirname "$(which node)")"):/node:ro" -e INSTALL -e SOUND "${{ matrix.image }}" sh -c '
             sh -c "$INSTALL" > /tmp/install.log 2>&1 || { tail -30 /tmp/install.log; exit 1; }
+            missing() { find "$1" -type f \( -perm -100 -o -name "*.so*" -o -name "*.node" \) -exec ldd {} \; 2> /dev/null | grep "not found" | sort -u; }
+            echo "== missing to 1.0.1"; LD_LIBRARY_PATH=/w/before/squashfs-root/usr/lib:/w/before/squashfs-root missing /w/before/squashfs-root
+            echo "== missing to this one"; LD_LIBRARY_PATH="/w/built/squashfs-root/usr/lib:/w/built/squashfs-root/usr/lib/Agent Hub/lib" missing /w/built/squashfs-root
+            sh -c "$SOUND" > /tmp/install.log 2>&1 || { tail -30 /tmp/install.log; exit 1; }
             export PATH="$PATH:/node/bin" DISPLAY=:77
             Xvfb :77 -screen 0 1280x800x24 > /dev/null 2>&1 &
             sleep 3
