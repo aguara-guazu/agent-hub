@@ -23,6 +23,7 @@ use crate::agents::teams::{Errand, Teams, Which};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
 use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route, uncached};
+use crate::service::admission::Admission;
 use crate::store::Store;
 
 const PATH: &str = "/api/assistants/teams/call";
@@ -115,6 +116,7 @@ struct Inner {
     reached: Reached,
     /// By the digest of the bearer.
     grants: Mutex<HashMap<String, Grant>>,
+    admission: Arc<Admission>,
     paused: AtomicBool,
     running: AtomicUsize,
 }
@@ -127,6 +129,7 @@ impl Inner {
     fn available(&self) -> bool {
         let switches = &self.store.context.switches;
         !self.paused.load(Ordering::SeqCst)
+            && !self.admission.is_closed()
             && switches.collaboration()
             && operation_modules("resident_team")
                 .into_iter()
@@ -223,13 +226,19 @@ pub struct ResidentGrants {
 }
 
 impl ResidentGrants {
-    pub fn new(store: Store, backend: Arc<dyn TeamBackend>, reached: Reached) -> Self {
+    pub fn new(
+        store: Store,
+        admission: Arc<Admission>,
+        backend: Arc<dyn TeamBackend>,
+        reached: Reached,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 store,
                 backend,
                 reached,
                 grants: Mutex::default(),
+                admission,
                 paused: AtomicBool::new(false),
                 running: AtomicUsize::new(0),
             }),

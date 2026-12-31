@@ -16,6 +16,7 @@ use hub_memory::agents::teams::Errand;
 use hub_memory::assistants::module::ResidentTeams;
 use hub_memory::assistants::resident_teams::{Reached, ResidentGrants, TeamBackend};
 use hub_memory::assistants::sessions::{OpenTeams, TeamTurn};
+use hub_memory::service::admission::Admission;
 use hub_memory::store::Store;
 use hub_memory::{Cancel, CancelHandle, Clock, Error, Module, Reply, Request};
 use serde_json::{Value, json};
@@ -112,6 +113,11 @@ fn steps() -> Vec<Value> {
         open("f", "p4", "/four"),
         json!({ "available": true }),
         used("e", list()),
+        json!({ "door": "closes" }),
+        used("e", list()),
+        open("g", "p5", "/five"),
+        json!({ "door": "opens" }),
+        used("e", list()),
         json!({ "clock": "2026-09-07T13:59:59.000Z" }),
         used("e", list()),
         json!({ "clock": "2026-09-07T14:00:00.000Z" }),
@@ -119,15 +125,18 @@ fn steps() -> Vec<Value> {
     ]
 }
 
-fn assembled(memory: &Path, world: &Arc<World>) -> ResidentGrants {
+fn assembled(memory: &Path, world: &Arc<World>) -> (ResidentGrants, Arc<Admission>) {
     let mut context = context(memory, world.clone(), world.clone());
+    let admission = Arc::new(Admission::new(context.clone()));
     context.clock = world.clone();
     let reached = Reached {
         origin: Arc::new(|| "http://127.0.0.1:8123/".to_owned()),
         program: "/synthetic/agenthub-core".into(),
         command: "team-client",
     };
-    ResidentGrants::new(Store::new(context), world.clone(), reached)
+    let store = Store::new(context);
+    let grants = ResidentGrants::new(store, admission.clone(), world.clone(), reached);
+    (grants, admission)
 }
 
 fn value(turn: &TeamTurn, name: &str) -> String {
@@ -169,7 +178,8 @@ async fn answered(grants: &ResidentGrants, token: Option<&str>, body: Option<&Va
 
 async fn ours(memory: &Path, steps: &[Value]) -> Vec<Value> {
     let world = Arc::new(World::default());
-    let grants = assembled(memory, &world);
+    let (grants, admission) = assembled(memory, &world);
+    let mut door = None;
     let mut turns: HashMap<String, (Option<TeamTurn>, CancelHandle)> = HashMap::new();
     let mut tokens: HashMap<String, String> = HashMap::new();
     let mut answers = Vec::new();
@@ -197,6 +207,12 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<Value> {
             Value::Null
         } else if let Some(name) = text("abort") {
             turns[name].1.cancel();
+            Value::Null
+        } else if step["door"] == "closes" {
+            door = Some(admission.close().await.unwrap());
+            Value::Null
+        } else if step["door"] == "opens" {
+            admission.reopen(&door.take().unwrap()).await.unwrap();
             Value::Null
         } else if let Some(available) = step["available"].as_bool() {
             let mut off = world.off.lock().unwrap();
@@ -248,7 +264,7 @@ async fn a_grant_answers_as_1_0_3_and_ends_with_its_turn() {
 
     // Closing the module or the teams of a project.
     let world = Arc::new(World::default());
-    let grants = assembled(&folder, &world);
+    let (grants, _) = assembled(&folder, &world);
     let cancel = Cancel::never();
     let turn = grants.open("p", Path::new("/one"), &cancel).await.unwrap();
     let turn = turn.unwrap();

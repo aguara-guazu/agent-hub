@@ -42,6 +42,7 @@ use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route}
 use crate::projects::operations::Tracking;
 use crate::projects::tasks::jira::JiraReader;
 use crate::schedules::hours;
+use crate::service::admission::Admission;
 use crate::sql::{count, exists, jsons, one, write};
 use crate::store::Store;
 
@@ -261,6 +262,7 @@ struct Inner {
     close: CloseSources,
     recovered: OnceCell<()>,
     closed: Arc<AtomicBool>,
+    admission: Arc<Admission>,
     paused: AtomicBool,
     attending: AtomicBool,
     ticking: AtomicBool,
@@ -292,7 +294,7 @@ pub struct Assistants {
 }
 
 impl Assistants {
-    pub fn new(store: Store, surroundings: Surroundings) -> Self {
+    pub fn new(store: Store, admission: Arc<Admission>, surroundings: Surroundings) -> Self {
         let closed = Arc::new(AtomicBool::new(false));
         let (switches, done) = (store.context.switches.clone(), closed.clone());
         let enabled: Enabled = Arc::new(move |name: &str| {
@@ -365,6 +367,7 @@ impl Assistants {
                 close: surroundings.close,
                 recovered: OnceCell::new(),
                 closed,
+                admission,
                 paused: AtomicBool::new(false),
                 attending: AtomicBool::new(false),
                 ticking: AtomicBool::new(false),
@@ -387,6 +390,7 @@ impl Assistants {
         self.enabled(ModuleId::Assistants)
             && self.enabled(ModuleId::Memory)
             && !self.inner.paused.load(Ordering::SeqCst)
+            && !self.inner.admission.is_closed()
     }
 
     fn now(&self) -> i64 {

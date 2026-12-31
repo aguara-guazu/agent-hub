@@ -31,7 +31,7 @@ const packageFile = `${process.env.REPOSITORY}/packages/memory/package.json`
 const { default: Fastify } = await import(pathToFileURL(createRequire(packageFile).resolve("fastify")).href)
 const { registerResidentTeams } = await load("assistants/teams.js")
 
-let available = true
+let available = true, closed = false
 const backend = { callForResident: async (grant, operation, input) => {
   grant.active()
   return { project: grant.projectId, cwd: grant.cwd, operation, input }
@@ -40,7 +40,7 @@ const app = Fastify()
 app.setErrorHandler((error, _request, reply) => reply.code(error.statusCode ?? 500).send({ detail: error.message }))
 const open = registerResidentTeams(app, {
   backend: async () => backend, available: () => available, baseUrl: "http://127.0.0.1:8123/",
-  admission: { isClosed: () => false, track: (_, run) => run() },
+  admission: { isClosed: () => closed, track: (_, run) => run() },
 })
 await app.ready()
 
@@ -59,6 +59,7 @@ for (const step of JSON.parse(readFileSync(process.argv[2], "utf8"))) {
   } else if (step.drop) turns[step.drop].turn.close()
   else if (step.abort) turns[step.abort].controller.abort()
   else if (step.available !== undefined) available = step.available
+  else if (step.door) closed = step.door === "closes"
   else {
     const token = step.use ? turns[step.use].turn.env.AGENTHUB_RESIDENT_TEAM_TOKEN : step.token
     const response = await app.inject({ method: "POST", url: "/api/assistants/teams/call",

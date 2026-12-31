@@ -455,7 +455,12 @@ fn assistants(
         program: here.program,
         command: team_client::COMMAND,
     };
-    let grants = ResidentGrants::new(store.clone(), Arc::new(fleet.teams()), reached);
+    let grants = ResidentGrants::new(
+        store.clone(),
+        wiring.admission.clone(),
+        Arc::new(fleet.teams()),
+        reached,
+    );
     let read_tools = AssistantReadTools {
         store: upstream.switches().clone(),
         owner: upstream.owner().to_owned(),
@@ -500,7 +505,10 @@ fn assistants(
             jira: Some(jira),
         },
     };
-    (Assistants::new(store.clone(), surroundings), grants)
+    (
+        Assistants::new(store.clone(), wiring.admission.clone(), surroundings),
+        grants,
+    )
 }
 
 fn agents(chat: Chat, fleet: &Fleet, reach: Reach, book: Book) -> [Arc<dyn Module>; 2] {
