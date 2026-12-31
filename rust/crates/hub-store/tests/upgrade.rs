@@ -1045,6 +1045,23 @@ fn a_start_waits_for_the_upgrade_of_another_process() {
     }
 }
 
+/// A memory without one of its tables is not published.
+#[test]
+fn a_memory_without_a_table_is_not_published() {
+    for hub in hubs() {
+        let profile = Profile::new(48);
+        let source = profile.file("memory.sqlite");
+        let engine = Engine::open(&source, Role::Writer, DEFAULT_BUSY_TIMEOUT).unwrap();
+        engine.exec("PRAGMA foreign_keys=OFF").unwrap();
+        engine.exec("DROP TABLE fragments").unwrap();
+        drop(engine);
+        let found = profile.result(hub, "upgrade", "");
+        assert_eq!(found, "upgrade_unknown_schema", "{hub:?}");
+        assert!(!profile.file("memory-v1.sqlite").exists(), "{hub:?}");
+        assert_eq!(profile.title("memory.sqlite"), "dos", "{hub:?}");
+    }
+}
+
 #[test]
 fn data_in_use_wait() {
     for hub in hubs() {
