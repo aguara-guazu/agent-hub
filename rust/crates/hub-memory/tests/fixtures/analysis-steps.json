@@ -1501,5 +1501,127 @@
   "engine",
   "decoder",
   "ready"
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "y-justo",
+   "provider": "manual",
+   "external_id": "y-justo",
+   "fragments": [
+    {
+     "text": "Archivo y-justo",
+     "metadata": {
+      "attachment": {
+       "filename": "y-justo.pdf",
+       "mime_type": "application/pdf",
+       "size": 112,
+       "sha256": "443367763581cf9c21ba967f458c9990306b9444104fdf67fac2f332fec2ccd9"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de y-justo",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "y-justo.pdf",
+       "mime_type": "application/pdf",
+       "size": 112,
+       "sha256": "443367763581cf9c21ba967f458c9990306b9444104fdf67fac2f332fec2ccd9"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "y-justo.pdf",
+     "mime_type": "application/pdf",
+     "size": 112,
+     "sha256": "443367763581cf9c21ba967f458c9990306b9444104fdf67fac2f332fec2ccd9"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "JVBERi0xLjcKeyJwYWdlcyI6IFtbNTAwMDAwLCBmYWxzZSwgbnVsbF0sIFs1MDAwMDAsIGZhbHNlLCBudWxsXSwgWzUwMDAwMCwgZmFsc2UsIG51bGxdLCBbNTAwMDAwLCBmYWxzZSwgbnVsbF1dfQ==",
+    "filename": "y-justo.pdf",
+    "mime_type": "application/pdf",
+    "size": 112,
+    "sha256": "443367763581cf9c21ba967f458c9990306b9444104fdf67fac2f332fec2ccd9"
+   }
+  }
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
+ ],
+ [
+  "import",
+  {
+   "kind": "document",
+   "title": "z-pasado",
+   "provider": "manual",
+   "external_id": "z-pasado",
+   "fragments": [
+    {
+     "text": "Archivo z-pasado",
+     "metadata": {
+      "attachment": {
+       "filename": "z-pasado.pdf",
+       "mime_type": "application/pdf",
+       "size": 112,
+       "sha256": "95d0b647530ebc4192d89e777328333f02e72ff36d652e500b509569744a7940"
+      },
+      "annotation": true
+     }
+    },
+    {
+     "text": "texto viejo de z-pasado",
+     "metadata": {
+      "generated": "ocr",
+      "attachment": {
+       "filename": "z-pasado.pdf",
+       "mime_type": "application/pdf",
+       "size": 112,
+       "sha256": "95d0b647530ebc4192d89e777328333f02e72ff36d652e500b509569744a7940"
+      }
+     }
+    }
+   ],
+   "metadata": {
+    "attachment": {
+     "filename": "z-pasado.pdf",
+     "mime_type": "application/pdf",
+     "size": 112,
+     "sha256": "95d0b647530ebc4192d89e777328333f02e72ff36d652e500b509569744a7940"
+    }
+   },
+   "original": {
+    "format": "agenthub-file-v1",
+    "data_base64": "JVBERi0xLjcKeyJwYWdlcyI6IFtbNTAwMDAwLCBmYWxzZSwgbnVsbF0sIFs1MDAwMDAsIGZhbHNlLCBudWxsXSwgWzUwMDAwMCwgZmFsc2UsIG51bGxdLCBbNTAwMDAxLCBmYWxzZSwgbnVsbF1dfQ==",
+    "filename": "z-pasado.pdf",
+    "mime_type": "application/pdf",
+    "size": 112,
+    "sha256": "95d0b647530ebc4192d89e777328333f02e72ff36d652e500b509569744a7940"
+   }
+  }
+ ],
+ [
+  "queue",
+  {}
+ ],
+ [
+  "run"
+ ],
+ [
+  "calls"
  ]
 ]

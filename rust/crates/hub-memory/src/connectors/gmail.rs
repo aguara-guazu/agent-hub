@@ -183,9 +183,11 @@ struct Page {
     next: Option<String>,
 }
 
-/// Times a mail is taken up again before it is left as it is, so that a stored one whose
-/// attachments or relations always fail does not stop the mailbox for good.
+/// Times a mail is taken up before it is left out, so that one that always fails does not stop the
+/// mailbox for good.
 const ATTEMPTS: u32 = 5;
+/// The mails left out that are remembered for each source, the latest ones.
+const OMITTED_KEPT: usize = 20;
 
 const STORED_MAIL: &str =
     "SELECT entity_id FROM sources WHERE provider='google' AND account=$1 AND external_id=$2";
@@ -212,6 +214,17 @@ impl Import<'_> {
         })
         .await?;
         Ok(())
+    }
+
+    /// Counts against a mail a download that Gmail answered with an error, unless it is about the
+    /// account or its quota. The status is not passed on: the history reads a 404 as an expired
+    /// window.
+    async fn counted(&self, id: &str, resumed: bool, failed: Failed) -> Result<Failed, Failed> {
+        if matches!(failed.status, None | Some(401 | 403 | 429)) {
+            return Ok(failed);
+        }
+        self.mark_pending(id, resumed).await?;
+        Ok(Failed::from(failed.failure))
     }
 
     /// The steps already made for a mail left halfway.
@@ -248,6 +261,78 @@ impl Import<'_> {
         })
         .await?;
         Ok(())
+    }
+
+    async fn tries(&self, id: &str) -> Result<f64, Failed> {
+        let key = self.pending_key(id);
+        let tries = self.store.read(move |sql| {
+            let query = "SELECT json_extract(value,'$.tries') AS tries FROM settings WHERE key=$1";
+            let rows = sql.query(query, &[key.into()])?;
+            Ok(rows.first().and_then(|row| row.number("tries")))
+        });
+        Ok(tries.await?.unwrap_or_default())
+    }
+
+    /// The ids of the mails left out, oldest first.
+    async fn omitted(&self) -> Result<Vec<String>, Failed> {
+        let key = omitted_key(&self.connector.id);
+        let query = "SELECT j.value->>'id' AS id FROM settings s,json_each(s.value) j WHERE \
+                     s.key=$1 ORDER BY j.key";
+        let rows = self
+            .store
+            .read(move |sql| jsons(&sql.query(query, &[key.into()])?))
+            .await?;
+        Ok(items(Some(&rows))
+            .iter()
+            .map(|row| shown(row.get("id")))
+            .collect())
+    }
+
+    /// Leaves a mail out: records it where the state of the source shows it and forgets its mark.
+    async fn omit(&self, id: &str) -> Result<(), Failed> {
+        let at = self.at(self.store.context.clock.now_ms())?;
+        let stored = self.stored(id).await?.is_some();
+        let (key, mark) = (omitted_key(&self.connector.id), self.pending_key(id));
+        let id = id.to_owned();
+        write(&self.store.context.db, move |sql| {
+            let rows = sql.query(
+                "SELECT value FROM settings WHERE key=$1",
+                &[key.as_str().into()],
+            )?;
+            let kept = rows.first().map_or(Ok(None), |row| row.json("value"))?;
+            let mut kept = items(kept);
+            kept.push(object([
+                ("id", js(id.as_str())),
+                ("stored", js(stored)),
+                ("at", js(at.as_str())),
+            ]));
+            let excess = kept.len().saturating_sub(OMITTED_KEPT);
+            kept.drain(..excess);
+            let query = "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE \
+                         SET value=excluded.value";
+            sql.query(query, &[key.into(), Param::Json(JsValue::Array(kept))])?;
+            sql.query("DELETE FROM settings WHERE key=$1", &[mark.into()])?;
+            Ok(())
+        })
+        .await?;
+        let warning = "Se omitió un correo de Gmail que falló en todos los intentos";
+        let progress = object([("gmail_warning", js(warning))]);
+        Ok(self.run.progress(progress).await?)
+    }
+
+    /// Imports a mail. One that failed for the last time is left out instead of failing the job.
+    async fn take(&self, id: &str, mailbox: &str, resumed: bool) -> Result<bool, Failed> {
+        match self.import_message(id, mailbox, resumed).await {
+            Ok(imported) => Ok(imported),
+            Err(failed) => {
+                let cancelled = self.run.check().is_err() || self.run.cancel().is_cancelled();
+                if cancelled || self.tries(id).await? < f64::from(ATTEMPTS) {
+                    return Err(failed);
+                }
+                self.omit(id).await?;
+                Ok(false)
+            }
+        }
     }
 
     /// The entity of a stored mail; `None` once the person removed it.
@@ -291,13 +376,24 @@ impl Import<'_> {
 
     /// Mails left halfway that are still to be finished.
     async fn pending(&self) -> Result<Vec<String>, Failed> {
+        self.marked("<").await
+    }
+
+    /// Mails whose mark used up its attempts.
+    async fn exhausted(&self) -> Result<Vec<String>, Failed> {
+        self.marked(">=").await
+    }
+
+    async fn marked(&self, tries: &str) -> Result<Vec<String>, Failed> {
         let prefix = self.pending_key("");
-        let query = "SELECT substr(key,length($1)+1) AS id FROM settings WHERE instr(key,$1)=1 \
-                     AND json_extract(value,'$.tries')<$2 ORDER BY key";
+        let query = format!(
+            "SELECT substr(key,length($1)+1) AS id FROM settings WHERE instr(key,$1)=1 AND \
+             json_extract(value,'$.tries'){tries}$2 ORDER BY key"
+        );
         let params = [prefix.into(), Param::Number(ATTEMPTS.into())];
         let rows = self
             .store
-            .read(move |sql| jsons(&sql.query(query, &params)?))
+            .read(move |sql| jsons(&sql.query(&query, &params)?))
             .await?;
         Ok(items(Some(&rows))
             .iter()
@@ -309,9 +405,13 @@ impl Import<'_> {
     /// meanwhile stays removed.
     async fn finish_pending(&self, mailbox: &str) -> Result<u32, Failed> {
         let mut finished = 0;
+        // A cut during the last attempt leaves a mark that nobody else takes up.
+        for id in self.exhausted().await? {
+            self.omit(&id).await?;
+        }
         for id in self.pending().await? {
             self.run.check()?;
-            if self.stored(&id).await?.is_some() && self.import_message(&id, mailbox, true).await? {
+            if self.stored(&id).await?.is_some() && self.take(&id, mailbox, true).await? {
                 finished += 1;
             } else {
                 self.clear_pending(&id).await?;
@@ -540,6 +640,8 @@ impl Import<'_> {
                 resumed.insert(id);
             }
         }
+        // A listing that starts again names the mails left out, which stay out.
+        known.extend(self.omitted().await?.iter().map(|id| format!("gmail:{id}")));
         let mut imported = 0;
         for id in ids {
             self.run.check()?;
@@ -549,9 +651,7 @@ impl Import<'_> {
             }
             let refs = vec![("message", id.clone())];
             let resumed = resumed.contains(id);
-            if !self.control(mailbox, refs).await?
-                && self.import_message(id, mailbox, resumed).await?
-            {
+            if !self.control(mailbox, refs).await? && self.take(id, mailbox, resumed).await? {
                 imported += 1;
             } else {
                 self.clear_pending(id).await?;
@@ -632,7 +732,10 @@ impl Import<'_> {
             || from
                 .as_ref()
                 .is_some_and(|from| matches(&AUTOMATED_SENDER, &from.email));
-        let (plain, mut files) = self.read_parts(id, &payload).await?;
+        let (plain, mut files) = match self.read_parts(id, &payload).await {
+            Ok(parts) => parts,
+            Err(failed) => return Err(self.counted(id, resumed, failed).await?),
+        };
         let body = head(&plain, MAX_BODY).to_string_lossy();
         let (body, in_body) = redact::mail(&body);
         let in_names: usize = files.iter().map(|file| file.redacted).sum();
@@ -1100,4 +1203,9 @@ impl Import<'_> {
         input.put("original".into(), original.into_value());
         self.keep_attachment(input, mail).await
     }
+}
+
+/// The setting with the mails of a source that were left out.
+pub(crate) fn omitted_key(connector: &str) -> String {
+    format!("gmail_omitted:{connector}")
 }

@@ -937,6 +937,131 @@ async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
     assert_eq!(count(late).await, 0);
     let halfway = "SELECT 1 FROM settings WHERE key LIKE 'gmail_pending:%'";
     assert_eq!(count(halfway).await, 0);
+    // A mail that fails every time is left out after five attempts and the mailbox goes on.
+    let job = [connector.clone(), json!({ "kind": "gmail" })];
+    let naming = |ids: &[&str]| {
+        let added: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({ "messagesAdded": [{ "message": { "id": id } }] }))
+            .collect();
+        ok(json!({ "history": added, "historyId": "8" }))
+    };
+    let plain = |id: &str| message(id, id, "text/plain", "hola", Vec::new());
+    let earlier: Vec<Value> = (0..20)
+        .map(|n| json!({ "id": format!("old{n}") }))
+        .collect();
+    let seeded = format!(
+        "INSERT INTO settings(key,value) VALUES('gmail_omitted:{}','{}')",
+        connector.as_str().unwrap(),
+        Value::from(earlier)
+    );
+    run(&world, "sql", &[json!(seeded)]).await;
+    let cut = "CREATE TRIGGER cut BEFORE INSERT ON sources WHEN NEW.external_id='gmail:n1' \
+               BEGIN SELECT RAISE(ABORT,'cut'); END";
+    run(&world, "sql", &[json!(cut)]).await;
+    // The mail itself cannot be stored, then its body is gone.
+    let gone = || {
+        ok(
+            json!({ "id": "n3", "labelIds": ["INBOX"], "internalDate": "1746090000000",
+            "payload": { "mimeType": "text/plain", "filename": "", "headers": [],
+                         "body": { "attachmentId": "b9", "size": 4 } } }),
+        )
+    };
+    let missing = json!({ "status": 404, "body": {} });
+    for (id, after, answers) in [
+        ("n1", "n2", vec![plain("n1")]),
+        ("n3", "n4", vec![gone(), missing]),
+    ] {
+        for attempt in 1..=5 {
+            let mut says = vec![naming(&[id, after])];
+            says.extend(answers.clone());
+            if attempt == 5 {
+                says.push(plain(after));
+            }
+            run(&world, "outside", &[json!({ "web": says })]).await;
+            let done = run(&world, "job", &job).await;
+            assert_eq!(done.get("refused").is_some(), attempt < 5, "{id} {done}");
+            // A body that is gone does not make the history look expired.
+            assert!(!done.to_string().contains("historial"), "{done}");
+        }
+    }
+    run(&world, "sql", &[json!("DROP TRIGGER cut")]).await;
+    // An attachment Gmail never serves, and a stored mail whose attachment is never filed.
+    let broken = json!({ "status": 500, "body": {} });
+    let cut = "CREATE TRIGGER cut BEFORE INSERT ON entities WHEN NEW.title='n5-uno.txt' \
+               BEGIN SELECT RAISE(ABORT,'cut'); END";
+    run(&world, "sql", &[json!(cut)]).await;
+    for (id, answers) in [
+        ("n8", vec![two("n8"), broken]),
+        ("n5", vec![two("n5"), first_of("n5"), second_of("n5")]),
+    ] {
+        for attempt in 1..=5 {
+            let mut says = vec![naming(&[id])];
+            says.extend(answers.clone());
+            run(&world, "outside", &[json!({ "web": says })]).await;
+            let done = run(&world, "job", &job).await;
+            assert_eq!(done.get("refused").is_some(), attempt < 5, "{id} {done}");
+        }
+    }
+    run(&world, "sql", &[json!("DROP TRIGGER cut")]).await;
+    // What is about the account or its quota does not count against the mail.
+    for status in [401, 403, 429] {
+        let answer = json!({ "status": status, "body": {} });
+        let mut says = vec![naming(&["n7"]), two("n7")];
+        says.extend(std::iter::repeat_n(answer, 3));
+        run(&world, "outside", &[json!({ "web": says })]).await;
+        let done = run(&world, "job", &job).await;
+        assert!(done.get("refused").is_some(), "{status} {done}");
+        assert_eq!(count(halfway).await, 0, "{status}");
+    }
+    // A cut during the last attempt leaves a mark no listing names again.
+    let spent = format!(
+        "INSERT INTO settings(key,value) VALUES('gmail_pending:{}:n6','{{\"tries\":5,\"done\":[]}}')",
+        connector.as_str().unwrap()
+    );
+    run(&world, "sql", &[json!(spent)]).await;
+    // Those left out are not asked for when they are named again.
+    run(
+        &world,
+        "outside",
+        &[json!({ "web": [naming(&["n1", "n3"])] })],
+    )
+    .await;
+    let done = run(&world, "job", &job).await;
+    assert!(done.get("refused").is_none(), "{done}");
+    assert_eq!(count(halfway).await, 0);
+    assert_eq!(
+        count("SELECT 1 FROM sources WHERE external_id IN ('gmail:n1','gmail:n3')").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT 1 FROM sources WHERE external_id IN ('gmail:n2','gmail:n4')").await,
+        2
+    );
+    let listed = run(&world, "call", &[json!("list_connectors"), json!({})]).await;
+    let shown = listed.to_string();
+    let omitted: Vec<(String, bool)> = find(&listed, "gmail_omitted")
+        .unwrap_or_else(|| panic!("{shown}"))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| {
+            let id = one["id"].as_str().unwrap().to_owned();
+            (id, one["stored"].as_bool().unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(omitted.len(), 20, "{shown}");
+    assert_eq!(omitted[0].0, "old5", "{shown}");
+    let last = [
+        ("n1", false),
+        ("n3", false),
+        ("n8", false),
+        ("n5", true),
+        ("n6", false),
+    ];
+    let last = last.map(|(id, stored)| (id.to_owned(), stored));
+    assert_eq!(omitted[15..], last, "{shown}");
+
     // Windows does not remove a file that is open.
     world.store.context.db.close();
     std::fs::remove_dir_all(root).unwrap();
@@ -983,4 +1108,56 @@ async fn dump(world: &World) -> String {
         }
     }
     all
+}
+
+/// The value of the first field with that name, at any depth.
+fn find<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(fields) => fields
+            .get(name)
+            .or_else(|| fields.values().find_map(|value| find(value, name))),
+        Value::Array(items) => items.iter().find_map(|value| find(value, name)),
+        _ => None,
+    }
+}
+
+/// A key without its closing line is cut at its last line, and a text that only repeats first
+/// lines is read once.
+#[test]
+fn private_keys_are_cut_without_taking_what_follows() {
+    let key = "-----BEGIN PRIVATE KEY-----";
+    let end = "-----END PRIVATE KEY-----";
+    let line = "MIIEvQIBADANBgkqhkiG9w0BAQEF";
+    let cut = |text: &str| hub_memory::redact::mail(text).0;
+    let removed = cut("x");
+    assert_eq!(removed, "x");
+    let marker = cut(&format!("{key}\n{line}\n{end}"));
+    for (text, left) in [
+        (format!("{key}\n{line}\nSaludos\nJuan"), "\nSaludos\nJuan"),
+        (format!("{key}\n{line}\nJuan"), "\nJuan"),
+        (format!("{key}\n{line}\nab1/\n"), "\n"),
+        (format!("{key}\n{line}\nQUJD+w==\nJuan"), "\nJuan"),
+        (format!("{key}\n{line}\n\nab12"), "\n\nab12"),
+        (format!("{key}\n{line}\nab1c2"), "\nab1c2"),
+        (
+            format!("{key}\nx\n{end} y {key}\nz\n{end}."),
+            " y REDACTED.",
+        ),
+    ] {
+        let expected = format!("{marker}{left}").replace("REDACTED", &marker);
+        assert_eq!(cut(&text), expected, "{text}");
+    }
+    // A first line inside a key already replaced, and a closing line that shares its dashes.
+    let inner = format!("{key}\n{key}\nx\n{end}\n{end}");
+    assert_eq!(cut(&inner), format!("{marker}\n{end}"));
+    let shared = format!("{key}END PRIVATE KEY-----");
+    assert_eq!(cut(&shared), shared);
+    let repeated = format!("{key}\n").repeat(10_000);
+    let started = std::time::Instant::now();
+    assert_eq!(cut(&repeated), repeated);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
 }

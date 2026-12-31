@@ -137,8 +137,8 @@ const run = {
   },
 }
 for (const [name, ...args] of JSON.parse(readFileSync(steps, "utf8"))) {
-  // The lists are ordered by times of one millisecond.
-  await new Promise((resolve) => setTimeout(resolve, 2))
+  // The lists are ordered by times of one millisecond, which Windows moves in steps of 16.
+  await new Promise((resolve) => setTimeout(resolve, process.platform === "win32" ? 20 : 2))
   told = [false, false]
   try { answers.push((await run[name](await fill(args))) ?? null) } catch (error) { answers.push({ refused: error instanceof MemoryError ? [error.statusCode, error.message] : [500, "error interno"] }) }
   notices.push(told)

@@ -1,0 +1,58 @@
+// Runs in the page of the app and leaves what it found in a file. It loads twice: the second time
+// after the core was restarted from the page.
+(async () => {
+  const { invoke } = window.__TAURI_INTERNALS__
+  const keep = value => invoke("bridge", { name: "probe", args: ["keep", value] })
+  const until = async ready => {
+    for (let turn = 0; turn < 400; turn += 1) {
+      const found = ready()
+      if (found) return found
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    throw new Error(`waited too long: ${ready}`)
+  }
+  const failure = asked => asked.then(value => ({ value }), error => ({ name: error.name, message: error.message }))
+  try {
+    const hub = window.agentHub
+    const before = sessionStorage.getItem("before")
+    const drawn = await until(() => document.getElementById("root")?.childElementCount)
+    const core = await hub.getCoreStatus()
+    if (!before) {
+      const heard = []
+      hub.onCoreStateChanged(status => heard.push(status.state))
+      const session = await hub.getSession()
+      const language = await hub.getLanguage()
+      const answers = {
+        drawn: drawn > 0,
+        origin: location.origin === core.apiBaseUrl,
+        core: core.state,
+        daemon: core.daemonState,
+        session: typeof session === "string" && session.length > 20,
+        language: [language, await hub.setLanguage("en"), await hub.setLanguage("fr"), await hub.getLanguage()],
+        version: await hub.getAppVersion(),
+        published: await hub.getVersionInfo().then(({ current, latest, state }) => [current, latest, state]),
+        updates: [await hub.getUpdateStatus(), await hub.setAutoUpdate(false), await hub.getAutoUpdate(), await hub.setAutoUpdate(true)],
+        seen: await hub.getWindowVisibility(),
+        autostart: await hub.setAutostart(true),
+        pdf: await hub.openStoredPdf("../x"),
+        client: await hub.restartClient("claude_code"),
+        unknown: await failure(invoke("bridge", { name: "other", args: [] })),
+        refused: await failure(invoke("plugin:app|version")).then(({ value }) => value === undefined),
+        outside: await failure(hub.syncNow()),
+        opens: window.open("file:///etc/hosts"),
+        api: await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status),
+      }
+      sessionStorage.setItem("before", JSON.stringify({ answers, pid: core.pid }))
+      const kept = { answers, pid: core.pid, heard }
+      window.addEventListener("pagehide", () => sessionStorage.setItem("before", JSON.stringify(kept)))
+      await hub.restartCore()
+      return
+    }
+    const { answers, pid, heard } = JSON.parse(before)
+    await keep({ ...answers, heard, restarted: core.state === "running" && core.pid !== pid })
+    await invoke("bridge", { name: "probe", args: ["choose", "quit"] })
+  } catch (error) {
+    await keep({ error: `${error?.message ?? error}\n${error?.stack ?? ""}` })
+    await invoke("bridge", { name: "probe", args: ["choose", "quit"] })
+  }
+})()

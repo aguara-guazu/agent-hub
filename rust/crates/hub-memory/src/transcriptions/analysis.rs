@@ -24,6 +24,7 @@ const MAX_SECONDS: f64 = 1800.0;
 const FRAME_SECONDS: f64 = 5.0;
 const MAX_VIDEO_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PIXELS: f64 = 40_000_000.0;
+const MAX_PDF_UNITS: usize = 2_000_000;
 const RATE: usize = 16_000;
 const CLIP: usize = 30 * RATE;
 const FORMATS: &str = "wav,mp3,flac,ogg,mov,matroska,webm,aac,aiff";
@@ -199,10 +200,15 @@ impl Reader<'_> {
             ocr: self.settings.ocr,
         };
         let (mut page, mut pages) = (1, 1);
+        let mut characters = 0;
         while page <= pages {
             let cancel = self.run.cancel();
             let read = self.engines.pdf_text(data, page, wanted, cancel).await?;
             pages = read.pages;
+            characters += read.text.encode_utf16().count();
+            let message =
+                "El PDF supera dos millones de caracteres; dividilo en documentos más pequeños";
+            check(characters <= MAX_PDF_UNITS, message, 422)?;
             self.report([
                 ("stage", js("pdf")),
                 ("media_page", js(page)),
