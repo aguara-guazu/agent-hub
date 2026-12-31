@@ -141,78 +141,80 @@ fn writable(file: &str) -> bool {
 }
 
 /// The scope of a developer task, or nothing when the profile names no files. `profile` is parsed.
-pub async fn scope_for(
-    db: &Database,
-    project: &str,
-    profile: &Value,
-    cancel: &Cancel,
-) -> Result<Option<WorkScope>> {
-    let strings = |name: &str| -> Vec<String> {
-        let items = profile[name].as_array().into_iter().flatten();
-        items.filter_map(Value::as_str).map(str::to_owned).collect()
-    };
-    let repository = profile["repository"].as_str().unwrap_or_default();
-    let files = strings("files");
-    if repository.is_empty() || files.is_empty() {
-        return Ok(None);
-    }
-    require(
-        is_absolute(repository),
-        400,
-        "Elegí una carpeta absoluta del proyecto",
-    )?;
-    let repo = resolved(Path::new(repository))?;
-    let project = project.to_owned();
-    let folders: Vec<String> = write(db, move |sql| {
-        let entity = require_entity(sql, &project, Some("project"))?;
-        let mut folders = match entity.data.value().get("folders") {
-            Some(JsValue::Array(items)) => items
-                .iter()
-                .filter_map(|v| crate::data::string(Some(v)))
-                .collect(),
-            _ => Vec::new(),
+pub fn scope_for<'a>(
+    db: &'a Database,
+    project: &'a str,
+    profile: &'a Value,
+    cancel: &'a Cancel,
+) -> Reply<'a, Option<WorkScope>, Error> {
+    Box::pin(async move {
+        let strings = |name: &str| -> Vec<String> {
+            let items = profile[name].as_array().into_iter().flatten();
+            items.filter_map(Value::as_str).map(str::to_owned).collect()
         };
-        let query = "SELECT repo_path FROM project_repositories WHERE project_id=$1";
-        for row in sql.query(query, &[project.into()])? {
-            folders.push(text(&row, "repo_path"));
+        let repository = profile["repository"].as_str().unwrap_or_default();
+        let files = strings("files");
+        if repository.is_empty() || files.is_empty() {
+            return Ok(None);
         }
-        Ok(folders)
+        require(
+            is_absolute(repository),
+            400,
+            "Elegí una carpeta absoluta del proyecto",
+        )?;
+        let repo = resolved(Path::new(repository))?;
+        let project = project.to_owned();
+        let folders: Vec<String> = write(db, move |sql| {
+            let entity = require_entity(sql, &project, Some("project"))?;
+            let mut folders = match entity.data.value().get("folders") {
+                Some(JsValue::Array(items)) => items
+                    .iter()
+                    .filter_map(|v| crate::data::string(Some(v)))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let query = "SELECT repo_path FROM project_repositories WHERE project_id=$1";
+            for row in sql.query(query, &[project.into()])? {
+                folders.push(text(&row, "repo_path"));
+            }
+            Ok(folders)
+        })
+        .await?;
+        let registered = folders
+            .iter()
+            .any(|folder| real_path(Path::new(folder)).is_ok_and(|folder| folder == repo));
+        require(
+            registered,
+            409,
+            "El repositorio debe estar registrado en el proyecto",
+        )?;
+        let top = git(&repo, &["rev-parse", "--show-toplevel"], cancel).await?;
+        require(
+            Some(top.as_str()) == repo.to_str(),
+            400,
+            "Elegí la raíz del repositorio",
+        )?;
+        for file in &files {
+            require(writable(file), 400, "Ruta de escritura inválida")?;
+        }
+        let base = git(&repo, &["rev-parse", "--verify", "HEAD^{commit}"], cancel).await?;
+        require(is_commit(&base), 400, "No se encontró el commit base")?;
+        let mut files: Vec<Vec<u16>> = files
+            .iter()
+            .map(|file| file.encode_utf16().collect::<Vec<u16>>())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(Some(WorkScope {
+            repository: top,
+            base,
+            files: files
+                .drain(..)
+                .map(|units| String::from_utf16_lossy(&units))
+                .collect(),
+            verify: strings("verify"),
+        }))
     })
-    .await?;
-    let registered = folders
-        .iter()
-        .any(|folder| real_path(Path::new(folder)).is_ok_and(|folder| folder == repo));
-    require(
-        registered,
-        409,
-        "El repositorio debe estar registrado en el proyecto",
-    )?;
-    let top = git(&repo, &["rev-parse", "--show-toplevel"], cancel).await?;
-    require(
-        Some(top.as_str()) == repo.to_str(),
-        400,
-        "Elegí la raíz del repositorio",
-    )?;
-    for file in &files {
-        require(writable(file), 400, "Ruta de escritura inválida")?;
-    }
-    let base = git(&repo, &["rev-parse", "--verify", "HEAD^{commit}"], cancel).await?;
-    require(is_commit(&base), 400, "No se encontró el commit base")?;
-    let mut files: Vec<Vec<u16>> = files
-        .iter()
-        .map(|file| file.encode_utf16().collect::<Vec<u16>>())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    Ok(Some(WorkScope {
-        repository: top,
-        base,
-        files: files
-            .drain(..)
-            .map(|units| String::from_utf16_lossy(&units))
-            .collect(),
-        verify: strings("verify"),
-    }))
 }
 
 /// Saves what a task has done so far.
@@ -366,10 +368,7 @@ async fn commit(
     add.extend(updates.iter().map(|(file, _)| file.as_str()));
     git(directory, &add, cancel).await?;
     let staged = git(directory, &["diff", "--cached", "--name-only"], cancel).await?;
-    let mut staged = staged
-        .split('\n')
-        .filter(|file| !file.is_empty())
-        .peekable();
+    let mut staged = staged.split('\n').filter(filled).peekable();
     let only =
         staged.peek().is_some() && staged.all(|file| updates.iter().any(|(name, _)| name == file));
     require(
@@ -392,118 +391,126 @@ async fn commit(
     git(directory, &["rev-parse", "HEAD"], cancel).await
 }
 
+fn filled(text: &&str) -> bool {
+    !text.is_empty()
+}
+
 /// Asks for a proposal, commits it in the worktree of the task and verifies it.
-pub async fn develop(
-    input: Development<'_>,
-    model: &dyn AgentModel,
-    saved: &dyn Checkpoint,
-    cancel: &Cancel,
-) -> Result<Value> {
-    let scope = input.scope;
-    let mut checkpoint = match &input.checkpoint {
-        Value::Object(map) => map.clone(),
-        _ => Map::new(),
-    };
-    let directory = worktree(&input, cancel).await?;
-    let head = git(&directory, &["rev-parse", "HEAD"], cancel).await?;
-    let mut sha = checkpoint
-        .get("sha")
-        .and_then(Value::as_str)
-        .filter(|sha| !sha.is_empty())
-        .map(str::to_owned);
-    if head != scope.base {
-        let message = format!("Assistant {}", input.id);
-        let ours = git(&directory, &["rev-parse", "HEAD^"], cancel).await? == scope.base
-            && git(&directory, &["log", "-1", "--format=%s"], cancel).await? == message
-            && sha.as_ref().is_none_or(|sha| *sha == head);
-        require(ours, 409, "La revisión de desarrollo cambió")?;
-        checkpoint.insert("sha".to_owned(), json!(head));
-        sha = Some(head);
-    }
-    let originals = originals(&directory, scope, cancel).await?;
-    if !checkpoint.get("proposal").is_some_and(Value::is_object) {
-        let files: Vec<(_, _)> = originals
-            .iter()
-            .map(|(file, content)| (file.as_str().into(), js(content.as_str())))
-            .collect();
-        let asked = JsValue::Object(vec![
-            ("objective".into(), js(input.objective)),
-            ("evidence".into(), JsValue::Array(input.context.to_vec())),
-            ("base".into(), js(scope.base.as_str())),
-            ("files".into(), JsValue::Object(files)),
-        ]);
-        let turn = Turn {
-            role: "developer",
-            project: input.project,
-            profile: input.profile,
-            prompt: EDIT_PROMPT,
-            input: asked,
-            expected: Expected::Edits,
-            remote_allowed: input.context.iter().all(|e| truthy(e.get("remote"))),
-            owner: false,
-            conversation: None,
-            team: false,
-            worktree: Some(&directory),
+pub fn develop<'a>(
+    input: Development<'a>,
+    model: &'a dyn AgentModel,
+    saved: &'a dyn Checkpoint,
+    cancel: &'a Cancel,
+) -> Reply<'a, Value, Error> {
+    Box::pin(async move {
+        let scope = input.scope;
+        let mut checkpoint = match &input.checkpoint {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
         };
-        let proposal = model.run(turn, cancel).await?;
-        checkpoint.insert("proposal".to_owned(), proposal.to_serde());
-        saved.save(&Value::Object(checkpoint.clone())).await?;
-    }
-    let plan = checkpoint.get("proposal").cloned().unwrap_or(Value::Null);
-    let changes = plan["changes"].as_array().cloned().unwrap_or_default();
-    let criteria = plan["criteria"].clone();
-    if plan["ready"] != true || changes.is_empty() || criteria.as_array().is_none_or(Vec::is_empty)
-    {
-        return Ok(
-            json!({ "summary": plan["summary"], "criteria": criteria, "ready": false, "base": scope.base, "files": scope.files }),
-        );
-    }
-    let sha = match sha {
-        Some(sha) => sha,
-        None => {
-            let sha = commit(&input, &directory, &originals, &changes, cancel).await?;
-            checkpoint.insert("sha".to_owned(), json!(sha));
+        let directory = worktree(&input, cancel).await?;
+        let head = git(&directory, &["rev-parse", "HEAD"], cancel).await?;
+        let mut sha = checkpoint
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(filled)
+            .map(str::to_owned);
+        if head != scope.base {
+            let message = format!("Assistant {}", input.id);
+            let ours = git(&directory, &["rev-parse", "HEAD^"], cancel).await? == scope.base
+                && git(&directory, &["log", "-1", "--format=%s"], cancel).await? == message
+                && sha.as_ref().is_none_or(|sha| *sha == head);
+            require(ours, 409, "La revisión de desarrollo cambió")?;
+            checkpoint.insert("sha".to_owned(), json!(head));
+            sha = Some(head);
+        }
+        let originals = originals(&directory, scope, cancel).await?;
+        if !checkpoint.get("proposal").is_some_and(Value::is_object) {
+            let files: Vec<(_, _)> = originals
+                .iter()
+                .map(|(file, content)| (file.as_str().into(), js(content.as_str())))
+                .collect();
+            let asked = JsValue::Object(vec![
+                ("objective".into(), js(input.objective)),
+                ("evidence".into(), JsValue::Array(input.context.to_vec())),
+                ("base".into(), js(scope.base.as_str())),
+                ("files".into(), JsValue::Object(files)),
+            ]);
+            let turn = Turn {
+                role: "developer",
+                project: input.project,
+                profile: input.profile,
+                prompt: EDIT_PROMPT,
+                input: asked,
+                expected: Expected::Edits,
+                remote_allowed: input.context.iter().all(|e| truthy(e.get("remote"))),
+                owner: false,
+                conversation: None,
+                team: false,
+                worktree: Some(&directory),
+            };
+            let proposal = model.run(turn, cancel).await?;
+            checkpoint.insert("proposal".to_owned(), proposal.to_serde());
             saved.save(&Value::Object(checkpoint.clone())).await?;
-            sha
         }
-    };
-    if checkpoint.get("verified") != Some(&Value::Bool(true)) {
-        git(&directory, &["diff", "--check", &scope.base, &sha], cancel).await?;
-        if !scope.verify.is_empty() {
-            verify_worktree(&scope.verify, &directory, input.home, cancel).await?;
+        let plan = checkpoint.get("proposal").cloned().unwrap_or(Value::Null);
+        let changes = plan["changes"].as_array().cloned().unwrap_or_default();
+        let criteria = plan["criteria"].clone();
+        if plan["ready"] != true
+            || changes.is_empty()
+            || criteria.as_array().is_none_or(Vec::is_empty)
+        {
+            return Ok(
+                json!({ "summary": plan["summary"], "criteria": criteria, "ready": false, "base": scope.base, "files": scope.files }),
+            );
         }
-        let status = ["status", "--porcelain", "--untracked-files=no"];
-        let untouched = git(&directory, &["rev-parse", "HEAD"], cancel).await? == sha
-            && git(&directory, &status, cancel).await?.is_empty();
-        require(untouched, 409, "La verificación modificó la revisión")?;
-        checkpoint.insert("verified".to_owned(), Value::Bool(true));
-        saved.save(&Value::Object(checkpoint.clone())).await?;
-    }
-    let names = [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--name-only",
-        &scope.base,
-        &sha,
-    ];
-    let changed = git(&directory, &names, cancel).await?;
-    let changed: Vec<&str> = changed.split('\n').collect();
-    let verification = if scope.verify.is_empty() {
-        json!(["git", "diff", "--check", scope.base, sha])
-    } else {
-        json!(scope.verify)
-    };
-    Ok(json!({
-        "summary": plan["summary"],
-        "criteria": criteria,
-        "base": scope.base,
-        "sha": sha,
-        "branch": format!("assistant/{}", input.id),
-        "worktree": directory.to_string_lossy(),
-        "files": changed,
-        "allowed_files": scope.files,
-        "verified": true,
-        "verification": verification,
-    }))
+        let sha = match sha {
+            Some(sha) => sha,
+            None => {
+                let sha = commit(&input, &directory, &originals, &changes, cancel).await?;
+                checkpoint.insert("sha".to_owned(), json!(sha));
+                saved.save(&Value::Object(checkpoint.clone())).await?;
+                sha
+            }
+        };
+        if checkpoint.get("verified") != Some(&Value::Bool(true)) {
+            git(&directory, &["diff", "--check", &scope.base, &sha], cancel).await?;
+            if !scope.verify.is_empty() {
+                verify_worktree(&scope.verify, &directory, input.home, cancel).await?;
+            }
+            let status = ["status", "--porcelain", "--untracked-files=no"];
+            let untouched = git(&directory, &["rev-parse", "HEAD"], cancel).await? == sha
+                && git(&directory, &status, cancel).await?.is_empty();
+            require(untouched, 409, "La verificación modificó la revisión")?;
+            checkpoint.insert("verified".to_owned(), Value::Bool(true));
+            saved.save(&Value::Object(checkpoint.clone())).await?;
+        }
+        let names = [
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            &scope.base,
+            &sha,
+        ];
+        let changed = git(&directory, &names, cancel).await?;
+        let changed: Vec<&str> = changed.split('\n').collect();
+        let verification = if scope.verify.is_empty() {
+            json!(["git", "diff", "--check", scope.base, sha])
+        } else {
+            json!(scope.verify)
+        };
+        Ok(json!({
+            "summary": plan["summary"],
+            "criteria": criteria,
+            "base": scope.base,
+            "sha": sha,
+            "branch": format!("assistant/{}", input.id),
+            "worktree": directory.to_string_lossy(),
+            "files": changed,
+            "allowed_files": scope.files,
+            "verified": true,
+            "verification": verification,
+        }))
+    })
 }
