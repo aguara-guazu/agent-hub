@@ -78,6 +78,28 @@ pub fn same_process(identity: &Identity) -> bool {
     start_time_of(identity.pid).as_deref() == Some(&identity.start)
 }
 
+/// Whether `ps` answers that the process of this identity is no longer there. A `ps` that fails
+/// says nothing about it, and neither do two start times written in another language than English:
+/// the same process reads differently under another locale.
+pub fn proven_gone(identity: &Identity) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-o", "lstart=", "-p", &identity.pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else { return false };
+    let found = String::from_utf8_lossy(&output.stdout);
+    match output.status.code() {
+        Some(0) => {
+            found.trim() != identity.start
+                && ps_time(found.trim()).is_some()
+                && ps_time(&identity.start).is_some()
+        }
+        Some(1) => found.trim().is_empty(),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Process {
     pub pid: u32,

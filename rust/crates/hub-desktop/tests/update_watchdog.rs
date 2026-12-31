@@ -54,7 +54,7 @@ mod app {
     use hub_desktop::update::health::{HealthDeps, StableHealth, confirm_when_healthy};
     use hub_desktop::update::journal::{self, Patch};
     use hub_desktop::update::recovery::{RecoveryDeps, recover_transaction};
-    use hub_desktop::update::watchdog::{same_process, start_time_of};
+    use hub_desktop::update::watchdog::{proven_gone, same_process, start_time_of};
     use serde_json::{Value, json};
 
     /// No app of a scenario outlives this.
@@ -103,6 +103,7 @@ mod app {
                 remove_tree: &|path| fs::remove_dir_all(path),
                 pid: self.me.pid,
                 alive: &same_process,
+                gone: &proven_gone,
                 log: &|line| self.note(line),
             });
             self.note(&format!("recovery {}", found.unwrap().name()));
@@ -293,7 +294,7 @@ mod scenarios {
     use hub_desktop::update::contract::{Identity, Phase};
     use hub_desktop::update::journal::{self, Patch};
     use hub_desktop::update::recovery::{Recovery, RecoveryDeps, recover_transaction};
-    use hub_desktop::update::watchdog::{self, Prepare, list_processes, same_process};
+    use hub_desktop::update::watchdog::{self, Prepare, list_processes, proven_gone, same_process};
     use serde_json::{Value, json};
 
     use super::common::repository;
@@ -834,6 +835,7 @@ exit $code
             remove_tree: &|path| fs::remove_dir_all(path),
             pid: std::process::id(),
             alive: &same_process,
+            gone: &proven_gone,
             log: &|_| {},
         })
         .unwrap()

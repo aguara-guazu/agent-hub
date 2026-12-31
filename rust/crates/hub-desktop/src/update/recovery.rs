@@ -3,6 +3,9 @@
 //! It only removes what a valid journal points at, `<bundle>.incoming-<transaction>`, and only when
 //! the versions of both paths say on which side each one was left. Anything else is ambiguous:
 //! nothing is removed and no health is declared.
+//!
+//! One case differs from 1.0.3, which keeps it for ever and prepares no further update: a
+//! transaction whose exchange never began, found by another version than the one that staged it.
 
 use std::fs;
 use std::io;
@@ -58,6 +61,8 @@ pub struct RecoveryDeps<'a> {
     /// Of this app, for the start marker after a rollback.
     pub pid: u32,
     pub alive: &'a dyn Fn(&Identity) -> bool,
+    /// Proven not to exist: a process that could not be inspected is not gone.
+    pub gone: &'a dyn Fn(&Identity) -> bool,
     pub log: &'a dyn Fn(&str),
 }
 
@@ -131,6 +136,17 @@ impl Pending<'_> {
         }
         self.clear().map_err(|error| error.to_string())?;
         Ok(true)
+    }
+
+    /// The app was replaced without the updater: what runs is what is installed and no watchdog
+    /// is left. A phase past `staged` without a recorded watchdog cannot be checked.
+    fn replaced_outside(&self) -> bool {
+        let installed = Path::new(&self.transaction.paths.installed);
+        bundle_version(installed).as_deref() == Some(self.deps.version)
+            && match &self.transaction.watchdog {
+                Some(watchdog) => (self.deps.gone)(watchdog),
+                None => self.transaction.phase == Phase::Staged,
+            }
     }
 
     fn cleaned_or_ambiguous(&self) -> Result<Recovery, String> {
@@ -228,7 +244,13 @@ impl Pending<'_> {
         Ok(match transaction.phase {
             // The exchange never began: what is beside the bundle is a prepared download.
             Phase::Staged | Phase::WatchdogReady => {
-                if running != from {
+                if running != from && self.replaced_outside() {
+                    let id = &transaction.id;
+                    (deps.log)(&format!(
+                        "[updater] v{running} no es la que preparó el stage de v{to} y no queda vigía; se descarta la transacción {id}"
+                    ));
+                    self.cleaned_or_ambiguous()?
+                } else if running != from {
                     self.ambiguous("la app que corre no es la que preparó el stage")
                 } else if bundle_version(installed).as_ref() != Some(from) {
                     self.ambiguous("el bundle instalado no es la versión anterior")

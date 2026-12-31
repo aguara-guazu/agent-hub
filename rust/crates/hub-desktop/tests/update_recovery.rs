@@ -30,7 +30,7 @@ use hub_desktop::update::journal::{self, Journal};
 use hub_desktop::update::lease::{DrainClient, DrainLease, DrainPorts, Request};
 use hub_desktop::update::probe::probe_memory_mcp;
 use hub_desktop::update::recovery::{RecoveryDeps, recover_transaction};
-use hub_desktop::update::watchdog::start_time_of;
+use hub_desktop::update::watchdog::{proven_gone, ps_time, start_time_of};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -269,6 +269,132 @@ fn without_system_errors(mut found: Value) -> Value {
     found
 }
 
+/// The cases where the port closes a transaction that 1.0.3 keeps.
+fn replaced_outside(case: &Case) -> bool {
+    let unverified = match case.phase {
+        Some(Phase::Staged) => matches!(case.watchdog, "none" | "dead"),
+        Some(Phase::WatchdogReady) => case.watchdog == "dead",
+        _ => false,
+    };
+    unverified
+        && case.running == TO
+        && matches!(case.layout, "swapped" | "gone-new")
+        && case.extra.is_empty()
+}
+
+/// The recovery of a version installed by hand over a prepared update, and each condition that is
+/// missing for it.
+#[test]
+fn closes_what_an_installation_by_hand_left_behind() {
+    let base = Case {
+        phase: Some(Phase::WatchdogReady),
+        layout: "swapped",
+        running: TO,
+        watchdog: "dead",
+        state: "present",
+        extra: "",
+    };
+    let staged = Case {
+        phase: Some(Phase::Staged),
+        watchdog: "none",
+        ..base.clone()
+    };
+    let cases = [
+        ("every condition", base.clone(), "cleaned"),
+        ("staged, before any watchdog", staged, "cleaned"),
+        (
+            "another phase",
+            Case {
+                phase: Some(Phase::SwapIntent),
+                ..base.clone()
+            },
+            "monitor",
+        ),
+        (
+            "a living watchdog",
+            Case {
+                watchdog: "alive",
+                ..base.clone()
+            },
+            "ambiguous",
+        ),
+        (
+            "a watchdog that cannot be inspected",
+            Case {
+                watchdog: "unknown",
+                ..base.clone()
+            },
+            "ambiguous",
+        ),
+        (
+            "no record of the watchdog it needs",
+            Case {
+                watchdog: "none",
+                ..base.clone()
+            },
+            "ambiguous",
+        ),
+        (
+            "run by the version that staged it",
+            Case {
+                running: FROM,
+                ..base.clone()
+            },
+            "ambiguous",
+        ),
+        (
+            "another bundle installed than the one that runs",
+            Case {
+                running: "1.2.0",
+                ..base
+            },
+            "ambiguous",
+        ),
+    ];
+    for (name, case, expected) in cases {
+        let install = build(&case);
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let found = recover_transaction(&RecoveryDeps {
+            state_dir: &install.state_dir,
+            update_dir: &install.update_dir,
+            installed: &installed,
+            version: case.running,
+            remove_tree: &|path| fs::remove_dir_all(path),
+            pid: std::process::id(),
+            alive: &|_| case.watchdog == "alive",
+            gone: &|_| case.watchdog == "dead",
+            log: &|_| {},
+        })
+        .unwrap();
+        assert_eq!(found.name(), expected, "{name}");
+        let kept = expected != "cleaned";
+        assert_eq!(
+            journal::journal_file(&install.update_dir).exists(),
+            kept,
+            "{name}"
+        );
+        assert_eq!(install.incoming.exists(), kept, "{name}");
+        assert!(install.installed.exists(), "{name}");
+    }
+}
+
+#[test]
+fn only_an_answer_of_ps_proves_a_process_gone() {
+    let living = sleeper("5");
+    assert!(!proven_gone(&living));
+    let reused = |start: &str| Identity {
+        start: start.to_owned(),
+        pid: living.pid,
+    };
+    // Under another language than English a reused pid cannot be told apart.
+    assert_eq!(
+        proven_gone(&reused("Thu Jan 1 00:00:00 2026")),
+        ps_time(&living.start).is_some()
+    );
+    assert!(!proven_gone(&reused("jue. 1 ene. 00:00:00 2026")));
+    assert!(proven_gone(&nobody()));
+}
+
 #[test]
 fn recovers_as_the_reference() {
     let cases = cases();
@@ -323,6 +449,7 @@ fn recovers_as_the_reference() {
             remove_tree: &remove,
             pid,
             alive: &|identity| case.watchdog == "alive" && identity.pid == WATCHDOG,
+            gone: &|identity| case.watchdog == "dead" && identity.pid == WATCHDOG,
             log: &log,
         });
         let root = install.root.0.to_str().unwrap();
@@ -338,6 +465,17 @@ fn recovers_as_the_reference() {
             }
             Err(error) => json!({ "error": steady(&error, root), "logs": logs }),
         };
+        if replaced_outside(case) {
+            assert_eq!(ours["result"], "cleaned", "{case:?}");
+            assert_eq!(expected[index]["result"], "ambiguous", "{case:?}");
+            assert!(!install.incoming.exists(), "{case:?}");
+            assert!(
+                !journal::journal_file(&install.update_dir).exists(),
+                "{case:?}"
+            );
+            assert!(install.installed.exists(), "{case:?}");
+            continue;
+        }
         let other = theirs[index].root.0.to_str().unwrap();
         let reference: Value =
             serde_json::from_str(&steady(&expected[index].to_string(), other)).unwrap();
