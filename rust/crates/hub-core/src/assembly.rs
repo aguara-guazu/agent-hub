@@ -260,7 +260,7 @@ fn modules(
         web.clone(),
     ));
     let around_schedules = (&book, &jira, &effects);
-    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, around_schedules);
+    let (schedules, clock) = schedules(&chat, &fleet.teams(), wiring, outside, around_schedules);
     let kicked = Arc::downgrade(&clock);
     effects.on_approved(move || {
         if let Some(clock) = kicked.upgrade() {
@@ -351,10 +351,11 @@ fn fleet(chat: &Chat, wiring: &Wiring, outside: &Outside, book: &Book) -> Fleet 
 fn schedules(
     chat: &Chat,
     teams: &Teams,
-    store: &Store,
+    wiring: &Wiring,
     outside: &Outside,
     (book, jira, effects): (&Book, &Arc<dyn JiraGuard>, &Arc<CoreEffects>),
 ) -> (Arc<Schedules>, Arc<Clock>) {
+    let store = &wiring.store;
     let zone: Zone = Arc::new(|| system_zone().name().to_owned());
     let (git, teams) = (Arc::new(InstalledGit), Arc::new(teams.clone()));
     let settings = book.store.clone();
@@ -398,6 +399,7 @@ fn schedules(
         processes: outside.processes.clone(),
         teams: Some(teams.clone()),
         events: None,
+        admission: Some(wiring.admission.clone()),
         owner_id: book.owner.clone(),
     };
     let clock = Clock::new(store.clone(), templates.clone(), zone.clone(), ports);

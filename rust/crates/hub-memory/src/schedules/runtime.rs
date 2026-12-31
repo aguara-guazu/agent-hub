@@ -29,6 +29,7 @@ use crate::cancel::{Cancel, CancelHandle};
 use crate::data::{Data, js, new_id, object, string, truthy};
 use crate::error::{Error, Result};
 use crate::module::{Busy, Reply};
+use crate::service::admission::Admission;
 use crate::sql::{self, json, jsons, one, text};
 use crate::store::Store;
 
@@ -58,6 +59,8 @@ pub struct Ports {
     pub processes: Arc<dyn Processes>,
     pub teams: Option<Arc<dyn Teams>>,
     pub events: Option<Arc<dyn RunEvents>>,
+    /// While it is closed nothing starts, and what is due waits for it.
+    pub admission: Option<Arc<Admission>>,
     pub owner_id: String,
 }
 
@@ -443,12 +446,18 @@ impl Runtime {
         });
     }
 
+    /// Whether nothing may start on its own.
+    fn is_held(&self, state: &State) -> bool {
+        let admission = self.ports.admission.as_ref();
+        state.paused || admission.is_some_and(|admission| admission.is_closed())
+    }
+
     /// Runs a periodic task now, unless it is running or nothing may start.
     pub fn kick_periodic(&self, name: &str) {
         let now = self.now();
         let enabled = self.enabled(ModuleId::Schedules);
         let mut state = locked(&self.state);
-        if !state.open || state.paused || !enabled {
+        if !state.open || self.is_held(&state) || !enabled {
             return;
         }
         let entry = state.periodic.iter_mut().find(|entry| entry.name == name);
@@ -620,8 +629,8 @@ impl Runtime {
     /// One pass: switches, zone, expiry, due occurrences, runnable runs and pending deliveries.
     pub async fn tick(self: &Arc<Self>) -> Result<()> {
         let _turn = self.ticking.lock().await;
-        // A paused clock writes nothing.
-        if locked(&self.state).paused {
+        // A held clock writes nothing.
+        if self.is_held(&locked(&self.state)) {
             return Ok(());
         }
         if !self.enabled(ModuleId::Schedules) {
@@ -653,7 +662,7 @@ impl Runtime {
         }
         {
             let mut state = locked(&self.state);
-            if !state.paused {
+            if !self.is_held(&state) {
                 for entry in &mut state.periodic {
                     if !entry.is_running() && now - entry.last >= entry.every_ms {
                         entry.launch(now);
@@ -860,7 +869,8 @@ impl Runtime {
         {
             let mut state = locked(&self.state);
             let id = &flight.run.id;
-            if !state.open || state.paused || !enabled || state.in_flight.contains_key(id) {
+            let held = !state.open || self.is_held(&state);
+            if held || !enabled || state.in_flight.contains_key(id) {
                 return;
             }
             state.in_flight.insert(id.clone(), flight.clone());

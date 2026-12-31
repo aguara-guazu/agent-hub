@@ -19,6 +19,7 @@ const { MemoryStore } = await load("store.js")
 const { ScheduleStore } = await load("schedules/schedule-store.js")
 const { ScheduleAdmin } = await load("schedules/schedule-admin.js")
 const { ScheduleRuntime } = await load("schedules/schedule-runtime.js")
+const { AdmissionGate } = await load("admission-gate.js")
 const { callScheduleTool } = await load("schedules/schedule-tools.js")
 const { summarizeReplyTick, summarizeActionTick } = await load("service.js")
 
@@ -53,7 +54,10 @@ const effects = {
 }
 const automation = { enabled: () => automations, moduleEnabled: (id) => !off.has(id), effects }
 const admin = new ScheduleAdmin({ store, db, zone, automationsEnabled: () => automations, deliveryAvailability: () => effects.deliveries.available() })
+const admission = new AdmissionGate()
+let door
 const runtime = new ScheduleRuntime({
+  admission,
   store, db, memory: new MemoryStore(db), automation, zone, tickMs: 1 << 30,
   usage: { async forCli(cli, model) { seen.push(["quota", cli, model]); return fake.quota ?? { status: "available", pools: [] } } },
   synthesizer: {
@@ -99,6 +103,13 @@ for (const step of JSON.parse(readFileSync(steps, "utf8"))) {
   else if ("automations" in step) automations = step.automations
   else if ("module" in step) step.on ? off.delete(step.module) : off.add(step.module)
   else if (step.fake) Object.assign(fake, step.fake)
+  else if (step.door === "closes") door = admission.close()
+  else if (step.door === "opens") admission.reopen(door)
+  else if (step.run === "actions") {
+    runtime.kickPeriodic("action_tick")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    answer = { seen }
+  }
   else if (step.process) processes.set(step.process, step.started)
   else if (step.tool) answer = await callScheduleTool(admin, step.tool, fill(step.args), step.agent).catch((error) => ({ error: error.message }))
   else {
