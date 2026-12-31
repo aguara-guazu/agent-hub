@@ -1,7 +1,7 @@
 //! What runs the local models on a file. `hub-memory` reads the files and runs ffprobe and ffmpeg;
 //! whoever implements this runs the models and gives the path of those two programs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cancel::Cancel;
 use crate::engines::LocalModel;
@@ -65,6 +65,34 @@ pub enum Embedded<'a> {
     },
 }
 
+/// Seconds of a track where somebody speaks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Seconds of a track that one voice holds. Voices count from one; zero is nobody in particular.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turn {
+    pub start: f64,
+    pub end: f64,
+    pub voice: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Voiceprint {
+    pub voice: u32,
+    pub seconds: f64,
+    pub embedding: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Diarization {
+    pub turns: Vec<Turn>,
+    pub voices: Vec<Voiceprint>,
+}
+
 /// A phrase of a transcription, in seconds from the start of its samples.
 #[derive(Clone, Debug)]
 pub struct Chunk {
@@ -109,4 +137,28 @@ pub trait MediaEngines: Send + Sync {
 
     /// Frees the memory of a model until it is used again.
     fn unload<'a>(&'a self, model: LocalModel, cancel: &'a Cancel) -> Reply<'a, (), JobFailure>;
+
+    /// `pcm` holds mono samples at 16 kHz as little-endian `f32`, here and in the two that follow.
+    /// A track a model cannot take fails with status 422.
+    fn detect_speech<'a>(
+        &'a self,
+        pcm: &'a Path,
+        cancel: &'a Cancel,
+    ) -> Reply<'a, Vec<Region>, JobFailure>;
+
+    /// The turns of each voice, with one voiceprint for each.
+    fn diarize<'a>(
+        &'a self,
+        pcm: &'a Path,
+        speech: Option<&'a [Region]>,
+        cancel: &'a Cancel,
+    ) -> Reply<'a, Diarization, JobFailure>;
+
+    /// The voiceprint of one speaker from those seconds; `None` when they are too few.
+    fn voiceprint<'a>(
+        &'a self,
+        pcm: &'a Path,
+        intervals: &'a [(f64, f64)],
+        cancel: &'a Cancel,
+    ) -> Reply<'a, Option<Vec<f64>>, JobFailure>;
 }
