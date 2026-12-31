@@ -204,6 +204,25 @@ fn known<'a>(names: &'a Names, connector: &str, channel: &str) -> Option<Option<
 }
 
 /// Channel names the ownership check of `config` cannot do without.
+/// What `work` reads, undoing what it writes: a save that is refused creates no profile.
+fn discarded<T>(
+    sql: &Transaction<'_>,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut read = None;
+    let undone = sql::savepoint(sql, |sql| {
+        read = Some(work(sql));
+        Err::<(), _>(ContractError::internal().into())
+    });
+    match read {
+        Some(read) => read,
+        // The savepoint could not begin.
+        None => Err(undone
+            .err()
+            .unwrap_or_else(|| ContractError::internal().into())),
+    }
+}
+
 async fn names_needed(
     store: &Store,
     identities: &dyn Identities,
@@ -213,24 +232,27 @@ async fn names_needed(
 ) -> Result<Names> {
     let (target, asked) = (project.to_owned(), config.clone());
     let pending = sql::write(&store.context.db, move |sql| {
-        let current = settings(sql, &target)?;
-        let mut pending = Vec::new();
-        if current.version != version
-            || !differs(&current.config, &asked)
-            || asked["active"] != Value::Bool(true)
-        {
-            return Ok(pending);
-        }
-        for watch in watches(&asked) {
-            let (connector, channel) = (
-                watch["connector_id"].as_str().unwrap_or_default(),
-                watch["channel"].as_str().unwrap_or_default(),
-            );
-            if channel_within_project(sql, &target, connector, channel, None)? == Within::ByName {
-                pending.push((connector.to_owned(), channel.to_owned()));
+        discarded(sql, |sql| {
+            let current = settings(sql, &target)?;
+            let mut pending = Vec::new();
+            if current.version != version
+                || !differs(&current.config, &asked)
+                || asked["active"] != Value::Bool(true)
+            {
+                return Ok(pending);
             }
-        }
-        Ok(pending)
+            for watch in watches(&asked) {
+                let (connector, channel) = (
+                    watch["connector_id"].as_str().unwrap_or_default(),
+                    watch["channel"].as_str().unwrap_or_default(),
+                );
+                if channel_within_project(sql, &target, connector, channel, None)? == Within::ByName
+                {
+                    pending.push((connector.to_owned(), channel.to_owned()));
+                }
+            }
+            Ok(pending)
+        })
     })
     .await?;
     let mut names = Names::new();

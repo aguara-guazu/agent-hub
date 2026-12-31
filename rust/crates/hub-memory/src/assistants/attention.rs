@@ -35,7 +35,7 @@ pub struct Exclude {
     pub jira: bool,
 }
 
-/// What the attention of a project reads from the rest of the assistants.
+/// What the attention and the work of a project read from the rest of the assistants.
 pub trait Desk: Send + Sync {
     /// Evidence of the project memory about a text.
     fn lookup<'a>(
@@ -53,7 +53,7 @@ pub trait Desk: Send + Sync {
     ) -> Reply<'a, Box<dyn Channel>, Error>;
     /// Whether the profile is still the one of `version`.
     fn current<'a>(&'a self, project: &'a str, version: f64) -> Reply<'a, bool, Error>;
-    /// What Jira says now about a case (`{kind, source, title, source_key}`) and a question.
+    /// What Jira says now about a case (`{kind, source, title, source_key}`, or null) and a question.
     fn live_evidence<'a>(
         &'a self,
         project: &'a str,
@@ -63,6 +63,9 @@ pub trait Desk: Send + Sync {
     ) -> Reply<'a, LiveEvidence, Error>;
     fn jira_enabled(&self) -> bool;
     fn contract_evidence<'a>(&'a self, project: &'a str) -> Reply<'a, Vec<JsValue>, Error>;
+    fn contracts_enabled(&self) -> bool;
+    /// What was finished and what is coming in a project with contracts.
+    fn activities<'a>(&'a self, project: &'a str) -> Reply<'a, Vec<JsValue>, Error>;
 }
 
 /// The watch of the profile that covers a Slack case.
@@ -502,6 +505,8 @@ impl Attention {
                 },
                 remote_allowed: remote,
                 owner: instruction.is_some(),
+                conversation: None,
+                team: true,
                 worktree: None,
             }
         };
