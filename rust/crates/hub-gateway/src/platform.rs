@@ -227,10 +227,13 @@ pub fn kill_tree(pid: u32, signal: Signal) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
+        use std::os::windows::process::CommandExt as _;
+
         let _ = (id, signal);
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
         let status = Command::new(format!("{root}\\System32\\taskkill.exe"))
             .args(["/pid", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
             .status()?;
         if status.success() {
             Ok(())
