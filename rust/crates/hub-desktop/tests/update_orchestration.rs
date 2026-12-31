@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -438,6 +439,8 @@ struct Scenario {
     quitting: bool,
     bridges: Value,
     publisher_keys: bool,
+    /// Whether a confirmed start removes what 1.0.x left.
+    drop_legacy: bool,
     /// Whether the updater of the port looks for updates at all.
     updater: bool,
     /// The installer on disk is not the one that was downloaded.
@@ -459,6 +462,7 @@ impl Scenario {
             quitting: false,
             bridges: json!(0),
             publisher_keys: false,
+            drop_legacy: false,
             updater: true,
             tampered: false,
             observe: 2000,
@@ -667,6 +671,7 @@ async fn port(scenario: &Scenario, side: &Side) -> Value {
         calls: fake.clone(),
         drain_secret: Secret::new("drain-secret"),
         publisher_keys: scenario.publisher_keys,
+        drop_legacy: scenario.drop_legacy,
         timing: Timing {
             poll: Duration::from_millis(10),
             stable: Duration::from_millis(30),
@@ -1147,4 +1152,86 @@ async fn rollbacks_as_the_reference() {
     };
     scenarios.push(unwatched);
     compare(scenarios).await;
+}
+
+/// A journal that is there and cannot be read.
+fn unreadable_seed(side: &Side, _: &Identity) {
+    fs::write(side.state_dir.join("update/transaction.json"), "{").unwrap();
+}
+
+/// A copy of the runtime of 1.0.x that `state.json` keeps as the previous one; gives its folder.
+fn electron_runtime(side: &Side) -> PathBuf {
+    if !side.state_dir.join("runtime/current").exists() {
+        side.runtime_copy();
+    }
+    let folder = side.state_dir.join("runtime/versions/1.0.3");
+    fs::create_dir_all(folder.join("Hub.app/Contents/Frameworks/Electron Framework.framework"))
+        .unwrap();
+    let found = fs::symlink_metadata(&folder).unwrap();
+    let owner = json!({
+        "dev": found.dev().to_string(),
+        "ino": found.ino().to_string(),
+        "version": "1.0.3",
+    });
+    fs::write(folder.join(".runtime-owner"), owner.to_string()).unwrap();
+    fs::write(
+        side.state_dir.join("runtime/state.json"),
+        json!({ "current": VERSION, "previous": "1.0.3" }).to_string(),
+    )
+    .unwrap();
+    folder
+}
+
+/// The cleanup of 1.0.x, which 1.0.3 has no part in.
+#[tokio::test(flavor = "multi_thread")]
+async fn drops_what_1_0_x_left_only_once_this_version_stays() {
+    let me = own_identity().await;
+    let ordinary: fn(&Side, &Identity) = |_, _| {};
+    for (name, seed, refused, drop, kept) in [
+        ("an ordinary start", ordinary, false, true, false),
+        (
+            "the version just installed",
+            installed_seed as _,
+            false,
+            true,
+            false,
+        ),
+        (
+            "a build that is not the package",
+            ordinary,
+            false,
+            false,
+            true,
+        ),
+        (
+            "a journal that cannot be read",
+            unreadable_seed as _,
+            false,
+            true,
+            true,
+        ),
+        (
+            "a version that can still go back",
+            installed_seed as _,
+            true,
+            true,
+            true,
+        ),
+    ] {
+        let mut scenario = Scenario::new(name, "bookkeeping");
+        scenario.routes = healthy();
+        if refused {
+            scenario.routes[ADMIT] = json!([{ "body": { "admitted": false } }]);
+        }
+        scenario.drop_legacy = drop;
+        let side = Side::new();
+        seed(&side, &me);
+        let cache = side.state_dir.join("GPUCache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(side.state_dir.join("Local State"), "{}").unwrap();
+        let runtime = electron_runtime(&side);
+        port(&scenario, &side).await;
+        assert_eq!(cache.exists(), kept, "{name}");
+        assert_eq!(runtime.exists(), kept, "{name}");
+    }
 }

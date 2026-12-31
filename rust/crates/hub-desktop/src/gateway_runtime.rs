@@ -611,6 +611,26 @@ pub struct Collect<'a> {
 /// Removes the copies that are not in force, previous or asked for, and that no process uses; gives
 /// their names. With a state that cannot be read, or a recent evidence of one, nothing is removed.
 pub async fn collect(collect: Collect<'_>) -> Result<Vec<String>, Error> {
+    sweep(collect, false).await
+}
+
+/// [`collect`] that also drops the copies of 1.0.x, kept or previous as they are: after a
+/// confirmed start nothing goes back to them. The one in force and the ones in use stay.
+pub async fn collect_without_electron(collect: Collect<'_>) -> Result<Vec<String>, Error> {
+    sweep(collect, true).await
+}
+
+/// Whether the copy in the folder is of the Electron app.
+fn holds_electron(folder: &Path) -> bool {
+    names(folder).unwrap_or_default().iter().any(|name| {
+        let framework = folder
+            .join(name)
+            .join("Contents/Frameworks/Electron Framework.framework");
+        fs::symlink_metadata(framework).is_ok_and(|found| found.is_dir())
+    })
+}
+
+async fn sweep(collect: Collect<'_>, drop_electron: bool) -> Result<Vec<String>, Error> {
     let paths = runtime_paths(collect.state_dir);
     let state = read_state(collect.state_dir)?;
     let evidence: Vec<String> = names(&paths.root)
@@ -663,7 +683,8 @@ pub async fn collect(collect: Collect<'_>) -> Result<Vec<String>, Error> {
     }
     for entry in names(&paths.versions).unwrap_or_default() {
         let path = paths.versions.join(&entry);
-        if kept(&entry) || !is_own(&path, &entry) {
+        let replaced = drop_electron && entry != *current && holds_electron(&path);
+        if (kept(&entry) && !replaced) || !is_own(&path, &entry) {
             continue;
         }
         let droppable = if entry.contains(".tmp-") {

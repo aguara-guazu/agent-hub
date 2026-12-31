@@ -689,6 +689,82 @@ async fn ends_on_a_signal_of_the_system_as_the_reference() {
     .await;
 }
 
+/// A socket of a running app; its path has to be short.
+struct Listening {
+    socket: PathBuf,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+/// The lock that the Electron app of 1.0.x leaves in its data folder while it runs.
+fn locked(state: &Path) -> Listening {
+    let socket = PathBuf::from(format!(
+        "/tmp/hd-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::os::unix::fs::symlink(&socket, state.join("SingletonSocket")).unwrap();
+    std::os::unix::fs::symlink("elsewhere-1", state.join("SingletonLock")).unwrap();
+    Listening {
+        socket,
+        _listener: listener,
+    }
+}
+
+/// 1.0.3 has its own single instance; this is the one between it and this app.
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_start_over_a_1_0_x_that_runs() {
+    let _others = SIGNALS.read().await;
+    let message = "Hay una versión anterior de Agent Hub abierta. Cerrala y volvé a abrir la \
+                   aplicación.";
+    for (arguments, told) in [(json!([]), true), (json!(["--hidden"]), false)] {
+        let scenario = json!({ "core": {}, "args": arguments, "steps": [] });
+        let side = side(&scenario);
+        let _running = locked(&side.state);
+        let port = free_port();
+        let since = Instant::now();
+        run(&scenario, &side, port).await;
+        assert!(since.elapsed() < Duration::from_secs(10), "no wait");
+        let events = left(&side, port)["events"].clone();
+        let box_of_the_error = json!(["app", "error_box", "Agent Hub", message]).to_string();
+        let exit = json!(["app", "exit", 0]).to_string();
+        let wanted = if told {
+            json!([box_of_the_error, exit])
+        } else {
+            json!([exit])
+        };
+        assert_eq!(events, wanted);
+        assert!(
+            !side.state.join("logs").exists(),
+            "nothing is written over it"
+        );
+    }
+
+    // The app of an update can still be ending: it is waited for.
+    let scenario = json!({ "core": {}, "args": ["--updated"], "steps": [started(), ["force"]] });
+    let side = side(&scenario);
+    let running = locked(&side.state);
+    let ending = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(running);
+    });
+    let port = free_port();
+    let since = Instant::now();
+    run(&scenario, &side, port).await;
+    ending.await.unwrap();
+    assert!(since.elapsed() >= Duration::from_secs(1));
+    assert!(
+        left(&side, port)["events"]
+            .to_string()
+            .contains("modules start")
+    );
+}
+
 fn found<'a>(arguments: &[&'a str]) -> Option<Vec<&'a str>> {
     hub_desktop::entry::headless_arguments(arguments).map(<[&str]>::to_vec)
 }

@@ -131,8 +131,10 @@ async fn supervises_as_the_reference() {
             fast.clone(),
             json!([["start"], ["log", "ready"], ["start"], ["stop"], ["stop"]]),
         ),
+        // It ignores the termination, so only the forced kill of `stop` ends it early; the
+        // count ends it when the test is cut before that.
         shell(
-            "trap '' TERM; echo ready; while :; do sleep 0.02; done",
+            "trap '' TERM; echo ready; i=0; while [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done",
             fast.clone(),
             json!([["start"], ["log", "ready"], ["stop"]]),
         ),
