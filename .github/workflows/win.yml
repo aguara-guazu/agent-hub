@@ -17,9 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - tests: -p hub-fleet --test fleet
-          - tests: -p hub-desktop --test lifecycle
           - tests: -p hub-store
+          - tests: -p hub-core
+          - tests: -p hub-memory
+          - tests: --workspace --exclude hub-app --exclude hub-capture --exclude hub-store --exclude hub-core --exclude hub-memory
     runs-on: windows-latest
     timeout-minutes: 60
     env:
