@@ -27,6 +27,14 @@ const off = new Set()
 let script = {}
 let calls = []
 const call = (name, value) => calls.push([name, value])
+let notion = []
+let holding
+const notionRead = async (tool) => {
+  call("notion", { tool })
+  const next = notion.shift()
+  if (!next) throw new Error("sin respuesta")
+  return next
+}
 const model = {
   async run(role, project, config, prompt, input, schema, remoteAllowed, ...rest) {
     const asked = { role, project, prompt, input, remoteAllowed }
@@ -36,6 +44,11 @@ const model = {
       asked.team = rest[1]?.team ?? true
     }
     call("model", asked)
+    const name = talking ? "chat" : input.objective === undefined ? "assessment" : "work"
+    if (script.hold === name) {
+      holding()
+      await new Promise((resume) => rest[0].addEventListener("abort", resume, { once: true }))
+    }
     const answer = talking ? script.chat : input.objective === undefined ? script.assessment : script.work
     if (!answer) throw new Error("sin respuesta")
     return answer
@@ -84,6 +97,7 @@ const prs = async (repo) => {
 const resident = new Resident(
   db, model, lookup, access, (id) => !off.has(id), () => new Date(), prs, undefined, undefined, reader,
   async (project, issues) => call("mirror", { project, keys: issues.map((issue) => issue.key) }),
+  notionRead,
 )
 
 async function found(table, column, value) {
@@ -122,6 +136,16 @@ async function run(step) {
     return await overviewChat(resident, input)
   }
   if (step.shadow) return await resident.shadow(step.shadow.project, step.shadow.profile)
+  if (step.interrupt !== undefined) {
+    const waiting = new Promise((resume) => (holding = resume))
+    const cycle = resident.tick(step.interrupt)
+    const asked = await Promise.race([waiting.then(() => true), cycle.then(() => false)])
+    if (!asked) throw new Error("the model is never asked")
+    await resident.stop()
+    await cycle
+    return null
+  }
+  if (step.activities) return await resident.contracts.activities(step.activities)
   if (step.status) return await resident.modelStatus()
   await resident.stop()
   return null
@@ -130,6 +154,7 @@ async function run(step) {
 for (const step of JSON.parse(readFileSync(steps, "utf8"))) {
   script = structuredClone(step.script ?? {})
   calls = []
+  notion = [...(script.notion ?? [])]
   let answer
   try {
     answer = (await run(step)) ?? null

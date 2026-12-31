@@ -4,11 +4,12 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{context, fixtures, repository};
 use hub_contracts::ContractError;
@@ -20,6 +21,7 @@ use hub_memory::assistants::jira::{AssistantJira, LiveEvidence, LiveIssue};
 use hub_memory::assistants::model::{AgentModel, Expected, Turn};
 use hub_memory::assistants::notifications::{Enabled, NotificationQueue};
 use hub_memory::assistants::notion::ContractTracker;
+use hub_memory::assistants::notion_reader::{NotionRead, Tool};
 use hub_memory::assistants::portfolio::{Identities, Origins, SlackAccount};
 use hub_memory::assistants::project_model::{Gap, LOCAL_MODEL_REQUIRED, MODEL_REQUIRED};
 use hub_memory::assistants::runtime::{Mirror, ModelGaps, Outside, Parts, Resident, Wake};
@@ -41,6 +43,10 @@ struct World {
     off: Mutex<HashSet<String>>,
     script: Mutex<Value>,
     calls: Mutex<Vec<Value>>,
+    /// The answers Notion still has to give.
+    notion: Mutex<VecDeque<Value>>,
+    /// Set while a turn of the model waits to be cancelled.
+    holding: AtomicBool,
 }
 
 impl World {
@@ -88,7 +94,7 @@ impl AgentModel for World {
         Box::pin(async move { Ok(outside) })
     }
 
-    fn run<'a>(&'a self, turn: Turn<'a>, _: &'a Cancel) -> Reply<'a, JsValue, Error> {
+    fn run<'a>(&'a self, turn: Turn<'a>, cancel: &'a Cancel) -> Reply<'a, JsValue, Error> {
         let mut asked = json!({ "role": turn.role, "project": turn.project, "prompt": turn.prompt, "input": turn.input.to_serde(), "remoteAllowed": turn.remote_allowed });
         if matches!(turn.expected, Expected::Chat) {
             asked["conversation"] = json!(turn.conversation);
@@ -103,7 +109,12 @@ impl AgentModel for World {
             _ => "assessment",
         };
         let answer = self.script()[name].clone();
+        let held = self.script()["hold"] == name;
         Box::pin(async move {
+            if held {
+                self.holding.store(true, Ordering::SeqCst);
+                cancel.cancelled().await;
+            }
             match answer.is_null() {
                 true => Err(refused(500, "sin respuesta")),
                 false => Ok(JsValue::from(&answer)),
@@ -196,6 +207,7 @@ impl Channel for Threads {
 struct Sources {
     world: Arc<World>,
     jira: Arc<AssistantJira>,
+    contracts: Arc<ContractTracker>,
 }
 
 impl Desk for Sources {
@@ -255,14 +267,22 @@ impl Desk for Sources {
     fn jira_enabled(&self) -> bool {
         self.world.on("connections") && self.world.on("mcp")
     }
-    fn contract_evidence<'a>(&'a self, _: &'a str) -> Reply<'a, Vec<JsValue>, Error> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn contract_evidence<'a>(&'a self, project: &'a str) -> Reply<'a, Vec<JsValue>, Error> {
+        Box::pin(async move { self.contracts.evidence(project).await })
     }
     fn contracts_enabled(&self) -> bool {
-        false
+        self.contracts.enabled()
     }
-    fn activities<'a>(&'a self, _: &'a str) -> Reply<'a, Vec<JsValue>, Error> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn activities<'a>(&'a self, project: &'a str) -> Reply<'a, Vec<JsValue>, Error> {
+        Box::pin(async move { self.contracts.activities(project).await })
+    }
+}
+
+impl NotionRead for World {
+    fn read<'a>(&'a self, tool: Tool, _: &'a Value, _: &'a Cancel) -> Reply<'a, Value, Error> {
+        self.call("notion", json!({ "tool": tool.name() }));
+        let next = self.notion.lock().unwrap().pop_front();
+        Box::pin(async move { next.ok_or_else(|| refused(500, "sin respuesta")) })
     }
 }
 
@@ -341,16 +361,29 @@ impl Wake for World {
     fn keep(&self, _: bool) {}
 }
 
-fn resident(store: &Store, world: &Arc<World>, directory: &Path) -> Arc<Resident> {
+fn resident(
+    store: &Store,
+    world: &Arc<World>,
+    directory: &Path,
+) -> (Arc<Resident>, Arc<ContractTracker>) {
     let switches = world.clone();
     let enabled: Enabled = Arc::new(move |id: &str| switches.on(id));
     let jira = Arc::new(AssistantJira::new(
         store.clone(),
         Some(world.clone() as Arc<dyn JiraReader>),
     ));
+    let open = world.clone();
+    let modules = move || {
+        ["assistants", "memory", "connections", "mcp"]
+            .iter()
+            .all(|id| open.on(id))
+    };
+    let notion = Some(world.clone() as Arc<dyn NotionRead>);
+    let contracts = ContractTracker::new(store.clone(), notion, Arc::new(modules));
     let desk: Arc<dyn Desk> = Arc::new(Sources {
         world: world.clone(),
         jira: jira.clone(),
+        contracts: contracts.clone(),
     });
     let parts = Parts {
         desk: desk.clone(),
@@ -363,7 +396,7 @@ fn resident(store: &Store, world: &Arc<World>, directory: &Path) -> Arc<Resident
             directory.to_owned(),
         )),
         jira,
-        contracts: ContractTracker::new(store.clone(), None, Arc::new(|| false)),
+        contracts: contracts.clone(),
         notifications: Arc::new(NotificationQueue::new(store.clone(), enabled.clone(), None)),
     };
     let outside = Outside {
@@ -374,7 +407,8 @@ fn resident(store: &Store, world: &Arc<World>, directory: &Path) -> Arc<Resident
         origins: Origins::new(world.clone(), world.clone()),
         wake: world.clone(),
     };
-    Resident::new(store.clone(), enabled, parts, outside)
+    let resident = Resident::new(store.clone(), enabled, parts, outside);
+    (resident, contracts)
 }
 
 /// A text without the identifiers drawn at random.
@@ -463,11 +497,14 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
     context.clock = world.clone();
     let db = context.db.clone();
     let store = Store::new(context);
-    let resident = resident(&store, &world, memory);
+    let (resident, contracts) = resident(&store, &world, memory);
     let mut answers = Vec::new();
     for step in steps {
         *world.script.lock().unwrap() = step["script"].clone();
         world.calls.lock().unwrap().clear();
+        world.holding.store(false, Ordering::SeqCst);
+        let notion = step["script"]["notion"].as_array().cloned();
+        *world.notion.lock().unwrap() = notion.into_iter().flatten().collect();
         let answer: Result<JsValue, Error> = async {
             if let Some(time) = step["clock"].as_str() {
                 world.now.store(parse_date(time).unwrap(), Ordering::SeqCst);
@@ -517,6 +554,19 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
             } else if let Some(asked) = step.get("shadow") {
                 let project = asked["project"].as_str().unwrap();
                 return resident.shadow(project, asked["profile"].clone()).await;
+            } else if let Some(force) = step["interrupt"].as_bool() {
+                let running = resident.clone();
+                let cycle = tokio::spawn(async move { running.tick(force).await });
+                let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                    while !world.holding.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                });
+                assert!(waited.await.is_ok(), "the model is never asked");
+                resident.stop().await;
+                cycle.await.unwrap()?;
+            } else if let Some(project) = step["activities"].as_str() {
+                return Ok(JsValue::Array(contracts.activities(project).await?));
             } else if step["status"] == true {
                 return Ok(JsValue::from(&resident.model_status().await?));
             } else {
@@ -549,6 +599,10 @@ fn sql(query: impl Into<String>) -> Value {
 
 fn clock(at: &str) -> Value {
     json!({ "clock": format!("2026-09-07T{at}:00.000Z") })
+}
+
+fn next_day(at: &str) -> Value {
+    json!({ "clock": format!("2026-09-08T{at}:00.000Z") })
 }
 
 fn tick(force: bool, script: Value) -> Value {
@@ -960,6 +1014,82 @@ fn talks(profile: &Value, board: &Value, assessment: &Value, done: &Value) -> Ve
     steps
 }
 
+/// A stop while the model answers, and two projects scanned at once.
+fn interruptions(board: &Value, assessment: &Value, done: &Value) -> Vec<Value> {
+    let followed = |active: bool| {
+        sql(format!(
+            "UPDATE assistant_profiles SET config=json_set(config,'$.active',json('{active}')) WHERE project_id='{GAMMA}'"
+        ))
+    };
+    let fresh = |root: &str, hold: &str| {
+        json!({ "jira": board, "assessment": assessment, "work": done, "hold": hold,
+            "roots": [root], "threads": { root: thread(root, "¿Seguimos?", "U5", false, root) } })
+    };
+    let mut steps = vec![followed(false), sql("DELETE FROM assistant_work")];
+    for (at, root, hold) in [
+        ("10:00", "1100.1", "assessment"),
+        ("10:05", "1200.1", "work"),
+    ] {
+        steps.extend([
+            next_day(at),
+            json!({ "interrupt": true, "script": fresh(root, hold) }),
+        ]);
+        steps.extend(dumps());
+    }
+    steps.extend([next_day("10:10"), tick(true, fresh("1300.1", ""))]);
+    steps.extend(dumps());
+    // Two projects with sources of their own: their calls compare as a set.
+    steps.push(followed(true));
+    steps.push(sql(format!(
+        "UPDATE connectors SET project_ids='[\"{ALFA}\",\"{GAMMA}\"]' WHERE id='{CONNECTOR}'"
+    )));
+    let watch = json!([{ "connector_id": CONNECTOR, "channel": "C11", "owner": "U11", "team": "T11", "colleagues": [] }]);
+    steps.push(sql(format!("UPDATE assistant_profiles SET config=json_set(config,'$.slack',json('{watch}'),'$.github_repos',json('[\"acme/web\"]')),source_overrides='{{\"slack\":{watch},\"github_repos\":[\"acme/web\"]}}' WHERE project_id='{GAMMA}'")));
+    steps.extend([next_day("10:20"), tick(true, fresh("1400.1", ""))]);
+    steps.extend(dumps());
+    steps.push(json!({ "status": true }));
+    steps
+}
+
+/// The finished tickets a project keeps, with and without contracts read from Notion.
+fn progress(assessment: &Value, done: &Value) -> Vec<Value> {
+    const BASE: &str = "collection://aaaaaaaa-1111-4111-8111-111111111111";
+    let page = |n: u32| format!("https://www.notion.so/Ficha-{n:08}111141118111111111111111");
+    let issues = [
+        issue("ABC-2", "Informe", "In Progress", "indeterminate"),
+        issue("ABC-3", "Cierre", "Done", "done"),
+    ];
+    let board = json!({ "pages": [{ "site": SITE, "issues": issues }] });
+    let quiet = |notion: Value| json!({ "jira": board, "assessment": assessment, "work": done, "notion": notion });
+    let schema = json!({ "Nombre": { "type": "title" }, "Área": { "type": "multi_select" }, "Cliente": { "type": "text" },
+        "Inicio": { "type": "date" }, "Fin": { "type": "date" }, "Prórroga": { "type": "date" }, "Cierre real": { "type": "date" } });
+    let document = format!(
+        "<data-source url=\"{{{{{BASE}}}}}\">\n<data-source-state>\n{}\n</data-source-state>\n</data-source>",
+        json!({ "schema": schema })
+    );
+    let described =
+        json!({ "text": document, "metadata": { "type": "database" }, "url": page(900) });
+    let contract = json!({ "url": page(101), "title": "Soporte", "area": "[\"DevOps\"]", "project": "Alfa", "start": "2026-01-01", "end": "2026-12-01", "extension": null, "closed": null });
+    let rows = json!({ "results": [contract], "has_more": false });
+    let policy = json!({ "version": 1, "config": { "notion_contracts": { "database": BASE, "areas": ["DevOps"], "area_property": "" } } });
+    let activities = json!({ "activities": ALFA });
+    let mut steps = vec![
+        next_day("10:30"),
+        tick(true, quiet(json!([]))),
+        activities.clone(),
+    ];
+    steps.push(sql(format!("INSERT INTO assistant_portfolio_policy(singleton,value) VALUES(1,'{policy}') ON CONFLICT(singleton) DO UPDATE SET value=excluded.value")));
+    steps.extend([
+        next_day("10:40"),
+        tick(true, quiet(json!([described, rows]))),
+    ]);
+    steps.push(activities.clone());
+    steps.extend(dumps());
+    steps.push(json!({ "changed": ALFA }));
+    steps.push(activities);
+    steps
+}
+
 fn steps() -> Vec<Value> {
     let profile = json!({ "active": true, "timezone": "UTC", "start": "09:00", "end": "18:00", "weekdays": [1, 2, 3, 4, 5], "jira_assignee_scope": "project", "github_repos": ["acme/web"],
         "slack": [{ "connector_id": CONNECTOR, "channel": "C11", "owner": "U11", "team": "T11", "colleagues": [] }] });
@@ -1132,6 +1262,8 @@ fn steps() -> Vec<Value> {
     steps.push(json!({ "scan": ALFA, "force": false, "script": script }));
     steps.extend(dumps());
     steps.extend(talks(&profile, &board, &assessment, &done));
+    steps.extend(interruptions(&board, &assessment, &done));
+    steps.extend(progress(&assessment, &done));
     steps.push(json!({ "off": ["assistants"] }));
     steps.push(json!({ "scan": ALFA, "force": true }));
     steps.push(tick(true, script));
