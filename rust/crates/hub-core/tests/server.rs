@@ -647,15 +647,25 @@ fn it_leaves_with_requests_in_course() {
 #[cfg(unix)]
 #[test]
 fn it_leaves_when_the_system_asks() {
-    let (pages, folder, port) = (Folder::new("end-pages"), Folder::new("end"), free_port());
-    let mut program = Program::start(ours(), &folder.0, &pages.0, port);
-    let mut side = Side::new(port, &folder.0);
-    side.enter();
-    let asked = Command::new("kill")
-        .arg(program.0.id().to_string())
-        .status();
-    assert!(asked.unwrap().success());
-    assert!(program.0.wait().unwrap().success());
+    let pages = Folder::new("end-pages");
+    // Whoever leaves may ask and be gone at once, in any order.
+    for gone_first in [false, true] {
+        let (folder, port) = (Folder::new("end"), free_port());
+        let mut program = Program::start(ours(), &folder.0, &pages.0, port);
+        let mut side = Side::new(port, &folder.0);
+        side.enter();
+        let _held = side.hold();
+        if gone_first {
+            drop(program.0.stdin.take());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let asked = Command::new("kill")
+            .arg(program.0.id().to_string())
+            .status();
+        assert!(asked.unwrap().success());
+        let ended = program.0.wait().unwrap();
+        assert!(ended.success(), "gone first: {gone_first}, {ended}");
+    }
 }
 
 /// The memory of 0.15.6, with a note.
