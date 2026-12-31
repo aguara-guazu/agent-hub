@@ -14,6 +14,7 @@ hmac.workspace = true
 hub-contracts.workspace = true
 hub-gateway.workspace = true
 hub-js.workspace = true
+hub-mcp.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -40,3 +41,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 
 [lints]
 workspace = true
+
+# The test binary is also the app inside the synthetic bundles.
+[[test]]
+name = "update_watchdog"
+harness = false
