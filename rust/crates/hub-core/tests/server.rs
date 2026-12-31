@@ -1546,8 +1546,7 @@ fn both_servers_run_what_is_scheduled() {
         ));
         asked.push(json!([format!("WAIT SELECT count(*)=1 FROM schedule_runs WHERE schedule_id='{{{{{name}}}}}' AND finished_at IS NOT NULL"), null]));
         asked.push(asks(&run_of(name)));
-        // The requests that wait for an answer are read from the decisions, that are not here yet.
-        asked.push(json!([format!("ROWS SELECT kind,title,replace(body_md,', pedidos sin responder','') FROM schedule_artifacts WHERE run_id=(SELECT id FROM schedule_runs WHERE schedule_id='{{{{{name}}}}}')"), null]));
+        asked.push(json!([format!("ROWS SELECT kind,title,body_md FROM schedule_artifacts WHERE run_id=(SELECT id FROM schedule_runs WHERE schedule_id='{{{{{name}}}}}')"), null]));
     }
     let spec = json!({ "cli": "claude_code", "model": "modelo", "effort": "high" });
     let document = json!({
