@@ -623,7 +623,9 @@ fn check(name: &str, steps: Vec<Value>) {
         };
         let pids = std::fs::read_to_string(folder.join("pids")).unwrap_or_default();
         let left: Vec<_> = pids.lines().filter(|pid| stand_in::is_alive(pid)).collect();
-        assert!(left.is_empty(), "{side} left {left:?} running");
+        // `taskkill` does not reach all of them.
+        let may_leave = cfg!(windows) && side == "theirs";
+        assert!(left.is_empty() || may_leave, "{side} left {left:?} running");
         let mut left = names(&folder.join("memory/cli-extraction"));
         // Only the first program that runs removes it.
         if steps
