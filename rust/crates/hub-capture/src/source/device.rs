@@ -113,15 +113,17 @@ impl Listening {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        if self.reads.is_some() {
-            // SAFETY: the function belongs to this device, and nobody else removes it.
-            unsafe {
+        // SAFETY: the function belongs to this device, and nobody else removes it.
+        let removed = self.reads.is_none()
+            || unsafe {
                 AudioDeviceStop(self.device, self.reads);
-                AudioDeviceDestroyIOProcID(self.device, self.reads);
-            }
+                AudioDeviceDestroyIOProcID(self.device, self.reads) == 0
+            };
+        // One that could not be removed may still be called, and then what it reads stays.
+        if removed {
+            // SAFETY: it came from `Box::into_raw`, and who read it was removed.
+            drop(unsafe { Box::from_raw(self.line) });
         }
-        // SAFETY: it came from `Box::into_raw`, and who read it was removed.
-        drop(unsafe { Box::from_raw(self.line) });
     }
 }
 
