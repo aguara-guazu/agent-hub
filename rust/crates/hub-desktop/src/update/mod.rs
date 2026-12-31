@@ -2,6 +2,8 @@
 //! of what is downloaded. The files are the ones of 1.0.3, which reads and writes them too when an
 //! update goes from it or back to it.
 
+pub mod apply;
+pub mod bookkeeping;
 pub mod contract;
 pub mod feed;
 pub mod health;

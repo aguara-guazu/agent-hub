@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use tokio::time::{Instant, timeout_at};
 
+use crate::stored_pdf::{File, Files};
 use crate::{BoxFuture, Error, http, lock};
 
 /// Bound of the whole handshake while the core shows no progress.
@@ -255,6 +256,36 @@ impl SessionCore {
         })
     }
 
+    /// The same with a client already made and no session yet.
+    pub fn with_client(base_url: String, client: reqwest::Client, login: Login) -> Self {
+        Self {
+            base_url,
+            client,
+            token: Mutex::new(None),
+            login,
+        }
+    }
+
+    /// Keeps a session obtained elsewhere.
+    pub fn adopt(&self, token: Secret) {
+        *lock(&self.token) = Some(token);
+    }
+
+    /// The session in use, asking for one when there is none.
+    pub async fn token(&self) -> Result<Secret, String> {
+        let known = lock(&self.token)
+            .as_ref()
+            .map(|token| Secret::new(token.expose()));
+        match known {
+            Some(token) => Ok(token),
+            None => self.renew_token().await,
+        }
+    }
+
+    pub async fn renew_token(&self) -> Result<Secret, String> {
+        self.renew().await.map(Secret::new)
+    }
+
     async fn renew(&self) -> Result<String, String> {
         let token = (self.login)().await?;
         let value = token.expose().to_owned();
@@ -296,6 +327,35 @@ impl Core for SessionCore {
             }
             let token = self.renew().await?;
             self.send(&call, &token).await
+        })
+    }
+}
+
+impl Files for SessionCore {
+    /// As long as it takes: a file may be large.
+    fn file(&self, path: String) -> BoxFuture<'_, Result<File, String>> {
+        Box::pin(async move {
+            let known = lock(&self.token)
+                .as_ref()
+                .map(|token| token.expose().to_owned());
+            let token = match known {
+                Some(token) => token,
+                None => self.renew().await?,
+            };
+            let url = format!("{}{path}", self.base_url);
+            let get = |token: &str| self.client.get(&url).bearer_auth(token).send();
+            let failed = |error: reqwest::Error| http::failure(&error);
+            let mut response = get(&token).await.map_err(failed)?;
+            if response.status().as_u16() == 401 {
+                response = get(&self.renew().await?).await.map_err(failed)?;
+            }
+            let disposition = response.headers().get("content-disposition");
+            let disposition = disposition.and_then(|value| Some(value.to_str().ok()?.to_owned()));
+            Ok(File {
+                status: response.status().as_u16(),
+                disposition,
+                data: response.bytes().await.map_err(failed)?.into(),
+            })
         })
     }
 }
