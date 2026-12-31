@@ -70,7 +70,7 @@ make_link "$R1" lan0 10.1.0.1/24 "$H1" eth0 10.1.0.2/24
 make_link "$R1" lan1 10.1.0.254/32 "$H1B" eth0 10.1.0.3/32
 make_link "$R2" lan0 10.2.0.1/24 "$H2" eth0 10.2.0.2/24
 
-for address in 203.0.113.10 203.0.113.11 203.0.113.12 203.0.113.13; do
+for address in $(seq -f 203.0.113.%g 10 23); do
   ip -n "$INET" addr add "$address/32" dev lo
 done
 
@@ -171,11 +171,11 @@ remove_pid() {
 
 start_bg "$INET" "$RUN_ROOT/logs/dht-bootstrap.log" node "$RIG/dht-node.mjs" 203.0.113.10 49737
 wait_file "$RUN_ROOT/logs/dht-bootstrap.log" 20 || { echo "bootstrap DHT did not start" >&2; exit 1; }
-for spec in '203.0.113.11 dht-1' '203.0.113.12 dht-2' '203.0.113.13 dht-3'; do
-  set -- $spec
-  start_bg "$INET" "$RUN_ROOT/logs/$2.log" node "$RIG/dht-node.mjs" "$1" 49737 203.0.113.10:49737
+# A router is told apart by what more than four of them see of it.
+for number in $(seq 1 13); do
+  start_bg "$INET" "$RUN_ROOT/logs/dht-$number.log" node "$RIG/dht-node.mjs" "203.0.113.$((10 + number))" 49737 203.0.113.10:49737
 done
-for log in "$RUN_ROOT"/logs/dht-[123].log; do wait_file "$log" 20 || { echo "DHT node failed: $log" >&2; exit 1; }; done
+for number in $(seq 1 13); do log="$RUN_ROOT/logs/dht-$number.log"; wait_file "$log" 20 || { echo "DHT node failed: $log" >&2; exit 1; }; done
 
 probe_nat() {
   router=$1; hostns=$2; private_ip=$3; public_ip=$4; mode=$5; label=$6

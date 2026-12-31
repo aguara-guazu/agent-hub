@@ -29,10 +29,6 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/reference
       - run: sudo apt-get update -q && sudo apt-get install -yq nftables conntrack iproute2 jq
-      # The networks alone, before what takes longer.
-      - run: >-
-          sudo env "PATH=$PATH" "AGENTHUB_REFERENCE=$AGENTHUB_REFERENCE" "RUN_ROOT=$RUNNER_TEMP/networks"
-          PEER=/bin/true "CASES= " sh -x rust/crates/hub-net/tests/nat/run.sh
       - run: cargo build -p hub-net --example nat_peer
         working-directory: rust
       - run: >-
@@ -42,7 +38,5 @@ jobs:
       - if: always()
         run: |
           sudo chmod -R a+rX "$RUNNER_TEMP/nat" || true
-          sudo chmod -R a+rX "$RUNNER_TEMP/networks"
-          tail -n +1 "$RUNNER_TEMP"/networks/*.tsv "$RUNNER_TEMP"/networks/logs/*.log "$RUNNER_TEMP"/networks/probes/*/*.log || true
           cat "$RUNNER_TEMP"/nat/*.tsv
           for log in "$RUNNER_TEMP"/nat/logs/run-*/*.log; do echo "== ${log#"$RUNNER_TEMP"/nat/logs/}"; cut -c1-160 "$log" | head -12; done
