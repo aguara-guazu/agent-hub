@@ -70,11 +70,9 @@ make_link "$R1" lan0 10.1.0.1/24 "$H1" eth0 10.1.0.2/24
 make_link "$R1" lan1 10.1.0.254/32 "$H1B" eth0 10.1.0.3/32
 make_link "$R2" lan0 10.2.0.1/24 "$H2" eth0 10.2.0.2/24
 
-ip -n "$INET" link add public type dummy
 for address in 203.0.113.10 203.0.113.11 203.0.113.12 203.0.113.13; do
-  ip -n "$INET" addr add "$address/32" dev public
+  ip -n "$INET" addr add "$address/32" dev lo
 done
-ip -n "$INET" link set public up
 
 ip netns exec "$INET" sysctl -qw net.ipv4.ip_forward=1
 for router in "$R1" "$R2"; do
@@ -83,8 +81,8 @@ for router in "$R1" "$R2"; do
 done
 ip -n "$H1" route add default via 10.1.0.1
 ip -n "$H1" route add 10.1.0.3/32 via 10.1.0.1
-ip -n "$H1B" route add 10.1.0.2/32 via 10.1.0.254 onlink
-ip -n "$H1B" route add default via 10.1.0.254 onlink
+ip -n "$H1B" route add 10.1.0.2/32 via 10.1.0.254 dev eth0 onlink
+ip -n "$H1B" route add default via 10.1.0.254 dev eth0 onlink
 ip -n "$R1" route add 10.1.0.3/32 dev lan1
 ip -n "$H2" route add default via 10.2.0.1
 ip -n "$R1" route add default via 198.18.1.1
