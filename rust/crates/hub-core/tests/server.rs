@@ -11,7 +11,7 @@ use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -2362,9 +2362,10 @@ fn both_servers_form_a_team_from_a_turn() {
         for program in ["codex", "kiro-cli"] {
             let script = format!(
                 "#!/bin/sh\ncase \"$*\" in\n*--version*|*--help*|*generate-json-schema*|*auth*) exec \
-                 '{node}' '{}' {program} \"$@\" ;;\nesac\nexec '{node}' '{}' {program} \"$@\"\n",
-                worker.display(),
-                engine.display()
+                 '{node}' '{worker}' {program} \"$@\" ;;\nesac\ncase \"$PWD\" in\n*/fleet-workspaces/*) exec \
+                 '{node}' '{worker}' {program} \"$@\" ;;\nesac\nexec '{node}' '{}' {program} \"$@\"\n",
+                engine.display(),
+                worker = worker.display(),
             );
             std::fs::write(temporary.join(program), script).unwrap();
         }
@@ -2397,11 +2398,17 @@ fn both_servers_form_a_team_from_a_turn() {
         let mut side = Side::new(port, &folder_path);
         side.enter();
         let made = json!({ "kind": "project", "title": "Faro", "data": {} });
-        let profile = json!({ "active": true, "roles": ["secretary"], "repository": repository });
+        let profile = json!({ "active": true, "repository": repository });
+        let other = json!({ "kind": "project", "title": "Otro", "data": {} });
         let asked = [
             json!(["POST /api/memory/call", { "operation": "create_entity", "input": made }, { "as": "owner", "save": { "faro": "/id" } }]),
+            json!(["POST /api/memory/call", { "operation": "create_entity", "input": other }, { "as": "owner", "save": { "other": "/id" } }]),
             person(
                 "PUT /api/assistants/projects/{{faro}}",
+                json!({ "version": 0, "config": profile }),
+            ),
+            person(
+                "PUT /api/assistants/projects/{{other}}",
                 json!({ "version": 0, "config": profile }),
             ),
             json!([
@@ -2409,14 +2416,51 @@ fn both_servers_form_a_team_from_a_turn() {
                 null
             ]),
             person(
+                "POST /api/assistants/projects/{{other}}/chat",
+                json!({ "text": "PRUEBA EQUIPO AJENO" }),
+            ),
+            person(
                 "POST /api/assistants/projects/{{faro}}/chat",
                 json!({ "text": "PRUEBA EQUIPO" }),
             ),
+            person(
+                "POST /api/assistants/projects/{{faro}}/chat",
+                json!({ "text": "PRUEBA EQUIPO APAGAR" }),
+            ),
+            person("PUT /api/modules/agents", json!({ "enabled": true })),
+            person(
+                "POST /api/assistants/projects/{{faro}}/chat",
+                json!({ "text": "PRUEBA EQUIPO REVISAR" }),
+            ),
         ];
-        let seen: Vec<String> = asked
-            .iter()
-            .map(|step| side.ask(&JsValue::from(step)))
-            .collect();
+        // The turn of APAGAR waits while the person turns the agents off.
+        let mut switching = Side::new(port, &folder_path);
+        switching.enter();
+        let ended = AtomicBool::new(false);
+        let (seen, switched) = std::thread::scope(|scope| {
+            let switched = scope.spawn(|| {
+                let waiting = folder_path.join("off");
+                while !waiting.exists() {
+                    if ended.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let step = person("PUT /api/modules/agents", json!({ "enabled": false }));
+                let answer = switching.ask(&JsValue::from(&step));
+                std::fs::write(folder_path.join("off.done"), "").unwrap();
+                Some(answer)
+            });
+            // A failed request also ends the wait of the other thread.
+            let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let asked = asked.iter();
+                let answers = asked.map(|step| side.ask(&JsValue::from(step)));
+                answers.collect::<Vec<String>>()
+            }));
+            ended.store(true, Ordering::SeqCst);
+            let seen = seen.unwrap_or_else(|failed| std::panic::resume_unwind(failed));
+            (seen, switched.join().unwrap())
+        });
         program.leave();
         let told = std::fs::read_to_string(folder_path.join("told")).unwrap_or_default();
         // The ids of the workspaces have the path inside.
@@ -2430,7 +2474,7 @@ fn both_servers_form_a_team_from_a_turn() {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        (seen, told, logs)
+        (seen, told, logs, switched)
     };
     let (ours, theirs) = std::thread::scope(|scope| {
         let theirs = scope.spawn(|| run(theirs(), "team-theirs"));
@@ -2451,9 +2495,19 @@ fn both_servers_form_a_team_from_a_turn() {
     let states = theirs.1.matches(r#"\"state\":\"launched\""#).count();
     assert!(states > 0, "nothing was launched: {}", theirs.1);
     // The member of the team was started on both sides.
-    for (_, _, files) in [&ours, &theirs] {
-        assert!(files.iter().any(|name| name == "claude.begun"), "{files:?}");
+    for (_, _, files, switched) in [&ours, &theirs] {
+        for program in ["claude.begun", "codex.begun", "kiro-cli.begun"] {
+            assert!(files.iter().any(|name| name == program), "{files:?}");
+        }
+        assert!(switched.is_some(), "the agents were never turned off");
     }
+    // The turn during which the agents are turned off ends the same way.
+    let ending = |seen: &[String]| {
+        let cut = &seen[seen.len() - 3];
+        let status = cut.lines().next().unwrap_or_default().to_owned();
+        (status, cut.lines().last().unwrap_or_default().to_owned())
+    };
+    assert_eq!(ending(&ours.0), ending(&theirs.0));
     let lines = |text: &str| plain(text.lines().map(str::to_owned), false);
     assert_eq!(lines(&ours.1), lines(&theirs.1));
 }

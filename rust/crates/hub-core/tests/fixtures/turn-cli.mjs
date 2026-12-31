@@ -37,17 +37,44 @@ const probes = [
   { operation: "boss" },
 ]
 
-/** Plans and launches a team of one, and closes it. */
+/** Tells the test that the turn waits for it, and waits for its answer. */
+async function gate(name) {
+  writeFileSync(join(process.env.HOME, name), "")
+  const answered = join(process.env.HOME, `${name}.done`)
+  for (let tries = 0; tries < 200 && !existsSync(answered); tries++) await new Promise((done) => setTimeout(done, 100))
+}
+
+/**
+ * Plans a team of each kind of member, launches it and closes it. It also asks to launch what it
+ * may not: a plan already launched, the one of another project and, in a turn of its own, one with
+ * the agents off.
+ */
 async function formed(call) {
   const catalog = await call({ operation: "catalog" })
-  const member = { worktree_name: "review", cli: "claude_code", model: modelOf(catalog), role: "Reviewer", task: "Revisar", prompt: "Revisá el repositorio" }
-  const prepared = await call({ operation: "prepare", input: { objective: "Revisar", members: [member] } })
-  const plan = read(prepared)
-  const asked = { plan_id: plan?.plan_id ?? plan?.id ?? absent, digest: plan?.digest ?? "" }
-  const launched = await call({ operation: "launch", input: asked })
-  const listed = await call({ operation: "list" })
-  const closed = await call({ operation: "close", input: { ...asked, reason: "Listo" } })
-  return [catalog, prepared, launched, listed, closed]
+  const member = (cli, name) => ({ worktree_name: name, cli, model: modelOf(catalog, cli), role: "Reviewer", task: "Revisar", prompt: "Revisá el repositorio" })
+  const prepare = (members) => call({ operation: "prepare", input: { objective: "Revisar", members } })
+  const of = (result) => ({ plan_id: read(result)?.plan_id ?? read(result)?.id ?? absent, digest: read(result)?.digest ?? "" })
+  const launch = (plan) => call({ operation: "launch", input: plan })
+  const foreign = join(process.env.HOME, "foreign.json")
+  const kept = join(process.env.HOME, "later.json")
+  if (prompt.includes("REVISAR")) return [await call({ operation: "list" })]
+  if (prompt.includes("APAGAR")) {
+    await gate("off")
+    return [await launch(JSON.parse(readFileSync(kept, "utf8")))]
+  }
+  if (prompt.includes("AJENO")) {
+    const prepared = await prepare([member("claude_code", "other")])
+    writeFileSync(foreign, JSON.stringify(of(prepared)))
+    return [catalog, prepared]
+  }
+  const prepared = await prepare([member("claude_code", "review"), member("codex_cli", "codex"), member("kiro", "kiro")])
+  const later = await prepare([member("claude_code", "later")])
+  writeFileSync(kept, JSON.stringify(of(later)))
+  const answers = [catalog, prepared, later, await launch(of(prepared)), await launch(of(prepared))]
+  if (existsSync(foreign)) answers.push(await launch(JSON.parse(readFileSync(foreign, "utf8"))))
+  answers.push(await call({ operation: "list" }))
+  answers.push(await call({ operation: "close", input: { ...of(prepared), reason: "Listo" } }))
+  return answers
 }
 
 const read = (result) => {
@@ -58,9 +85,9 @@ const read = (result) => {
   }
 }
 
-/** The first model the catalog offers for Claude Code. */
-function modelOf(catalog) {
-  return read(catalog)?.models?.find((model) => model.cli === "claude_code")?.id ?? "none"
+/** The first model the catalog offers for a client. */
+function modelOf(catalog, cli) {
+  return read(catalog)?.models?.find((model) => model.cli === cli)?.id ?? "none"
 }
 
 /** What the team server of the turn lists and answers. */
