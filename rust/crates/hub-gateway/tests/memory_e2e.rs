@@ -14,10 +14,7 @@ fn scenario(command: &[&str]) -> Value {
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/memory-e2e.mjs"))
         .arg(json!(command).to_string())
-        .env(
-            "REPOSITORY",
-            env!("AGENTHUB_REFERENCE"),
-        )
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     serde_json::from_slice(&output.stdout)
@@ -26,7 +23,8 @@ fn scenario(command: &[&str]) -> Value {
 
 #[test]
 fn the_memory_holds_the_same_through_both_gateways_and_after_a_repeated_delivery() {
-    let original = Path::new(env!("AGENTHUB_REFERENCE")).join("packages/gateway/dist/gateway-cli.js");
+    let original =
+        Path::new(env!("AGENTHUB_REFERENCE")).join("packages/gateway/dist/gateway-cli.js");
     let old = scenario(&["node", original.to_str().unwrap()]);
     let new = scenario(&[env!("CARGO_BIN_EXE_agenthub-gateway")]);
 

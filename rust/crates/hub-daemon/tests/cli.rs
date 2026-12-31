@@ -45,7 +45,9 @@ impl Stage {
         write(root.join("bundle/app"), "");
         write(root.join("bundle/resources/app/package.json"), "{}");
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let repository = Path::new(env!("AGENTHUB_REFERENCE")).canonicalize().unwrap();
+        let repository = Path::new(env!("AGENTHUB_REFERENCE"))
+            .canonicalize()
+            .unwrap();
         let path = std::env::var_os("PATH").unwrap();
         let node = std::env::split_paths(&path)
             .map(|directory| directory.join("node"))

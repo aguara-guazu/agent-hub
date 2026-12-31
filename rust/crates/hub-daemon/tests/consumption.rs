@@ -23,10 +23,7 @@ fn reference() -> Command {
     let mut command = Command::new(node.trim());
     command
         .arg(manifest().join("tests/fixtures/consumption-reference.mjs"))
-        .env(
-            "REPOSITORY",
-            env!("AGENTHUB_REFERENCE"),
-        );
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"));
     command
 }
 
