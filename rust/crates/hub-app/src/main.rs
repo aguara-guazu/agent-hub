@@ -20,6 +20,8 @@ mod shell;
 mod studio;
 mod surface;
 mod system;
+#[cfg(windows)]
+mod webview;
 mod window;
 
 use std::process::ExitCode;

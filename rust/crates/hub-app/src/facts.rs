@@ -45,6 +45,11 @@ pub struct Facts {
     resources: PathBuf,
 }
 
+/// The folder of an instance that is not the installation of the person.
+pub fn own_data() -> Option<PathBuf> {
+    folder("AGENTHUB_DESKTOP_STATE_DIR")
+}
+
 /// `app.getPath("appData")`.
 fn application_data(home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -62,7 +67,7 @@ impl Facts {
         let started = now() as f64;
         let executable = std::env::current_exe()?;
         let home = std::env::home_dir().unwrap_or_default();
-        let own = folder("AGENTHUB_DESKTOP_STATE_DIR");
+        let own = own_data();
         let binaries = executable.parent().unwrap_or(Path::new("")).to_owned();
         let resources = if cfg!(target_os = "macos") {
             binaries.with_file_name("Resources")
@@ -88,6 +93,12 @@ impl Facts {
             started,
             resources,
         })
+    }
+
+    /// What installs WebView2, which the package brings.
+    #[cfg(windows)]
+    pub fn webview_setup(&self) -> PathBuf {
+        self.resources.join("MicrosoftEdgeWebview2Setup.exe")
     }
 
     /// The memory of the core.
@@ -128,6 +139,7 @@ impl Facts {
             found.entry = repository.join("desktop/dist/entry.js");
             let icon = found.icon.file_name().unwrap_or_default().to_owned();
             found.icon = repository.join("desktop/assets").join(icon);
+            found.libraries = folder("AGENTHUB_MODEL_LIBRARIES").unwrap_or(found.libraries);
         }
         found
     }
@@ -155,6 +167,12 @@ impl Facts {
         }
     }
 
+    /// What is opened to start the app.
+    pub fn opened(&self) -> PathBuf {
+        let image = hub_desktop::appimage::image();
+        image.map_or_else(|| self.executable.clone(), PathBuf::from)
+    }
+
     pub fn autostart(&self, log: Log) -> Autostart {
         #[cfg(target_os = "macos")]
         let target = Target::Native(std::sync::Arc::new(hub_desktop::login_item::MainApp));
@@ -166,7 +184,7 @@ impl Facts {
         let target = Target::Linux {
             config_home: application_data(&self.home),
             app_name: APP_NAME.to_owned(),
-            executable: folder("APPIMAGE").unwrap_or_else(|| self.executable.clone()),
+            executable: self.opened(),
         };
         // A build that is not installed would leave an entry to a file that goes away.
         Autostart::new(target, self.isolated || !self.packaged, log)

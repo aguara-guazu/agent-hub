@@ -16,6 +16,8 @@ pub struct Paths {
     /// The file that the launcher of the gateway asks for.
     pub entry: PathBuf,
     pub icon: PathBuf,
+    /// The native libraries of the local models.
+    pub libraries: PathBuf,
 }
 
 /// `binaries` is the folder of the program of the app and `resources` the one of its resources;
@@ -35,5 +37,6 @@ pub fn resolve(binaries: &Path, resources: &Path, system: &str) -> Paths {
         console: app.join("frontend").join("dist"),
         entry: app.join("desktop").join("dist").join("entry.js"),
         icon: app.join("desktop").join("assets").join(icon),
+        libraries: resources.join("lib"),
     }
 }

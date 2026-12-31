@@ -9,7 +9,7 @@ mod common;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,8 +18,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, repository};
-use hub_desktop::command::System;
-use hub_desktop::gateway_runtime::{Collect, collect, collect_without_electron};
 use hub_desktop::legacy::{hold, keep_choices, remove_leftovers, running, seed_script};
 
 /// A process of the test, ended with it even when an assertion fails.
@@ -373,7 +371,8 @@ fn answers_the_second_starts_of_1_0_x_while_it_stays() {
     );
     let folder = fs::read_link(state.join("SingletonSocket")).unwrap();
     let folder = folder.parent().unwrap().to_owned();
-    assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o777, 0o700);
+    let permissions = fs::metadata(&folder).unwrap().permissions();
+    assert_eq!(permissions.mode() & 0o777, 0o700);
 
     assert_eq!(second_start(&state, b"START\x00/\x001\x00app"), "ACK");
     staying.store(false, Ordering::SeqCst);
@@ -486,8 +485,11 @@ fn removes_only_the_caches_of_a_folder_that_electron_used() {
     assert!(outside.join("theirs").exists());
 }
 
+#[cfg(target_os = "macos")]
 /// A copy of a version as `ensure` leaves it, of the Electron app or not.
 fn copy(versions: &Path, version: &str, electron: bool, own: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+
     let folder = versions.join(version);
     let contents = folder.join("Agent Hub.app/Contents");
     fs::create_dir_all(contents.join("MacOS")).unwrap();
@@ -505,8 +507,13 @@ fn copy(versions: &Path, version: &str, electron: bool, own: bool) {
     }
 }
 
+/// Only macOS has copies of the runtime.
+#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn drops_the_copies_of_electron_that_nothing_uses() {
+    use hub_desktop::command::System;
+    use hub_desktop::gateway_runtime::{Collect, collect, collect_without_electron};
+
     let scratch = Scratch::new();
     let root = scratch.0.join("runtime");
     let versions = root.join("versions");

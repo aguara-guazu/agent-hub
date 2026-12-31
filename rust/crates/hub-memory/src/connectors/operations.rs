@@ -11,7 +11,7 @@ use hub_store::{Param, Secret, Transaction};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::connectors::gmail::omitted_key;
+use crate::connectors::gmail::{OMITTED_SHOWN, omitted_key};
 use crate::connectors::google_auth::{self, GMAIL_SCOPE, GMAIL_SEND_SCOPE};
 use crate::connectors::values::items;
 use crate::connectors::{Connections, google_setup};
@@ -282,8 +282,9 @@ impl Connections {
             jsons(&sql.query("SELECT value FROM settings WHERE key=$1", &[key.into()])?)
         });
         if let Some(omitted) = items(Some(&omitted.await?)).first() {
-            let mails = omitted.get("value").cloned().unwrap_or(JsValue::Null);
-            row.put("gmail_omitted".into(), mails);
+            let mut mails = items(omitted.get("value"));
+            mails.drain(..mails.len().saturating_sub(OMITTED_SHOWN));
+            row.put("gmail_omitted".into(), JsValue::Array(mails));
         }
         Ok(())
     }

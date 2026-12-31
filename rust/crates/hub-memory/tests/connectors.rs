@@ -1061,6 +1061,17 @@ async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
     ];
     let last = last.map(|(id, stored)| (id.to_owned(), stored));
     assert_eq!(omitted[15..], last, "{shown}");
+    // All of them are stored, and a mail Gmail never serves is left out as well.
+    let all = "SELECT 1 FROM settings s,json_each(s.value) WHERE s.key LIKE 'gmail_omitted:%'";
+    assert_eq!(count(all).await, 25);
+    for attempt in 1..=5 {
+        let unserved = json!({ "status": 400, "body": {} });
+        let says = json!({ "web": [naming(&["n9"]), unserved] });
+        run(&world, "outside", &[says]).await;
+        let done = run(&world, "job", &job).await;
+        assert_eq!(done.get("refused").is_some(), attempt < 5, "{done}");
+    }
+    assert_eq!(count(all).await, 26);
 
     // Windows does not remove a file that is open.
     world.store.context.db.close();

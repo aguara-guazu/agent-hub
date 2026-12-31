@@ -447,7 +447,7 @@ async fn a_pass_delivers_the_memory_left_pending() {
     app.enroll_local("synthetic-bootstrap", "equipo")
         .await
         .unwrap();
-    app.sync_once(true, 0).await.unwrap();
+    app.sync_once(false, 0).await.unwrap();
     let outbox = MemoryOutbox::new(integration_directory(&stage.state, "id-claude_code"));
     let id = outbox
         .enqueue(MemoryDelivery {

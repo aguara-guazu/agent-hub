@@ -160,6 +160,16 @@ impl Take {
         self.voice.hear(samples, rate)
     }
 
+    /// What a source said before it stopped.
+    fn rest(&mut self, said: &Receiver<Said>, rate: u32) -> Result<(), String> {
+        while let Ok(said) = said.try_recv() {
+            if let Said::Heard(at, samples) = said {
+                self.hear(at, &samples, rate)?;
+            }
+        }
+        Ok(())
+    }
+
     fn silence(&mut self, lasts: f64, rate: u32) -> Result<(), String> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mut missing = (lasts * f64::from(rate)) as usize;
@@ -237,17 +247,11 @@ impl Worker {
             take = Some(self.begin(Instant::now())?);
         }
         let heard = self.listen(&mut opened, &mut take);
-        let rate = opened.rate;
         drop(opened.source);
         let Some(mut take) = take else {
             return heard;
         };
-        // What the source said before it stopped.
-        while let Ok(said) = opened.said.try_recv() {
-            if let Said::Heard(at, samples) = said {
-                take.hear(at, &samples, rate)?;
-            }
-        }
+        take.rest(&opened.said, opened.rate)?;
         self.tell(take.voice.end()?);
         heard
     }
@@ -273,7 +277,12 @@ impl Worker {
                     take.hear(at, &samples, opened.rate)?;
                 }
                 Ok(Said::Broken(why)) => lost = Some(why),
-                Err(RecvTimeoutError::Timeout) => {}
+                // Only then: what is still in the queue was heard at a time of its own.
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(take) = take {
+                        take.follow(Instant::now(), opened.rate)?;
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => lost = Some("device ended".to_owned()),
             }
             if looked.elapsed() >= TICK {
@@ -282,11 +291,11 @@ impl Worker {
                     Some(rate) if rate > 0 => opened.rate = rate,
                     _ => lost = lost.or_else(|| Some("device ended".to_owned())),
                 }
-                if let Some(take) = take {
-                    take.follow(looked, opened.rate)?;
-                }
             }
             if let Some(why) = lost {
+                if let Some(take) = take {
+                    take.rest(&opened.said, opened.rate)?;
+                }
                 failures = match opened.at.elapsed() > WORKS_AFTER {
                     true => 0,
                     false => failures + 1,

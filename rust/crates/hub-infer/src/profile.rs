@@ -67,6 +67,15 @@ impl Profile {
         shared.iter().chain(own)
     }
 
+    /// What only 1.0.x reads, which takes the model as whole without them: they are downloaded for
+    /// whoever goes back to it, and nothing here needs them.
+    pub fn companions(self) -> &'static [File] {
+        match self {
+            Self::Vision | Self::Audio => PROCESSOR,
+            _ => &[],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
@@ -155,6 +164,18 @@ const AUDIO: &[File] = &[
         name: "onnx/audio_encoder_quantized.onnx_data",
         bytes: 340_058_624,
         sha256: "aa6361d898e1f1d6303f8dd2b5fabf4fd3629e15fd709e9cb06ac5cb9416a030",
+    },
+];
+const PROCESSOR: &[File] = &[
+    File {
+        name: "preprocessor_config.json",
+        bytes: 560,
+        sha256: "9344893f8d0573a46ebb2ca54c03f56d044cea194c8dcfb1f4d652240ac21daa",
+    },
+    File {
+        name: "chat_template.jinja",
+        bytes: 1_016,
+        sha256: "4b852efc0b9960283e735363331e6f325b33bc74bdbaa076f595bc4e9b94d85e",
     },
 ];
 const SPEECH: &[File] = &[

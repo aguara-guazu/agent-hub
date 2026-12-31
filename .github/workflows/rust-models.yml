@@ -1,0 +1,56 @@
+name: Rust models
+
+# What the real models of this computer find in the same files, by the Rust program and by the published version.
+on:
+  push:
+    branches: ["aguara-guazu/rust-*"]
+    paths: ["packaging/libraries.mjs", ".github/workflows/rust-models.yml", "rust/crates/hub-models/**", "rust/crates/hub-infer/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: rust-models-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      # Clang before 17 leaves out the dot product of Tesseract, which GCC before 14 refuses.
+      CXX_aarch64_unknown_linux_gnu: clang++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+      - run: npm run build
+      # The voice and the letters of the files that are read.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang espeak-ng fonts-dejavu-core fontconfig
+        if: ${{ runner.os == 'Linux' }}
+      - run: rustup toolchain install
+        working-directory: rust
+      - name: Libraries of the models
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import { libraries } from "./packaging/libraries.mjs"
+            await libraries({ root: ".", platform: process.platform, arch: process.arch, folder: "model-libraries" })'
+      - run: cargo test -p hub-models --locked --test real_models -- --ignored --nocapture
+        working-directory: rust
+        env:
+          AGENTHUB_REAL_MODELS: ${{ runner.temp }}/models
+          AGENTHUB_MODEL_LIBRARIES: ${{ github.workspace }}/model-libraries

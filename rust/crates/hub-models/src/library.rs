@@ -1,4 +1,4 @@
-//! ONNX Runtime, from the library that comes with the hub.
+//! The libraries that come with the hub.
 
 use std::path::Path;
 
@@ -18,6 +18,13 @@ const ONNX: &str = "onnxruntime.dll";
 pub fn told(error: impl std::fmt::Display) -> Failure {
     error.to_string()
 }
+
+#[cfg(target_os = "macos")]
+pub const VIPS: &str = "libvips-cpp.8.18.7.dylib";
+#[cfg(target_os = "linux")]
+pub const VIPS: &str = "libvips-cpp.so.8.18.7";
+#[cfg(windows)]
+pub const VIPS: &str = "libvips-42.dll";
 
 pub fn onnx(libraries: &Path) -> Result<Environment, Failure> {
     let library = ort::init_from(libraries.join(ONNX)).map_err(told)?;

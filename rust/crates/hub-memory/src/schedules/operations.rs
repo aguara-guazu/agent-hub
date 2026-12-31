@@ -23,6 +23,7 @@ use super::contract::{RUN_STATES, STATES, TARGETS, TEMPLATES, recurrence_schema}
 use super::runtime::Runtime;
 use super::store::{Ledger, RunFilter};
 use crate::data::{js, new_id, object as record, string as text_of};
+use crate::decisions::routes::{self as deciding, DecisionEffects, DecisionRoutes};
 use crate::error::{Error, Result};
 use crate::module::{Access, Busy, Call, Module, Operation, Reply, Request, Response, Route};
 use crate::sql::jsons;
@@ -265,6 +266,14 @@ const ROUTES: &[Route] = &[
     owner("DELETE", ONE_REPOSITORY),
     owner("PUT", REPOSITORIES).body_limit(32_768),
     owner("GET", BRANCHES),
+    route("GET", deciding::VIEW),
+    route("POST", deciding::APPROVE).body_limit(4096),
+    route("POST", deciding::REJECT).body_limit(4096),
+    route("POST", deciding::REVISE).body_limit(4096),
+    route("POST", deciding::REPROPOSE).body_limit(1024),
+    route("POST", deciding::RETRY).body_limit(1024),
+    route("POST", deciding::RECONCILE).body_limit(1024),
+    route("GET", deciding::CHANNELS),
 ];
 
 pub struct Schedules {
@@ -272,6 +281,8 @@ pub struct Schedules {
     pub automation: Activations,
     /// The clock; without one the module only serves what is asked of it.
     pub runtime: Option<Arc<Runtime>>,
+    /// What decides, delivers and reconciles; without it those routes answer that they cannot.
+    pub decisions: Option<Arc<dyn DecisionEffects>>,
 }
 
 fn number_of(input: &Value, key: &str) -> f64 {
@@ -323,7 +334,13 @@ impl Schedules {
             admin,
             automation,
             runtime: None,
+            decisions: None,
         }
+    }
+
+    pub fn deciding(mut self, decisions: Arc<dyn DecisionEffects>) -> Self {
+        self.decisions = Some(decisions);
+        self
     }
 
     /// Ties the clock to the life of the module.
@@ -466,6 +483,13 @@ impl Schedules {
         let ok = |value: JsValue| Ok(Response::json(200, value));
         if route.path.starts_with("/api/memory/projects/") {
             return self.automation_route(route, request).await;
+        }
+        if deciding::serves(route.path) {
+            let routes = DecisionRoutes {
+                store: &admin.store,
+                effects: self.decisions.as_ref(),
+            };
+            return routes.serve(route, &request).await;
         }
         match (route.method, route.path) {
             ("GET", LISTING) => {

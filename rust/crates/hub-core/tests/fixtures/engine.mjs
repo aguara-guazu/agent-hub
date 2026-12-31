@@ -47,6 +47,8 @@ function serve() {
   let sessions = 0
   let asked = []
   let waiting
+  let arrive
+  const arrived = new Promise((resolve) => { arrive = resolve })
   const turns = [...(script.turns ?? [])]
   const password = process.env.OPENCODE_SERVER_PASSWORD
   const known = `Basic ${Buffer.from(`agenthub:${password}`).toString("base64")}`
@@ -64,7 +66,11 @@ function serve() {
       response.writeHead(status, { "content-type": "application/json" }).end(status === 204 ? undefined : raw ?? JSON.stringify(body))
     }
     if (url === "/provider") return answer(script.provider)
-    if (url === "/permission") return answer(script.permission ?? { body: asked })
+    if (url === "/permission") {
+      // Both are asked at once, and a wrong answer here ends the other one before it is written down.
+      if (script.permission) await arrived
+      return answer(script.permission ?? { body: asked })
+    }
     if (url.startsWith("/permission/")) {
       asked = asked.filter(({ id }) => !url.includes(encodeURIComponent(id)))
       answer({ body: true })
@@ -73,6 +79,7 @@ function serve() {
     }
     if (method === "DELETE") return answer(script.deleted ?? { body: true })
     if (url === "/session") return answer(script.session ?? { body: { id: `ses_${++sessions}` } })
+    arrive()
     const turn = turns.length > 1 ? turns.shift() : turns[0]
     if (turn.hang) return
     if (turn.crash) process.exit(1)

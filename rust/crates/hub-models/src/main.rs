@@ -1,12 +1,20 @@
 //! `agenthub-infer <role> <libraries> <model>`: runs one model and answers what the hub asks
 //! through its pipes. It ends when the hub closes its input, whatever it is doing.
+//! `agenthub-infer libraries <libraries>` only says whether they open.
 
+mod audio;
 mod library;
+mod ocr;
 mod pdf;
+mod picture;
 mod pipe;
+mod sound;
+mod speech;
 mod text;
+mod vision;
+mod voices;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hub_infer::wire::{Ask, Role, Told};
@@ -22,17 +30,40 @@ trait Model {
 
 fn load(role: Role, libraries: PathBuf, model: PathBuf) -> Result<Box<dyn Model>, Failure> {
     match role {
-        Role::Text => Ok(Box::new(text::Text::load(&libraries, &model)?)),
-        Role::Pdf => Ok(Box::new(pdf::Reader::load(&libraries)?)),
-        Role::Vision | Role::Audio | Role::Speech => {
-            Err("Este módulo no está disponible en esta versión".to_owned())
+        Role::Text => {
+            let environment = library::onnx(&libraries)?;
+            Ok(Box::new(text::Gemma::load(&environment, &model)?))
         }
+        Role::Vision => Ok(Box::new(vision::Vision::load(&libraries, &model)?)),
+        Role::Audio => Ok(Box::new(audio::Audio::load(&libraries, &model)?)),
+        Role::Pdf => Ok(Box::new(pdf::Reader::load(&libraries)?)),
+        Role::Voices => Ok(Box::new(voices::Voices::load(&libraries, &model)?)),
+        Role::Ocr => Ok(Box::new(ocr::Ocr::load(&libraries, &model)?)),
+        Role::Speech => Ok(Box::new(speech::Speech::load(&libraries, &model)?)),
     }
+}
+
+/// Whether the system opens every library, without any model.
+fn libraries(folder: &Path) -> Result<(), Failure> {
+    library::onnx(folder)?;
+    picture::Pictures::load(folder)?;
+    pdf::Reader::load(folder)?;
+    voices::Voices::load(folder, Path::new(""))?;
+    Ok(())
 }
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let role = arguments.next();
+    if role.as_deref() == Some("libraries".as_ref()) {
+        return match libraries(Path::new(&arguments.next().unwrap_or_default())) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let role = role.and_then(|role| Role::named(role.to_str()?));
     let (Some(role), Some(libraries), Some(model)) = (role, arguments.next(), arguments.next())
     else {

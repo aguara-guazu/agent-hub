@@ -15,6 +15,17 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 cpal.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { workspace = true, features = ["composite"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
 libc.workspace = true
@@ -23,7 +34,9 @@ objc2-av-foundation = { workspace = true, features = ["AVCaptureDevice", "AVMedi
 objc2-core-audio.workspace = true
 objc2-core-audio-types.workspace = true
 objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
 objc2-core-media.workspace = true
+objc2-core-video.workspace = true
 objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSProcessInfo", "NSUUID", "NSValue"] }
 objc2-screen-capture-kit.workspace = true
 

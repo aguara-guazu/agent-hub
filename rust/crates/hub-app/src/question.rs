@@ -13,6 +13,7 @@ use tauri::{
 };
 
 use crate::shell::lock;
+use crate::window::apart;
 
 const SIZE: (f64, f64) = (410.0, 174.0);
 const MARGIN: f64 = 14.0;
@@ -107,7 +108,8 @@ fn open(
         LogicalPosition::new(MARGIN, MARGIN),
         LogicalSize::new(SIZE.0, SIZE.1),
     ));
-    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("question.html".into()))
+    let page = WebviewUrl::App("question.html".into());
+    let window = apart(WebviewWindowBuilder::new(app, label, page))
         .title(&texted.title)
         .inner_size(size.width, size.height)
         .position(place.x, place.y)

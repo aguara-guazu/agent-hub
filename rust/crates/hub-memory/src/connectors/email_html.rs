@@ -58,7 +58,6 @@ patterns! {
     EMPHASIS = r"^(\*|_)(?=\S)(.+?)(?<=\S)\1";
     DELETED = r"^~~(?=\S)(.+?)(?<=\S)~~";
     FENCE = r"^\s{0,3}(```+|~~~+)";
-    HEADING = r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$";
     RULE = r"^\s{0,3}([-*_])(\s*\1){2,}\s*$";
     LIST_ITEM = r"^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$";
     TABLE_SEPARATOR = r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$";
@@ -76,6 +75,25 @@ fn found<'a>(pattern: &LazyLock<Option<Regex>>, text: &'a str) -> Option<(&'a st
 
 fn matches(pattern: &LazyLock<Option<Regex>>, text: &str) -> bool {
     found(pattern, text).is_some()
+}
+
+/// The level and title of a heading, as `^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$` captures them in 1.0.3,
+/// read in one pass: that pattern takes cubic time over a long run of spaces inside a title.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let space = |c: char| trimmed(c.encode_utf8(&mut [0; 4])).is_empty();
+    let marked = line.trim_start_matches(space);
+    if line[..line.len() - marked.len()].chars().count() > 3 {
+        return None;
+    }
+    let rest = marked.trim_start_matches('#');
+    let marks = marked.len() - rest.len();
+    let text = rest.trim_start_matches(space);
+    if !(1..=6).contains(&marks) || text.len() == rest.len() {
+        return None;
+    }
+    let text = text.trim_end_matches(space).trim_end_matches('#');
+    let text = text.trim_end_matches(space);
+    (!text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])).then_some((marks, text))
 }
 
 fn group<'a>((text, found): &(&'a str, Match), index: usize) -> &'a str {
@@ -226,7 +244,7 @@ fn table_follows(line: &str, next: Option<&&str>) -> bool {
 
 fn starts_block(line: &str, next: Option<&&str>) -> bool {
     matches(&FENCE, line)
-        || matches(&HEADING, line)
+        || heading(line).is_some()
         || matches(&RULE, line)
         || matches(&QUOTE, line)
         || matches(&LIST_ITEM, line)
@@ -259,12 +277,12 @@ fn blocks(lines: &[&str], depth: usize) -> String {
             ));
             continue;
         }
-        if let Some(heading) = found(&HEADING, line) {
-            let level = (group(&heading, 1).len() + 1).min(6);
+        if let Some((marks, title)) = heading(line) {
+            let level = (marks + 1).min(6);
             out.push_str(&format!(
                 "<h{level} style=\"{}\">{}</h{level}>",
                 style_h(level),
-                inline(group(&heading, 2), 0)
+                inline(title, 0)
             ));
             i += 1;
             continue;

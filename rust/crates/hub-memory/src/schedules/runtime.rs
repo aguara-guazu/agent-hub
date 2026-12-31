@@ -464,7 +464,10 @@ impl Runtime {
 
     /// Puts in order what a previous process left and makes the first pass.
     pub async fn begin(self: &Arc<Self>) {
-        locked(&self.state).open = true;
+        {
+            let mut state = locked(&self.state);
+            state.open = !self.leaving.1.is_cancelled();
+        }
         // What could not be reconciled is offered again on the next start, and so is what is left
         // when the Hub leaves meanwhile.
         tokio::select! {

@@ -11,12 +11,23 @@ name = "agenthub-infer"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 hub-infer.workspace = true
 hub-js.workspace = true
+libloading.workspace = true
 ort.workspace = true
 pdfium-render.workspace = true
 png.workspace = true
+rustfft.workspace = true
+serde_json.workspace = true
+tesseract-rs.workspace = true
 tokenizers.workspace = true
+
+[dev-dependencies]
+hub-mcp.workspace = true
+hub-memory.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["stdio"] }

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 /// What the interface of 1.0.x kept only in its page, with the values it writes. The session token
@@ -254,8 +254,10 @@ pub fn keep_choices(state_dir: &Path) -> io::Result<()> {
     let choices = serde_json::to_vec(&read_choices(state_dir)?)?;
     // Whole or missing: a copy cut in half would let the original be removed.
     let temporary = state_dir.join(format!("{KEPT}.tmp"));
-    fs::write(&temporary, choices)?;
-    fs::File::open(&temporary)?.sync_all()?;
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(&choices)?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&temporary, kept)
 }
 

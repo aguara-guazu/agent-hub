@@ -17,14 +17,20 @@ fn file() -> Option<PathBuf> {
     facts::variable("AGENTHUB_APP_PROBE").map(PathBuf::from)
 }
 
+/// Where a test keeps what the page downloads.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn saved() -> Option<PathBuf> {
+    file().map(|file| file.with_extension("saved"))
+}
+
 pub fn run(window: &WebviewWindow) {
     if let Some(script) = file().and_then(|file| std::fs::read_to_string(file).ok()) {
         let _ = window.eval(script);
     }
 }
 
-/// `keep` writes a value, `choose` is a choice of the tray, and `question` opens one, answers it
-/// and tells what came of it.
+/// `keep` writes a value, `saved` is what was downloaded, `choose` is a choice of the tray, and
+/// `question` opens one, answers it and tells what came of it.
 pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
     match args {
         [Value::String(what), Value::String(choice)] if what == "choose" => shell.choose(choice),
@@ -32,6 +38,10 @@ pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
             if let Some(file) = file() {
                 let _ = std::fs::write(file.with_extension("json"), value.to_string());
             }
+        }
+        [Value::String(what)] if what == "saved" => {
+            let saved = saved().and_then(|place| std::fs::read_to_string(place).ok());
+            return saved.into();
         }
         [Value::String(what)] if what == "question" => return question(shell).await,
         _ => {}
@@ -64,15 +74,16 @@ async fn question(shell: &Arc<Shell>) -> Value {
             "focused": window.is_focused().ok(),
             "visible": window.is_visible().ok(),
         });
-        let shows = text.clone();
-        let _ = window.eval_with_callback(
-            "(() => {
-               const shown = [...document.querySelectorAll('h1, p, a')].map(it => it.textContent)
-               if (shown.at(-1)) document.getElementById('stop').click()
-               return shown
-             })()",
-            move |shown| *lock(&shows) = serde_json::from_str(&shown).unwrap_or_default(),
-        );
+        // The answer to what it shows would not come once it is answered.
+        if lock(&text).pointer("/3").is_some_and(|last| *last != "") {
+            let _ = window.eval("document.getElementById('stop').click()");
+        } else {
+            let shows = text.clone();
+            let _ = window.eval_with_callback(
+                "[...document.querySelectorAll('h1, p, a')].map(it => it.textContent)",
+                move |shown| *lock(&shows) = serde_json::from_str(&shown).unwrap_or_default(),
+            );
+        }
         stopped = decided.try_recv().ok();
     }
     let before = asked.is_closed();

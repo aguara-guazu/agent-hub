@@ -197,7 +197,7 @@ pub fn refusal(answer: &WebAnswer) -> JobFailure {
     }
 }
 
-/// A request that did not end well. `status` is absent when there was no refusal to read.
+/// A request that did not end well. `status` is absent when no answer was received.
 pub struct Failed {
     pub status: Option<u16>,
     pub failure: JobFailure,
@@ -294,7 +294,8 @@ impl ProviderHttp {
             let answer = self.cancel.or(self.web.send(request)).await;
             let answer = answer.ok_or_else(JobFailure::default)??;
             if answer.ok() {
-                return Ok(answer.json()?);
+                let status = Some(answer.status);
+                return answer.json().map_err(|failure| Failed { status, failure });
             }
             if answer.status == 401 && body.is_none() && !renewed && token.is_some() {
                 rejected = token;

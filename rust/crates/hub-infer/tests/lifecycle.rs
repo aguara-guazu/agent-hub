@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hub_infer::Local;
-use hub_infer::assets::Asset;
+use hub_infer::assets::{Asset, EMBEDDING, SEGMENTATION, SPEECH_DETECTION};
 use hub_infer::download::{Mirror, Source};
 use hub_infer::model::Shared;
 use hub_infer::profile::File;
@@ -19,7 +19,7 @@ use hub_memory::JobFailure;
 use hub_memory::ai::{AiConfig, Infer as _};
 use hub_memory::cancel::Cancel;
 use hub_memory::engines::{Engines as _, LocalModel};
-use hub_memory::transcriptions::runtime::{PageUse, Tool};
+use hub_memory::transcriptions::runtime::{Embedded, MediaEngines as _, PageUse, Region, Tool};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 
@@ -38,17 +38,26 @@ static MODEL: [File; 2] = [
         sha256: "23ff721b5953999b01acf7b12c7e80f3ee453299b2f0b34b13b116977daef908",
     },
 ];
-static ASSETS: [Asset; 1] = [Asset {
-    name: if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    },
-    origin: "",
-    path: "/ffmpeg",
-    bytes: None,
-    sha256: "fee981365e329cbf45bdaecc332777df1aae93ce69e21e223f1bd8b6868f4a95",
-}];
+const fn asset(name: &'static str) -> Asset {
+    Asset {
+        name,
+        origin: "",
+        path: "/ffmpeg",
+        bytes: None,
+        sha256: "fee981365e329cbf45bdaecc332777df1aae93ce69e21e223f1bd8b6868f4a95",
+    }
+}
+
+static ASSETS: [Asset; 1] = [asset(if cfg!(windows) {
+    "ffmpeg.exe"
+} else {
+    "ffmpeg"
+})];
+static VOICES: [Asset; 3] = [
+    asset(SEGMENTATION),
+    asset(EMBEDDING),
+    asset(SPEECH_DETECTION),
+];
 
 /// How the server behaves.
 #[derive(Default)]
@@ -143,6 +152,10 @@ struct Here {
 
 impl Here {
     async fn new(idle: Duration) -> Self {
+        Self::with(idle, &ASSETS).await
+    }
+
+    async fn with(idle: Duration, assets: &'static [Asset]) -> Self {
         let folder = std::env::temp_dir().join(format!("hub-infer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
         let (origin, server) = serve().await;
@@ -156,7 +169,7 @@ impl Here {
                 mirror: Some(Mirror {
                     origin,
                     model: &MODEL,
-                    assets: &ASSETS,
+                    assets,
                 }),
             },
             idle,
@@ -541,6 +554,237 @@ async fn texts_over_the_limits_do_not_reach_the_model() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_sound_files_reach_the_models() {
+    const MIB: usize = 1024 * 1024;
+    let here = Here::new(Duration::from_secs(30)).await;
+    let never = Cancel::never();
+    let missing = here.local.embed_media(Embedded::Image(b"x"), &never).await;
+    let message_of = |failure: JobFailure| {
+        let (status, text) = message(&failure);
+        (status, text.to_owned())
+    };
+    let asks = "Descargá el módulo local desde Memoria → Fuentes y ajustes";
+    assert_eq!(message_of(missing.unwrap_err()), (409, asks.to_owned()));
+    for model in [LocalModel::Vision, LocalModel::Audio] {
+        here.local.install(model).unwrap();
+        assert_eq!(here.settled(model).await["state"], "ready");
+    }
+
+    let most = vec![1; 64 * MIB];
+    let more = vec![1; 64 * MIB + 1];
+    let frames = |count: usize, bytes: usize| vec![vec![1; bytes]; count];
+    let (few, many, too_many) = (frames(2, 3), frames(360, 1), frames(361, 1));
+    let (heavy, too_heavy) = (frames(8, 64 * MIB), frames(9, 60 * MIB));
+    let (empty, none) = (vec![vec![1], vec![]], frames(0, 0));
+    let video = |frames, seconds| Embedded::Video { frames, seconds };
+    let (sound, long) = (vec![0.5; 480_000], vec![0.5; 480_001]);
+    let cases = [
+        (Embedded::Image(b""), Err("imagen")),
+        (Embedded::Image(&most), Ok((1, 64 * MIB))),
+        (Embedded::Image(&more), Err("imagen")),
+        (video(&few, 5.0), Ok((2, 6))),
+        (video(&many, 1800.0), Ok((360, 360))),
+        (video(&too_many, 5.0), Err("video")),
+        (video(&none, 5.0), Err("video")),
+        (video(&empty, 5.0), Err("video")),
+        (video(&few, 0.0), Err("video")),
+        (video(&few, 1800.1), Err("video")),
+        (video(&few, f64::NAN), Err("video")),
+        (video(&heavy, 5.0), Ok((8, 512 * MIB))),
+        (video(&too_heavy, 5.0), Err("video")),
+        (Embedded::Audio(&[]), Err("audio")),
+        (Embedded::Audio(&sound), Ok((1, 4 * 480_000))),
+        (Embedded::Audio(&long), Err("audio")),
+        (Embedded::Audio(&[0.0, f32::INFINITY]), Err("audio")),
+    ];
+    for (index, (input, expected)) in cases.into_iter().enumerate() {
+        let told = here.local.embed_media(input, &never).await;
+        let told = told.map(|vector| {
+            assert_eq!(vector.len(), 768);
+            (vector[0] as usize, vector[1] as usize)
+        });
+        let refused = |what| (0, format!("El motor local recibió {what} inválido"));
+        assert_eq!(
+            told.map_err(message_of),
+            expected.map_err(refused),
+            "{index}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_said_comes_with_its_times() {
+    let here = Here::new(Duration::from_secs(30)).await;
+    for model in [LocalModel::Speech, LocalModel::SpeechSmall] {
+        here.local.install(model).unwrap();
+        assert_eq!(here.settled(model).await["state"], "ready");
+    }
+    std::fs::remove_file(here.folder.join("starts")).unwrap();
+    let never = Cancel::never();
+    let say = async |model, samples: &[f32], language: &str| {
+        let told = here
+            .local
+            .transcribe(model, samples, language, &never)
+            .await;
+        let told = told.map_err(|failure| message(&failure).1.to_owned())?;
+        let told = told.into_iter().map(|one| (one.start, one.end, one.text));
+        Ok::<_, String>(told.collect::<Vec<_>>())
+    };
+    let expected = |language: &str, process: usize| {
+        Ok(vec![
+            (0.5, Some(1.0), format!(" {language}")),
+            (1.0, None, format!(" {process}:8")),
+        ])
+    };
+    let (base, small) = (LocalModel::Speech, LocalModel::SpeechSmall);
+    assert_eq!(say(base, &[0.0; 2], "es").await, expected("es", 0));
+    assert_eq!(say(small, &[0.0; 2], "en").await, expected("en", 1));
+    assert_eq!(say(base, &[0.0; 2], "pt").await, expected("pt", 0));
+    let wrong = |what: &str| Err(format!("El motor local recibió {what} inválido"));
+    let twenty = "a".repeat(20);
+    assert_eq!(say(base, &[], "es").await, wrong("audio"));
+    assert_eq!(say(base, &[f32::NAN], "es").await, wrong("audio"));
+    assert_eq!(say(base, &[0.0; 2], "").await, wrong("idioma"));
+    assert_eq!(say(base, &[0.0; 2], &twenty).await, expected(&twenty, 0));
+    let more = format!("{twenty}a");
+    assert_eq!(say(base, &[0.0; 2], &more).await, wrong("idioma"));
+    // A phrase without a start is of no use.
+    assert_eq!(say(base, &[0.0; 2], "nunca").await, wrong("transcripción"));
+
+    // Its memory comes back also when the work was cancelled.
+    let (stop, cancelled) = Cancel::pair();
+    stop.cancel();
+    assert_eq!(here.status(base)["loaded"], true);
+    here.local.unload(base, &cancelled).await.unwrap();
+    assert_eq!(here.status(base)["loaded"], false);
+    assert_eq!(here.status(small)["loaded"], true);
+    assert_eq!(say(base, &[0.0; 2], "es").await, expected("es", 2));
+}
+
+fn told<T>(told: Result<T, JobFailure>) -> Result<T, (u16, String)> {
+    told.map_err(|failure| {
+        let (status, text) = message(&failure);
+        (status, text.to_owned())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_recording_has_a_process_of_its_own() {
+    let here = Here::with(Duration::from_secs(30), &VOICES).await;
+    let (local, never) = (&here.local, Cancel::never());
+    let track = |name: &str, length: usize| {
+        let path = here.folder.join(name);
+        std::fs::write(&path, vec![0; length]).unwrap();
+        path
+    };
+    let pcm = track("pcm", 12);
+    let wrong = |status, text: &str| (status, text.to_owned());
+    let missing = wrong(409, "Descargá el módulo desde Ajustes");
+    assert_eq!(
+        told(local.detect_speech(&pcm, &never).await),
+        Err(missing.clone())
+    );
+    assert_eq!(
+        told(local.voiceprint(&pcm, &[(0.0, 1.0)], &never).await),
+        Err(missing)
+    );
+    // Nobody is asked how the voice of nothing is.
+    assert_eq!(told(local.voiceprint(&pcm, &[], &never).await), Ok(None));
+    let model = LocalModel::Diarization;
+    local.install(model).unwrap();
+    assert_eq!(here.settled(model).await["state"], "ready");
+    assert_eq!(here.starts(), 0);
+
+    let region = |start, end| Region { start, end };
+    let speech = vec![region(0.5, 12.0)];
+    assert_eq!(told(local.detect_speech(&pcm, &never).await), Ok(speech));
+    let apart = async |speech: Option<&[Region]>| {
+        let told = local.diarize(&pcm, speech, &never).await.unwrap();
+        let turns = told.turns.iter();
+        let turns: Vec<_> = turns.map(|it| (it.start, it.end, it.voice)).collect();
+        assert_eq!(turns, [(0.0, 1.0, 2), (1.0, 1.5, 0)]);
+        let voices = told.voices.into_iter();
+        let voices = voices.map(|it| (it.voice, it.seconds, it.embedding));
+        voices.collect::<Vec<_>>()
+    };
+    let second = (2, 4.0, vec![5.0, 6.0]);
+    let given = [region(1.0, 2.0), region(4.0, 8.0)];
+    assert_eq!(
+        apart(None).await,
+        [(1, 2.5, vec![0.0, 0.0]), second.clone()]
+    );
+    assert_eq!(apart(Some(&[])).await[0], (1, 2.5, vec![0.0, 0.0]));
+    assert_eq!(
+        apart(Some(&given)).await,
+        [(1, 2.5, vec![4.0, 15.0]), second]
+    );
+    let voice = async |spans| told(local.voiceprint(&pcm, spans, &never).await);
+    assert_eq!(voice(&[(1.0, 2.0)]).await, Ok(Some(vec![1.0, 2.0])));
+    assert_eq!(voice(&[(-1.0, 2.0)]).await, Ok(None));
+    assert_eq!(here.starts(), 6);
+
+    let refused = told(local.detect_speech(&track("nada", 0), &never).await);
+    assert_eq!(refused, Err(wrong(422, "Detección de habla: pista vacía")));
+    let left = told(local.detect_speech(&track("roto", 7), &never).await);
+    let closed = "Detección de habla: el proceso se cerró (9)";
+    assert_eq!(left, Err(wrong(422, closed)));
+    let (stop, cancelled) = Cancel::pair();
+    here.order("hang");
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.cancel();
+    };
+    let (left, ()) = tokio::join!(local.voiceprint(&pcm, &[(0.0, 1.0)], &cancelled), stop);
+    let left = told(left);
+    assert_eq!(left, Err(wrong(499, "Separación de voces: cancelado")));
+
+    // A model that changed is not used.
+    let folder = here.models().join("diarization-pyannote3-titanet-small-v1");
+    std::fs::write(folder.join(EMBEDDING), "otro").unwrap();
+    here.order("");
+    assert!(local.detect_speech(&pcm, &never).await.is_ok());
+    let changed = "El módulo local cambió. Reintentá la descarga desde Ajustes.";
+    let left = told(local.voiceprint(&pcm, &[(0.0, 1.0)], &never).await);
+    assert_eq!(left, Err(wrong(409, changed)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reader_of_images_stays_a_while() {
+    let here = Here::new(Duration::from_millis(300)).await;
+    let (local, never) = (&here.local, Cancel::never());
+    let read = async |image: &[u8]| {
+        let found = told(local.recognize(image, &never).await)?;
+        assert_eq!(
+            (found.width, found.height, found.confidence),
+            (40, 30, 90.0)
+        );
+        let [part] = &found.paragraphs.unwrap()[..] else {
+            panic!("one paragraph");
+        };
+        let area = (part.x0, part.y0, part.x1, part.y1);
+        assert_eq!((area, part.confidence), ((1.0, 2.0, 3.0, 4.0), 91.0));
+        assert_eq!(part.text, "Document");
+        Ok(found.text)
+    };
+    let wrong = |status, text: &str| Err((status, text.to_owned()));
+    assert_eq!(read(b"abc").await, wrong(409, "Falta descargar OCR local"));
+    local.install(LocalModel::Ocr).unwrap();
+    assert_eq!(here.settled(LocalModel::Ocr).await["state"], "ready");
+    assert_eq!(read(b"abc").await.unwrap(), "0:3");
+    assert_eq!(read(b"refuse").await, wrong(0, "no es una imagen"));
+    assert_eq!(read(b"abcd").await.unwrap(), "0:4");
+    let closed = wrong(0, "El OCR se cerró antes de terminar");
+    assert_eq!(read(b"leave").await, closed);
+    assert_eq!(read(b"abcd").await.unwrap(), "1:4");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(read(b"abcd").await.unwrap(), "2:4");
+    let (stop, cancelled) = Cancel::pair();
+    stop.cancel();
+    let left = told(local.recognize(b"abc", &cancelled).await.map(|it| it.text));
+    assert_eq!(left, wrong(499, "OCR cancelado"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

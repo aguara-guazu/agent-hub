@@ -617,4 +617,16 @@ pub(super) const TABLE: &[(&str, &str, &str)] = &[
         "Hay una versión anterior de Agent Hub abierta. Cerrala y volvé a abrir la aplicación.",
         "An earlier version of Agent Hub is open. Close it and open the app again.",
     ),
+    (
+        "download.failedTitle",
+        "No se pudo guardar el archivo",
+        "The file could not be saved",
+    ),
+    (
+        "webview.missing",
+        "Agent Hub necesita Microsoft Edge WebView2 para mostrar sus ventanas y este equipo no lo tiene. Instalarlo requiere conexión a internet.",
+        "Agent Hub needs Microsoft Edge WebView2 to show its windows and this computer does not have it. Installing it requires an internet connection.",
+    ),
+    ("webview.install", "Instalar", "Install"),
+    ("webview.leave", "Salir", "Quit"),
 ];

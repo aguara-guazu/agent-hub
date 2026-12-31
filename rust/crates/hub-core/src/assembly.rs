@@ -43,7 +43,7 @@ use hub_memory::projects::operations::{Neighbors, Projects};
 use hub_memory::projects::tasks::jira::Jira;
 use hub_memory::schedules::activation::{Activations, Delegated};
 use hub_memory::schedules::admin::{Admin, Zone};
-use hub_memory::schedules::contract::Templates;
+use hub_memory::schedules::contract::{Effects, Templates};
 use hub_memory::schedules::daily::JiraGuard;
 use hub_memory::schedules::daily::brief::DailyBrief;
 use hub_memory::schedules::daily::close::DailyClose;
@@ -62,12 +62,14 @@ use hub_memory::stop::Stops;
 use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::transcriptions::operations::Transcriptions;
+use hub_memory::transcriptions::runtime::MediaEngines;
 use hub_memory::{Cancel, JobFailure, Module, Reply};
 use hub_store::Transaction;
 
 use crate::assistant_reads::AssistantReadTools;
 use crate::companions::Book;
 use crate::effects::jira_guard::Guard;
+use crate::effects::wiring::CoreEffects;
 use crate::store::PRIORITY;
 use crate::team_client;
 use crate::upstream::Upstream;
@@ -76,6 +78,8 @@ use crate::upstream::Upstream;
 #[derive(Clone)]
 pub struct Outside {
     pub infer: Arc<dyn Infer>,
+    /// The ones of the files. Without them every file and recording stays queued.
+    pub media: Option<Arc<dyn MediaEngines>>,
     pub web: Arc<dyn Web>,
     /// The ones of the agents that the person opened.
     pub programs: Arc<dyn Programs>,
@@ -213,7 +217,7 @@ impl Session for ClaudeOfReaders {
 
 fn modules(
     wiring: &Wiring,
-    outside: &Outside,
+    (outside, engines): (&Outside, &Arc<dyn Engines>),
     upstream: &Arc<Upstream>,
     redirect_url: &str,
     here: &Here,
@@ -237,8 +241,11 @@ fn modules(
         store.context.clock.clone(),
         redirect_url.to_owned(),
     ));
-    // Without the local models every media file and recording stays queued.
-    let transcriptions = Transcriptions::new(store.clone(), Arc::new(Absent));
+    let transcriptions = Transcriptions::new(store.clone(), engines.clone());
+    let transcriptions = match &outside.media {
+        Some(media) => transcriptions.running(media.clone()),
+        None => transcriptions,
+    };
     let transcriptions = transcriptions.naming(outside.infer.clone());
     let transcriptions = Arc::new(transcriptions.reading_calendars(google.clone(), web.clone()));
     let fleet = fleet(&chat, wiring, outside, &book);
@@ -246,7 +253,20 @@ fn modules(
         readers.follow(Arc::new(ClaudeOfReaders(fleet.runtime().clone())));
     }
     let jira: Arc<dyn JiraGuard> = Arc::new(Guard::new(upstream.clone()));
-    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, (&book, &jira));
+    let effects = Arc::new(CoreEffects::connected(
+        store.clone(),
+        upstream.clone(),
+        google.clone(),
+        web.clone(),
+    ));
+    let around_schedules = (&book, &jira, &effects);
+    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, around_schedules);
+    let kicked = Arc::downgrade(&clock);
+    effects.on_approved(move || {
+        if let Some(clock) = kicked.upgrade() {
+            clock.kick_actions();
+        }
+    });
     let calendars = Arc::new(CalendarAvailability::new(
         store.clone(),
         google.clone(),
@@ -333,11 +353,12 @@ fn schedules(
     teams: &Teams,
     store: &Store,
     outside: &Outside,
-    (book, jira): (&Book, &Arc<dyn JiraGuard>),
+    (book, jira, effects): (&Book, &Arc<dyn JiraGuard>, &Arc<CoreEffects>),
 ) -> (Arc<Schedules>, Arc<Clock>) {
     let zone: Zone = Arc::new(|| system_zone().name().to_owned());
     let (git, teams) = (Arc::new(InstalledGit), Arc::new(teams.clone()));
     let settings = book.store.clone();
+    let sending: Arc<dyn Effects> = effects.clone();
     let delegated = Delegated {
         store: store.clone(),
         git: git.clone(),
@@ -350,7 +371,7 @@ fn schedules(
         Arc::new(DailyBrief {
             store: store.clone(),
             zone: zone.clone(),
-            effects: None,
+            effects: Some(sending.clone()),
             jira: Some(jira.clone()),
         }),
         Arc::new(DailyClose {
@@ -366,7 +387,7 @@ fn schedules(
         }),
     ]);
     let ports = Ports {
-        effects: None,
+        effects: Some(sending.clone()),
         synthesizer: Some(Arc::new(EngineSynthesizer {
             store: store.clone(),
             infer: outside.infer.clone(),
@@ -384,7 +405,7 @@ fn schedules(
     let admin = Admin {
         store: store.clone(),
         templates,
-        effects: None,
+        effects: Some(sending.clone()),
         zone,
         waker: clock.clone(),
     };
@@ -395,7 +416,9 @@ fn schedules(
         admin: admin.clone(),
         git,
     };
-    let schedules = Schedules::new(admin, activations).running(clock.clone());
+    let schedules = Schedules::new(admin, activations)
+        .running(clock.clone())
+        .deciding(effects.clone());
     (Arc::new(schedules), clock)
 }
 
@@ -487,8 +510,15 @@ fn agents(chat: Chat, fleet: &Fleet, reach: Reach, book: Book) -> [Arc<dyn Modul
 }
 
 pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>, here: Here) -> Memory {
+    let engines = config.engines.clone();
     let redirect_url = config.google_redirect_url.clone();
     Memory::new(config, move |wiring| {
-        modules(wiring, &outside, &upstream, &redirect_url, &here)
+        modules(
+            wiring,
+            (&outside, &engines),
+            &upstream,
+            &redirect_url,
+            &here,
+        )
     })
 }

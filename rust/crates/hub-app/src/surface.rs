@@ -105,7 +105,8 @@ impl Shell {
                 return;
             };
             tauri_plugin_single_instance::destroy(&shell.app);
-            let mut next = std::process::Command::new(&shell.facts.executable);
+            let mut next = std::process::Command::new(shell.facts.opened());
+            hub_desktop::appimage::clean(&mut next);
             next.args(arguments)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

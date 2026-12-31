@@ -4,7 +4,7 @@ name: Rust package
 on:
   push:
     branches: ["aguara-guazu/rust-*"]
-    paths: ["packaging/**", ".github/workflows/rust-package.yml"]
+    paths: ["packaging/**", ".github/workflows/rust-package.yml", "rust/crates/hub-models/**"]
   workflow_dispatch:
 
 concurrency:
@@ -37,6 +37,8 @@ jobs:
       CARGO_TERM_COLOR: always
       GH_TOKEN: ${{ github.token }}
       PUBLISHED: v1.0.1
+      # GCC before 14 refuses the dot product of Tesseract for a processor that may not have it; clang before 17 leaves it out.
+      CXX_aarch64_unknown_linux_gnu: clang++
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -47,7 +49,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf file xvfb dbus-x11
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf file xvfb dbus-x11 clang
         if: ${{ runner.os == 'Linux' }}
       - run: rustup toolchain install
         working-directory: rust
@@ -83,12 +85,17 @@ jobs:
           $before | Format-List DisplayName, DisplayVersion, UninstallString
           $folder = Split-Path ($before[0].UninstallString -replace '^"([^"]+)".*$', '$1')
           if (-not (Test-Path "$folder\resources\app\packages")) { throw "The published version is not in $folder" }
+          "The published version has its program: $(Test-Path "$folder\Agent Hub.exe")"
           Start-Process "release\$setup" -ArgumentList "--updated", "/S" -Wait
           $after = Installed
           $after | Format-List DisplayName, DisplayVersion, UninstallString
           Get-ChildItem -Recurse -Depth 2 $folder | Select-Object -ExpandProperty FullName
           if ($after.Count -ne 1) { throw "There are $($after.Count) versions installed" }
           if (Test-Path "$folder\resources\app\packages") { throw "The published version left its files" }
+          Get-ChildItem -Recurse -File "release\*-unpacked" | ForEach-Object {
+            $installed = Join-Path $folder $_.FullName.Substring((Resolve-Path "release\*-unpacked").Path.Length)
+            if (-not (Test-Path -LiteralPath $installed) -or (Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $_.FullName).Hash) { throw "$installed is not the one of the package" }
+          }
           node packaging/check.mjs "$folder\Agent Hub.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
@@ -111,4 +118,4 @@ jobs:
           "./$image" --appimage-extract > /dev/null
           find squashfs-root -maxdepth 3 -not -path "*/share/*"
           export APPIMAGE_EXTRACT_AND_RUN=1
-          dbus-run-session -- xvfb-run -a node packaging/check.mjs "$image"
+          dbus-run-session -- xvfb-run -a node packaging/check.mjs "$image" squashfs-root/usr/bin

@@ -40,7 +40,12 @@ impl Runner for System {
             let line = args.iter().fold(command.to_owned(), |line, argument| {
                 format!("{line} {}", argument.to_string_lossy())
             });
-            let output = tokio::process::Command::new(command)
+            let mut program = tokio::process::Command::new(command);
+            crate::appimage::clean(program.as_std_mut());
+            // Without it a console window shows for a moment.
+            #[cfg(windows)]
+            program.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            let output = program
                 .args(&args)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
@@ -75,6 +80,7 @@ pub trait Spawner: Send + Sync {
 impl Spawner for System {
     fn spawn(&self, command: &std::path::Path, args: &[&str]) -> Result<(), String> {
         let mut program = std::process::Command::new(command);
+        crate::appimage::clean(&mut program);
         program
             .args(args)
             .stdin(Stdio::null())

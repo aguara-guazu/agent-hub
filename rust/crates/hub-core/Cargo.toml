@@ -20,6 +20,7 @@ hub-contracts.workspace = true
 hub-engines.workspace = true
 hub-fleet.workspace = true
 hub-gateway.workspace = true
+hub-infer.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
 hub-memory = { path = "../hub-memory" }
