@@ -30,10 +30,11 @@ use hub_desktop::update::journal::{self, Journal};
 use hub_desktop::update::lease::{DrainClient, DrainLease, DrainPorts, Request};
 use hub_desktop::update::probe::probe_memory_mcp;
 use hub_desktop::update::recovery::{RecoveryDeps, recover_transaction};
+#[cfg(target_os = "macos")]
 use hub_desktop::update::watchdog::{
-    executable_of, executable_under, list_processes, no_swap_running, proven_gone, ps_time,
-    same_process, start_time_of,
+    executable_of, executable_under, list_processes, no_swap_running, ps_time, same_process,
 };
+use hub_desktop::update::watchdog::{proven_gone, start_time_of};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -309,6 +310,7 @@ fn replaced_while_stuck(case: &Case) -> bool {
 
 /// A transaction left in `swap_intent` or `ambiguous`, and each condition that is missing to
 /// discard it.
+#[cfg(target_os = "macos")]
 #[test]
 fn discards_an_exchange_that_never_happened() {
     #[derive(Clone, Copy)]
@@ -473,6 +475,7 @@ fn discards_an_exchange_that_never_happened() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn sees_an_exchange_that_is_running() {
     let scratch = common::Scratch::new();
@@ -493,6 +496,7 @@ fn sees_an_exchange_that_is_running() {
 
 /// A transaction left in `swap_intent` or `ambiguous` and found by a version installed by hand,
 /// and each condition that is missing to discard it.
+#[cfg(target_os = "macos")]
 #[test]
 fn discards_the_download_that_an_installation_by_hand_left() {
     let base = Case {
@@ -642,6 +646,7 @@ fn discards_the_download_that_an_installation_by_hand_left() {
 
 /// The recovery of a version installed by hand over a prepared update, and each condition that is
 /// missing for it.
+#[cfg(target_os = "macos")]
 #[test]
 fn closes_what_an_installation_by_hand_left_behind() {
     let base = Case {
@@ -739,6 +744,7 @@ fn closes_what_an_installation_by_hand_left_behind() {
 
 /// The tests run under `es_AR.UTF-8`, where `ps` writes the dates in Spanish. The bundle sits
 /// under a path that `ps` escapes without a UTF-8 language.
+#[cfg(target_os = "macos")]
 #[test]
 fn finds_the_processes_of_a_bundle_in_any_language() {
     let scratch = common::Scratch::new();
@@ -871,7 +877,9 @@ fn recovers_as_the_reference() {
             }
             Err(error) => json!({ "error": steady(&error, root), "logs": logs }),
         };
-        if replaced_outside(case) || abandoned_exchange(case) || replaced_while_stuck(case) {
+        if cfg!(target_os = "macos")
+            && (replaced_outside(case) || abandoned_exchange(case) || replaced_while_stuck(case))
+        {
             assert_eq!(ours["result"], "cleaned", "{case:?}");
             assert_eq!(expected[index]["result"], "ambiguous", "{case:?}");
             assert!(!install.incoming.exists(), "{case:?}");
@@ -894,11 +902,22 @@ fn recovers_as_the_reference() {
         set_mode(&install.update_dir, 0o700);
         set_mode(&theirs[index].update_dir, 0o700);
     }
-    assert_eq!(
-        results.len(),
-        9,
-        "not every result was reached: {results:?}"
-    );
+    // The version of a bundle is asked to `/usr/bin/plutil`, which only macOS has, and `main.ts`
+    // recovers a transaction only in an app that runs from a `.app`. Elsewhere no layout is known,
+    // so `cleaned`, `cleanup_pending`, `monitor`, `monitor_without_watchdog`,
+    // `rolled_back_cleaned` and `rolled_back_pending_watchdog` cannot happen.
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            results.len(),
+            9,
+            "not every result was reached: {results:?}"
+        );
+    } else {
+        assert_eq!(
+            Vec::from_iter(results),
+            ["ambiguous", "none", "waiting_watchdog"]
+        );
+    }
 }
 
 struct Scripted {
@@ -1577,7 +1596,12 @@ async fn closes_the_rollback_of_0_15_as_the_reference() {
             "{case:?}"
         );
     }
-    assert!(taken >= 5, "the window was closed only {taken} times");
+    // `main.ts` closes this window only on macOS, where the version of a bundle can be read.
+    if cfg!(target_os = "macos") {
+        assert!(taken >= 5, "the window was closed only {taken} times");
+    } else {
+        assert_eq!(taken, 0);
+    }
 }
 
 /// A memory MCP on loopback; the first segment of the path says how it behaves.
