@@ -30,17 +30,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The differential tests assemble the reference version from its commit.
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-        env:
-          ONNXRUNTIME_NODE_INSTALL: skip
-      # The differential tests run the compiled TypeScript packages as their reference.
-      - run: npm run build
+      - uses: ./.github/actions/reference
       # The reference orders the texts in the language of the system, which Windows does not take
       # from the environment.
       - run: Set-Culture es-AR
@@ -71,17 +66,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The differential tests assemble the reference version from its commit.
           fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-        env:
-          ONNXRUNTIME_NODE_INSTALL: skip
-      # The differential tests run the compiled TypeScript packages as their reference.
-      - run: npm run build
+      - uses: ./.github/actions/reference
       - run: rustup toolchain install
         working-directory: rust
       # The vendored peer-to-peer stack is its own workspace.
@@ -94,13 +84,13 @@ jobs:
         working-directory: rust
         env:
           HUB_REF_RUNNER: node
-          REPO: ${{ github.workspace }}
+          REPO: ${{ env.AGENTHUB_REFERENCE }}
       - run: cargo test -p hub-store --features crash-points --locked --test upgrade --test upgrade_backups --test snapshot_progress --test recovery_codes
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         working-directory: rust
         env:
           HUB_REF_RUNNER: node
-          REPO: ${{ github.workspace }}
+          REPO: ${{ env.AGENTHUB_REFERENCE }}
 
   # The app with its window, which needs the web view, the screen and the sound of each system.
   app:

@@ -105,7 +105,7 @@ fn inventories_as_in_1_0_x() {
     std::fs::create_dir_all(&root).unwrap();
     let home = hub_js::path::realpath_sync(&root).unwrap();
     populate(&home);
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repository = Path::new(env!("AGENTHUB_REFERENCE"));
     let output = Command::new("node")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inventory-reference.mjs"))
         .arg(&home)

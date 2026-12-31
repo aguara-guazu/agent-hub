@@ -436,7 +436,7 @@ fn theirs(worlds: &[(World, Pair)]) -> JsValue {
     let output = Command::new("node")
         .arg(crates.join("tests/fixtures/core-reference.mjs"))
         .arg(&file)
-        .env("REPOSITORY", crates.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .stderr(Stdio::inherit())
         .output()
         .unwrap();

@@ -153,7 +153,9 @@ impl Stage {
 
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let fixture = manifest.join("tests/fixtures/app-reference.mjs");
-        let repository = manifest.join("../../..").canonicalize().unwrap();
+        let repository = Path::new(env!("AGENTHUB_REFERENCE"))
+            .canonicalize()
+            .unwrap();
         // Found before a child gets a PATH without the clients of this machine.
         let path = std::env::var_os("PATH").unwrap();
         let node = std::env::split_paths(&path)

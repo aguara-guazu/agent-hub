@@ -215,7 +215,7 @@ fn read_by_1_0_2(texts: &[String]) -> Vec<Value> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut child = Command::new("node")
         .arg(manifest.join("tests/fixtures/toml-reference.mjs"))
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -7,14 +7,18 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::os::unix::net::UnixListener;
+use std::io::{Read as _, Write as _};
+use std::net::Shutdown;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, repository};
-use hub_desktop::legacy::{keep_choices, remove_leftovers, running, seed_script};
+use hub_desktop::legacy::{hold, keep_choices, remove_leftovers, running, seed_script};
 
 /// A process of the test, ended with it even when an assertion fails.
 struct Started(Child);
@@ -247,6 +251,8 @@ fn removes_the_state_of_chromium_once_the_choices_are_copied() {
         "Cookies",
         "Cookies-journal",
         "DIPS",
+        "DIPS-shm",
+        "DIPS-wal",
         "Preferences",
         "Trust Tokens",
         "agents.json",
@@ -323,6 +329,115 @@ console.log(JSON.stringify([first, Object.fromEntries(stored), globalThis.bridge
             2,
         ])
     );
+}
+
+/// What the second start of Chromium does with the links: the cookies, the connection and the
+/// message; gives the reply.
+fn second_start(state: &Path, message: &[u8]) -> String {
+    let socket = fs::read_link(state.join("SingletonSocket")).unwrap();
+    assert_eq!(
+        fs::read_link(state.join("SingletonCookie")).unwrap(),
+        fs::read_link(socket.parent().unwrap().join("SingletonCookie")).unwrap()
+    );
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.write_all(message).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn answers_the_second_starts_of_1_0_x_while_it_stays() {
+    let scratch = Scratch::new();
+    let state = scratch.0.join("state");
+    // What an instance that was killed leaves.
+    fs::create_dir_all(&state).unwrap();
+    link(&state, "SingletonLock", "elsewhere-1");
+    link(&state, "SingletonSocket", "/tmp/gone/SingletonSocket");
+    link(&state, "SingletonCookie", "1");
+
+    let staying = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (stays, heard) = (staying.clone(), asked.clone());
+    hold(&state, move |arguments| {
+        heard.lock().unwrap().push(arguments.join(" "));
+        stays.load(Ordering::SeqCst)
+    })
+    .unwrap();
+    let lock = fs::read_link(state.join("SingletonLock")).unwrap();
+    assert!(
+        lock.to_str()
+            .unwrap()
+            .ends_with(&format!("-{}", std::process::id()))
+    );
+    let folder = fs::read_link(state.join("SingletonSocket")).unwrap();
+    let folder = folder.parent().unwrap().to_owned();
+    let permissions = fs::metadata(&folder).unwrap().permissions();
+    assert_eq!(permissions.mode() & 0o777, 0o700);
+
+    assert_eq!(second_start(&state, b"START\x00/\x001\x00app"), "ACK");
+    staying.store(false, Ordering::SeqCst);
+    assert_eq!(second_start(&state, b"START\x00/\x001\x00app"), "SHUTDOWN");
+    // A connection that only looks, and what is not a start, get nothing.
+    assert_eq!(second_start(&state, b""), "");
+    assert_eq!(second_start(&state, b"STOP\0"), "");
+    assert_eq!(*asked.lock().unwrap(), ["1 app", "1 app"]);
+
+    // The next holder takes the folder of this one with it.
+    hold(&state, |_| true).unwrap();
+    assert!(!folder.exists());
+    assert_eq!(second_start(&state, b"START\x00/\x001\x00app"), "ACK");
+    let last = fs::read_link(state.join("SingletonSocket")).unwrap();
+    fs::remove_dir_all(last.parent().unwrap()).unwrap();
+}
+
+/// A packaged 1.0.x asks for this lock before anything else.
+#[test]
+#[ignore = "starts Electron, which a computer without a graphic session cannot"]
+fn a_real_electron_ends_over_a_folder_that_is_held() {
+    let scratch = Scratch::new();
+    let (state, home) = (scratch.0.join("state"), scratch.0.join("home"));
+    fs::create_dir_all(&home).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counts = asked.clone();
+    hold(&state, move |arguments| {
+        assert!(arguments.iter().any(|argument| argument == "--hidden"));
+        counts.fetch_add(1, Ordering::SeqCst);
+        true
+    })
+    .unwrap();
+    let script = scratch.0.join("probe.js");
+    fs::write(
+        &script,
+        "const { app } = require('electron')\n\
+         app.setPath('userData', process.argv[2])\n\
+         app.dock?.hide()\n\
+         app.exit(app.requestSingleInstanceLock() ? 4 : 3)\n",
+    )
+    .unwrap();
+    let electron =
+        repository().join("node_modules/electron/dist/Electron.app/Contents/MacOS/Electron");
+    let mut app = start(
+        Command::new(electron)
+            .arg(&script)
+            .arg(&state)
+            .arg("--use-mock-keychain")
+            .arg("--hidden")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin"),
+    );
+    let limit = Instant::now() + Duration::from_secs(60);
+    let mut ended = None;
+    while ended.is_none() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(100));
+        ended = app.0.try_wait().unwrap();
+    }
+    assert_eq!(ended.and_then(|status| status.code()), Some(3));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let socket = fs::read_link(state.join("SingletonSocket")).unwrap();
+    fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
 
 #[test]

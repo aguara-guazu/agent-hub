@@ -387,7 +387,7 @@ fn the_screens_decide_as_in_1_0_3() {
         "invocations": invocations });
     let mut reference = Command::new("node")
         .arg(manifest.join("tests/fixtures/tui-reference.mjs"))
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -416,7 +416,7 @@ fn theirs() -> Command {
         .output()
         .unwrap();
     let node = String::from_utf8(node.stdout).unwrap();
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repository = Path::new(env!("AGENTHUB_REFERENCE"));
     let mut server = Command::new(node.trim());
     server.arg(repository.join("packages/core/dist/server.js"));
     server

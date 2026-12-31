@@ -153,7 +153,7 @@ pub fn fixtures() -> PathBuf {
 }
 
 pub fn repository() -> PathBuf {
-    fixtures().join("../../../../..")
+    PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 pub fn context(memory: &Path, switches: Arc<dyn Switches>, signals: Arc<dyn Signals>) -> Context {

@@ -388,7 +388,7 @@ fn node(crate_: &Path, arguments: &[&Path]) -> Vec<Value> {
     let ran = Command::new("node")
         .arg(crate_.join("tests/fixtures/delivery-reference.mjs"))
         .args(arguments)
-        .env("REPOSITORY", crate_.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     assert!(

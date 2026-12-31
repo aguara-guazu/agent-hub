@@ -45,7 +45,7 @@ fn original(listing: &str, pids: &[u32]) -> Value {
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/processes.mjs"))
         .arg(job.to_string())
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     serde_json::from_slice(&output.stdout).unwrap()

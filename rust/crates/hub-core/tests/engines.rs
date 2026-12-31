@@ -623,10 +623,7 @@ fn check(name: &str, steps: Vec<Value>) {
                     .into_iter()
                     .flatten(),
             )
-            .env(
-                "REPOSITORY",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
-            )
+            .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
             .output()
             .unwrap();
         let errors = String::from_utf8_lossy(&output.stderr);

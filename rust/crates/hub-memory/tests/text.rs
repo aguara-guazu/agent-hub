@@ -171,7 +171,7 @@ fn transcripts_and_names_are_read_like_1_0_3() {
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/text-reference.mjs"))
         .arg(&file)
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     std::fs::remove_file(&file).unwrap();

@@ -91,7 +91,7 @@ async fn answers_as_the_stateless_transport_of_1_0_1() {
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/sdk-http-responses.mjs"))
         .arg(Value::Array(cases.clone()).to_string())
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .await
         .unwrap();

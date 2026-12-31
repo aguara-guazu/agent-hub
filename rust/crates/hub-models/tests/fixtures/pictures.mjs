@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 
-const sharp = createRequire(import.meta.url)("sharp")
+const sharp = createRequire(`${process.env.AGENTHUB_REFERENCE}/package.json`)("sharp")
 const folder = process.argv[2]
 let seed = 7
 const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648

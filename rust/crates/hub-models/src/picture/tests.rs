@@ -32,7 +32,7 @@ fn libraries(repository: &Path) -> PathBuf {
 #[test]
 fn the_pixels_are_the_ones_of_1_0_3() {
     let own = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let libraries = libraries(&own.join("../../.."));
+    let libraries = libraries(Path::new(env!("AGENTHUB_REFERENCE")));
     assert!(libraries.join(VIPS).is_file(), "{libraries:?}");
     let folder = std::env::temp_dir().join(format!("hub-pictures-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();

@@ -201,7 +201,7 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     reference
         .arg(fixtures().join("fleet-reference.mjs"))
         .arg(&folder)
-        .arg(fixtures().join("../../../../.."))
+        .arg(env!("AGENTHUB_REFERENCE"))
         .env_clear()
         .envs(environment(&folder, "theirs"));
     let reference = tokio::spawn(async move { reference.output().await.unwrap() });
@@ -300,8 +300,11 @@ fn claude_begins() -> Value {
     ])
 }
 
+/// Whoever waits for a busy agent has this time to see it.
+const TURN_MS: u32 = 200;
+
 fn claude_ends(id: &str) -> Value {
-    json!([["say", {
+    json!([["sleep", TURN_MS], ["say", {
         "type": "result", "subtype": "success", "is_error": false, "session_id": "$session", "uuid": id,
     }]])
 }
@@ -658,10 +661,11 @@ fn codex_begins(turn: &str) -> Value {
 }
 
 fn codex_ends(turn: &str, status: &str) -> Value {
-    tells(
+    let told = tells(
         "turn/completed",
         json!({ "threadId": "T1", "turn": { "id": turn, "status": status } }),
-    )
+    );
+    joined([json!([["sleep", TURN_MS]]), told])
 }
 
 fn item(method: &str, turn: &str, item: Value) -> Value {
@@ -1098,7 +1102,7 @@ fn updates(update: Value) -> Value {
 }
 
 fn kiro_ends(reason: &str) -> Value {
-    json!([["say", { "id": "$prompt.id", "result": { "stopReason": reason } }]])
+    json!([["sleep", TURN_MS], ["say", { "id": "$prompt.id", "result": { "stopReason": reason } }]])
 }
 
 #[test]

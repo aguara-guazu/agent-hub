@@ -54,10 +54,7 @@ fn reference() -> Command {
     let mut command = Command::new(node());
     command
         .arg(manifest().join("tests/fixtures/quota-reference.mjs"))
-        .env(
-            "REPOSITORY",
-            manifest().join("../../..").canonicalize().unwrap(),
-        );
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"));
     command
 }
 
@@ -435,10 +432,7 @@ impl Stage {
             .arg(state)
             .args(["agent", extra])
             .env_clear()
-            .env(
-                "REPOSITORY",
-                manifest().join("../../..").canonicalize().unwrap(),
-            )
+            .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
             .env("HOME", home)
             // `ps` identifies the session of the hook and writes its start time in local time.
             .env("PATH", format!("{}:/bin", self.bin.display()))

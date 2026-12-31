@@ -52,7 +52,7 @@ fn policy_input_with_lone_surrogate_name_is_not_rejected() -> TestResult {
 }
 
 fn node_policy_results(texts: &[String]) -> TestResult<Vec<bool>> {
-    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repository = PathBuf::from(env!("AGENTHUB_REFERENCE"));
     if !repository.join("node_modules/esbuild").is_dir() {
         return Err(std::io::Error::other(format!(
             "faltan dependencias para paridad 1.0.1; ejecutá `npm ci --prefix {}`",

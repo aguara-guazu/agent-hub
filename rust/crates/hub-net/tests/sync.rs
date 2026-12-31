@@ -203,7 +203,7 @@ fn reference(seed: u32) -> JsValue {
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/sync-reference.mjs"))
         .arg(seed.to_string())
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     let written = String::from_utf8(output.stdout).unwrap();

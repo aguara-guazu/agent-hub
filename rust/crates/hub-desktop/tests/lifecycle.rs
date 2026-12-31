@@ -84,6 +84,10 @@ struct Window {
 }
 
 impl Surface for Window {
+    fn show(&self) {
+        self.trace.record(json!(["app", "show"]));
+    }
+
     fn upgrading(&self) -> Box<dyn Upgrading> {
         self.trace.record(json!(["upgrade new"]));
         Box::new(Shown(self.trace.clone()))
@@ -187,6 +191,23 @@ struct Side {
     state: PathBuf,
     home: PathBuf,
     fake: PathBuf,
+}
+
+/// The folder of the socket of the single instance, which the app leaves in `/tmp`.
+fn socket_folder(state: &Path) -> Option<PathBuf> {
+    let socket = fs::read_link(state.join("SingletonSocket")).ok()?;
+    let folder = socket.parent()?;
+    let name = folder.file_name()?.to_str()?;
+    name.starts_with("agenthub-singleton-")
+        .then(|| folder.to_owned())
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        if let Some(folder) = socket_folder(&self.state) {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
 }
 
 fn side(scenario: &Value) -> Side {
@@ -320,6 +341,10 @@ async fn run(scenario: &Value, side: &Side, port: u16) {
                 tokio::spawn(async move { desktop.force_quit().await });
             }
             "cancel" => desktop.cancel_quit(),
+            "second_start" => {
+                let reply = second_start(&side.state, value);
+                trace.record(json!(["second_start", reply]));
+            }
             "restart" => {
                 let restarted = desktop.restart_core().await;
                 if matches!(restarted, Ok(Some(_))) {
@@ -348,6 +373,21 @@ async fn run(scenario: &Value, side: &Side, port: u16) {
         }
     }
     until(|| trace.exited.load(Ordering::Acquire), "the steps", &trace).await;
+}
+
+/// What a 1.0.x opened over the folder sends, with the format of Electron; gives the reply.
+fn second_start(state: &Path, arguments: &Value) -> String {
+    use std::io::{Read as _, Write as _};
+
+    let arguments = strings(arguments);
+    let socket = fs::read_link(state.join("SingletonSocket")).unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let message = format!("START\0/\0{}\0{}", arguments.len(), arguments.join("\0"));
+    stream.write_all(message.as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
 }
 
 fn reference(scenario: &Value, side: &Side, port: u16) {
@@ -767,8 +807,37 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
             .to_string()
             .contains("modules start")
     );
+    // A 1.0.x opened after this start finds the lock taken.
+    #[cfg(unix)]
+    assert!(socket_folder(&side.state).is_some());
     // What the page had is copied once nobody writes the folder.
     assert!(side.state.join("interface-preferences.json").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn shows_its_window_when_a_1_0_x_is_opened_over_it() {
+    let _others = SIGNALS.read().await;
+    let scenario = json!({ "core": {}, "steps": [
+        started(),
+        ["second_start", ["app"]],
+        ["second_start", ["app", "--hidden"]],
+        ["force"],
+    ] });
+    let side = side(&scenario);
+    let port = free_port();
+    run(&scenario, &side, port).await;
+    let events = left(&side, port)["events"].clone();
+    let events: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|event| event.contains("\"show\"") || event.contains("second_start"))
+        .collect();
+    let show = json!(["app", "app", "show"]).to_string();
+    let ack = json!(["app", "second_start", "ACK"]).to_string();
+    assert_eq!(events, [show, ack.clone(), ack]);
 }
 
 fn found<'a>(arguments: &[&'a str]) -> Option<Vec<&'a str>> {

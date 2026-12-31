@@ -16,7 +16,7 @@ use hub_js::JsValue;
 use serde_json::json;
 
 fn repository() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    std::path::PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 fn stdio(slug: &str, env: &str) -> UpstreamSpec {

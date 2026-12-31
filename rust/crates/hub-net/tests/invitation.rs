@@ -92,7 +92,7 @@ impl Drop for Fixture {
 }
 
 fn build_fixture() -> TestResult<Fixture> {
-    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repository = PathBuf::from(env!("AGENTHUB_REFERENCE"));
     if !repository.join("node_modules/esbuild").is_dir() {
         return Err(std::io::Error::other(format!(
             "faltan dependencias para interop 1.0.1; ejecutá `npm ci --prefix {}` antes de las pruebas",

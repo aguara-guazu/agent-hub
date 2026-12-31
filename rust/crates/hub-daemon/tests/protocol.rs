@@ -254,7 +254,7 @@ async fn protocols_match_the_reference() {
     let scenarios = scenarios();
     let mut reference = Command::new("node")
         .arg(manifest.join("tests/fixtures/protocol-reference.mjs"))
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("FIXTURES", manifest.join("tests/fixtures"))
         .env("STATE", directory.join("node"))
         .stdin(Stdio::piped())

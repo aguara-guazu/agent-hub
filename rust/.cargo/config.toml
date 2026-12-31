@@ -2,6 +2,8 @@
 # runs them. It does not apply to a built program.
 [env]
 AGENTHUB_BACKUP_AUTH_KEY = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+# The published version that the tests compare with, built: this repository, or a copy of that version.
+AGENTHUB_REFERENCE = { value = "..", relative = true }
 # The reference programs order the texts as this language does.
 LC_ALL = { value = "es_AR.UTF-8", force = true }
 # The OCR library is built from its sources, whose hashes the crate knows. By default it leaves them in

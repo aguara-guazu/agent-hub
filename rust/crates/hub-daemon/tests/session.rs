@@ -33,7 +33,7 @@ fn node(arguments: &[&str]) -> Command {
     command
         .arg(manifest().join("tests/fixtures/session-reference.mjs"))
         .args(arguments)
-        .env("REPOSITORY", manifest().join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("ORCA_WORKTREE_ID", WORKSPACE)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -305,7 +305,7 @@ fn reference_terminal(directory: &Path, bin: &Path, kind: &str, resume: &str) ->
         .args(["terminal", resume])
         .current_dir(directory)
         .env_clear()
-        .env("REPOSITORY", manifest().join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("HOME", directory.join("home"))
         .env("STATE", directory)
@@ -891,7 +891,7 @@ fn terminal_tui(directory: &Path, bin: &Path, keys: &[Key], ported: bool) -> i32
     command.arg(manifest().join("tests/fixtures/session-reference.mjs"));
     command.arg("tui");
     command.cwd(directory);
-    command.env("REPOSITORY", manifest().join("../../.."));
+    command.env("REPOSITORY", env!("AGENTHUB_REFERENCE"));
     command.env("STATE", directory);
     command.env("HOME", directory.join("home"));
     command.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
@@ -1143,7 +1143,7 @@ fn protocol_command(directory: &Path, bin: &Path, ported: bool) -> Observed {
             .output()
             .unwrap();
         let mut command = Command::new(String::from_utf8(executable.stdout).unwrap().trim());
-        command.arg(manifest().join("../../../packages/daemon/dist/cli.js"));
+        command.arg(Path::new(env!("AGENTHUB_REFERENCE")).join("packages/daemon/dist/cli.js"));
         command
     };
     command
@@ -1220,7 +1220,7 @@ fn protocol_keys(directory: &Path, bin: &Path, ported: bool) -> (Vec<String>, us
         CommandBuilder::new(env!("CARGO_BIN_EXE_agenthub-daemon"))
     } else {
         let mut command = CommandBuilder::new(&node);
-        command.arg(manifest().join("../../../packages/daemon/dist/cli.js"));
+        command.arg(Path::new(env!("AGENTHUB_REFERENCE")).join("packages/daemon/dist/cli.js"));
         command
     };
     command.args(["chat-protocol", "--agent", "agent-1", "--state-dir"]);
