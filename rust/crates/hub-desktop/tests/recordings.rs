@@ -411,6 +411,8 @@ impl Stage {
             }
             "began" => ear().began(track(1), at(2)),
             "failed" => ear().failed(track(1), text(2)),
+            // Only of this side: 1.0.3 reads the names inside its own window.
+            "named" => ear().name(at(1), text(2)),
             "audio" => ear().audio(track(1), text(2).into_bytes()),
             "levels" => {
                 let level = |name: &str| step[1].get(name).and_then(Value::as_f64);
@@ -807,6 +809,14 @@ fn scenarios() -> Vec<(&'static str, Value)> {
         ])) }),
         ),
         (
+            "the disk does not take a track",
+            json!({ "answers": answers(&none), "steps": [
+            ["start"], ["tray", "recording-start"], ["write", "recordings/@id/mic.webm/x", "no"],
+            ["began", "mic", 100], ["began", "system", 200], ["audio", "mic", "uno"], ["audio", "mic", "dos"],
+            ["advance", 5000, 5000], ["files"], ["tray", "recording-stop"], ["advance", 5000, 5000], ["files"],
+        ] }),
+        ),
+        (
             "no track opens",
             json!({ "answers": answers(&none), "steps": [
             ["start"], ["tray", "recording-start"], ["failed", "system", "no"], ["advance", 5000, 5000],
@@ -877,6 +887,26 @@ fn scenarios() -> Vec<(&'static str, Value)> {
             ["write", "recordings/otra/mic.webm", "uno"],
             ["write", "recordings/vieja.rejected/mic.webm", "uno"], ["touch", "recordings/vieja.rejected", -2_600_000_000_i64],
             ["write", "recordings/nueva.rejected/mic.webm", "uno"], ["touch", "recordings/nueva.rejected", -1_000_000],
+            ["start"], ["advance", 10000, 5000], ["files"],
+        ] }),
+        ),
+        (
+            "what was left and the core does not take yet",
+            json!({ "answers": {
+            "/api/memory/recordings/settings": settings(true),
+            "/api/memory/recordings/upcoming": upcoming(&json!([long])),
+            "/api/memory/recordings": [{ "status": 503, "body": {} }],
+        }, "steps": [
+            ["write", format!("recordings/{cut}/meta.json"),
+                meta(cut, &json!({ "ended_at": null, "calendar_event": null, "match_calendar_on_save": true }))],
+            ["write", format!("recordings/{cut}/mic.webm"), "uno"],
+            ["touch", format!("recordings/{cut}/mic.webm"), -60000],
+            ["write", format!("recordings/{old}/meta.json"), meta(old, &json!({ "tracks": null }))],
+            ["write", format!("recordings/{old}/mic.webm"), "uno"],
+            ["touch", format!("recordings/{old}/mic.webm"), -60000],
+            ["write", format!("recordings/{empty}/meta.json"), meta(empty, &json!({ "started_at": null }))],
+            ["write", format!("recordings/{empty}/mic.webm"), "uno"],
+            ["touch", format!("recordings/{empty}/mic.webm"), -60000],
             ["start"], ["advance", 10000, 5000], ["files"],
         ] }),
         ),
@@ -1040,4 +1070,44 @@ fn the_recordings_do_what_the_reference_does() {
         }
     }
     assert!(differ.is_empty(), "{differ}");
+}
+
+#[test]
+fn the_names_of_who_talks_are_kept_with_the_recording() {
+    let folder = Scratch::new();
+    let mut answers = answers(&json!([]));
+    // What the core does not take stays in its folder.
+    answers["/api/memory/recordings"] = json!([{ "status": 503, "body": {} }]);
+    let scenario = json!({ "answers": answers, "steps": with(opened(), json!([
+        ["named", 1000, "Ana"], ["named", 2000, "Ana"], ["named", 12000, "Ana"], ["named", 13000, "Bruno"],
+        ["tray", "recording-stop"], ["advance", 5000, 5000], ["files"],
+    ])) });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let trace = runtime.block_on(run(&scenario, &folder.0));
+    let files = trace
+        .iter()
+        .rev()
+        .find(|entry| entry[1] == "files")
+        .unwrap();
+    let files = files[2].as_object().unwrap();
+    let (_, meta) = files
+        .iter()
+        .find(|(name, _)| name.ends_with("meta.json"))
+        .unwrap();
+    let began = start_of_time();
+    let hint = |at: i64, name: &str| json!({ "at": began + at, "name": name });
+    // The same name is kept again after ten seconds.
+    assert_eq!(
+        meta["speaker_hints"],
+        json!([
+            hint(1_000, "Ana"),
+            hint(12_000, "Ana"),
+            hint(13_000, "Bruno")
+        ])
+    );
 }
