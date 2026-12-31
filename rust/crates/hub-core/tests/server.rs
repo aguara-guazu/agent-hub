@@ -1823,24 +1823,60 @@ fn both_servers_keep_the_assistants() {
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
 
+/// What the tests of the turns of an assistant have in common.
+fn node_says(script: &str) -> String {
+    let asked = Command::new("node").args(["-p", script]).output().unwrap();
+    String::from_utf8(asked.stdout).unwrap().trim().to_owned()
+}
+
+/// Puts `turn-cli.mjs` where the hub looks for Claude Code: a script of its own, and on Windows the
+/// one of its npm package.
+fn stand_in_claude(temporary: &Path) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let script = std::fs::read_to_string(fixtures.join("turn-cli.mjs")).unwrap();
+    let node = node_says("process.execPath");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let claude = temporary.join("claude");
+        std::fs::write(&claude, format!("#!{node}\n{script}")).unwrap();
+        std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(temporary.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        for program in ["codex", "kiro-cli"] {
+            stand_in(&temporary.join(program));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = node;
+        let package = temporary.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("cli.js"), script).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    }
+}
+
+/// The program, which on Windows finds `node` after the stand-ins to run their scripts.
+fn with_node(command: &mut Command, temporary: &Path) {
+    if !cfg!(windows) {
+        return;
+    }
+    let node = PathBuf::from(node_says("process.execPath"));
+    let root = std::env::var_os("SystemRoot").unwrap_or_default();
+    let shell = Path::new(&root).join("System32/WindowsPowerShell/v1.0");
+    let folders = [temporary, node.parent().unwrap(), &shell];
+    command.env("PATH", std::env::join_paths(folders).unwrap());
+}
+
 /// A turn of an assistant that reaches its teams and reads the catalog through the hub, and the
 /// contracts it verifies in a server of Notion.
-#[cfg(unix)]
 #[test]
 fn both_servers_give_a_turn_its_teams_and_contracts() {
-    use std::os::unix::fs::PermissionsExt;
-
     let pages = Folder::new("turns-pages");
     console(&pages.0);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let found = |script: &str| {
-        let asked = Command::new("node").args(["-p", script]).output().unwrap();
-        String::from_utf8(asked.stdout).unwrap().trim().to_owned()
-    };
-    let (node, computer) = (
-        found("process.execPath"),
-        found("require('node:os').hostname()"),
-    );
+    let computer = node_says("require('node:os').hostname()");
+    let node = node_says("process.execPath");
     let module = |name: &str, on: bool| {
         person(
             &format!("PUT /api/modules/{name}"),
@@ -1921,16 +1957,7 @@ fn both_servers_give_a_turn_its_teams_and_contracts() {
         let folder = Folder::new(name);
         let temporary = folder.0.join("tmp");
         std::fs::create_dir_all(&temporary).unwrap();
-        let script = std::fs::read_to_string(fixtures.join("turn-cli.mjs")).unwrap();
-        let claude = temporary.join("claude");
-        std::fs::write(&claude, format!("#!{node}\n{script}")).unwrap();
-        std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
-        // Node takes a file without extension as a module when its folder says so.
-        std::fs::write(temporary.join("package.json"), r#"{"type":"module"}"#).unwrap();
-        // The other programs the hub may look for are never the ones of the person.
-        for program in ["codex", "kiro-cli"] {
-            stand_in(&temporary.join(program));
-        }
+        stand_in_claude(&temporary);
         let record = folder.0.join("notion-calls");
         let mut notion = Command::new(&node);
         notion.arg(fixtures.join("notion.mjs")).arg(&record);
@@ -1946,6 +1973,7 @@ fn both_servers_give_a_turn_its_teams_and_contracts() {
             "AGENTHUB_OAUTH_REDIRECT_URL",
             format!("http://127.0.0.1:{port}/oauth/callback"),
         );
+        with_node(&mut command, &temporary);
         let program = Program::attending(command, port);
         let mut side = Side::new(port, &folder.0);
         side.enter();
