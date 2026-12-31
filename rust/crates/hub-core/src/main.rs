@@ -36,21 +36,15 @@ fn launcher(own: &OsString) -> Launcher {
     }
 }
 
-/// The program of the models is next to this one, and its libraries are with the files of the
-/// application.
+/// The program of the models is next to this one, and the desktop tells where its libraries are.
 fn models(own: &Path) -> Result<Shared, String> {
     let folder = own.parent().unwrap_or(own);
-    let files = if cfg!(target_os = "macos") {
-        folder.with_file_name("Resources")
-    } else {
-        folder.join("resources")
-    };
-    let elsewhere = std::env::var_os("AGENTHUB_MODEL_LIBRARIES").map(PathBuf::from);
+    let libraries = std::env::var_os("AGENTHUB_MODEL_LIBRARIES").map(PathBuf::from);
     let client = hub_mcp::network::download_client().map_err(|error| error.to_string())?;
     Ok(Shared {
         program: Program {
             executable: folder.join(format!("agenthub-infer{}", std::env::consts::EXE_SUFFIX)),
-            libraries: elsewhere.unwrap_or_else(|| files.join("lib")),
+            libraries: libraries.unwrap_or_else(|| folder.join("lib")),
         },
         source: Source {
             client,

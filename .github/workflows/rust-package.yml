@@ -4,7 +4,7 @@ name: Rust package
 on:
   push:
     branches: ["aguara-guazu/rust-*"]
-    paths: ["packaging/**", ".github/workflows/rust-package.yml"]
+    paths: ["packaging/**", ".github/workflows/rust-package.yml", "rust/crates/hub-models/**"]
   workflow_dispatch:
 
 concurrency:

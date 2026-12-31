@@ -85,6 +85,7 @@ pub struct Environment {
     pub state: PathBuf,
     pub port: u16,
     pub console: PathBuf,
+    pub libraries: PathBuf,
     pub bootstrap: Secret,
     /// Only the desktop shows it to ask for the drain of an update; it goes to the core alone.
     pub drain_secret: Secret,
@@ -134,6 +135,7 @@ impl Environment {
             self.drain_secret.expose(),
         );
         set(v, "AGENTHUB_CONSOLE_DIST", &self.console);
+        set(v, "AGENTHUB_MODEL_LIBRARIES", &self.libraries);
         set(v, "AGENTHUB_OAUTH_DIR", state.join("oauth"));
         let redirect = format!("{}/api/oauth/callback", base_url(self.port));
         set(v, "AGENTHUB_OAUTH_REDIRECT_URL", redirect);

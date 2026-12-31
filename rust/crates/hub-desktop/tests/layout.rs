@@ -206,6 +206,7 @@ fn gives_the_variables_of_main() {
         state: "/data".into(),
         port: 8765,
         console: "/app/frontend/dist".into(),
+        libraries: "/lib".into(),
         bootstrap: Secret::new("boot"),
         drain_secret: Secret::new("drain"),
         session_secret: Secret::new("jwt"),
@@ -220,7 +221,8 @@ fn gives_the_variables_of_main() {
     };
     // Every name that `main.ts` puts in the environment of a child is put here too.
     let main = fs::read_to_string(repository().join("desktop/src/main.ts")).unwrap();
-    let mut wanted: Vec<String> = Vec::new();
+    // The libraries of the models were in the package of the core.
+    let mut wanted = vec!["AGENTHUB_MODEL_LIBRARIES".to_owned()];
     let start = main.find("const sharedEnv").unwrap();
     let end = main.find("const daemonSupervisor").unwrap();
     let runtime = main.find("async function prepareGatewayRuntime").unwrap();
