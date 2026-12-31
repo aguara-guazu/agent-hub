@@ -2,10 +2,12 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
+use hub_engines::{Programs as Readers, Session};
 use hub_fleet::launch::Launcher;
 use hub_fleet::login::Source;
 use hub_js::JsValue;
@@ -85,6 +87,8 @@ pub struct Outside {
     pub launcher: Launcher,
     /// The command that starts each turn of an assistant.
     pub turns: Vec<OsString>,
+    /// The ones that read the sources with the accounts of the person.
+    pub readers: Option<Arc<Readers>>,
 }
 
 /// Where this program attends.
@@ -195,6 +199,18 @@ impl ClaudeSession for ClaudeOfTurns {
     }
 }
 
+/// The same of the ones that read the sources.
+struct ClaudeOfReaders(Arc<hub_memory::agents::teams::runtime::Runtime>);
+
+impl Session for ClaudeOfReaders {
+    fn required(&self) {
+        self.0.login.required_by_processing();
+    }
+    fn working(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.login.works(Source::Processing))
+    }
+}
+
 fn modules(
     wiring: &Wiring,
     outside: &Outside,
@@ -226,6 +242,9 @@ fn modules(
     let transcriptions = transcriptions.naming(outside.infer.clone());
     let transcriptions = Arc::new(transcriptions.reading_calendars(google.clone(), web.clone()));
     let fleet = fleet(&chat, wiring, outside, &book);
+    if let Some(readers) = &outside.readers {
+        readers.follow(Arc::new(ClaudeOfReaders(fleet.runtime().clone())));
+    }
     let jira: Arc<dyn JiraGuard> = Arc::new(Guard::new(upstream.clone()));
     let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, (&book, &jira));
     let calendars = Arc::new(CalendarAvailability::new(

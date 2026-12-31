@@ -209,5 +209,6 @@ async fn the_effects_identity_keeps_to_its_bound_and_to_the_rules() {
     });
     // The identity is not one of the clients of the person.
     assert_eq!(identities.unwrap(), (true, 0));
-    std::fs::remove_dir_all(folder).unwrap();
+    // Windows keeps the files of a database that is still closing.
+    let _ = std::fs::remove_dir_all(folder);
 }

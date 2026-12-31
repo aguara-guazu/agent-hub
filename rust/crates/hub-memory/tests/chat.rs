@@ -1128,7 +1128,10 @@ fn compare(name: &str, seed: u64, count: usize) -> Result<(), String> {
 fn the_same_answers_as_1_0_3() {
     // With `CHAT_SEEDS=1,2,3` and `CHAT_STEPS` it plays others.
     let seeds = std::env::var("CHAT_SEEDS").unwrap_or("7,11,23".to_owned());
-    let count = std::env::var("CHAT_STEPS").map_or(700, |count| count.parse().unwrap());
+    // Each step waits longer on Windows, and what is told as of 20 seconds ago has to be before all
+    // of them.
+    let count = if cfg!(windows) { 250 } else { 700 };
+    let count = std::env::var("CHAT_STEPS").map_or(count, |count| count.parse().unwrap());
     for seed in seeds.split(',') {
         let play = || compare(&format!("seed {seed}"), seed.parse().unwrap(), count);
         // Each side lives its own time, and a slow computer may put a limit in the middle. What is

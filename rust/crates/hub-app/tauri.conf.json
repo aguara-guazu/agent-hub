@@ -1,6 +1,6 @@
 {
   "productName": "Agent Hub",
-  "version": "1.0.3",
+  "version": "../../../desktop/package.json",
   "identifier": "io.craftech.agenthub",
   "build": { "frontendDist": "pages" },
   "app": { "withGlobalTauri": false, "windows": [], "security": { "csp": null } },

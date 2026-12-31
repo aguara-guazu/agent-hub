@@ -38,7 +38,8 @@ fn sandboxed(program: PathBuf, args: &[&str], home_of_the_person: &str) -> Optio
          (allow network-bind (local ip \"localhost:*\"))\
          (allow network-inbound (local ip \"localhost:*\"))\
          (allow network-outbound (remote ip \"localhost:*\"))\
-         (deny file-read* file-write* (subpath \"{home_of_the_person}\"))"
+         (deny file-read* file-write* (subpath \"{home_of_the_person}\"))\
+         (deny process-exec* (subpath \"/opt/homebrew\") (subpath \"/usr/local\"))"
     );
     let mut all: Vec<OsString> = vec!["-p".into(), profile.into(), program.into()];
     all.extend(args.iter().map(OsString::from));

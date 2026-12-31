@@ -17,6 +17,7 @@ flate2.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 hub-contracts.workspace = true
+hub-engines.workspace = true
 hub-fleet.workspace = true
 hub-gateway.workspace = true
 hub-js.workspace = true
@@ -37,6 +38,9 @@ url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

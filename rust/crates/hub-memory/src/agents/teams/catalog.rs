@@ -33,7 +33,8 @@ const DESIGNATE: &str =
 pub trait Catalog: Send + Sync {
     fn view(&self) -> Reply<'_, JsValue>;
 
-    /// The model as it is listed. Refuses one that is not, or an effort that it does not take.
+    /// What was chosen with `capabilities`: its program and its model, as they are listed. Refuses
+    /// a model that is not, or an effort that it does not take.
     fn validate<'a>(
         &'a self,
         cli: &'a str,

@@ -139,6 +139,11 @@ async fn answer(shell: &Arc<Shell>, name: &str, args: &[Value]) -> Result<Value,
             downloads::write(url, token.expose(), &place).await?;
             Value::Null
         }
+        #[cfg(target_os = "linux")]
+        "press" => {
+            shell.press(text(args, 0));
+            Value::Null
+        }
         name if name.contains("Recording") => recording(shell, name, args).await?,
         #[cfg(debug_assertions)]
         "probe" => crate::probe::answer(shell, args).await,

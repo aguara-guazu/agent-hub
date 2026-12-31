@@ -277,5 +277,6 @@ async fn a_grant_answers_as_1_0_3_and_ends_with_its_turn() {
     world.hold.store(false, Ordering::SeqCst);
     Module::close(&grants).await.unwrap();
     assert_eq!(answered(&grants, Some(&token), Some(&body)).await[0], 401);
-    std::fs::remove_dir_all(&folder).unwrap();
+    // Windows keeps the files of a database that is still closing.
+    let _ = std::fs::remove_dir_all(&folder);
 }
