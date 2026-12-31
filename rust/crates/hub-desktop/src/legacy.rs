@@ -36,10 +36,12 @@ const FOLDERS: [&str; 4] = [
     "compile-cache",
 ];
 /// The files of Chromium. `Local State` goes last: without it nothing here is taken as its own.
-const FILES: [&str; 10] = [
+const FILES: [&str; 12] = [
     "Cookies",
     "Cookies-journal",
     "DIPS",
+    "DIPS-shm",
+    "DIPS-wal",
     "Network Persistent State",
     "Preferences",
     "Trust Tokens",

@@ -251,6 +251,8 @@ fn removes_the_state_of_chromium_once_the_choices_are_copied() {
         "Cookies",
         "Cookies-journal",
         "DIPS",
+        "DIPS-shm",
+        "DIPS-wal",
         "Preferences",
         "Trust Tokens",
         "agents.json",
