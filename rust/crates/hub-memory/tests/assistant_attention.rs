@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use common::{context, fixtures, repository};
 use hub_contracts::ContractError;
@@ -23,7 +23,8 @@ use hub_memory::assistants::slack::{Channel, SlackRead};
 use hub_memory::data::Data;
 use hub_memory::sql::{jsons, write};
 use hub_memory::store::Store;
-use hub_memory::{Cancel, Clock, Error, Reply};
+use hub_memory::{Cancel, CancelHandle, Clock, Error, Reply};
+use hub_store::Database;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -34,6 +35,8 @@ struct World {
     stale: AtomicBool,
     script: Mutex<HashMap<String, VecDeque<Value>>>,
     calls: Mutex<Vec<Value>>,
+    stop: Mutex<Option<CancelHandle>>,
+    db: OnceLock<Database>,
 }
 
 impl World {
@@ -41,7 +44,33 @@ impl World {
         self.calls.lock().unwrap().push(json!([name, value]));
     }
 
+    /// Runs the statements the script leaves for the moment after `name` is asked.
+    async fn after(&self, name: &str) -> Result<(), Error> {
+        let queries: Vec<Value> = self
+            .script
+            .lock()
+            .unwrap()
+            .remove(&format!("after_{name}"))
+            .map(Into::into)
+            .unwrap_or_default();
+        for query in queries {
+            let query = query.as_str().unwrap().to_owned();
+            let db = self.db.get().unwrap();
+            write(db, move |sql| Ok(sql.query(&query, &[]).map(drop)?)).await?;
+        }
+        Ok(())
+    }
+
     fn next(&self, name: &str, fallback: Value) -> Result<Value, Error> {
+        let stopped = self
+            .script
+            .lock()
+            .unwrap()
+            .get("stop")
+            .is_some_and(|names| names.iter().any(|n| n == name));
+        if stopped && let Some(handle) = self.stop.lock().unwrap().as_ref() {
+            handle.cancel();
+        }
         let next = self
             .script
             .lock()
@@ -101,8 +130,10 @@ impl AgentModel for World {
                     "role": turn.role, "project": turn.project, "prompt": turn.prompt,
                     "input": turn.input.to_serde(), "citations": citations,
                     "remoteAllowed": turn.remote_allowed, "owner": turn.owner,
+                    "team": turn.team,
                 }),
             );
+            self.after("model").await?;
             let answer = self.next("model", json!({ "fail": "sin respuesta" }))?;
             Ok(JsValue::from(&answer))
         })
@@ -132,6 +163,7 @@ impl Channel for Room {
     fn send<'a>(&'a mut self, ts: &'a str, text: &'a str, _: &'a str) -> Reply<'a, String, Error> {
         Box::pin(async move {
             self.0.call("send", json!({ "ts": ts, "text": text }));
+            self.0.after("send").await?;
             let next = self
                 .0
                 .script
@@ -289,6 +321,8 @@ async fn run(
 ) -> Result<JsValue, Error> {
     let db = &store.context.db;
     let said = |value: Value| JsValue::from(&value);
+    let (handle, cancel) = Cancel::pair();
+    *world.stop.lock().unwrap() = Some(handle);
     if let Some(time) = step["clock"].as_str() {
         world.now.store(parse_date(time).unwrap(), Ordering::SeqCst);
     } else if let Some(query) = step["sql"].as_str() {
@@ -321,7 +355,7 @@ async fn run(
             defer: asked["defer"] == true,
             expected: asked["expected"].as_f64(),
         };
-        let row = attention.observe(observation, &Cancel::never()).await?;
+        let row = attention.observe(observation, &cancel).await?;
         return Ok(row.unwrap_or(JsValue::Null));
     } else if let Some(id) = step["get"].as_str() {
         return attention.get(id).await;
@@ -340,9 +374,7 @@ async fn run(
         let config = PROFILE.parse(Some(&asked["config"]))?;
         let id = asked["id"].as_str().unwrap();
         let revision = asked["revision"].as_f64().unwrap();
-        return attention
-            .approve(id, revision, &config, 1.0, &Cancel::never())
-            .await;
+        return attention.approve(id, revision, &config, 1.0, &cancel).await;
     }
     Ok(JsValue::Null)
 }
@@ -386,6 +418,7 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
     let mut context = context(memory, world.clone(), world.clone());
     context.clock = world.clone();
     let db = context.db.clone();
+    world.db.set(db.clone()).ok().unwrap();
     let store = Store::new(context);
     let attention = Attention::new(
         store.clone(),
@@ -920,6 +953,309 @@ fn approve_steps() -> Vec<Value> {
     steps.push(approve("8", 1, json!({ "thread": [{ "messages": [{ "ts": "300.1", "client_msg_id": "r8", "text": "Sí" }], "fingerprint": "f1", "handled": true }], "lookup": [[evidence("m1", true)]] })));
     steps.extend(dumps());
     steps
+}
+
+const OTHER: &str = "22222222-1111-4111-8111-111111111111";
+
+/// Name, provider, connector, status, entity data, speaker and projects of one message.
+type Decoy<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a [&'a str],
+);
+
+/// Messages that each miss one condition of the examples of tone, all newer than the valid ones.
+fn decoys() -> Vec<Value> {
+    let other_connector = "bbbbbbbb-1111-4111-8111-111111111111";
+    let mut steps = vec![
+        sql(format!(
+            "INSERT INTO entities(id,kind,title,data) VALUES('{OTHER}','project','Beta','{{}}')"
+        )),
+        sql(format!(
+            "INSERT INTO connectors(id,provider,name,config,project_ids,enabled) VALUES('{other_connector}','slack','o','{{}}','[]',1)"
+        )),
+    ];
+    for (id, value) in [("p-text", "\"false\""), ("p-flag", "false")] {
+        steps.push(sql(format!("INSERT INTO entities(id,kind,title,data) VALUES('{id}','project','{id}','{{\"remote_processing\":{value}}}')")));
+    }
+    let in_c11 = r#"{"channel":"C11"}"#;
+    let mine = [PROJECT];
+    let rows: [Decoy; 11] = [
+        (
+            "project",
+            "slack",
+            CONNECTOR,
+            "active",
+            in_c11,
+            "U11",
+            &[OTHER],
+        ),
+        (
+            "provider", "gmail", CONNECTOR, "active", in_c11, "U11", &mine,
+        ),
+        (
+            "connector",
+            "slack",
+            other_connector,
+            "active",
+            in_c11,
+            "U11",
+            &mine,
+        ),
+        (
+            "status",
+            "slack",
+            CONNECTOR,
+            "tombstoned",
+            in_c11,
+            "U11",
+            &mine,
+        ),
+        (
+            "channel",
+            "slack",
+            CONNECTOR,
+            "active",
+            r#"{"channel":"C9"}"#,
+            "U11",
+            &mine,
+        ),
+        (
+            "speaker", "slack", CONNECTOR, "active", in_c11, "U99", &mine,
+        ),
+        (
+            "flag",
+            "slack",
+            CONNECTOR,
+            "active",
+            r#"{"channel":"C11","remote_processing":false}"#,
+            "U11",
+            &mine,
+        ),
+        (
+            "text",
+            "slack",
+            CONNECTOR,
+            "active",
+            r#"{"channel":"C11","remote_processing":"false"}"#,
+            "U11",
+            &mine,
+        ),
+        (
+            "shared-text",
+            "slack",
+            CONNECTOR,
+            "active",
+            in_c11,
+            "U11",
+            &[PROJECT, "p-text"],
+        ),
+        (
+            "shared-flag",
+            "slack",
+            CONNECTOR,
+            "active",
+            in_c11,
+            "U11",
+            &[PROJECT, "p-flag"],
+        ),
+        (
+            "allowed",
+            "slack",
+            CONNECTOR,
+            "active",
+            r#"{"channel":"C11","remote_processing":"true"}"#,
+            "U11",
+            &mine,
+        ),
+    ];
+    for (n, (name, provider, connector, status, data, speaker, projects)) in rows.iter().enumerate()
+    {
+        steps.extend([
+            sql(format!("INSERT INTO entities(id,kind,title,data) VALUES('e-{name}','message','m','{data}')")),
+            sql(format!("INSERT INTO sources(id,entity_id,provider,account,external_id,connector_id,status) VALUES('s-{name}','e-{name}','{provider}','a','x-{name}','{connector}','{status}')")),
+            sql(format!("INSERT INTO versions(id,source_id,content_hash,original_path) VALUES('v-{name}','s-{name}','h-{name}','p')")),
+            sql(format!("UPDATE sources SET current_version_id='v-{name}' WHERE id='s-{name}'")),
+            sql(format!("INSERT INTO fragments(id,version_id,ordinal,text,start_time,metadata) VALUES('f-{name}','v-{name}',0,'señuelo {name}','2026-09-{}T00:00:00.000Z','{{\"speaker_label\":\"{speaker}\"}}')", 10 + n)),
+        ]);
+        for project in *projects {
+            steps.push(sql(format!("INSERT INTO fragment_projects(fragment_id,project_id) VALUES('f-{name}','{project}')")));
+        }
+    }
+    // The same words twice are two examples.
+    for n in [7, 8] {
+        steps.push(sql(format!("INSERT INTO fragments(id,version_id,ordinal,text,start_time,metadata) VALUES('f{n}','v1',{n},'ejemplo 6','2026-09-30T00:00:0{n}.000Z','{{\"speaker_label\":\"U11\"}}')")));
+        steps.push(sql(format!(
+            "INSERT INTO fragment_projects(fragment_id,project_id) VALUES('f{n}','{PROJECT}')"
+        )));
+    }
+    steps
+}
+
+/// What bounds a case: examples of tone, permission to leave the machine, when it is judged
+/// again, and what a late change or a stop leaves unwritten.
+fn guard_steps() -> Vec<Value> {
+    let mut steps = seed();
+    steps.extend(examples());
+    steps.extend(decoys());
+    let memory = |id: &str| json!([[evidence(id, true)]]);
+    let ok = |id: &str| answer("supported", "Va", json!([id]), 2);
+    let judged = |signal: &Value| {
+        observe(
+            signal,
+            json!({}),
+            json!({ "lookup": memory("m1"), "model": [ok("m1")] }),
+        )
+    };
+    for (root, text) in [
+        ("20.0", "¿Sale la demo?"),
+        ("21.0", "¿Sigue abierto el presupuesto?"),
+        ("22.0", "Mirá el ticket OPS-7"),
+    ] {
+        steps.push(judged(&slack(root, text, "f", json!({}))));
+    }
+    steps.extend(dumps());
+
+    // Each restriction of an external model, and what is not one.
+    let thread = r#"{"channel":"C11","thread_ts":"30.0","remote_processing":"false"}"#;
+    steps.extend([
+        sql(format!("INSERT INTO entities(id,kind,title,data) VALUES('e-thread','message','m','{thread}')")),
+        sql(format!("INSERT INTO sources(id,entity_id,provider,account,external_id,connector_id,status) VALUES('s-thread','e-thread','slack','a','x-thread','{CONNECTOR}','active')")),
+    ]);
+    steps.push(judged(&slack("30.0", "¿Sale la demo?", "f", json!({}))));
+    steps.push(judged(&slack("31.0", "¿Sale la demo?", "f", json!({}))));
+    for (root, value) in [("32.0", "\"false\""), ("33.0", "\"true\"")] {
+        steps.push(sql(format!(
+            "UPDATE connectors SET config='{{\"remote_processing\":{value}}}' WHERE id='{CONNECTOR}'"
+        )));
+        steps.push(judged(&slack(root, "¿Sale la demo?", "f", json!({}))));
+    }
+    steps.push(sql(format!(
+        "UPDATE connectors SET config='{{}}' WHERE id='{CONNECTOR}'"
+    )));
+    for (root, other) in [("34.0", "p-text"), ("35.0", OTHER)] {
+        steps.push(sql(format!(
+            "UPDATE connectors SET project_ids='[\"{PROJECT}\",\"{other}\"]' WHERE id='{CONNECTOR}'"
+        )));
+        steps.push(judged(&slack(root, "¿Sale la demo?", "f", json!({}))));
+    }
+    steps.extend(dumps());
+
+    // A case that read the memory reads it again while its thread is the same.
+    let jira = live("verified", "Leído", json!([evidence("jira/x/OPS-1", true)]));
+    let e = slack("40.0", "Necesito la demo", "f", json!({}));
+    steps.push(observe(&e, json!({}), json!({ "live": [jira], "lookup": memory("m3"), "model": [answer("missing", "", json!([]), 1), ok("m3")] })));
+    steps.push(observe(
+        &e,
+        json!({}),
+        json!({ "live": [jira], "lookup": memory("m4"), "model": [ok("m4")] }),
+    ));
+    // A failed judgement is due again from the hour on.
+    let r = slack("41.0", "¿Revisás la demo?", "f", json!({}));
+    steps.push(observe(
+        &r,
+        json!({}),
+        json!({ "model": [{ "fail": "Sin créditos" }] }),
+    ));
+    steps.push(sql("UPDATE assistant_cases SET updated_at='2026-09-06T14:00:00.000Z' WHERE source_key='slack/T11/C11/41.0'".to_owned()));
+    steps.push(observe(
+        &r,
+        json!({}),
+        json!({ "model": [{ "fail": "otra vez" }] }),
+    ));
+    steps.extend(dumps());
+
+    // A profile that changed version or was paused records nothing.
+    steps.push(sql("UPDATE assistant_profiles SET version=2".to_owned()));
+    steps.push(judged(&slack("42.0", "¿Sale la demo?", "f", json!({}))));
+    steps.push(sql(
+        "UPDATE assistant_profiles SET version=1,config='{\"active\":false}'".to_owned(),
+    ));
+    steps.push(judged(&slack("43.0", "¿Sale la demo?", "f", json!({}))));
+    steps.push(sql(
+        "UPDATE assistant_profiles SET config='{\"active\":true}'".to_owned(),
+    ));
+
+    // A case that changes while the model answers is not overwritten.
+    let changed = |root: &str, ts: &str, fingerprint: &str| {
+        let mut signal = slack(root, "¿Sale la demo?", fingerprint, json!({}));
+        signal["source"] = source(&signal, json!({ "ts": ts }));
+        signal
+    };
+    for (root, late) in [
+        ("44.0", "revision=revision+1"),
+        ("45.0", "state='sending'"),
+        ("46.0", "state='uncertain'"),
+    ] {
+        steps.push(judged(&changed(root, "100.5", "f")));
+        let after =
+            format!("UPDATE assistant_cases SET {late} WHERE source_key='slack/T11/C11/{root}'");
+        steps.push(observe(
+            &changed(root, "200", "g"),
+            json!({}),
+            json!({ "lookup": memory("m1"), "model": [ok("m1")], "after_model": [after] }),
+        ));
+    }
+    // A stop while the model answers records nothing.
+    steps.push(observe(
+        &slack("47.0", "¿Sale la demo?", "f", json!({})),
+        json!({}),
+        json!({ "lookup": memory("m1"), "model": [{ "fail": "cortado" }], "stop": ["model"] }),
+    ));
+    steps.extend(dumps());
+    steps
+}
+
+/// A stop or a late change around the send of an approved reply.
+fn late_send_steps() -> Vec<Value> {
+    let mut steps = seed();
+    let ask = "¿Confirmás la demo?";
+    let roots = ["1", "2", "3", "4", "5"];
+    for root in roots {
+        steps.extend([
+            observe(&slack(root, ask, "f1", json!({})), json!({}), json!({ "lookup": [[evidence("m1", true)]], "model": [answer("supported", "Sí", json!(["m1"]), 3)] })),
+            sql("DELETE FROM assistant_messages".to_owned()),
+            sql(format!("UPDATE assistant_cases SET id='case-{root}' WHERE source_key='slack/T11/C11/{root}'")),
+        ]);
+    }
+    let approve = |root: &str, extra: Value| {
+        let signal = slack(root, ask, "f1", json!({}));
+        let script = with(
+            json!({ "thread": [thread("f1", &signal, json!([]))], "lookup": [[evidence("m1", true)]] }),
+            extra,
+        );
+        json!({ "approve": { "id": format!("case-{root}"), "revision": 1, "config": config() }, "script": script })
+    };
+    let late =
+        |root: &str, set: &str| format!("UPDATE assistant_cases SET {set} WHERE id='case-{root}'");
+    steps.extend([
+        approve("1", json!({ "stop": ["lookup"], "send": ["200.1"] })),
+        approve("2", json!({ "after_send": [late("2", "send_id='otro'")], "send": ["200.2"] })),
+        approve("3", json!({ "after_send": [late("3", "send_id='otro'")], "send": [{ "rejected": "Slack dijo que no" }] })),
+        approve("4", json!({ "after_send": [late("4", "send_id='otro'")], "send": [{ "fail": "se cortó" }] })),
+        approve("5", json!({ "after_send": [late("5", "receipt='9.9'")], "send": ["200.5"] })),
+    ]);
+    steps.extend(dumps());
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guards_of_a_case_match() {
+    let lines = compare(&guard_steps()).await;
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("This operation was aborted"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_changes_around_a_send_match() {
+    compare(&late_send_steps()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
