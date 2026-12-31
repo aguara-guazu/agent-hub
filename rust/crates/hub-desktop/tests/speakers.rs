@@ -14,6 +14,7 @@ use std::time::Duration;
 use common::repository;
 use hub_desktop::modules::transcriptions::speakers::label::speaker_label;
 use hub_desktop::modules::transcriptions::speakers::reader::{Reader, Unreadable, png};
+use hub_desktop::modules::transcriptions::speakers::screens::{Window, from_bgrx, offered};
 use hub_desktop::modules::transcriptions::speakers::view::{Frame, Region, Sample, View};
 use hub_infer::assets::Asset;
 use hub_infer::download::{Mirror, Source};
@@ -376,4 +377,79 @@ async fn a_picture_is_read_once_its_languages_are_here() {
     assert_eq!(another.read(&picture, true, &never).await, Err(Unreadable));
     another.close().await;
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+const TITLES: [&str; 14] = [
+    "Zoom Meeting",
+    "Meet - abc-defg-hij",
+    "meet – abc-defg-hij - Chrome",
+    "MEET-ABC-DEFG-HIJ",
+    "Daily - Google Meet",
+    "google  meet",
+    "https://meet.google.com/abc",
+    "Meet the team",
+    "My meet - abc-defg-hij",
+    "Meet - abcd-defg-hij",
+    "Meet - ab-defg-hij",
+    "Teams | Reunión",
+    "meetXgoogleXcom",
+    "Meet -abc-defg-hij",
+];
+
+/// The windows that 1.0.3 does not offer, with the pattern as its source writes it.
+#[test]
+fn the_windows_offered_are_those_of_1_0_3() {
+    let source =
+        Path::new(&repository()).join("desktop/src/modules/transcriptions/recorder-window.ts");
+    let source = std::fs::read_to_string(source).unwrap();
+    let start = source.find(r"/meet\.google\.com|google meet").unwrap();
+    let pattern = &source[start..start + source[start..].find(".test(title(source))").unwrap()];
+    let script = format!(
+        "console.log(JSON.stringify(JSON.parse(process.argv[1]).filter(title => !{pattern}.test(title))))"
+    );
+    let node = Command::new("node")
+        .args(["-e", &script, &json!(TITLES).to_string()])
+        .output()
+        .unwrap();
+    let theirs: Vec<String> = serde_json::from_slice(&node.stdout).unwrap();
+    let windows = TITLES.iter().enumerate().map(|(id, title)| Window {
+        id: id as u64,
+        title: (*title).to_owned(),
+    });
+    let ours = offered(windows.collect());
+    let ours: Vec<String> = ours.into_iter().map(|window| window.title).collect();
+    assert_eq!(ours, theirs);
+}
+
+#[test]
+fn the_points_of_a_window_are_those_of_its_rows() {
+    // Two rows of three points, with two bytes after each row that are not read.
+    let rows = [
+        [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 99, 99],
+        [10, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18, 0, 99, 99],
+    ];
+    let data = rows.concat();
+    let frame = from_bgrx(&data, 3, 2, 14).unwrap();
+    assert_eq!((frame.width, frame.height), (3, 2));
+    let first: [u8; 12] = [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255];
+    assert_eq!(frame.points[..12], first);
+    assert_eq!(frame.points[12..16], [12, 11, 10, 255]);
+    // The last row may end with its last point.
+    assert_eq!(from_bgrx(&data[..26], 3, 2, 14), Some(frame));
+    assert_eq!(from_bgrx(&data[..25], 3, 2, 14), None);
+    assert_eq!(from_bgrx(&data, 3, 2, 11), None);
+    assert_eq!(from_bgrx(&data, 0, 2, 14), None);
+    assert_eq!(from_bgrx(&data, 3, 0, 14), None);
+    // As `x11-speaker-window.py`: one point of each square while the longest side does not fit.
+    let wide: Vec<u8> = (0..1921 * 3 * 4)
+        .map(|at| u8::try_from(at / 4 % 251).unwrap())
+        .collect();
+    let frame = from_bgrx(&wide, 1921, 3, 1921 * 4).unwrap();
+    assert_eq!((frame.width, frame.height), (961, 2));
+    assert_eq!(frame.points[4..8], [2, 2, 2, 255]);
+    let below = u8::try_from(2 * 1921 % 251).unwrap();
+    assert_eq!(
+        frame.points[961 * 4..961 * 4 + 4],
+        [below, below, below, 255]
+    );
 }

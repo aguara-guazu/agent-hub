@@ -11,6 +11,9 @@ base64.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+http-body-util = { workspace = true, features = ["channel"] }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 hub-contracts.workspace = true
 hub-daemon.workspace = true
 hub-gateway.workspace = true
@@ -26,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snap.workspace = true
+url.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 uuid.workspace = true
 

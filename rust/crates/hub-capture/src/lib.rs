@@ -5,6 +5,7 @@ mod source;
 pub mod track;
 mod voice;
 mod webm;
+mod window;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -15,6 +16,7 @@ use hub_desktop::modules::transcriptions::{Capture, Ear, Source, Track};
 use tokio::task::AbortHandle;
 
 pub use self::source::microphone_allowed;
+pub use self::window::SystemScreens;
 use self::track::{Input, Running, Shared};
 
 const LEVELS_EVERY: Duration = Duration::from_secs(2);
