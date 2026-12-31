@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{AllOn, context, fixtures, reference};
 use hub_contracts::ContractError;
@@ -45,6 +46,8 @@ type Spoken = HashMap<u64, Vec<(f64, Option<f64>, String)>>;
 struct State {
     states: HashMap<LocalModel, String>,
     installs: HashMap<LocalModel, String>,
+    /// What an install ends in, and when.
+    ending: HashMap<LocalModel, (Instant, String)>,
     spoken: Spoken,
     answers: VecDeque<Value>,
     calls: Vec<Value>,
@@ -99,7 +102,13 @@ fn voice(value: &Value) -> u32 {
 
 impl Engines for Fake {
     fn model(&self, model: LocalModel) -> JsValue {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if let Some((at, ends)) = state.ending.get(&model).cloned()
+            && Instant::now() >= at
+        {
+            state.ending.remove(&model);
+            state.states.insert(model, ends);
+        }
         let state = state.states.get(&model).map_or("ready", String::as_str);
         JsValue::from(&json!({ "state": state }))
     }
@@ -107,7 +116,16 @@ impl Engines for Fake {
         self.note(json!(["install", name_of(model)]));
         let mut state = self.state.lock().unwrap();
         if let Some(after) = state.installs.get(&model).cloned() {
-            state.states.insert(model, after);
+            match after.strip_prefix("soon:") {
+                Some(ends) => {
+                    let at = Instant::now() + Duration::from_millis(500);
+                    state.ending.insert(model, (at, ends.to_owned()));
+                    state.states.insert(model, "installing".into());
+                }
+                None => {
+                    state.states.insert(model, after);
+                }
+            }
         }
         Ok(JsValue::Null)
     }
@@ -493,6 +511,13 @@ async fn the_same_recordings_become_the_same_meetings_as_1_0_3() {
                     serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
                 stored.extend(args[2].as_object().unwrap().clone());
                 fs::write(path, Value::from(stored).to_string()).unwrap();
+                Value::Null
+            }
+            "pad" => {
+                let path = directory(text(0)).join(format!("{}.f32.transcript.json", text(1)));
+                let mut stored = fs::read(&path).unwrap();
+                stored.resize(usize::try_from(args[2].as_u64().unwrap()).unwrap(), b' ');
+                fs::write(path, stored).unwrap();
                 Value::Null
             }
             "calls" => std::mem::take(&mut fake.state.lock().unwrap().calls).into(),
