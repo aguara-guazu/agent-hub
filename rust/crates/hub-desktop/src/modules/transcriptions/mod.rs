@@ -6,6 +6,7 @@ mod meta;
 pub mod offers;
 mod pauses;
 mod reminders;
+pub mod speakers;
 mod take;
 
 use std::any::Any;

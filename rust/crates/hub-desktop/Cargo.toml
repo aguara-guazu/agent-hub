@@ -14,10 +14,13 @@ hmac.workspace = true
 hub-contracts.workspace = true
 hub-daemon.workspace = true
 hub-gateway.workspace = true
+hub-infer.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
 hub-memory.workspace = true
 hub-store.workspace = true
+png.workspace = true
+regress.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -44,6 +47,12 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 
 [lints]
 workspace = true
+
+# In the place of the program of the models, for the tests.
+[[bin]]
+name = "ocr-stand-in"
+path = "tests/fixtures/ocr_stand_in.rs"
+test = false
 
 # The test binary is also the app inside the synthetic bundles.
 [[test]]
