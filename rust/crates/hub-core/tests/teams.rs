@@ -64,6 +64,9 @@ impl Signals for Quiet {
     fn changed(&self, _: &'static str) {}
     fn wake_jobs(&self) {}
     fn sharing_dirty(&self) {}
+    fn log(&self, line: &str) {
+        eprintln!("{line}");
+    }
 }
 
 struct Toggles(AtomicBool);
@@ -2164,6 +2167,8 @@ fn who_leads_changes_while_a_stop_waits() {
         // Another team begins before the door closes.
         steps.extend(launch_in("beto", one("dos"), false));
         steps.push(json!(["until", "dos", "busy"]));
+        // Without joining, each time that it is told to be free it is invited again.
+        steps.extend(joins("dos", false));
         steps.push(json!(["copied", "@stop.stop_id"]));
         steps.extend([
             confirms("ana"),

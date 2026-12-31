@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{context, reference};
+use common::{context, in_json, reference};
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, parse, stringify};
@@ -343,7 +343,7 @@ async fn turns_match() {
     for path in [&mine, &theirs, &work] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let work = work.canonicalize().unwrap();
+    let work = hub_js::path::realpath_promises(&work).unwrap();
     let file = folder.join("steps.json");
     let steps = steps(&work);
     std::fs::write(&file, serde_json::to_vec(&steps).unwrap()).unwrap();
@@ -351,8 +351,8 @@ async fn turns_match() {
     let ours = ours(&mine, &steps).await;
     // Each side has its own memory folder.
     let plain = |line: &str, memory: &Path| {
-        let real = memory.canonicalize().unwrap();
-        let line = line.replace(real.to_str().unwrap(), "<memory>");
+        let real = hub_js::path::realpath_promises(memory).unwrap();
+        let line = line.replace(&in_json(&real), "<memory>");
         stringify(&parse(&line).unwrap())
     };
     let expected: Vec<String> = String::from_utf8(output)
