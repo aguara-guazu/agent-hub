@@ -1,5 +1,5 @@
-//! What 1.0.x leaves in the data folder: the lock of a running instance, its caches and its
-//! copies of the runtime.
+//! What 1.0.x leaves in the data folder: the lock of a running instance, what its page chose, what
+//! Chromium wrote and its copies of the runtime.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use common::{Scratch, repository};
 use hub_desktop::command::System;
 use hub_desktop::gateway_runtime::{Collect, collect, collect_without_electron};
-use hub_desktop::legacy::{remove_caches, running};
+use hub_desktop::legacy::{keep_choices, remove_leftovers, running, seed_script};
 
 /// A process of the test, ended with it even when an assertion fails.
 struct Started(Child);
@@ -91,6 +91,242 @@ fn tells_a_running_instance_from_what_one_left() {
     assert!(!running(state, executable));
 }
 
+/// A folder of 1.0.x with the Local Storage that Electron wrote for `case`: `a` is a log with two
+/// origins, `c` has tables too and a choice that was removed.
+fn electron_folder(state: &Path, case: &str) {
+    let folder = state.join("Local Storage/leveldb");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(state.join("Local State"), "{}").unwrap();
+    let written = repository().join("rust/crates/hub-desktop/tests/fixtures/local-storage");
+    for entry in fs::read_dir(written.join(case)).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+    }
+}
+
+fn kept(state: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(state.join("interface-preferences.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn copies_the_choices_of_the_origin_written_last() {
+    for (case, expected) in [
+        (
+            "a",
+            serde_json::json!({ "agenthub.language": "en", "agenthub.theme": "light" }),
+        ),
+        ("c", serde_json::json!({ "agenthub.theme": "dark" })),
+    ] {
+        let scratch = Scratch::new();
+        electron_folder(&scratch.0, case);
+        keep_choices(&scratch.0).unwrap();
+        assert_eq!(kept(&scratch.0), expected, "{case}");
+        let script = seed_script(&scratch.0);
+        assert!(!script.contains("token"), "{script}");
+    }
+}
+
+#[test]
+fn copies_the_choices_once_and_only_from_a_folder_of_electron() {
+    let scratch = Scratch::new();
+    let state = &scratch.0;
+    keep_choices(state).unwrap();
+    assert!(!state.join("interface-preferences.json").exists());
+
+    // Without a Local Storage there is nothing to lose, and the copy says so.
+    fs::write(state.join("Local State"), "{}").unwrap();
+    keep_choices(state).unwrap();
+    assert_eq!(kept(state), serde_json::json!({}));
+    assert_eq!(seed_script(state), "");
+
+    electron_folder(state, "a");
+    keep_choices(state).unwrap();
+    assert_eq!(kept(state), serde_json::json!({}));
+}
+
+#[test]
+fn reads_the_choices_that_only_the_tables_hold() {
+    let scratch = Scratch::new();
+    electron_folder(&scratch.0, "c");
+    // Without the log, what was written before the changes that it holds.
+    fs::remove_file(scratch.0.join("Local Storage/leveldb/000014.log")).unwrap();
+    keep_choices(&scratch.0).unwrap();
+    assert_eq!(
+        kept(&scratch.0),
+        serde_json::json!({ "agenthub.language": "en", "agenthub.theme": "light" })
+    );
+}
+
+#[test]
+fn takes_the_last_write_of_a_record_that_was_split() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("Local Storage/leveldb");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(scratch.0.join("Local State"), "{}").unwrap();
+    // One batch from sequence 1 that writes the same key twice.
+    let mut batch = [1_u64.to_le_bytes().to_vec(), 2_u32.to_le_bytes().to_vec()].concat();
+    for value in ["dark", "light"] {
+        let key = b"_http://127.0.0.1:47660\0\x01agenthub.theme";
+        batch.extend([1, u8::try_from(key.len()).unwrap()]);
+        batch.extend(key);
+        batch.extend([u8::try_from(value.len()).unwrap() + 1, 1]);
+        batch.extend(value.as_bytes());
+    }
+    // The record in its first and last part, as LevelDB leaves it across two blocks.
+    let (first, last) = batch.split_at(batch.len() / 2);
+    let mut log = Vec::new();
+    for (kind, part) in [(2, first), (4, last)] {
+        log.extend([0; 4]);
+        log.extend(u16::try_from(part.len()).unwrap().to_le_bytes());
+        log.push(kind);
+        log.extend(part);
+    }
+    fs::write(folder.join("000001.log"), log).unwrap();
+    keep_choices(&scratch.0).unwrap();
+    assert_eq!(
+        kept(&scratch.0),
+        serde_json::json!({ "agenthub.theme": "light" })
+    );
+}
+
+#[test]
+fn gives_the_page_only_the_values_that_1_0_x_writes() {
+    let scratch = Scratch::new();
+    let stored = serde_json::json!({
+        "agenthub.theme": "\"}); alert(1) //",
+        "agenthub.language": "fr",
+        "agenthub.token": "not-a-token",
+    });
+    fs::write(
+        scratch.0.join("interface-preferences.json"),
+        stored.to_string(),
+    )
+    .unwrap();
+    assert_eq!(seed_script(&scratch.0), "");
+}
+
+#[test]
+fn a_log_cut_short_gives_what_it_had_and_a_broken_table_gives_nothing() {
+    let scratch = Scratch::new();
+    let state = &scratch.0;
+    electron_folder(state, "a");
+    let log = state.join("Local Storage/leveldb/000003.log");
+    let written = fs::read(&log).unwrap();
+    fs::write(&log, &written[..written.len() - 40]).unwrap();
+    keep_choices(state).unwrap();
+    assert!(kept(state).is_object());
+
+    fs::remove_file(state.join("interface-preferences.json")).unwrap();
+    let table = state.join("Local Storage/leveldb/000099.ldb");
+    fs::write(&table, [0_u8; 100]).unwrap();
+    assert!(keep_choices(state).is_err());
+    assert!(!state.join("interface-preferences.json").exists());
+    // Without the copy the state of Chromium stays.
+    assert_eq!(remove_leftovers(state).unwrap(), Vec::<&str>::new());
+}
+
+#[test]
+fn removes_the_state_of_chromium_once_the_choices_are_copied() {
+    let scratch = Scratch::new();
+    let (state, outside) = (scratch.0.join("state"), scratch.0.join("outside"));
+    electron_folder(&state, "a");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("theirs"), "x").unwrap();
+    for folder in [
+        "Cache",
+        "Session Storage",
+        "compile-cache/1.0.3",
+        "Network",
+        "memory",
+        "backups",
+        "recordings",
+        "runtime/bin",
+        "snapshots",
+    ] {
+        fs::create_dir_all(state.join(folder)).unwrap();
+    }
+    for file in [
+        "Cookies",
+        "Cookies-journal",
+        "DIPS",
+        "Preferences",
+        "Trust Tokens",
+        "agents.json",
+        "hub.db",
+        "hub.db-wal",
+    ] {
+        fs::write(state.join(file), "x").unwrap();
+    }
+    // A link and a folder with the name of something of Chromium are not one.
+    symlink(outside.join("theirs"), state.join("Trust Tokens-journal")).unwrap();
+    fs::create_dir(state.join("Network Persistent State")).unwrap();
+    symlink(&outside, state.join("Shared Dictionary")).unwrap();
+
+    keep_choices(&state).unwrap();
+    remove_leftovers(&state).unwrap();
+    let mut left: Vec<String> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "Network",
+            "Network Persistent State",
+            "Shared Dictionary",
+            "Trust Tokens-journal",
+            "agents.json",
+            "backups",
+            "hub.db",
+            "hub.db-wal",
+            "interface-preferences.json",
+            "memory",
+            "recordings",
+            "runtime",
+            "snapshots"
+        ]
+    );
+    assert!(outside.join("theirs").exists());
+    // Nothing tells anymore that the folder was of Electron.
+    assert_eq!(remove_leftovers(&state).unwrap(), Vec::<&str>::new());
+}
+
+#[test]
+fn the_page_takes_each_choice_once_and_keeps_its_own() {
+    let scratch = Scratch::new();
+    electron_folder(&scratch.0, "a");
+    keep_choices(&scratch.0).unwrap();
+    let page = r#"
+const stored = new Map([["agenthub.theme", "dark"]])
+globalThis.localStorage = {
+  getItem: key => stored.get(key) ?? null,
+  setItem: (key, value) => stored.set(key, String(value)),
+}
+// The window joins the seed with the script of the bridge, which starts with a parenthesis.
+const seed = process.argv[1] + "\n(() => { globalThis.bridged = (globalThis.bridged ?? 0) + 1 })()"
+eval(seed)
+const first = Object.fromEntries(stored)
+stored.delete("agenthub.language")
+eval(seed)
+console.log(JSON.stringify([first, Object.fromEntries(stored), globalThis.bridged]))
+"#;
+    let run = Command::new("node")
+        .args(["-e", page, &seed_script(&scratch.0)])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let pages: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(
+        pages,
+        serde_json::json!([
+            { "agenthub.theme": "dark", "agenthub.language": "en", "agenthub.imported": "1" },
+            { "agenthub.theme": "dark", "agenthub.imported": "1" },
+            2,
+        ])
+    );
+}
+
 #[test]
 fn removes_only_the_caches_of_a_folder_that_electron_used() {
     let scratch = Scratch::new();
@@ -113,13 +349,13 @@ fn removes_only_the_caches_of_a_folder_that_electron_used() {
     fs::write(state.join("DawnCache"), "x").unwrap();
     symlink(&outside, state.join("Code Cache/out")).unwrap();
 
-    assert_eq!(remove_caches(&state).unwrap(), Vec::<&str>::new());
+    assert_eq!(remove_leftovers(&state).unwrap(), Vec::<&str>::new());
     symlink(outside.join("theirs"), state.join("Local State")).unwrap();
-    assert_eq!(remove_caches(&state).unwrap(), Vec::<&str>::new());
+    assert_eq!(remove_leftovers(&state).unwrap(), Vec::<&str>::new());
     fs::remove_file(state.join("Local State")).unwrap();
     fs::write(state.join("Local State"), "{}").unwrap();
 
-    assert_eq!(remove_caches(&state).unwrap(), ["Cache", "Code Cache"]);
+    assert_eq!(remove_leftovers(&state).unwrap(), ["Cache", "Code Cache"]);
     let mut left: Vec<String> = fs::read_dir(&state)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

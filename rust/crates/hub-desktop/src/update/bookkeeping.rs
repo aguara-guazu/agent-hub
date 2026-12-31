@@ -476,22 +476,22 @@ impl Application {
         });
     }
 
-    /// Removes the caches of the Electron app, once this one is known to stay.
-    fn drop_legacy_caches(self: &Arc<Self>) {
+    /// Removes what the Electron app left in the data folder, once this one is known to stay.
+    fn drop_legacy_leftovers(self: &Arc<Self>) {
         if !self.setup.drop_legacy {
             return;
         }
         let application = self.clone();
         tokio::task::spawn_blocking(move || {
             let state = Path::new(&application.setup.state_dir);
-            match crate::legacy::remove_caches(state) {
+            match crate::legacy::remove_leftovers(state) {
                 Ok(removed) if removed.is_empty() => {}
                 Ok(removed) => application.log(&format!(
-                    "[updater] cachés de 1.0.x eliminadas: {}",
+                    "[updater] restos de 1.0.x eliminados: {}",
                     removed.join(", ")
                 )),
                 Err(error) => application.log(&format!(
-                    "[updater] no se pudieron borrar las cachés de 1.0.x: {error}"
+                    "[updater] no se pudieron borrar los restos de 1.0.x: {error}"
                 )),
             }
         });
@@ -629,7 +629,7 @@ impl Application {
                 #[cfg(not(unix))]
                 let pending = false;
                 if !pending {
-                    application.drop_legacy_caches();
+                    application.drop_legacy_leftovers();
                 }
                 if let Err(error) = application.require_signature() {
                     application.log(&format!(
@@ -675,7 +675,6 @@ impl Application {
             if application.bundle().is_some() {
                 application.collect_runtimes(false, keep);
             }
-            application.drop_legacy_caches();
             Ok(())
         };
         let completed = self.clone();
@@ -694,7 +693,11 @@ impl Application {
                 })
             }),
             on_confirmed: Box::new(on_confirmed),
-            on_completed: Box::new(move || completed.stop_observing()),
+            // With the healthy mark written nothing goes back to 1.0.x, which would miss its state.
+            on_completed: Box::new(move || {
+                completed.stop_observing();
+                completed.drop_legacy_leftovers();
+            }),
             log: setup.log.clone(),
         });
         if let Err(error) = armed {
