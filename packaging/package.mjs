@@ -34,6 +34,7 @@ if (!triple) throw new Error(`Unsupported target: ${platform} ${arch}`)
 
 // Only another architecture has a folder of its own.
 const target = arch === process.arch ? [] : [triple]
+const compiled = resolve(root, "rust", process.env.CARGO_TARGET_DIR ?? "target", ...target)
 const run = (command, args, more = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...more })
 // The tools of npm are scripts, which Windows only runs through its shell.
 const npm = (args) => run(windows ? "npm.cmd" : "npm", args, { shell: windows })
@@ -55,7 +56,7 @@ async function assemble() {
   const programs = mac ? join(app, "Contents", "MacOS") : app
   const resources = mac ? join(app, "Contents", "Resources") : join(app, "resources")
   const content = join(resources, "app")
-  const built = join(root, "rust", "target", ...target, "release")
+  const built = join(compiled, "release")
   const suffix = windows ? ".exe" : ""
   const program = (name, folder, as = name) => {
     mkdirSync(folder, { recursive: true })
@@ -160,7 +161,7 @@ function appImage({ app, resources }) {
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")
   const common = ["bundle", "--ci", "--bundles", "appimage", "--config", JSON.stringify(config)]
   run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here, env: { ...process.env, GSTREAMER_PLUGINS_DIR: players } })
-  const made = join(root, "rust", "target", ...target, "release", "bundle", "appimage")
+  const made = join(compiled, "release", "bundle", "appimage")
   const [image] = readdirSync(made).filter(name => name.endsWith(".AppImage"))
   copyFileSync(join(made, image), join(root, "release", `AgentHub-${arch === "x64" ? "x86_64" : arch}.AppImage`))
   rmSync(beside, { recursive: true })
