@@ -186,8 +186,9 @@ struct Page {
 /// Times a mail is taken up before it is left out, so that one that always fails does not stop the
 /// mailbox for good.
 const ATTEMPTS: u32 = 5;
-/// The mails left out that are remembered for each source, the latest ones.
-const OMITTED_KEPT: usize = 20;
+/// The mails left out that the state of a source lists, the latest ones. All of them are stored, so
+/// that a page holding more than these can still be recorded.
+pub(crate) const OMITTED_SHOWN: usize = 20;
 
 const STORED_MAIL: &str =
     "SELECT entity_id FROM sources WHERE provider='google' AND account=$1 AND external_id=$2";
@@ -216,7 +217,8 @@ impl Import<'_> {
         Ok(())
     }
 
-    /// Counts against a mail a download that Gmail answered with an error, unless it is about the
+    /// Counts against a mail a download that Gmail answered with an error or with a body that cannot
+    /// be read, unless it is about the
     /// account or its quota. The status is not passed on: the history reads a 404 as an expired
     /// window.
     async fn counted(&self, id: &str, resumed: bool, failed: Failed) -> Result<Failed, Failed> {
@@ -306,8 +308,6 @@ impl Import<'_> {
                 ("stored", js(stored)),
                 ("at", js(at.as_str())),
             ]));
-            let excess = kept.len().saturating_sub(OMITTED_KEPT);
-            kept.drain(..excess);
             let query = "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE \
                          SET value=excluded.value";
             sql.query(query, &[key.into(), Param::Json(JsValue::Array(kept))])?;
@@ -685,7 +685,7 @@ impl Import<'_> {
         let message = match self.mail(&url).await {
             Ok(message) => message,
             Err(failed) if failed.status == Some(404) => return Ok(false),
-            Err(failed) => return Err(failed),
+            Err(failed) => return Err(self.counted(id, resumed, failed).await?),
         };
         let labels = items(message.get("labelIds"));
         if labels.iter().any(excluded_label) {
