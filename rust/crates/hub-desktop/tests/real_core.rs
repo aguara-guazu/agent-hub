@@ -160,6 +160,7 @@ async fn drives_the_real_core_and_daemon() {
         desktop_pid: std::process::id(),
         desktop_started: 1.0,
         runtime: Mutex::new(None),
+        image: None,
         transaction: Arc::new(String::new),
     });
 

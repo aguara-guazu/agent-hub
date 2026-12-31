@@ -96,6 +96,8 @@ pub struct Environment {
     /// Start of the desktop process, in milliseconds of the epoch.
     pub desktop_started: f64,
     pub runtime: Mutex<Option<Runtime>>,
+    /// The AppImage that the app was opened from.
+    pub image: Option<String>,
     /// The transaction that a core started now has to admit, or an empty text.
     pub transaction: Arc<dyn Fn() -> String + Send + Sync>,
 }
@@ -166,6 +168,9 @@ impl Environment {
         set(v, "AGENTHUB_ISOLATION", "off");
         if let Some(runtime) = lock(&self.runtime).as_ref() {
             set(v, "AGENTHUB_GATEWAY_RUNTIME", &runtime.launcher);
+        }
+        if let Some(image) = &self.image {
+            set(v, "AGENTHUB_GATEWAY_IMAGE", image);
         }
         // What the watchdog handed to the app is not for its children.
         variables.push(("AGENTHUB_UPDATE_TX".to_owned(), None));

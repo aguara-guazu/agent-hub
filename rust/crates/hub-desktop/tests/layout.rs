@@ -217,12 +217,17 @@ fn gives_the_variables_of_main() {
             launcher: "/data/runtime/bin/agenthub-node".into(),
             root: "/data/runtime".into(),
         })),
+        image: Some("/home/a/AgentHub.AppImage".to_owned()),
         transaction: Arc::new(String::new),
     };
     // Every name that `main.ts` puts in the environment of a child is put here too.
     let main = fs::read_to_string(repository().join("desktop/src/main.ts")).unwrap();
     // The libraries of the models were in the package of the core.
-    let mut wanted = vec!["AGENTHUB_MODEL_LIBRARIES".to_owned()];
+    let mut wanted = vec![
+        "AGENTHUB_MODEL_LIBRARIES".to_owned(),
+        // There the children keep `APPIMAGE`.
+        "AGENTHUB_GATEWAY_IMAGE".to_owned(),
+    ];
     let start = main.find("const sharedEnv").unwrap();
     let end = main.find("const daemonSupervisor").unwrap();
     let runtime = main.find("async function prepareGatewayRuntime").unwrap();
@@ -271,6 +276,11 @@ fn gives_the_variables_of_main() {
     );
     assert_eq!(value(environment.core(), "AGENTHUB_UPDATE_TX").unwrap(), "");
     assert_eq!(value(environment.daemon(), "AGENTHUB_UPDATE_TX"), None);
+    assert_eq!(value(environment.core(), "AGENTHUB_GATEWAY_IMAGE"), None);
+    assert_eq!(
+        value(environment.daemon(), "AGENTHUB_GATEWAY_IMAGE").unwrap(),
+        "/home/a/AgentHub.AppImage"
+    );
     assert_eq!(
         value(environment.daemon(), "AGENTHUBD_DESKTOP_STARTED").unwrap(),
         "1767000000000.5"

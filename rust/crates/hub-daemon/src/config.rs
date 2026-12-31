@@ -17,6 +17,9 @@ pub const TRANSPORT_STDIO: &str = "stdio";
 pub const TRANSPORT_HTTP: &str = "http";
 /// Names the stable launcher; set by the desktop app only when it left it in place.
 pub const GATEWAY_RUNTIME_ENV: &str = "AGENTHUB_GATEWAY_RUNTIME";
+/// The AppImage of the app that started this process: its children do not have `APPIMAGE`, which
+/// other programs would take for theirs.
+pub const GATEWAY_IMAGE_ENV: &str = "AGENTHUB_GATEWAY_IMAGE";
 
 /// The environment and the facts of this machine that configuration depends on.
 pub struct System<'a> {
@@ -97,9 +100,11 @@ pub fn stable_gateway_runtime(env: &dyn Fn(&str) -> Option<String>) -> Option<Pa
 /// What a client is told to run. With the stable launcher it is the command 1.0.x wrote, so that
 /// updating and going back rewrite nothing; without it, this binary or its AppImage.
 pub fn gateway_launch(env: &dyn Fn(&str) -> Option<String>, executable: &Path) -> GatewayLaunch {
-    let image = env("APPIMAGE")
-        .map(|path| path.trim().to_owned())
-        .filter(|path| !path.is_empty());
+    let given = |name| {
+        let path = env(name)?.trim().to_owned();
+        (!path.is_empty()).then_some(path)
+    };
+    let image = given(GATEWAY_IMAGE_ENV).or_else(|| given("APPIMAGE"));
     let stable = stable_gateway_runtime(env).filter(|_| image.is_none());
     let variables = match stable {
         Some(_) => vec![("ELECTRON_RUN_AS_NODE".to_owned(), "1".to_owned())],
