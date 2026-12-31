@@ -116,7 +116,9 @@ async function webview({ resources }) {
 function installers({ app }) {
   const system = { darwin: "--mac", linux: "--linux", win32: "--win" }[platform]
   const builder = join(root, "node_modules", "electron-builder", "cli.js")
-  run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"])
+  // What NSIS unpacks with does not know the filter that 7-Zip chooses for programs of ARM64, and leaves them out in silence.
+  const env = { ...process.env, ...(windows && arch === "arm64" && { ELECTRON_BUILDER_7Z_FILTER: "BCJ" }) }
+  run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"], { env })
 }
 
 /**

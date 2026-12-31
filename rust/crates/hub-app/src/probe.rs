@@ -64,15 +64,16 @@ async fn question(shell: &Arc<Shell>) -> Value {
             "focused": window.is_focused().ok(),
             "visible": window.is_visible().ok(),
         });
-        let shows = text.clone();
-        let _ = window.eval_with_callback(
-            "(() => {
-               const shown = [...document.querySelectorAll('h1, p, a')].map(it => it.textContent)
-               if (shown.at(-1)) document.getElementById('stop').click()
-               return shown
-             })()",
-            move |shown| *lock(&shows) = serde_json::from_str(&shown).unwrap_or_default(),
-        );
+        // The answer to what it shows would not come once it is answered.
+        if lock(&text).pointer("/3").is_some_and(|last| *last != "") {
+            let _ = window.eval("document.getElementById('stop').click()");
+        } else {
+            let shows = text.clone();
+            let _ = window.eval_with_callback(
+                "[...document.querySelectorAll('h1, p, a')].map(it => it.textContent)",
+                move |shown| *lock(&shows) = serde_json::from_str(&shown).unwrap_or_default(),
+            );
+        }
         stopped = decided.try_recv().ok();
     }
     let before = asked.is_closed();
