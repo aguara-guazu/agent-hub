@@ -17,6 +17,7 @@ use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
 use hub_memory::data::{js, object, string};
 use hub_memory::engines::{Engines, LocalModel, OllamaModel, Program};
 use hub_memory::service::{Config, Memory};
+use hub_memory::stop::Arrival;
 use hub_memory::{Cancel, Host, JobFailure, Reply};
 use hub_store::snapshot::SnapshotOptions;
 use regress::Regex;
@@ -200,6 +201,7 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
             ..SnapshotOptions::default()
         },
         engines: Arc::new(Nobody),
+        arrival: Arrival::default(),
     };
     move |store, upstream| {
         let outside = Outside {

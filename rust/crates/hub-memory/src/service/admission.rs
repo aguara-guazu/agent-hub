@@ -127,6 +127,11 @@ impl Admission {
         Ok(true)
     }
 
+    /// Whether it is open and the job queue knows. Another one may hold it.
+    pub async fn confirm_open(&self) -> bool {
+        !self.is_closed() && self.publish().await.is_ok()
+    }
+
     async fn publish(&self) -> Result<()> {
         let _turn = self.publishing.lock().await;
         let closed = self.state().closed.clone();

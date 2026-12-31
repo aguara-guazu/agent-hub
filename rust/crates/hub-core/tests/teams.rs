@@ -33,9 +33,14 @@ use hub_memory::assistants::teams::AssistantResidents;
 use hub_memory::jobs::Wake;
 use hub_memory::log::Log;
 use hub_memory::module::{Body, Module, Request};
+use hub_memory::registry::Registry;
 use hub_memory::service::Wiring;
 use hub_memory::service::admission::Admission;
+use hub_memory::service::backups::Backups;
+use hub_memory::stop::drain::Drain;
+use hub_memory::stop::{Arrival, Stops};
 use hub_memory::store::Store;
+use hub_memory::system::StopConfirmation;
 use hub_memory::{
     AgentContext, Cancel, Context, Error, Host, Reply, Signals, Switches, SystemClock,
 };
@@ -47,6 +52,8 @@ use regress::Regex;
 use serde_json::{Value, json};
 use talk::{Folder, Talk, git, plain, tables};
 
+/// The key of the copies is not asked to the keychain of the person.
+const COPIES: &str = "AGENTHUB_BACKUP_AUTH_KEY";
 const SOON: Duration = Duration::from_secs(20);
 
 struct Quiet;
@@ -218,10 +225,9 @@ fn node() -> PathBuf {
 
 struct Side {
     talk: Talk,
-    wiring: Wiring,
     toggles: Arc<Toggles>,
     priority: Arc<AtomicBool>,
-    fleet: Fleet,
+    life: Life,
     place: Arc<Place>,
     catalog: Value,
 }
@@ -239,6 +245,69 @@ fn lines(path: &Path) -> Vec<Value> {
     lines
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// What a process of the hub has and the next one does not.
+struct Life {
+    fleet: Arc<Fleet>,
+    stops: Arc<Stops>,
+    drain: Arc<Drain>,
+    /// The copies only have it borrowed.
+    _registry: Arc<Registry>,
+}
+
+impl Life {
+    async fn begin(
+        chat: &Chat,
+        arrival: Arrival,
+        side: (&Place, &Arc<AtomicBool>, &Value),
+    ) -> Self {
+        let store = chat.store.clone();
+        let context = store.context.clone();
+        let memory = side.0.at("memory");
+        let options = SnapshotOptions::default();
+        let snapshots = Arc::new(SnapshotStore::new(&memory, &memory, options));
+        let admission = Arc::new(Admission::new(context.clone()));
+        let copies = Backups::new(store.clone(), snapshots.clone(), admission.clone());
+        let wiring = Wiring {
+            store: store.clone(),
+            snapshots,
+            admission,
+            backups: Arc::new(copies),
+            drain: Arc::new(Drain::new(context.clock.clone(), context.signals.clone())),
+            arrival,
+            sharing: Arc::new(Wake::default()),
+        };
+        let fleet = Arc::new(launched(chat, &wiring, side));
+        let stops = Stops::new(chat.clone(), fleet.runtime().clone(), &wiring);
+        let modules: Vec<Arc<dyn Module>> = vec![stops.clone(), fleet.clone()];
+        let switches = context.switches.clone();
+        let registry = Registry::new(modules, Arc::new(store.clone()), switches, || {});
+        let registry = Arc::new(registry.unwrap());
+        wiring.backups.watch(&registry);
+        let applied = "SELECT apply_transaction_id AS id FROM hub_stops WHERE state='applied' AND reason='update'";
+        let applied = context.db.query_writer(applied, Vec::new()).await.unwrap();
+        let applied = applied
+            .first()
+            .and_then(|row| row.text("id"))
+            .map(str::to_owned);
+        if let Some(transaction) = applied.or(wiring.arrival.transaction.clone()) {
+            wiring.drain.begin_startup(&transaction);
+        }
+        wiring.drain.attach(&wiring.backups).await;
+        registry.prepare().await.unwrap();
+        Self {
+            fleet,
+            stops,
+            drain: wiring.drain,
+            _registry: registry,
+        }
+    }
+
+    async fn end(&self) {
+        self.fleet.close().await.unwrap();
+        Module::close(&*self.stops).await.unwrap();
+    }
 }
 
 fn launched(chat: &Chat, wiring: &Wiring, side: (&Place, &Arc<AtomicBool>, &Value)) -> Fleet {
@@ -282,35 +351,30 @@ impl Side {
             }),
             log: Arc::new(Log::new(&memory.join("logs/hub.log"))),
         };
-        let store = Store::new(context.clone());
-        let options = SnapshotOptions::default();
-        let wiring = Wiring {
-            store: store.clone(),
-            snapshots: Arc::new(SnapshotStore::new(&memory, &memory, options)),
-            admission: Arc::new(Admission::new(context)),
-            sharing: Arc::new(Wake::default()),
-        };
-        let chat = Chat::new(store, Timing::default(), Arc::new(|_: &str| true));
+        let chat = Chat::new(
+            Store::new(context),
+            Timing::default(),
+            Arc::new(|_: &str| true),
+        );
         let priority = Arc::new(AtomicBool::new(false));
-        let fleet = launched(&chat, &wiring, (&place, &priority, catalog));
-        fleet.prepare().await.unwrap();
+        let side = (&*place, &priority, catalog);
+        let life = Life::begin(&chat, Arrival::default(), side).await;
         Self {
             talk: Talk {
                 chat,
                 agents: agents.clone(),
                 kept: HashMap::new(),
             },
-            wiring,
             toggles,
             priority,
-            fleet,
+            life,
             place,
             catalog: catalog.clone(),
         }
     }
 
     fn teams(&self) -> Teams {
-        self.fleet.teams()
+        self.life.fleet.teams()
     }
 
     async fn first(&self, query: String) -> Option<Value> {
@@ -348,12 +412,32 @@ impl Side {
         Value::Null
     }
 
+    async fn stop_status(&self, id: Option<&str>) -> Result<JsValue, Error> {
+        let query = JsValue::from(&match id {
+            Some(id) => json!({ "stop_id": id }),
+            None => json!({}),
+        });
+        self.asks_with("GET", &format!("{STOP}/status"), &[], (query, None))
+            .await
+    }
+
     async fn asks(
         &self,
         method: &str,
         path: &str,
         params: &[(&str, &str)],
         body: Option<&Value>,
+    ) -> Result<JsValue, Error> {
+        let given = (JsValue::Object(Vec::new()), body);
+        self.asks_with(method, path, params, given).await
+    }
+
+    async fn asks_with(
+        &self,
+        method: &str,
+        path: &str,
+        params: &[(&str, &str)],
+        (query, body): (JsValue, Option<&Value>),
     ) -> Result<JsValue, Error> {
         let reach = Reach {
             programs: Arc::new(Nobody),
@@ -367,7 +451,7 @@ impl Side {
             Arc::new(Nobody),
             self.teams(),
         );
-        let modules: [&dyn Module; 2] = [&self.fleet, &agents];
+        let modules: [&dyn Module; 3] = [&*self.life.fleet, &agents, &*self.life.stops];
         let served = modules.into_iter().find_map(|module| {
             let mut routes = module.routes().iter();
             let route = routes.find(|route| route.path == path && route.method == method);
@@ -379,7 +463,7 @@ impl Side {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
-            query: JsValue::Object(Vec::new()),
+            query,
             headers: Vec::new(),
             body: body.map(JsValue::from),
             actor: body.map(|_| "la-persona".to_owned()),
@@ -521,7 +605,7 @@ impl Side {
                 }
                 if let Some(agents) = args[0]["agents"].as_bool() {
                     self.toggles.0.store(agents, Ordering::SeqCst);
-                    self.fleet.modules_changed(ModuleId::Agents).await?;
+                    self.life.fleet.modules_changed(ModuleId::Agents).await?;
                 }
                 Value::Null
             }
@@ -545,7 +629,7 @@ impl Side {
                 Value::Null
             }
             "alive" => {
-                let alive = async || json!(self.fleet.busy().await.unwrap().fleet) == args[0];
+                let alive = async || json!(self.life.fleet.busy().await.unwrap().fleet) == args[0];
                 self.within(format!("{} alive", args[0]), alive).await
             }
             "base" => {
@@ -615,7 +699,7 @@ impl Side {
                     Readiness::Unowned => "unowned",
                 };
                 let turn = workers.output(&session).await?.map(|output| output.turn);
-                json!([readiness, turn, self.fleet.busy().await?.fleet])
+                json!([readiness, turn, self.life.fleet.busy().await?.fleet])
             }
             "wake" => {
                 let session = self.session_of(&first).await;
@@ -628,17 +712,93 @@ impl Side {
                     }
                 )
             }
+            "prepares" => {
+                let (raw, agent) = (JsValue::from(&args[1]), self.talk.agent(&args[0]));
+                loop {
+                    let plan = teams
+                        .call("team_prepare", Some(&raw), agent.as_ref())
+                        .await?;
+                    let id = plan.to_serde()["id"].as_str().unwrap().to_owned();
+                    if json!(*id < *"8") == args[2] {
+                        return Ok(plan);
+                    }
+                    let root = plan.to_serde()["root_thread_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    for query in FORGETS {
+                        let query = query.replace("PLAN", &id).replace("ROOT", &root);
+                        self.talk.sql(query).await?;
+                    }
+                }
+            }
+            "copied" => {
+                let looked = async || {
+                    let told = self.stop_status(Some(&first)).await.unwrap();
+                    told.to_serde()["backup_pending"] == false
+                };
+                self.within("copied".to_owned(), looked).await
+            }
             "restart" => {
-                self.fleet.close().await?;
+                self.life.end().await;
+                let given = |name: &str| {
+                    let given = args.first().and_then(|given| given[name].as_str());
+                    given.map(str::to_owned)
+                };
+                let arrival = Arrival {
+                    transaction: given("transaction"),
+                    previous_stop: given("previous_stop"),
+                };
                 let side = (&*self.place, &self.priority, &self.catalog);
-                self.fleet = launched(&self.talk.chat, &self.wiring, side);
-                self.fleet.prepare().await?;
+                self.life = Life::begin(&self.talk.chat, arrival, side).await;
                 Value::Null
+            }
+            "stop" => {
+                let door = match first.as_str() {
+                    "doors" => {
+                        return Ok(JsValue::from(&self.life.drain.status().await));
+                    }
+                    "admit" => "/api/internal/update-admit".to_owned(),
+                    "request" => STOP.to_owned(),
+                    door => format!("{STOP}/{door}"),
+                };
+                if first == "status" {
+                    return self.stop_status(args[1]["stop_id"].as_str()).await;
+                }
+                return self.asks("POST", &door, &[], Some(&args[1])).await;
+            }
+            "reaches" => {
+                let state = args[1].clone();
+                let looked = async || {
+                    let told = self.stop_status(Some(&first)).await.unwrap();
+                    told.to_serde()["state"] == state
+                };
+                self.within(text(1).unwrap(), looked).await
+            }
+            "confirm" => {
+                let agent: AgentContext = self.talk.agent(&args[0]).unwrap();
+                let of = |name: &str| args[1][name].as_str().unwrap();
+                let (key, stop) = (of("session_key"), of("stop_id"));
+                let stops: &dyn StopConfirmation = &*self.life.stops;
+                return Ok(stops.confirm(&agent, key, stop).await?);
             }
             _ => return self.talk.run(name, args).await,
         }))
     }
 }
+
+/// Of a plan, as if it had not been prepared.
+const FORGETS: [&str; 7] = [
+    "DELETE FROM chat_team_events WHERE team_id='PLAN'",
+    "DELETE FROM chat_team_members WHERE team_id='PLAN'",
+    "DELETE FROM chat_team_plans WHERE id='PLAN'",
+    "DELETE FROM chat_messages WHERE thread_id IN (SELECT id FROM chat_threads WHERE 'ROOT' IN (id,team_root_thread_id))",
+    "DELETE FROM chat_threads WHERE 'ROOT' IN (id,team_root_thread_id)",
+    "UPDATE sqlite_sequence SET seq=(SELECT coalesce(max(seq),0) FROM chat_team_events) WHERE name='chat_team_events'",
+    "UPDATE sqlite_sequence SET seq=(SELECT coalesce(max(seq),0) FROM chat_messages) WHERE name='chat_messages'",
+];
+
+const STOP: &str = "/api/internal/hub-stop";
 
 const OF_A_MEMBER: [&str; 10] = [
     "activity",
@@ -656,10 +816,13 @@ const OF_A_MEMBER: [&str; 10] = [
 /// How many arguments a step has before the name that its answer is kept with.
 fn arguments(name: &str) -> usize {
     match name {
-        "team" | "works" | "happened" | "finish" => 3,
+        "team" | "works" | "happened" | "finish" | "prepares" => 3,
+        "copied" => 1,
         "resident" => 5,
         "order" | "until" | "quota" | "sees" | "wake" | "person" | "git" | "file" => 2,
-        "recover" | "look" | "restart" | "disk" => 0,
+        "recover" | "look" | "disk" => 0,
+        "restart" => 1,
+        "stop" | "reaches" | "confirm" => 2,
         "writes" | "base" => 2,
         "call" => 3,
         name => talk::arguments(name),
@@ -697,7 +860,7 @@ async fn ours(place: Arc<Place>, agents: &Value, catalog: &Value, steps: &[Value
             None => stringify(&answer),
         });
     }
-    side.fleet.close().await.unwrap();
+    side.life.end().await;
     side.talk.chat.store.context.db.close();
     answers
 }
@@ -714,6 +877,7 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
     let output = command
         .envs(place.environment())
         .env("REPOSITORY", repository.canonicalize().unwrap())
+        .env(COPIES, std::env::var_os(COPIES).unwrap())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -729,7 +893,7 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
 /// a workspace has inside.
 fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     let other = Regex::new(concat!(
-        r#"(?<="(?:pid|process_id)":)\d+|(?<="process_started":")[^"]*"#,
+        r#"(?<="(?:pid|process_id|expires_in_ms|remaining_ms)":)\d+|(?<="process_started":")[^"]*"#,
         r"|(?<=invitation=)[\w-]{43}",
         // It is of the ids of who came back.
         r"|(?<=(?:fleet_resumption|leader_closed):[\w:-]+:)[0-9a-f]{16}\b",
@@ -751,7 +915,19 @@ fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
             false => answer,
         })
     });
-    plain(answers.collect())
+    let answers = plain(answers.collect());
+    answers.iter().map(|answer| in_order(answer)).collect()
+}
+
+/// What comes by an id that is another in each side.
+fn in_order(answer: &str) -> String {
+    let lists = r#"(?<="receipts":)\[[^\]]*\]|(?<="confirmed_members":)\[\[.*?\]\]"#;
+    let lists = Regex::new(lists).unwrap();
+    lists.replace_all_with(answer, |found| {
+        let mut list: Vec<Value> = serde_json::from_str(&answer[found.range()]).unwrap();
+        list.sort_by_key(|it| (it["attempt"].as_u64(), it.to_string()));
+        json!(list).to_string()
+    })
 }
 
 /// Around the first thing that is different.
@@ -767,16 +943,17 @@ fn around(text: &str, other: &str) -> String {
         .collect()
 }
 
-fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
-    let folder = Folder::new(name);
-    let place = Arc::new(Place(folder.0.clone()));
-    let agents = json!({
+fn agents(place: &Place) -> Value {
+    json!({
         "ana": { "agent_id": "agent-ana", "cli_kind": "claude_code", "client": "claude_code", "session_id": "gateway-ana", "cwd": place.at("uno") },
         "carla": { "agent_id": "agent-carla", "cli_kind": "codex_cli", "client": "codex_cli", "session_id": "gateway-carla", "cwd": place.at("uno") },
         "beto": { "agent_id": "agent-beto", "cli_kind": "codex_cli", "client": "codex_cli", "session_id": "gateway-beto", "cwd": place.at("suelta") },
-    });
+    })
+}
+
+fn catalog() -> Value {
     let model = |cli: &str, id: &str, efforts: &[&str]| json!({ "cli": cli, "id": id, "efforts": efforts, "source": "cli_reported" });
-    let catalog = json!({
+    json!({
         "generated_at": "2026-12-01T00:00:00.000Z",
         "clis": [
             { "id": "claude_code", "launchable": true }, { "id": "codex_cli", "launchable": true },
@@ -787,14 +964,28 @@ fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
             model("claude_code", "opus", &["high", "low"]), model("codex_cli", "gpt", &["high"]),
             model("kiro", "sol", &["high"]), model("kiro", "luna", &[]), model("gemini_cli", "pro", &[]),
         ],
-    });
+    })
+}
+
+fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
+    let folder = Folder::new(name);
+    let place = Arc::new(Place(folder.0.clone()));
+    let (agents, catalog) = (agents(&place), catalog());
     let mut steps = script(&place.0);
     steps.extend(tables());
-    steps.push(json!([
-        "rows",
-        "SELECT * FROM process_incidents ORDER BY rowid"
-    ]));
-    let given = json!({ "agents": agents, "steps": steps, "catalog": catalog });
+    for table in [
+        "process_incidents",
+        "hub_stops",
+        "hub_stop_targets",
+        "hub_stop_events",
+        "hub_stop_member_receipts",
+    ] {
+        steps.push(json!([
+            "rows",
+            format!("SELECT * FROM {table} ORDER BY rowid")
+        ]));
+    }
+    let given = json!({ "agents": agents, "steps": steps, "catalog": catalog, "forgets": FORGETS });
     place.clean();
     let theirs = compared(&steps, theirs(&place, &given));
     place.clean();
@@ -880,6 +1071,14 @@ fn launch(agent: &str, members: Value) -> Vec<Value> {
             "plan",
         ),
     ]
+}
+
+/// The plan of who is first is told before the one of the other.
+fn launch_in(agent: &str, members: Value, first: bool) -> Vec<Value> {
+    let mut steps = launch(agent, members);
+    let input = steps[0][3].clone();
+    steps[0] = json!(["prepares", agent, input, first, "plan"]);
+    steps
 }
 
 fn works(name: &str, operation: &str, mut input: Value) -> Value {
@@ -1676,6 +1875,314 @@ fn a_resident_leads_the_team_of_its_project() {
             asks("list", json!({})),
             json!(["prefer", "native"]),
             json!(["prefer", "hub"]),
+        ]);
+        steps
+    });
+}
+
+fn stop(operation: &str, input: Value) -> Value {
+    json!(["stop", operation, input])
+}
+
+/// Of the stop that was asked for last.
+fn of_stop(operation: &str, more: Value) -> Value {
+    let mut input = json!({ "stop_id": "@stop.stop_id" });
+    for (key, value) in more.as_object().unwrap() {
+        input[key] = value.clone();
+    }
+    stop(operation, input)
+}
+
+fn asks_stop(source: u8, reason: &str) -> Value {
+    let source = format!("00000000-0000-4000-8000-00000000000{source}");
+    let input = json!({ "source_id": source, "reason": reason });
+    kept(stop("request", input), "stop")
+}
+
+fn reaches(state: &str) -> Value {
+    json!(["reaches", "@stop.stop_id", state])
+}
+
+fn confirms(agent: &str) -> Value {
+    json!(["confirm", agent, { "session_key": format!("@{agent}.session_key"), "stop_id": "@stop.stop_id" }])
+}
+
+fn turn(agent: &str, event: &str) -> Value {
+    let now = "@sql:SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+    json!(["hook", agent, { "session_key": format!("@{agent}.session_key"), "native_id": format!("gateway-{agent}"), "event": event, "at": now }])
+}
+
+fn past(column: &str) -> Value {
+    json!([
+        "sql",
+        format!(
+            "UPDATE hub_stops SET {column}='2026-01-01T00:00:00.000Z' WHERE state NOT IN ('cancelled','postponed','resumed')"
+        )
+    ])
+}
+
+/// The hub tells it what waited for its first turn to end, and that is another turn.
+fn rests(name: &str) -> Vec<Value> {
+    let mut steps = Vec::from(order(name, json!(["obeys"]), "idle"));
+    steps.push(json!(["rest", 1000]));
+    steps.push(json!(["until", name, "idle"]));
+    steps
+}
+
+/// Who looks for the processes of before saw that they ended.
+fn seen_gone() -> Value {
+    json!([
+        "sql",
+        "INSERT INTO process_incidents(id,subject_kind,subject_id,generation,cause,action,observed_at) SELECT id,'fleet_member',id,runtime->>'generation','hub_restart','already_exited',now() FROM chat_team_members"
+    ])
+}
+
+const NOTICES: &str = "SELECT * FROM chat_status_notices ORDER BY created_at,rowid";
+
+#[test]
+fn an_update_waits_for_a_team_and_the_next_process_tells_it() {
+    check("update", |_| {
+        let members = json!([
+            member("uno", "claude_code", "opus", None),
+            member("dos", "codex_cli", "gpt", None),
+        ]);
+        let mut steps = leader("ana");
+        steps.push(stop("status", json!({})));
+        steps.extend(launch("ana", members));
+        steps.extend(joins("uno", true));
+        steps.extend(joins("dos", true));
+        steps.push(json!(["call", "carla", "chat_join", {}, "carla"]));
+        steps.extend([
+            asks_stop(1, "update"),
+            reaches("waiting_confirmations"),
+            asks_stop(1, "update"),
+            of_stop("status", json!({})),
+            json!(["rows", NOTICES]),
+            chat("ana", "chat_inbox", json!({})),
+            confirms("carla"),
+            confirms("uno"),
+            json!(["confirm", "ana", { "session_key": "@ana.session_key", "stop_id": "11111111-2222-4333-8444-555555555555" }]),
+            turn("ana", "UserPromptSubmit"),
+            confirms("ana"),
+            confirms("ana"),
+            of_stop("status", json!({})),
+            // The door is closed and the work in course goes on.
+            control("ana", "uno", "send", json!({ "text": "Terminá" })),
+        ]);
+        steps.extend(order("uno", json!(["ends"]), "idle"));
+        steps.push(of_stop("status", json!({})));
+        steps.push(turn("ana", "Stop"));
+        steps.push(of_stop("status", json!({})));
+        steps.extend(order("dos", json!(["ends"]), "idle"));
+        steps.extend([
+            reaches("ready"),
+            of_stop("status", json!({})),
+            json!(["until", "uno", "stopped"]),
+            json!(["until", "dos", "stopped"]),
+            json!(["heard", "uno"]),
+            json!(["heard", "dos"]),
+            status("ana"),
+            control("ana", "uno", "start", json!({})),
+            of_stop("retry", json!({})),
+            of_stop("cancel", json!({ "reason": "Después" })),
+            confirms("ana"),
+            json!(["rows", NOTICES]),
+            control("ana", "uno", "start", json!({})),
+            json!(["until", "uno", "busy"]),
+        ]);
+        steps.extend(rests("uno"));
+        steps.extend([
+            asks_stop(2, "update"),
+            confirms("ana"),
+            reaches("ready"),
+            kept(of_stop("drain", json!({})), "lease"),
+            of_stop("commit", json!({})),
+            of_stop("commit", json!({ "transaction_id": "trans-0001" })),
+            of_stop("status", json!({})),
+            json!(["restart"]),
+            seen_gone(),
+            kept(stop("doors", json!({})), "doors"),
+            status("ana"),
+            control("ana", "uno", "start", json!({})),
+            stop(
+                "admit",
+                json!({ "transaction_id": "trans-0002", "boot_id": "@doors.boot_id" }),
+            ),
+            stop(
+                "admit",
+                json!({ "transaction_id": "trans-0001", "boot_id": "@doors.boot_id" }),
+            ),
+            of_stop("status", json!({})),
+            json!(["rows", NOTICES]),
+            chat("ana", "chat_inbox", json!({})),
+            control("ana", "uno", "start", json!({})),
+            json!(["until", "uno", "busy"]),
+        ]);
+        steps
+    });
+}
+
+/// In 1.0.3 it is never known whether the ones of a plan without a launch have a process.
+#[test]
+fn a_plan_that_was_not_launched_holds_nothing() {
+    let mut steps = leader("ana");
+    let members = json!([member("uno", "claude_code", "opus", None)]);
+    steps.push(team(
+        "ana",
+        "team_prepare",
+        json!({ "objective": "Probar", "members": members }),
+    ));
+    steps.extend([asks_stop(1, "update"), reaches("ready")]);
+    assert_eq!(only_ours("unlaunched", &steps).last().unwrap(), "null");
+}
+
+/// In 1.0.3 it goes back to wait for the confirmation each time that it is looked at.
+#[test]
+fn who_does_not_confirm_does_not_hold_who_leaves() {
+    let mut steps = leader("ana");
+    let members = json!([member("uno", "claude_code", "opus", None)]);
+    steps.extend(launch("ana", members));
+    steps.extend([
+        json!(["until", "uno", "busy"]),
+        asks_stop(1, "quit"),
+        reaches("waiting_confirmations"),
+        past("force_at"),
+        reaches("ready"),
+        of_stop("status", json!({})),
+        of_stop("drain", json!({})),
+        of_stop("commit", json!({})),
+    ]);
+    let answers = only_ours("unconfirmed", &steps);
+    let [status, drain, commit] = answers.last_chunk().unwrap();
+    assert!(status.contains(r#""state":"ready""#), "{status}");
+    assert!(drain.contains(r#""ok":true"#), "{drain}");
+    assert!(commit.contains(r#""state":"applied""#), "{commit}");
+}
+
+fn only_ours(name: &str, steps: &[Value]) -> Vec<String> {
+    let folder = Folder::new(name);
+    let place = Arc::new(Place(folder.0.clone()));
+    place.clean();
+    let (agents, catalog) = (agents(&place), catalog());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(ours(place, &agents, &catalog, steps))
+}
+
+#[test]
+fn a_person_who_leaves_does_not_wait_forever() {
+    check("quit", |_| {
+        let mut steps = leader("ana");
+        steps.extend(leader("beto"));
+        let of_ana = json!([
+            member("uno", "claude_code", "opus", None),
+            member("dos", "kiro", "sol", None),
+        ]);
+        let of_beto = json!([member("tres", "codex_cli", "gpt", None)]);
+        steps.extend(launch_in("beto", of_beto, true));
+        steps.extend(launch_in("ana", of_ana, false));
+        for name in ["uno", "dos", "tres"] {
+            steps.push(json!(["until", name, "busy"]));
+        }
+        steps.extend([
+            asks_stop(1, "quit"),
+            reaches("waiting_confirmations"),
+            confirms("beto"),
+            of_stop("status", json!({})),
+            past("deadline_at"),
+            of_stop("status", json!({})),
+            json!(["rows", NOTICES]),
+            confirms("ana"),
+            json!(["copied", "@stop.stop_id"]),
+            past("force_at"),
+            of_stop("cancel", json!({ "reason": "Me arrepentí" })),
+            reaches("ready"),
+            of_stop("status", json!({})),
+        ]);
+        for name in ["uno", "dos", "tres"] {
+            steps.push(json!(["until", name, "stopped"]));
+            steps.push(json!(["heard", name]));
+        }
+        steps.extend([
+            of_stop("cancel", json!({ "reason": "Me arrepentí" })),
+            past("ready_at"),
+            of_stop("status", json!({})),
+            control("ana", "uno", "start", json!({})),
+            json!(["until", "uno", "busy"]),
+        ]);
+        steps.extend(rests("uno"));
+        steps.extend([
+            asks_stop(2, "quit"),
+            confirms("ana"),
+            confirms("beto"),
+            reaches("ready"),
+            of_stop("drain", json!({})),
+            of_stop("commit", json!({})),
+            json!(["restart"]),
+            seen_gone(),
+            stop("status", json!({})),
+            of_stop("status", json!({})),
+            json!(["rows", NOTICES]),
+            control("ana", "uno", "start", json!({})),
+            json!(["until", "uno", "busy"]),
+        ]);
+        steps
+    });
+}
+
+#[test]
+fn who_leads_changes_while_a_stop_waits() {
+    check("changes", |_| {
+        let mut steps = leader("ana");
+        steps.extend(leader("beto"));
+        let one = |name: &str| json!([member(name, "claude_code", "opus", None)]);
+        steps.extend([
+            json!(["call", "carla", "chat_join", {}, "carla"]),
+            json!(["call", "carla", "chat_set_nick", { "session_key": "@carla.session_key", "nickname": "Nick carla" }]),
+            json!(["sql", "UPDATE chat_sessions SET channel_id=(SELECT channel_id FROM chat_sessions WHERE agent_id='agent-ana') WHERE agent_id='agent-carla'"]),
+        ]);
+        steps.extend(launch_in("ana", one("uno"), true));
+        steps.push(json!(["until", "uno", "busy"]));
+        steps.extend([asks_stop(1, "update"), reaches("waiting_confirmations")]);
+        // Another team begins before the door closes.
+        steps.extend(launch_in("beto", one("dos"), false));
+        steps.push(json!(["until", "dos", "busy"]));
+        steps.extend([
+            confirms("ana"),
+            of_stop("status", json!({})),
+            confirms("beto"),
+            of_stop("status", json!({})),
+            person("coordinator", json!({ "channel_id": channel_of("ana"), "participant_id": session_of("carla"), "expected_leader_id": session_of("ana") })),
+            of_stop("status", json!({})),
+            confirms("ana"),
+            confirms("carla"),
+            of_stop("retry", json!({})),
+            of_stop("status", json!({})),
+        ]);
+        steps.extend(order("dos", json!(["ends"]), "idle"));
+        steps.extend([
+            of_stop("status", json!({})),
+            json!(["rows", NOTICES]),
+            of_stop("cancel", json!({ "reason": "Basta" })),
+            // The process goes away with a stop that waits, and the next one goes on with it.
+            asks_stop(2, "update"),
+            json!(["copied", "@stop.stop_id"]),
+            json!(["restart"]),
+            seen_gone(),
+            of_stop("status", json!({})),
+            confirms("beto"),
+            reaches("ready"),
+            of_stop("status", json!({})),
+            json!(["restart", { "previous_stop": "00000000-0000-4000-8000-000000000002" }]),
+            of_stop("status", json!({})),
+            stop("status", json!({})),
+            asks_stop(3, "quit"),
+            json!(["copied", "@stop.stop_id"]),
+            json!(["restart"]),
+            of_stop("status", json!({})),
+            asks_stop(4, "update"),
+            past("deadline_at"),
+            of_stop("status", json!({})),
+            json!(["rows", NOTICES]),
         ]);
         steps
     });

@@ -28,6 +28,7 @@ use hub_memory::schedules::Agenda;
 use hub_memory::service::{Config, Memory, Wiring};
 use hub_memory::sharing::operations::Sharing;
 use hub_memory::skills::Skills;
+use hub_memory::stop::Stops;
 use hub_memory::store::Store;
 use hub_memory::system::System;
 use hub_memory::transcriptions::operations::Transcriptions;
@@ -186,16 +187,17 @@ fn modules(
             },
         },
     );
+    let (stops, agents) = agents(chat, channels.clone(), wiring, outside, book);
     let mut modules: Vec<Arc<dyn Module>> = vec![
         Arc::new(Skills),
         Arc::new(projects),
         transcriptions,
         Arc::new(Connections::new(store.clone(), google, web.clone())),
-        Arc::new(System::new(store.clone(), None)),
+        Arc::new(System::new(store.clone(), Some(stops))),
         sharing,
-        channels.clone(),
+        channels,
     ];
-    modules.extend(agents(chat, channels, wiring, outside, book));
+    modules.extend(agents);
     modules
 }
 
@@ -211,7 +213,7 @@ fn agents(
     wiring: &Wiring,
     outside: &Outside,
     book: Book,
-) -> [Arc<dyn Module>; 3] {
+) -> (Arc<Stops>, [Arc<dyn Module>; 4]) {
     let (allowed, switches) = (book.clone(), book.store.clone());
     let fleet = Ground {
         launcher: outside.launcher.clone(),
@@ -232,11 +234,14 @@ fn agents(
         allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
     };
     let book = Arc::new(book);
-    [
+    let stops = Stops::new(chat.clone(), fleet.runtime().clone(), wiring);
+    let modules: [Arc<dyn Module>; 4] = [
         Arc::new(Usage::new(chat.clone(), book.clone(), teams.clone())),
         Arc::new(Agents::new(chat, reach, book, teams)),
+        stops.clone(),
         Arc::new(fleet),
-    ]
+    ];
+    (stops, modules)
 }
 
 pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>) -> Memory {

@@ -29,7 +29,7 @@ const BOOTSTRAP: &str = "bootstrap of the tests";
 const UPDATE: &str = "update secret of the tests";
 const ORIGIN: &str = "http://localhost:5173";
 /// The headers that are compared.
-const SEEN: [&str; 14] = [
+const SEEN: [&str; 15] = [
     "access-control-allow-credentials",
     "access-control-allow-headers",
     "access-control-allow-methods",
@@ -44,6 +44,7 @@ const SEEN: [&str; 14] = [
     "location",
     "retry-after",
     "vary",
+    "x-agenthub-draining",
 ];
 
 fn console(console: &Path) {
@@ -130,6 +131,8 @@ struct Side {
     saved: HashMap<String, String>,
     /// The person has the name of the account that runs the tests.
     person: Vec<(String, &'static str)>,
+    /// A call of the tools that does not end.
+    held: Option<TcpStream>,
 }
 
 impl Side {
@@ -146,6 +149,7 @@ impl Side {
             folder,
             saved: given.into(),
             person: Vec::new(),
+            held: None,
         };
         // It listens before the memory is open.
         let limit = Instant::now() + Duration::from_secs(60);
@@ -181,6 +185,22 @@ impl Side {
             let memory = rusqlite::Connection::open(memory).unwrap();
             return format!("SQL {}", memory.execute(change, []).unwrap());
         }
+        match &*what {
+            "HOLD" => {
+                self.held = Some(self.hold());
+                return what;
+            }
+            "DROP" => {
+                self.held = None;
+                // The server knows once it reads the end of the connection.
+                std::thread::sleep(Duration::from_millis(200));
+                return what;
+            }
+            _ => {}
+        }
+        if let Some(query) = what.strip_prefix("ROWS ") {
+            return self.rows(query);
+        }
         let (body, more) = (item(&step, 1), item(&step, 2));
         let port = self.port;
         let mut head =
@@ -213,8 +233,48 @@ impl Side {
         }
         head.push_str("\r\n");
         let request = [head.into_bytes(), content].concat();
-        let answer = send(port, &request, more.get("open").is_some());
-        self.seen(&what, answer, more)
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = send(port, &request, more.get("open").is_some());
+            let awaited = string(more.get("until")).is_none_or(|state| {
+                let body = String::from_utf8_lossy(&answer.body);
+                body.contains(&format!("\"state\":\"{state}\""))
+            });
+            if awaited || Instant::now() > limit {
+                return self.seen(&what, answer, more);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn hold(&self) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let (port, memory) = (self.port, &self.saved["memory"]);
+        let request = format!(
+            "GET /api/memory/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: \
+             text/event-stream\r\nAuthorization: {memory}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        assert!(stream.read(&mut [0; 16]).unwrap() > 0);
+        stream
+    }
+
+    /// Of the memory, one in each line.
+    fn rows(&self, query: &str) -> String {
+        let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
+        let memory = rusqlite::Connection::open(memory).unwrap();
+        let mut rows = memory.prepare(query).unwrap();
+        let columns = rows.column_count();
+        let read = rows.query_map([], |row| {
+            let one = |at| {
+                row.get(at)
+                    .map(|value: rusqlite::types::Value| format!("{value:?}"))
+            };
+            let row: Result<Vec<_>, _> = (0..columns).map(one).collect();
+            Ok(row?.join(" | "))
+        });
+        let read: Vec<String> = read.unwrap().map(Result::unwrap).collect();
+        read.join("\n")
     }
 
     fn seen(&mut self, what: &str, answer: Answer, more: &JsValue) -> String {
@@ -378,7 +438,10 @@ impl Program {
     }
 
     fn start(server: Command, folder: &Path, console: &Path, port: u16) -> Self {
-        let mut server = Self::command(server, folder, console, port);
+        Self::attending(Self::command(server, folder, console, port), port)
+    }
+
+    fn attending(mut server: Command, port: u16) -> Self {
         let mut program = Self(server.spawn().unwrap());
         let limit = Instant::now() + Duration::from_secs(60);
         while !attends(port) {
@@ -1855,6 +1918,93 @@ fn both_servers_answer_the_same() {
     let [ours, theirs] =
         programs.map(|(server, name)| answers(server, &Folder::new(name).0, &pages.0, &asked));
     let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// What is left of a lease, and the process that answers.
+fn without_moments(answer: String) -> String {
+    let mut clean = answer;
+    for name in ["expires_in_ms", "remaining_ms", "pid"] {
+        let mark = format!("\"{name}\":");
+        if let Some(at) = clean.find(&mark) {
+            let start = at + mark.len();
+            let digits = clean[start..].find(|c: char| !c.is_ascii_digit()).unwrap();
+            assert!(digits > 0, "{clean}");
+            clean.replace_range(start..start + digits, "0");
+        }
+    }
+    clean
+}
+
+/// Each life of the program: what it is started with, what it is asked, and whether it leaves on
+/// its own.
+fn lives(server: fn() -> Command, folder: &Path, pages: &Path, asked: &JsValue) -> Vec<String> {
+    let mut answers = Vec::new();
+    let mut saved: HashMap<String, String> = HashMap::new();
+    for life in items(asked) {
+        let port = free_port();
+        let mut command = server();
+        let mut environment = Vec::new();
+        if let Some(JsValue::Object(given)) = life.get("env") {
+            environment.extend(given.iter().map(|(name, value)| {
+                let value = string(Some(value)).unwrap();
+                (
+                    name.to_string_lossy(),
+                    saved.get(&value).cloned().unwrap_or(value),
+                )
+            }));
+        }
+        command = Program::command(command, folder, pages, port);
+        command.envs(environment);
+        let mut program = Program::attending(command, port);
+        let mut side = Side::new(port, folder);
+        side.saved.extend(saved.clone());
+        side.enter();
+        answers.extend(
+            items(life.get("asked").unwrap())
+                .iter()
+                .map(|step| without_moments(side.ask(step))),
+        );
+        saved = side.saved;
+        if life.get("leaves").is_none() {
+            program.leave();
+            continue;
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = program.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < limit, "it is still here");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status}");
+    }
+    answers
+}
+
+/// An update and a person who leaves, from the notice to the next start.
+#[test]
+fn both_servers_stop_and_come_back() {
+    let pages = Folder::new("stop-pages");
+    console(&pages.0);
+    let asked = steps("stop-steps.json");
+    let programs = [
+        (ours as fn() -> Command, "stop-ours"),
+        (theirs, "stop-theirs"),
+    ];
+    let [ours, theirs] = programs
+        .map(|(server, name)| {
+            let (pages, asked) = (pages.0.clone(), asked.clone());
+            std::thread::spawn(move || lives(server, &Folder::new(name).0, &pages, &asked))
+        })
+        .map(|side| side.join().unwrap());
+    let all = items(&asked)
+        .iter()
+        .flat_map(|life| items(life.get("asked").unwrap()));
+    let all = JsValue::Array(all.cloned().collect());
+    let different = compare(&all, ours, theirs, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }

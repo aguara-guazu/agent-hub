@@ -177,7 +177,7 @@ impl Fleet {
         self.teams.clone()
     }
 
-    fn runtime(&self) -> &Arc<Runtime> {
+    pub fn runtime(&self) -> &Arc<Runtime> {
         &self.teams.0.runtime
     }
 

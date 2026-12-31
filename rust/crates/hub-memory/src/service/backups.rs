@@ -304,6 +304,10 @@ impl Backups {
         let _ = self.registry.set(Arc::downgrade(registry));
     }
 
+    pub(crate) fn admission(&self) -> &Arc<Admission> {
+        &self.admission
+    }
+
     fn registry(&self) -> Result<Arc<Registry>> {
         let registry = self.registry.get().and_then(Weak::upgrade);
         Ok(registry.ok_or_else(ContractError::internal)?)
@@ -361,9 +365,33 @@ impl Backups {
         fleet_too: bool,
     ) -> Result<Receipt> {
         let _permit = self.admission.enter(Work::Backup)?;
+        let made = self.make(reason, fleet_too, Cancel::never()).await;
+        made.map_err(not_copied)
+    }
+
+    /// Before the hub stops, with the agents alive. Its id.
+    pub(crate) async fn for_stop(
+        self: &Arc<Self>,
+        reason: Option<&str>,
+        cancelled: Cancel,
+    ) -> Result<String> {
+        let made = self.make(reason.map(str::to_owned), false, cancelled);
+        Ok(made.await?.id)
+    }
+
+    /// Nobody waits for one that was cancelled before the writers stopped.
+    async fn make(
+        self: &Arc<Self>,
+        reason: Option<String>,
+        fleet_too: bool,
+        cancelled: Cancel,
+    ) -> Result<Receipt> {
         let (own, runtime) = (self.clone(), Handle::current());
-        let made = blocking(move || {
+        blocking(move || {
             let barrier: Barrier<'_> = Box::new(|| {
+                if cancelled.is_cancelled() {
+                    return Err(hub_store::Error::rejected("backup_cancelled"));
+                }
                 let paused = runtime.block_on(own.pause(fleet_too));
                 let token = paused.map_err(|error| match error {
                     Error::Store(error) => error,
@@ -382,8 +410,14 @@ impl Backups {
                 reason: reason.as_deref(),
             };
             Ok(own.snapshots.create(options)?)
-        });
-        made.await.map_err(not_copied)
+        })
+        .await
+    }
+
+    /// The copy `id` is the one to go back to if the update fails.
+    pub(crate) async fn confirm_update(&self, id: String) -> Result<()> {
+        let snapshots = self.snapshots.clone();
+        blocking(move || Ok(snapshots.confirm_update(&id)?)).await
     }
 
     async fn list(&self) -> Result<Vec<Listed>> {
