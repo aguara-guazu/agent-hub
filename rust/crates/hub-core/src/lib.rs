@@ -2,6 +2,7 @@
 
 pub mod assembly;
 pub mod catalog;
+pub mod cli_host;
 pub mod companions;
 pub mod events;
 mod hashing;
