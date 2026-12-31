@@ -1,8 +1,12 @@
 //! The windows of Windows, drawn by themselves into a picture, also while another one covers them.
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use hub_desktop::modules::transcriptions::speakers::screens::{Window, from_bgrx};
 use hub_desktop::modules::transcriptions::speakers::view::Frame;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetWindowDC, ReleaseDC, SelectObject,
@@ -13,9 +17,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 
+use super::once::Once;
+
+/// `PrintWindow` waits for the program of the window, that may not answer.
+const PATIENCE: Duration = Duration::from_secs(5);
+static TAKING: LazyLock<Once> = LazyLock::new(Once::default);
+
 /// Also what is drawn by the graphics card, as the one of a browser.
 const WHOLE_CONTENT: u32 = 2;
 const LONGEST_READ: i32 = 8192;
+
+/// Kept from the screen by the system or its program, as one of another virtual desktop.
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0_u32;
+    // SAFETY: the buffer has the size that is told.
+    let asked = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED.cast_unsigned(),
+            (&raw mut cloaked).cast(),
+            u32::try_from(size_of::<u32>()).unwrap_or_default(),
+        )
+    };
+    asked >= 0 && cloaked != 0
+}
 
 unsafe extern "system" fn listed(window: HWND, into: LPARAM) -> i32 {
     // SAFETY: `into` is the list of `windows`, which lives while the system calls.
@@ -26,7 +51,8 @@ unsafe extern "system" fn listed(window: HWND, into: LPARAM) -> i32 {
     let length = unsafe {
         GetWindowThreadProcessId(window, &raw mut process);
         let tool = GetWindowLongW(window, GWL_EXSTYLE).cast_unsigned() & WS_EX_TOOLWINDOW != 0;
-        if IsWindowVisible(window) == 0 || IsIconic(window) != 0 || tool {
+        let hidden = IsWindowVisible(window) == 0 || IsIconic(window) != 0;
+        if hidden || tool || is_cloaked(window) {
             return 1;
         }
         GetWindowTextW(window, title.as_mut_ptr(), 512)
@@ -51,6 +77,10 @@ pub fn windows() -> Option<Vec<Window>> {
 }
 
 pub fn picture(id: u64) -> Option<Frame> {
+    TAKING.run(id, PATIENCE, move || drawn(id))
+}
+
+fn drawn(id: u64) -> Option<Frame> {
     let window = usize::try_from(id).ok()? as HWND;
     let mut area = RECT {
         left: 0,
