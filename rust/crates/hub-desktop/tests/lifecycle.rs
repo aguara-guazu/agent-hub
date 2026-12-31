@@ -2,15 +2,15 @@
 //! over the same simulated core and daemon, and the traces of what the app, the core and the daemon
 //! did are compared.
 
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -194,6 +194,7 @@ struct Side {
 }
 
 /// The folder of the socket of the single instance, which the app leaves in `/tmp`.
+#[cfg(unix)]
 fn socket_folder(state: &Path) -> Option<PathBuf> {
     let socket = fs::read_link(state.join("SingletonSocket")).ok()?;
     let folder = socket.parent()?;
@@ -202,6 +203,7 @@ fn socket_folder(state: &Path) -> Option<PathBuf> {
         .then(|| folder.to_owned())
 }
 
+#[cfg(unix)]
 impl Drop for Side {
     fn drop(&mut self) {
         if let Some(folder) = socket_folder(&self.state) {
@@ -213,12 +215,11 @@ impl Drop for Side {
 fn side(scenario: &Value) -> Side {
     let scratch = Scratch::new();
     let root = scratch.0.clone();
-    let (state, home, fake) = (root.join("state"), root.join("home"), root.join("fake.mjs"));
+    let (state, home) = (root.join("state"), root.join("home"));
     fs::create_dir_all(&state).unwrap();
     fs::create_dir_all(&home).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-process.mjs");
-    fs::copy(source, &fake).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = stand_in::runs(&root.join("fake"), &[source.to_str().unwrap()]);
     fs::write(state.join("scenario.json"), scenario["core"].to_string()).unwrap();
     if let Some(credentials) = scenario.get("credentials") {
         fs::write(state.join("credentials.json"), credentials.to_string()).unwrap();
@@ -249,8 +250,8 @@ fn strings(value: &Value) -> Vec<String> {
 }
 
 fn release() -> String {
-    let output = std::process::Command::new("uname")
-        .arg("-r")
+    let output = std::process::Command::new("node")
+        .args(["-p", "os.release()"])
         .output()
         .unwrap();
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
@@ -341,6 +342,7 @@ async fn run(scenario: &Value, side: &Side, port: u16) {
                 tokio::spawn(async move { desktop.force_quit().await });
             }
             "cancel" => desktop.cancel_quit(),
+            #[cfg(unix)]
             "second_start" => {
                 let reply = second_start(&side.state, value);
                 trace.record(json!(["second_start", reply]));
@@ -353,6 +355,7 @@ async fn run(scenario: &Value, side: &Side, port: u16) {
                 let failed = restarted.err();
                 trace.record(json!(["restart", failed.map(|error| error.to_string())]));
             }
+            #[cfg(unix)]
             "signal" => {
                 let sent = std::process::Command::new("kill")
                     .args(["-TERM", &std::process::id().to_string()])
@@ -376,6 +379,7 @@ async fn run(scenario: &Value, side: &Side, port: u16) {
 }
 
 /// What a 1.0.x opened over the folder sends, with the format of Electron; gives the reply.
+#[cfg(unix)]
 fn second_start(state: &Path, arguments: &Value) -> String {
     use std::io::{Read as _, Write as _};
 
@@ -460,8 +464,11 @@ fn masked(text: &str, pattern: &str, with: &str) -> String {
 }
 
 fn normalized(text: &str, side: &Side, port: u16) -> String {
+    let root = side.root.to_str().unwrap();
+    let in_json = Value::from(root).to_string();
     let text = text
-        .replace(side.root.to_str().unwrap(), "<root>")
+        .replace(in_json.trim_matches('"'), "<root>")
+        .replace(root, "<root>")
         .replace(&port.to_string(), "<port>");
     let text = masked(&text, "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", "<uuid>");
     let text = masked(&text, "9999-99-99T99:99:99.999Z", "<time>");
@@ -720,6 +727,7 @@ async fn keeps_the_deadlines_of_the_reference() {
     .await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn ends_on_a_signal_of_the_system_as_the_reference() {
     let _alone = SIGNALS.write().await;
@@ -731,18 +739,31 @@ async fn ends_on_a_signal_of_the_system_as_the_reference() {
 }
 
 /// A socket of a running app; its path has to be short.
+#[cfg(unix)]
 struct Listening {
     socket: PathBuf,
     _listener: std::os::unix::net::UnixListener,
 }
 
+#[cfg(unix)]
 impl Drop for Listening {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket);
     }
 }
 
+/// The file that the Electron app of 1.0.x keeps open in its data folder while it runs, which
+/// others may only read.
+#[cfg(windows)]
+fn locked(state: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    options.share_mode(1).open(state.join("lockfile")).unwrap()
+}
+
 /// The lock that the Electron app of 1.0.x leaves in its data folder while it runs.
+#[cfg(unix)]
 fn locked(state: &Path) -> Listening {
     let socket = PathBuf::from(format!(
         "/tmp/hd-{}",

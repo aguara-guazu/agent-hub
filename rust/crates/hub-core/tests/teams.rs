@@ -1,18 +1,18 @@
 //! The teams of agents with the same steps here and in 1.0.3, over programs that only pretend to
 //! be Claude Code, Codex and Kiro. Needs `node`, `git` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 #[path = "../../hub-memory/tests/common/talk.rs"]
 mod talk;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -155,27 +155,16 @@ impl Place {
         git(&uno, &["init", "-q", "-b", "main"]);
         commit(&uno, "uno");
         commit(&uno, "dos");
-        let node = node();
-        let worker = fixtures().join("worker.mjs");
         for name in ["claude", "codex", "kiro-cli"] {
-            let (path, node) = (self.at("bin").join(name), node.display());
-            let script = format!(
-                "#!/bin/sh\nexec '{node}' '{}' {name} \"$@\"\n",
-                worker.display()
-            );
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stand_in::stand_in(&self.at("bin"), name, &fixtures().join("worker.mjs"));
         }
     }
 
     /// The hub has variables that the programs should not see.
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        let bin = self.at("bin");
-        let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display());
-        let mut given = vec![
-            ("PATH".into(), path.into()),
-            ("HOME".into(), self.at("home").into()),
-            ("TMPDIR".into(), self.at("tmp").into()),
+        let mut given = stand_in::of_the_system(&self.at("home"), &self.at("tmp"));
+        given.extend([
+            ("PATH".into(), stand_in::search_path(&self.at("bin"))),
             ("FAKE_DIR".into(), self.at("fake").into()),
             ("AGENTHUB_JWT_SECRET".into(), "private".into()),
             ("ORCA_WORKTREE_ID".into(), "of-the-hub".into()),
@@ -183,7 +172,7 @@ impl Place {
             ("CLAUDECODE".into(), "1".into()),
             ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
             ("NODE_ENV".into(), "test".into()),
-        ];
+        ]);
         for name in ["TZ", "LC_ALL"] {
             given.extend(std::env::var_os(name).map(|value| (name.into(), value)));
         }
@@ -897,7 +886,10 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
     let repository = Path::new(env!("AGENTHUB_REFERENCE"));
     let output = command
         .envs(place.environment())
-        .env("REPOSITORY", repository.canonicalize().unwrap())
+        .env(
+            "REPOSITORY",
+            hub_js::path::realpath_promises(repository).unwrap(),
+        )
         .env(COPIES, std::env::var_os(COPIES).unwrap())
         .output()
         .unwrap();
@@ -910,10 +902,16 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
     answers.iter().map(stringify).collect()
 }
 
-/// Without the processes and the invitations, which are others, and with the path that the name of
-/// a workspace has inside.
 const SAID: &str = "Listo el pollo";
 
+/// Each program that 1.0.3 starts on Windows takes a PowerShell, with a limit.
+fn alone() -> Option<MutexGuard<'static, ()>> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    cfg!(windows).then(|| ALONE.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Without the processes and the invitations, which are others, and with the path that the name of
+/// a workspace has inside.
 fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     let other = Regex::new(concat!(
         r#"(?<="(?:pid|process_id|expires_in_ms|remaining_ms)":)\d+|(?<="process_started":")[^"]*"#,
@@ -923,8 +921,13 @@ fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     ));
     let named = Regex::new(r"(?<=hub(?:-repo|-virtual)?:)[\w-]{12,}").unwrap();
     let other = other.unwrap();
+    // On Windows 1.0.3 asks PowerShell when a process began, and does not wait long for it.
+    let began = Regex::new(r#""process_started":(?:null|"OTHER"),?"#).unwrap();
     let one = |answer: &String| {
-        let answer = other.replace_all(answer, "OTHER");
+        let mut answer = other.replace_all(answer, "OTHER");
+        if cfg!(windows) {
+            answer = began.replace_all(&answer, "");
+        }
         named.replace_all_with(&answer, |found| {
             let path = URL_SAFE_NO_PAD.decode(&answer[found.range()]).ok();
             let path = path.and_then(|path| String::from_utf8(path).ok());
@@ -991,6 +994,7 @@ fn catalog() -> Value {
 }
 
 fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
+    let _alone = alone();
     let folder = Folder::new(name);
     let place = Arc::new(Place(folder.0.clone()));
     let (agents, catalog) = (agents(&place), catalog());
@@ -1030,7 +1034,11 @@ fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
     for (step, (ours, theirs)) in steps.iter().zip(ours.iter().zip(&theirs)) {
         if ours != theirs {
             let step: String = step.to_string().chars().take(300).collect();
-            let (ours, theirs) = (around(ours, theirs), around(theirs, ours));
+            let (mut ours, mut theirs) = (ours.clone(), theirs.clone());
+            // The rest usually comes from the first one, which is told whole.
+            if !different.is_empty() {
+                (ours, theirs) = (around(&ours, &theirs), around(&theirs, &ours));
+            }
             different.push(format!("== {step}\n-- ours\n{ours}\n-- 1.0.3\n{theirs}"));
         }
     }
@@ -2084,6 +2092,7 @@ fn who_does_not_confirm_does_not_hold_who_leaves() {
 
 fn only_ours(name: &str, steps: &[Value]) -> Vec<String> {
     assert!(std::env::var_os(COPIES).is_some());
+    let _alone = alone();
     let folder = Folder::new(name);
     let place = Arc::new(Place(folder.0.clone()));
     place.clean();

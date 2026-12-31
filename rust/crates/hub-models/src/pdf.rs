@@ -20,14 +20,22 @@ const MOST_POINTS: f64 = 1_000_000.0;
 
 const UNREAD: &str = "No se pudo abrir el PDF. Verificá que sea válido y no requiera contraseña.";
 
-/// The part of its size that is between two words, at least.
+/// The part of its size that is between two words, at least, on top of what is between the
+/// letters around them.
 const APART: f32 = 0.19;
+/// With this one there are two words, also where all the letters are far from each other: it is
+/// less than a space of a font of fixed width and more than what a title leaves.
+const FAR: f32 = 0.55;
+/// The letters on each side that tell what is usual.
+const AROUND: usize = 12;
 
 /// Everything that the page says, in its order. This version of the library loses the spaces of
 /// the texts that place each word by itself; those come back.
 fn said(text: &PdfPageText) -> String {
     let characters = text.chars();
-    let mut said = String::new();
+    let mut letters = Vec::new();
+    // What is between two letters that follow each other, and where the second one is.
+    let mut gaps: Vec<(usize, f32)> = Vec::new();
     let mut before = None;
     for character in characters.iter() {
         let letter = match character.is_hyphen() {
@@ -38,25 +46,53 @@ fn said(text: &PdfPageText) -> String {
             continue;
         };
         let word = !letter.is_whitespace();
-        if word && before.is_some_and(|before| are_apart(&before, &character).is_ok_and(|it| it)) {
-            said.push(' ');
+        if let Some(before) = before.filter(|_| word)
+            && let Ok(Some(gap)) = between(&before, &character)
+        {
+            gaps.push((letters.len(), gap));
+        }
+        letters.push(letter);
+        before = word.then_some(character);
+    }
+    let mut said = String::with_capacity(letters.len());
+    let mut gap = 0;
+    for (index, letter) in letters.into_iter().enumerate() {
+        if gaps.get(gap).is_some_and(|(at, _)| *at == index) {
+            if are_apart(&gaps, gap) {
+                said.push(' ');
+            }
+            gap += 1;
         }
         said.push(letter);
-        before = word.then_some(character);
     }
     said
 }
 
-/// Whether two letters of one text leave a space between them.
-fn are_apart(one: &PdfPageTextChar, other: &PdfPageTextChar) -> Result<bool, PdfiumError> {
+/// What two letters of one text leave between them, as a part of their size.
+fn between(one: &PdfPageTextChar, other: &PdfPageTextChar) -> Result<Option<f32>, PdfiumError> {
     let ((_, line), (start, other_line)) = (one.origin()?, other.origin()?);
     let size = one.scaled_font_size().max(other.scaled_font_size()).value;
-    let gap = start.value - one.loose_bounds()?.right().value;
     let together = (line.value - other_line.value).abs() < size * 0.3;
     // Each text has its own place, and what is between two of them is known to the library.
-    Ok(together
-        && gap >= size * APART
-        && one.text_object()?.matrix()? == other.text_object()?.matrix()?)
+    if !together || one.text_object()?.matrix()? != other.text_object()?.matrix()? {
+        return Ok(None);
+    }
+    Ok(Some(
+        (start.value - one.loose_bounds()?.right().value) / size,
+    ))
+}
+
+/// Whether the gap number `index` is the one of two words.
+fn are_apart(gaps: &[(usize, f32)], index: usize) -> bool {
+    let Some((_, gap)) = gaps.get(index).filter(|(_, gap)| *gap >= APART) else {
+        return false;
+    };
+    let last = gaps.len().min(index + AROUND + 1);
+    let around = gaps.get(index.saturating_sub(AROUND)..last);
+    let mut around: Vec<f32> = around.into_iter().flatten().map(|(_, gap)| *gap).collect();
+    around.sort_by(f32::total_cmp);
+    let usual = around.get(around.len() / 2).copied().unwrap_or_default();
+    *gap >= FAR || gap - usual.max(0.0) >= APART
 }
 
 pub struct Reader {

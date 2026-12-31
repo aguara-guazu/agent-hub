@@ -1,6 +1,5 @@
 //! The session of Claude Code when it expires, with this crate and with 1.0.3. The program is
 //! simulated: the real one is never started. Needs `node` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod common;
@@ -136,7 +135,7 @@ async fn compared(
     for order in orders.as_array().unwrap() {
         let log = folder.join("ours.log");
         let answer = run(&login, &notes, order, &log);
-        let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+        let answer = tokio::time::timeout(Duration::from_secs(60), answer).await;
         answers.push(answer.unwrap_or_else(|_| panic!("{name}: {order} never ends")));
     }
     login.suspend();
@@ -357,14 +356,18 @@ fn a_session_that_expires_begins_again_as_in_1_0_3() {
     ];
     let base = std::env::temp_dir().join(format!("hub-fleet-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&base).unwrap();
-    let base = base.canonicalize().unwrap();
+    let base = hub_js::path::realpath_promises(&base).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
     let different: Vec<String> = runtime.block_on(async {
-        let turns = Arc::new(tokio::sync::Semaphore::new(5));
+        let turns = Arc::new(tokio::sync::Semaphore::new(if cfg!(windows) {
+            2
+        } else {
+            5
+        }));
         let running = cases.into_iter().map(|(name, steps, orders, timing)| {
             let (turns, base) = (turns.clone(), base.clone());
             tokio::spawn(async move {

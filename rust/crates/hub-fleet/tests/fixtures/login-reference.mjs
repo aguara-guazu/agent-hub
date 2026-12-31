@@ -1,9 +1,10 @@
 // The session of Claude Code of 1.0.3 with the same orders.
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 
 const [folder, repository] = process.argv.slice(2)
-const { ClaudeSession } = await import(join(repository, "packages/memory/dist/agents/claude-session.js"))
+const { ClaudeSession } = await import(pathToFileURL(join(repository, "packages/memory/dist/agents/claude-session.js")).href)
 const { orders, timing } = JSON.parse(readFileSync(join(folder, "orders.json"), "utf8"))
 const told = []
 let enabled = true

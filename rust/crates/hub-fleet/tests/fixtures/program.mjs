@@ -23,10 +23,12 @@ process.on("SIGTERM", leaves)
 
 setInterval(() => {}, 60_000)
 
+// The code of a login is not JSON.
+const read = line => { try { return JSON.parse(line) } catch { return { text: line } } }
 const heard = []
 let wake
 createInterface({ input: process.stdin }).on("line", line => {
-  const packet = JSON.parse(line)
+  const packet = read(line)
   note({ heard: packet })
   heard.push(packet)
   wake?.()
