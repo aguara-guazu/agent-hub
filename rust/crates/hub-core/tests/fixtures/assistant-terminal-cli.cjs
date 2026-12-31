@@ -20,9 +20,16 @@ const save = () => {
 }
 save()
 
-const say = (line) => process.stdout.write(`${typeof line === "string" ? line : JSON.stringify(line)}\n`)
-const leave = () => {
+const filled = (text) => text.replace(/<fill:(\d+)>/g, (_, size) => "x".repeat(Number(size)))
+const told = (line) => filled(typeof line === "string" ? line : JSON.stringify(line))
+const say = (line) => process.stdout.write(`${told(line)}\n`)
+const leave = async () => {
+  if (script.early) {
+    say(script.early)
+    await new Promise((resume) => setTimeout(resume, 1500))
+  }
   for (const line of script.lines ?? []) say(line)
+  if (script.tail) process.stdout.write(told(script.tail))
   if (script.stderr) process.stderr.write(script.stderr)
   if (script.hang) return void setInterval(() => {}, 1000)
   process.exitCode = script.code ?? 0
