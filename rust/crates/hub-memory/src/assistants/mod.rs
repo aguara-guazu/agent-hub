@@ -7,6 +7,7 @@ pub mod chat;
 mod cli_events;
 pub mod cli_terminal;
 pub mod clock;
+pub mod close_shadow;
 pub mod context;
 pub mod developer;
 pub mod inbox;
