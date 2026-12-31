@@ -3,6 +3,12 @@
 //! update goes from it or back to it.
 
 pub mod contract;
+pub mod feed;
+pub mod hint;
 pub mod journal;
+pub mod report;
+pub mod silent;
 pub mod store;
+pub mod text;
 pub mod trust;
+pub mod updater;

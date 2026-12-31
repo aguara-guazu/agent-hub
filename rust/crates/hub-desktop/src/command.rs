@@ -65,3 +65,38 @@ impl Runner for System {
         })
     }
 }
+
+/// Starts a program that outlives the app.
+pub trait Spawner: Send + Sync {
+    /// Fails when the program could not be started.
+    fn spawn(&self, command: &std::path::Path, args: &[&str]) -> Result<(), String>;
+}
+
+impl Spawner for System {
+    fn spawn(&self, command: &std::path::Path, args: &[&str]) -> Result<(), String> {
+        let mut program = std::process::Command::new(command);
+        program
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut program, 0);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+            };
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut program,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            );
+        }
+        let mut child = program
+            .spawn()
+            .map_err(|error| format!("spawn {} {error}", command.display()))?;
+        // Reaped if it ends while the app still runs.
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+}
