@@ -143,17 +143,17 @@ function appImage({ app, resources }) {
   })
   // The library of the tray is opened while running, so nothing says that the programs need it.
   const tray = "libayatana-appindicator3.so.1"
-  const folder = (name, of) => execFileSync("pkg-config", [`--variable=${name}`, of], { encoding: "utf8" }).trim()
+  const libraries = execFileSync("pkg-config", ["--variable=libdir", "ayatana-appindicator3-0.1"], { encoding: "utf8" }).trim()
   const players = join(beside, "players")
   mkdirSync(players, { recursive: true })
-  for (const name of PLAYERS) copyFileSync(join(folder("pluginsdir", "gstreamer-1.0"), `libgst${name}.so`), join(players, `libgst${name}.so`))
+  for (const name of PLAYERS) copyFileSync(join(libraries, "gstreamer-1.0", `libgst${name}.so`), join(players, `libgst${name}.so`))
   const config = {
     bundle: {
       active: true,
       category: "DeveloperTool",
       externalBin: programs,
       resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" },
-      linux: { appimage: { bundleMediaFramework: true, files: { [`/usr/lib/${tray}`]: join(folder("libdir", "ayatana-appindicator3-0.1"), tray) } } },
+      linux: { appimage: { bundleMediaFramework: true, files: { [`/usr/lib/${tray}`]: join(libraries, tray) } } },
     },
   }
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")
