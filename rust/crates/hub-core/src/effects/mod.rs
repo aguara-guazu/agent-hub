@@ -2,6 +2,8 @@
 
 pub mod delivery;
 pub mod executor;
+pub mod git_push;
+pub mod git_push_adapter;
 pub mod jira;
 pub mod jira_guard;
 pub mod slack;
