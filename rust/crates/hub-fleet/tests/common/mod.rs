@@ -96,6 +96,8 @@ pub fn heard(folder: &Path, side: &str) -> Value {
         .collect();
     let mut notes = lines.clone();
     lines.retain(|line| line["started"].is_string() || line["heard"].is_object());
+    // It is told right before it is ended, and Windows does that at once.
+    lines.retain(|line| cfg!(unix) || line["heard"]["error"]["code"] != -32601);
     notes.retain(|line| line["asked"].is_string());
     json!([lines, notes])
 }

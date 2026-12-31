@@ -555,7 +555,7 @@ fn even(value: &Value) -> Value {
         }
         Value::String(text) => {
             static OWN: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"^Business memory extractor[\s\S]*\}\. |^\S*/run-[\w-]+$").unwrap()
+                Regex::new(r"^Business memory extractor[\s\S]*\}\. |^\S*[/\\]run-[\w-]+$").unwrap()
             });
             OWN.replace_all(text, "").into()
         }

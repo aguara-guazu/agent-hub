@@ -278,9 +278,16 @@ fn normalize(value: &mut Value, directory: &str) {
 
 /// The events of the session in order, and the quota reports apart: they run on their own.
 fn split(log: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
-    let (usage, events): (Vec<Value>, Vec<Value>) = log
+    let (usage, mut events): (Vec<Value>, Vec<Value>) = log
         .into_iter()
         .partition(|entry| entry["url"].as_str().unwrap().ends_with("/usage/native"));
+    // 1.0.3 asks PowerShell for them and does not wait long for its answer.
+    for body in events
+        .iter_mut()
+        .filter_map(|it| it["body"].as_object_mut())
+    {
+        body.retain(|key, _| cfg!(unix) || !key.starts_with("process_"));
+    }
     let events = events
         .into_iter()
         .filter(|entry| entry["body"]["event"] != "Watch")
@@ -960,7 +967,7 @@ async fn tui(directory: &Path, broker: &Broker, bin: &Path, keys: &[Key]) -> i32
     let state = state(directory, broker, "claude_code");
     let (events, hosted) = mpsc::channel(16);
     let output: Text = Arc::default();
-    let painted = output.clone();
+    let (painted, answers) = (output.clone(), events.clone());
     let options = TuiOptions {
         agent_id: "agent-1".into(),
         args: Vec::new(),
@@ -973,6 +980,10 @@ async fn tui(directory: &Path, broker: &Broker, bin: &Path, keys: &[Key]) -> i32
         events: hosted,
         output: Arc::new(move |data: &[u8]| {
             let found = String::from_utf8_lossy(data);
+            // As the terminal around it does.
+            if cfg!(windows) && found.contains("\u{1b}[6n") {
+                let _ = answers.try_send(HostEvent::Input(b"\x1b[1;1R".to_vec()));
+            }
             painted.lock().unwrap().push_str(&found);
         }),
         errors: Arc::new(|data: &[u8]| unreachable!("{}", String::from_utf8_lossy(data))),

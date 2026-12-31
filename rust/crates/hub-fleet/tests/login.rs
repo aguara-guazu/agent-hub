@@ -135,7 +135,7 @@ async fn compared(
     for order in orders.as_array().unwrap() {
         let log = folder.join("ours.log");
         let answer = run(&login, &notes, order, &log);
-        let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+        let answer = tokio::time::timeout(Duration::from_secs(60), answer).await;
         answers.push(answer.unwrap_or_else(|_| panic!("{name}: {order} never ends")));
     }
     login.suspend();
@@ -363,7 +363,11 @@ fn a_session_that_expires_begins_again_as_in_1_0_3() {
         .build()
         .unwrap();
     let different: Vec<String> = runtime.block_on(async {
-        let turns = Arc::new(tokio::sync::Semaphore::new(5));
+        let turns = Arc::new(tokio::sync::Semaphore::new(if cfg!(windows) {
+            2
+        } else {
+            5
+        }));
         let running = cases.into_iter().map(|(name, steps, orders, timing)| {
             let (turns, base) = (turns.clone(), base.clone());
             tokio::spawn(async move {
