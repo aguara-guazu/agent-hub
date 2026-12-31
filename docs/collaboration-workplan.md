@@ -27,7 +27,7 @@ ni convierte al coordinador en líder de un canal nuevo.
 ## Lecturas iniciales
 
 1. [README](../README.md): propósito, instalación, flujo de uso y desarrollo.
-2. [Arquitectura](TYPESCRIPT_ARCHITECTURE.md): paquetes y contratos de compatibilidad.
+2. Arquitectura de ese momento: `docs/TYPESCRIPT_ARCHITECTURE.md`, hasta la versión 1.0.3.
 3. [Colaboración local](local-agent-collaboration.md): identidad, liderazgo,
    entrega, clientes, herramientas y límites verificados.
 4. [Proyectos compartidos](shared-projects.md): colaboración entre computadoras,

@@ -189,7 +189,7 @@ Implementado en esta pestaña; maqueta de referencia: `design-system/03-vistas/h
 ![Ajustes](../../03-vistas/png/oscuro/13-ajustes.png)
 
 - **Plantilla:** C.
-- **Secciones:** General, una sección por módulo registrado y Sistema. Cada módulo muestra su interruptor y sus controles. La lista vigente está en `packages/shared/src/modules`.
+- **Secciones:** General, una sección por módulo registrado y Sistema. Cada módulo muestra su interruptor y sus controles. La lista vigente está en `rust/crates/hub-contracts/src/modules.rs`.
 - **Fila de ajuste:** etiqueta + una línea de ayuda opcional, control a la derecha. Guardado automático.
 - **Mantenimiento** (reprocesar, buscar duplicados, reorganizar): botones que ejecutan y avisan con toast; el progreso se ve en Actividad › Procesamiento.
 - **Respaldos:** «Restaurar» es la única confirmación de la app.
