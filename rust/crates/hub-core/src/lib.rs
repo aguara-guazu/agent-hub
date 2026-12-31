@@ -5,6 +5,7 @@ pub mod assistant_reads;
 pub mod catalog;
 pub mod cli_host;
 pub mod companions;
+pub mod effects;
 pub mod events;
 mod hashing;
 pub mod hub;
