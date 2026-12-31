@@ -38,11 +38,40 @@ async function pdfium(platform, arch, folder) {
   }
 }
 
+/** The library of the images, with the names of what it is made of and their licenses. */
+function images(packages, platform, arch, folder) {
+  const [name, library] = {
+    darwin: [`sharp-libvips-darwin-${arch}`, "libvips-cpp.8.18.7.dylib"],
+    linux: [`sharp-libvips-linux-${arch}`, "libvips-cpp.so.8.18.7"],
+    win32: [`sharp-win32-${arch}`, "libvips-42.dll"],
+  }[platform]
+  const own = join(packages, "@img", name)
+  copyFileSync(join(own, "lib", library), join(folder, library))
+  const licenses = join(folder, "licenses", "libvips")
+  mkdirSync(licenses, { recursive: true })
+  for (const file of ["README.md", "versions.json"]) copyFileSync(join(own, file), join(licenses, file))
+}
+
+/** The one of the voices has a folder of its own, because it comes with another version of the ONNX runtime. */
+function voices(packages, platform, arch, folder) {
+  const own = join(packages, `sherpa-onnx-${platform === "win32" ? "win" : platform}-${arch}`)
+  const names = {
+    darwin: ["libonnxruntime.dylib", "libsherpa-onnx-c-api.dylib"],
+    linux: ["libonnxruntime.so", "libsherpa-onnx-c-api.so"],
+    win32: ["onnxruntime.dll", "sherpa-onnx-c-api.dll"],
+  }[platform]
+  mkdirSync(join(folder, "voices"), { recursive: true })
+  for (const name of names) copyFileSync(join(own, name), join(folder, "voices", name))
+}
+
 /** Leaves in `folder` what `agenthub-infer` loads. */
 export async function libraries({ root, platform, arch, folder }) {
+  const packages = join(root, "node_modules")
   mkdirSync(folder, { recursive: true })
   const runtime = { darwin: "libonnxruntime.1.30.0.dylib", linux: "libonnxruntime.so.1", win32: "onnxruntime.dll" }[platform]
-  copyFileSync(join(root, "node_modules", "onnxruntime-node", "bin", "napi-v6", platform, arch, runtime), join(folder, runtime))
+  copyFileSync(join(packages, "onnxruntime-node", "bin", "napi-v6", platform, arch, runtime), join(folder, runtime))
+  images(packages, platform, arch, folder)
+  voices(packages, platform, arch, folder)
   await pdfium(platform, arch, folder)
   cpSync(join(root, "packaging", "licenses"), join(folder, "licenses"), { recursive: true })
 }

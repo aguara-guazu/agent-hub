@@ -32,7 +32,7 @@ fn refused<T>(why: &str) -> Result<T, Failure> {
     Err(why.to_owned())
 }
 
-fn png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, png::EncodingError> {
+pub fn png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, png::EncodingError> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgb);
@@ -111,7 +111,7 @@ impl Model for Reader {
         match ask {
             Ask::Document => self.open(blobs.pop().unwrap_or_default()),
             Ask::Page { index, vision, ocr } => self.page(index, vision, ocr),
-            Ask::Texts { .. } => refused("El lector PDF no pudo procesar este archivo"),
+            _ => refused("El lector PDF no pudo procesar este archivo"),
         }
     }
 }

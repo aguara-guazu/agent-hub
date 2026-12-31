@@ -95,7 +95,7 @@ function seal({ app, resources }) {
   // Without a Developer ID the signature is ad hoc, from the inside out: the updater checks that it is consistent.
   const sign = (path, ...more) => run("/usr/bin/codesign", ["--force", "--sign", "-", ...more, path])
   for (const name of ["agenthub-swap", "agenthub-watchdog"]) sign(join(resources, "bin", name), "--identifier", `io.craftech.agenthub.${name}`)
-  for (const name of readdirSync(join(resources, "lib")).filter(name => name.endsWith(".dylib"))) sign(join(resources, "lib", name))
+  for (const name of readdirSync(join(resources, "lib"), { recursive: true }).filter(name => name.endsWith(".dylib"))) sign(join(resources, "lib", name))
   for (const name of ["agenthub-core", "agenthub-daemon", "agenthub-infer"]) sign(join(app, "Contents", "MacOS", name), "--identifier", `io.craftech.agenthub.${name}`)
   sign(app)
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app])
@@ -116,7 +116,9 @@ async function webview({ resources }) {
 function installers({ app }) {
   const system = { darwin: "--mac", linux: "--linux", win32: "--win" }[platform]
   const builder = join(root, "node_modules", "electron-builder", "cli.js")
-  run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"])
+  // What NSIS unpacks with does not know the filter that 7-Zip chooses for programs of ARM64, and leaves them out in silence.
+  const env = { ...process.env, ...(windows && arch === "arm64" && { ELECTRON_BUILDER_7Z_FILTER: "BCJ" }) }
+  run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"], { env })
 }
 
 /**

@@ -83,10 +83,11 @@ fn attend() -> Result<(), String> {
         programs: readers.clone(),
         opencode: OpenCode::new(host.clone(), &home, &settings.memory, web.clone()),
         services: Services::new(web.clone(), key(&settings, "deepseek")),
-        native,
+        native: native.clone(),
     });
     let outside = Outside {
         infer: engines.clone(),
+        media: Some(Arc::new(native.clone())),
         web,
         programs: nearby.clone(),
         processes: nearby,
@@ -103,7 +104,7 @@ fn attend() -> Result<(), String> {
     let outcome = runtime.block_on(async {
         let outcome = run(settings, engines.clone(), outside).await;
         engines.opencode.close().await;
-        engines.native.close().await;
+        native.close().await;
         outcome
     });
     // What is still blocked does not hold the end of the process.

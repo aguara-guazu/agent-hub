@@ -2204,6 +2204,8 @@ fn who_leads_changes_while_a_stop_waits() {
             json!(["restart"]),
             of_stop("status", json!({})),
             asks_stop(4, "update"),
+            // The copy closes the door too, and who postpones meanwhile finds it closed.
+            json!(["copied", "@stop.stop_id"]),
             past("deadline_at"),
             reaches("postponed"),
             of_stop("status", json!({})),

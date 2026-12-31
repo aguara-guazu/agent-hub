@@ -251,10 +251,12 @@ impl Side {
         let limit = Instant::now() + Duration::from_secs(60);
         loop {
             let answer = send(port, &request, more.get("open").is_some());
-            let awaited = string(more.get("until")).is_none_or(|state| {
-                let body = String::from_utf8_lossy(&answer.body);
-                body.contains(&format!("\"state\":\"{state}\""))
-            });
+            let body = String::from_utf8_lossy(&answer.body);
+            let awaited = string(more.get("until"))
+                .is_none_or(|state| body.contains(&format!("\"state\":\"{state}\"")));
+            // Some work of the hub is under way. Whoever updates asks again too.
+            let busy = r#"{"ok":false,"reasons":[{"code":"jobs_nonresumable""#;
+            let awaited = awaited && !(more.get("save").is_some() && body.starts_with(busy));
             if awaited || Instant::now() > limit {
                 return self.seen(&what, answer, more);
             }
@@ -1697,6 +1699,12 @@ fn both_servers_keep_the_assistants() {
         person("PUT /api/assistants/settings", json!({ "version": 0, "config": { "timezone": "America/Argentina/Buenos_Aires", "style": "Breve" } })),
         person("PUT /api/assistants/settings", json!({ "version": 9, "config": {} })),
     ]);
+    // The first review comes at a moment of each one.
+    let reviewed = json!([
+        "WAIT SELECT count(*)>0 AND count(*)=count(last_scan) FROM assistant_profiles",
+        null
+    ]);
+    asked.push(reviewed.clone());
     asked.extend(everything());
     let chat = "POST /api/assistants/projects/{{faro}}/chat";
     asked.extend([
@@ -1734,10 +1742,6 @@ fn both_servers_keep_the_assistants() {
         null
     ]);
     // A change of a module cuts the review in course, and which one that is depends on the moment.
-    let reviewed = json!([
-        "WAIT SELECT count(*)>0 AND count(*)=count(last_scan) FROM assistant_profiles",
-        null
-    ]);
     for name in ["assistants", "memory", "connections", "agents", "mcp"] {
         asked.extend([unseen.clone(), module(name, false)]);
         if !["assistants", "memory"].contains(&name) {

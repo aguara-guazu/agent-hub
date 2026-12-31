@@ -11,11 +11,16 @@ name = "agenthub-infer"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 hub-infer.workspace = true
 hub-js.workspace = true
+libloading.workspace = true
 ort.workspace = true
 pdfium-render.workspace = true
 png.workspace = true
+rustfft.workspace = true
+serde_json.workspace = true
+tesseract-rs.workspace = true
 tokenizers.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -1,16 +1,16 @@
 //! The reader of PDF. Its process keeps the last document, because its pages are asked one by one.
 
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hub_contracts::ContractError;
 use hub_memory::JobFailure;
 use hub_memory::cancel::Cancel;
 use hub_memory::transcriptions::runtime::{PageUse, PdfText};
-use tokio::sync::{Mutex, watch};
 use tokio::time::timeout;
 
+use crate::kept::Kept;
 use crate::model::Shared;
 use crate::wire::{Ask, Role, Told};
 use crate::worker::{Broken, Worker};
@@ -25,9 +25,7 @@ struct Open {
 
 pub struct Reader {
     shared: Arc<Shared>,
-    open: Mutex<Option<Open>>,
-    used: watch::Sender<u64>,
-    own: Weak<Self>,
+    kept: Arc<Kept<Open>>,
 }
 
 fn unread(message: impl Into<String>) -> ContractError {
@@ -58,6 +56,11 @@ impl Open {
         })
     }
 
+    fn of(self, document: &[u8]) -> Option<Self> {
+        let worker = self.worker.alive().filter(|_| self.document == document)?;
+        Some(Self { worker, ..self })
+    }
+
     async fn page(&mut self, page: u32, wanted: PageUse) -> Result<PdfText, Broken> {
         let index = page.checked_sub(1).filter(|index| *index < self.pages);
         let missing = || Broken::Refused("La página no existe en este PDF".to_owned());
@@ -81,13 +84,11 @@ impl Open {
 }
 
 impl Reader {
-    pub fn new(shared: Arc<Shared>) -> Arc<Self> {
-        Arc::new_cyclic(|own| Self {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            kept: Kept::new(shared.idle),
             shared,
-            open: Mutex::default(),
-            used: watch::Sender::new(0),
-            own: own.clone(),
-        })
+        }
     }
 
     pub async fn page(
@@ -97,12 +98,10 @@ impl Reader {
         wanted: PageUse,
         cancel: &Cancel,
     ) -> Result<PdfText, JobFailure> {
-        // Whoever looks at a page does not wait for a long document.
-        let mut kept = self.open.try_lock().ok();
+        let mut place = self.kept.place();
         let work = async {
-            let open = kept.as_mut().and_then(|kept| kept.take());
-            let same = open.filter(|open| open.document == document);
-            let mut open = match same {
+            let kept = place.as_mut().and_then(|place| place.take());
+            let mut open = match kept.and_then(|open| open.of(document)) {
                 Some(open) => open,
                 None => Open::new(&self.shared, document).await?,
             };
@@ -117,33 +116,13 @@ impl Reader {
         let done = cancel.or(timeout(ANSWER, work)).await;
         let cancelled = || ContractError::new(499, "Procesamiento PDF cancelado");
         let (read, open) = done.ok_or_else(cancelled)?.map_err(|_| late())??;
-        match kept {
-            None => open.worker.end().await,
-            Some(mut kept) => {
-                *kept = Some(open);
-                drop(kept);
-                self.idle_later();
-            }
+        if let Some(open) = self.kept.leave(place, open) {
+            open.worker.end().await;
         }
         Ok(read?)
     }
 
-    fn idle_later(&self) {
-        self.used.send_modify(|used| *used += 1);
-        let (own, mut used) = (self.own.clone(), self.used.subscribe());
-        let idle = self.shared.idle;
-        tokio::spawn(async move {
-            if timeout(idle, used.changed()).await.is_ok() {
-                return;
-            }
-            let Some(own) = own.upgrade() else { return };
-            if let Ok(mut open) = own.open.try_lock() {
-                open.take();
-            }
-        });
-    }
-
     pub async fn close(&self) {
-        self.open.lock().await.take();
+        self.kept.close().await;
     }
 }
