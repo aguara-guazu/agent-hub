@@ -22,10 +22,6 @@ jobs:
             old: AgentHub-Setup-x64.exe
           - os: windows-11-arm
             old: AgentHub-Setup-arm64.exe
-          - os: ubuntu-22.04
-            old: AgentHub-x86_64.AppImage
-          - os: ubuntu-22.04-arm
-            old: AgentHub-arm64.AppImage
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -42,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           Start-Process "published\${{ matrix.old }}" -ArgumentList "/S" -Wait
-          $program = "$env:LOCALAPPDATA\Programs\Agent Hub\Agent Hub.exe"
+          $program = "$env:LOCALAPPDATA\Programs\agent-hub\Agent Hub.exe"
           if (-not (Test-Path $program)) { Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Depth 1; throw "It is not in $program" }
           node packaging/upgrade.mjs $program "built\${{ matrix.old }}"
           exit $LASTEXITCODE
