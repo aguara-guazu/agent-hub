@@ -1,0 +1,55 @@
+name: Elsewhere
+on:
+  push:
+    branches: ["aguara-guazu/up-otros"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  elsewhere:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["almalinux:9", "rockylinux:9", "amazonlinux:2023", "debian:12"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rust-ubuntu-22.04
+          path: built/release
+          run-id: 53022868026
+          github-token: ${{ github.token }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x built/release/*.AppImage
+          (cd built && ./release/AgentHub-x86_64.AppImage --appimage-extract > /dev/null)
+          mkdir before && (cd before && gh release download v1.0.1 -R "$GITHUB_REPOSITORY" -p AgentHub-x86_64.AppImage && chmod +x *.AppImage && ./AgentHub-x86_64.AppImage --appimage-extract > /dev/null)
+          docker run --rm --shm-size=1g -v "$PWD:/w:ro" -v "$(dirname "$(dirname "$(which node)")"):/node:ro" "${{ matrix.image }}" sh -c '
+            if command -v dnf > /dev/null; then
+              for name in xorg-x11-server-Xvfb dbus-daemon procps-ng lsof which findutils gtk3 nss alsa-lib mesa-libgbm mesa-libEGL mesa-libGL mesa-dri-drivers libwayland-client libXtst libXScrnSaver at-spi2-atk libdrm libnotify fontconfig fribidi harfbuzz dejavu-sans-fonts; do
+                dnf install -yq "$name" > /tmp/one.log 2>&1 || echo "no package: $name"
+              done
+            else
+              apt-get update -q > /dev/null && apt-get install -yq --no-install-recommends xvfb dbus-x11 dbus-daemon procps lsof libgtk-3-0 libnss3 libasound2 libgbm1 libegl1 libgl1 libwayland-client0 libxtst6 libxss1 libnotify4 fontconfig libfribidi0 libharfbuzz0b libgpg-error0 fonts-dejavu-core > /tmp/one.log 2>&1 || tail -5 /tmp/one.log
+            fi
+            echo "== system: $(getconf GNU_LIBC_VERSION)"
+            export PATH="$PATH:/node/bin" DISPLAY=:77 HOME=/tmp/person AGENTHUB_MEMORY_WORKER=0; mkdir -p $HOME
+            Xvfb :77 -screen 0 1280x800x24 > /dev/null 2>&1 &
+            sleep 3
+            dbus-run-session -- sh -c "/w/before/squashfs-root/AppRun --no-sandbox > /tmp/before.log 2>&1 & exec sleep 100" &
+            node -e "
+              const until = Date.now() + 90000
+              const ask = async () => { try { const r = await fetch(\"http://127.0.0.1:8765/health\"); return r.status + \" \" + (await r.text()).slice(0, 120) } catch { return null } }
+              const wait = async () => { let said = null; while (Date.now() < until) { said = await ask(); if (said && said.startsWith(\"200\")) break; await new Promise(go => setTimeout(go, 1000)) } console.log(\"== 1.0.1 answers:\", said) }
+              wait()"
+            tail -4 /tmp/before.log | cut -c1-300
+            pkill -f squashfs-root; sleep 3
+            echo "== this one"
+            timeout 120 dbus-run-session -- node /w/packaging/check.mjs /w/built/squashfs-root/AppRun /w/built/squashfs-root/usr/bin 2>&1 | tail -12 | cut -c1-300
+            true'
