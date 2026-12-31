@@ -61,6 +61,7 @@ impl Services {
             let _ = task.await;
         }
         self.network.stop().await;
+        self.network.close_extension();
     }
 
     pub async fn pause(&self) {

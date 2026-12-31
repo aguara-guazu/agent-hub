@@ -20,6 +20,7 @@ use hub_memory::cancel::CancelHandle;
 use hub_memory::data::{js, object};
 use hub_memory::registry::RouteId;
 use hub_memory::service::{Open, ROUTES};
+use hub_memory::stop::update;
 use hub_memory::{Body, Cancel, Request, Response, Route, Switches};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -109,6 +110,17 @@ fn refused(error: &ContractError) -> Reply {
     reply
 }
 
+/// The gateway asks again on its own.
+fn draining() -> Reply {
+    let message = "Agent Hub se está actualizando; reintente en unos segundos";
+    let mut reply = json(503, &object([("detail", js(message))]));
+    let headers = reply.headers_mut();
+    let yes = HeaderValue::from_static("1");
+    headers.insert(HeaderName::from_static("x-agenthub-draining"), yes);
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    reply
+}
+
 fn unknown() -> Reply {
     refused(&ContractError::new(404, "ruta inexistente"))
 }
@@ -176,7 +188,7 @@ impl Server {
         };
         let endpoints = ENDPOINTS.into_iter().flatten();
         let endpoints = endpoints.map(|one| (one.method, one.path, Target::Hub(one)));
-        let service = ROUTES.iter();
+        let service = ROUTES.iter().chain(update::ROUTES);
         let service = service.map(|one| (one.method, one.path, Target::Service(one)));
         let credential = hub.memory.credential().map_err(|error| error.to_string())?;
         Ok(Self {
@@ -268,7 +280,15 @@ impl Server {
         let (address, method) = (head.uri.path(), &head.method);
         let path = Path::parse(address)?;
         if path.is(MCP) {
-            return self.tools(method, &head.headers, incoming).await;
+            let Some(call) = self.hub.memory.drain().admit() else {
+                return Ok(draining());
+            };
+            let reply = self.tools(method, &head.headers, incoming).await;
+            let reply = reply.unwrap_or_else(|error| refused(&error));
+            return Ok(reply.map(|content| Out::Counted {
+                content: Box::new(content),
+                _call: call,
+            }));
         }
         let wanted = match *method {
             Method::HEAD => "GET",

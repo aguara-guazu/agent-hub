@@ -93,6 +93,8 @@ impl Doors for Person {
 struct Outside {
     says: Mutex<Vec<Value>>,
     asked: Mutex<Vec<Value>>,
+    /// Where the `meanwhile` of an answer runs: what the person does while it travels.
+    memory: std::sync::OnceLock<hub_store::Database>,
 }
 
 impl Outside {
@@ -129,7 +131,19 @@ impl Web for Outside {
             "login": login,
             "body": body,
         });
+        let meanwhile = self
+            .says
+            .lock()
+            .unwrap()
+            .first()
+            .and_then(|next| next["meanwhile"].as_str().map(str::to_owned));
         Box::pin(async move {
+            if let Some(statement) = meanwhile {
+                let work = move |sql: &hub_store::Transaction<'_>| {
+                    Ok(sql.query(&statement, &[]).map(|_| ())?)
+                };
+                write(self.memory.get().unwrap(), work).await.unwrap();
+            }
             // Long enough for concurrent renewals to overlap.
             if form {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -675,6 +689,8 @@ async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
     let memory = root.join("memory");
     std::fs::create_dir_all(&memory).unwrap();
     let world = open(&memory);
+    let db = world.store.context.db.clone();
+    assert!(world.outside.memory.set(db).is_ok());
     let added = run(
         &world,
         "call",
@@ -797,7 +813,12 @@ async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
         content,
     ];
     run(&world, "outside", &[json!({ "web": says })]).await;
-    let done = run(&world, "job", &[connector, json!({ "kind": "gmail" })]).await;
+    let done = run(
+        &world,
+        "job",
+        &[connector.clone(), json!({ "kind": "gmail" })],
+    )
+    .await;
     assert!(done.get("refused").is_none(), "{done}");
     let stored = dump(&world).await;
     assert!(stored.contains("contenido del adjunto"), "{stored}");
@@ -809,6 +830,115 @@ async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
     )
     .await;
     assert_eq!(links[0]["total"], 2);
+
+    // A mail cut at its second attachment, resumed after the person did something about the first.
+    let two = |id: &str| {
+        let files = vec![
+            attached(&format!("{id}-uno.txt"), "b1"),
+            attached(&format!("{id}-dos.txt"), "b2"),
+        ];
+        message(id, id, "text/plain", "hola", files)
+    };
+    let first_of = |id: &str| ok(json!({ "data": data(&format!("primero de {id}")) }));
+    let second_of = |id: &str| ok(json!({ "data": data(&format!("segundo de {id}")) }));
+    for (id, removed) in [
+        (
+            "m3",
+            "DELETE FROM links WHERE type='email_attachment' AND from_id IN \
+                (SELECT id FROM entities WHERE title='m3-uno.txt')",
+        ),
+        ("m4", "DELETE FROM entities WHERE title='m4-uno.txt'"),
+        ("m5", ""),
+    ] {
+        let cut = format!(
+            "CREATE TRIGGER cut BEFORE INSERT ON entities WHEN NEW.title='{id}-dos.txt' \
+             BEGIN SELECT RAISE(ABORT,'cut'); END"
+        );
+        run(&world, "sql", &[json!(cut)]).await;
+        let history = ok(
+            json!({ "history": [{ "messagesAdded": [{ "message": { "id": id } }] }],
+                                 "historyId": "4" }),
+        );
+        let says = [history, two(id), first_of(id), second_of(id)];
+        run(&world, "outside", &[json!({ "web": says })]).await;
+        let job = [connector.clone(), json!({ "kind": "gmail" })];
+        let cut = run(&world, "job", &job).await;
+        assert!(cut.get("refused").is_some(), "{cut}");
+        run(&world, "sql", &[json!("DROP TRIGGER cut")]).await;
+        if !removed.is_empty() {
+            run(&world, "sql", &[json!(removed)]).await;
+        }
+        let mut download = second_of(id);
+        if id == "m5" {
+            download["meanwhile"] = json!("DELETE FROM sources WHERE external_id='gmail:m5'");
+        }
+        // The mail of m4 is named again by the history; the others are taken up by themselves.
+        let named = match id {
+            "m4" => json!([{ "messagesAdded": [{ "message": { "id": id } }] }]),
+            _ => json!([]),
+        };
+        let again = ok(json!({ "history": named, "historyId": "5" }));
+        let says = [again, two(id), first_of(id), download];
+        run(&world, "outside", &[json!({ "web": says })]).await;
+        let done = run(&world, "job", &job).await;
+        assert!(done.get("refused").is_none(), "{done}");
+    }
+    // A document stored whose link was never made, then removed; and a mail removed while its
+    // attachments are being stored.
+    let link_cut = "CREATE TRIGGER cut BEFORE INSERT ON links WHEN NEW.type='email_attachment' \
+                    BEGIN SELECT RAISE(ABORT,'cut'); END";
+    let gone = "CREATE TRIGGER gone AFTER INSERT ON entities WHEN NEW.title='m7-uno.txt' BEGIN \
+                DELETE FROM sources WHERE external_id='gmail:m7'; END";
+    for (id, trigger) in [("m6", link_cut), ("m7", gone)] {
+        run(&world, "sql", &[json!(trigger)]).await;
+        let history = ok(
+            json!({ "history": [{ "messagesAdded": [{ "message": { "id": id } }] }],
+                                 "historyId": "6" }),
+        );
+        let says = [history, two(id), first_of(id), second_of(id)];
+        run(&world, "outside", &[json!({ "web": says })]).await;
+        let job = [connector.clone(), json!({ "kind": "gmail" })];
+        let done = run(&world, "job", &job).await;
+        if id == "m6" {
+            assert!(done.get("refused").is_some(), "{done}");
+            run(&world, "sql", &[json!("DROP TRIGGER cut")]).await;
+            let removed = "DELETE FROM entities WHERE title='m6-uno.txt'";
+            run(&world, "sql", &[json!(removed)]).await;
+            let empty = ok(json!({ "history": [], "historyId": "7" }));
+            let says = [empty, two(id), first_of(id), second_of(id)];
+            run(&world, "outside", &[json!({ "web": says })]).await;
+            let done = run(&world, "job", &job).await;
+            assert!(done.get("refused").is_none(), "{done}");
+        } else {
+            assert!(done.get("refused").is_none(), "{done}");
+        }
+    }
+    let count = |query: &'static str| {
+        let db = world.store.context.db.clone();
+        async move {
+            let rows = hub_memory::sql::read(&db, move |sql| Ok(sql.query(query, &[])?.len()));
+            rows.await.unwrap()
+        }
+    };
+    let linked = "SELECT 1 FROM links l JOIN entities e ON e.id=l.from_id WHERE \
+                  l.type='email_attachment' AND e.title=";
+    let of = |title: &str| Box::leak(format!("{linked}'{title}'").into_boxed_str());
+    assert_eq!(count(of("m3-uno.txt")).await, 0);
+    assert_eq!(count(of("m3-dos.txt")).await, 1);
+    let removed = "SELECT 1 FROM entities WHERE title='m4-uno.txt'";
+    assert_eq!(count(removed).await, 0);
+    assert_eq!(count(of("m4-dos.txt")).await, 1);
+    let late = "SELECT 1 FROM entities WHERE title='m5-dos.txt'";
+    assert_eq!(count(late).await, 0);
+    let removed = "SELECT 1 FROM entities WHERE title='m6-uno.txt'";
+    assert_eq!(count(removed).await, 0);
+    assert_eq!(count(of("m6-dos.txt")).await, 1);
+    let late = "SELECT 1 FROM entities WHERE title='m7-dos.txt'";
+    assert_eq!(count(late).await, 0);
+    let halfway = "SELECT 1 FROM settings WHERE key LIKE 'gmail_pending:%'";
+    assert_eq!(count(halfway).await, 0);
+    // Windows does not remove a file that is open.
+    world.store.context.db.close();
     std::fs::remove_dir_all(root).unwrap();
 }
 

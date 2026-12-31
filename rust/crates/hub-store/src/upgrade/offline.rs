@@ -8,6 +8,8 @@ use hub_js::{JsValue, parse, parse_date};
 
 use super::files::{AUXILIARIES, fail, look};
 use crate::Result;
+#[cfg(target_os = "linux")]
+use crate::log::At;
 use crate::snapshot::is_snapshot_id;
 
 /// State and temporary file of the importer of 0.15.12. It recorded no process: only the dates
@@ -141,6 +143,8 @@ fn probe(file: &Path) -> Result<()> {
         Some(true) => Err(fail("upgrade_legacy_busy")),
         Some(false) => Ok(()),
         None => {
+            // Without its header the locks of the database tell nothing.
+            fs::File::open(file).at(file)?;
             // It reads the same files of the system: saying nothing does not complete them.
             let mut files = vec![file.to_path_buf()];
             for suffix in AUXILIARIES {

@@ -10,6 +10,7 @@ use crate::locks::{
     LockOptions, SharedLock, acquire_shared_lock, is_reserved_recordings_lock_name,
     lock_database_path,
 };
+use crate::log::At;
 use crate::migrations::immutable_uri;
 use crate::paths::{
     FileIdentity, database_file_identity, database_lock_path, verify_database_identity,
@@ -294,7 +295,8 @@ pub(super) fn sanitize_database(path: &Path) -> Result<()> {
 fn copy_file(from: &Path, to: &Path, deadline: Deadline, meter: &CopyMeter<'_>) -> Result<()> {
     // `fs::copy` clones the file on volumes that support it.
     deadline.check()?;
-    let bytes = fs::copy(from, to)?;
+    fs::File::open(from).at(from)?;
+    let bytes = fs::copy(from, to).at(to)?;
     meter.add(bytes, true);
     deadline.check()
 }
@@ -302,8 +304,8 @@ fn copy_file(from: &Path, to: &Path, deadline: Deadline, meter: &CopyMeter<'_>) 
 #[cfg(not(target_os = "macos"))]
 fn copy_file(from: &Path, to: &Path, deadline: Deadline, meter: &CopyMeter<'_>) -> Result<()> {
     use std::io::{Read, Write};
-    let mut source = fs::File::open(from)?;
-    let mut target = crate::durable::create_new(to)?;
+    let mut source = fs::File::open(from).at(from)?;
+    let mut target = crate::durable::create_new(to).at(to)?;
     let mut buffer = vec![0; 1024 * 1024];
     let mut written = 0;
     loop {
@@ -327,7 +329,7 @@ pub(crate) fn private_directory(path: &Path, recursive: bool) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    Ok(builder.create(path)?)
+    builder.create(path).at(path)
 }
 
 /// Device and inode of the databases and locks of the profile.
@@ -384,7 +386,7 @@ fn copy_tree(
         return Ok(());
     }
     private_directory(destination, true)?;
-    for entry in fs::read_dir(source)? {
+    for entry in fs::read_dir(source).at(source)? {
         let entry = entry?;
         deadline.check()?;
         let name = entry.file_name();
@@ -420,7 +422,9 @@ pub(super) fn list_files_observed(root: &Path, visited: &dyn Fn()) -> Result<Vec
     if !root.exists() {
         return Ok(files);
     }
-    let mut entries = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
+    let mut entries = fs::read_dir(root)
+        .at(root)?
+        .collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         visited();
@@ -583,7 +587,7 @@ pub(super) fn cut(
         let exists = desktop.exists();
         private_directory(&root, true)?;
         if exists {
-            for entry in fs::read_dir(desktop)? {
+            for entry in fs::read_dir(desktop).at(desktop)? {
                 let entry = entry?;
                 deadline.check()?;
                 let name = entry.file_name().to_string_lossy().into_owned();

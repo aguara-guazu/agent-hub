@@ -9,6 +9,7 @@ use super::progress::{Progress, SnapshotProgress};
 use super::space::require_backup_space;
 use super::store::{SnapshotStore, put, text, with_snapshot_lock};
 use crate::gate::{GateOptions, GatedDatabase};
+use crate::log::At;
 use crate::platform::{nanoseconds, stat_path};
 use crate::restore::restore_pending_reason;
 use crate::{Error, Result, durable};
@@ -136,7 +137,7 @@ fn present(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(info) => Ok(Some(info)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).at(path),
     }
 }
 
@@ -525,7 +526,7 @@ impl SnapshotStore {
             let folders = match &pause {
                 Some(pause) => {
                     let mut excluded = Vec::new();
-                    for item in fs::read_dir(root)? {
+                    for item in fs::read_dir(root).at(root)? {
                         let item = item?;
                         let name = item.file_name().to_string_lossy().into_owned();
                         if item.file_type()?.is_dir()

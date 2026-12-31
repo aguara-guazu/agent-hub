@@ -173,15 +173,35 @@ fn run(program: &str, arguments: &[&str], input: Option<&str>) -> Option<Output>
     })
 }
 
+/// A build for development answers as if the system had no store, unless
+/// `AGENTHUB_SYSTEM_CREDENTIALS` is set: a test does not reach the entries of who runs it.
+fn has_store() -> bool {
+    !cfg!(debug_assertions) || std::env::var_os("AGENTHUB_SYSTEM_CREDENTIALS").is_some()
+}
+
 /// `Ok(None)` when the entry does not exist.
-#[cfg(windows)]
 fn store_read(account: &str) -> Result<Option<Secret<String>>> {
+    if !has_store() {
+        return Err(failure("backup_auth_key_unavailable"));
+    }
+    system_read(account)
+}
+
+fn store_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
+    if !has_store() {
+        return Err(failure("backup_keychain_write_failed"));
+    }
+    system_write(account, value, exclusive)
+}
+
+#[cfg(windows)]
+fn system_read(account: &str) -> Result<Option<Secret<String>>> {
     crate::wincred::read(&format!("{SERVICE}/{account}"))
         .map_err(|_| failure("backup_auth_key_unavailable"))
 }
 
 #[cfg(windows)]
-fn store_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
+fn system_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
     let failed = || failure("backup_keychain_write_failed");
     if exclusive && store_read(account)?.is_some() {
         return Err(failed());
@@ -189,9 +209,8 @@ fn store_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result
     crate::wincred::write(&format!("{SERVICE}/{account}"), account, value).map_err(|_| failed())
 }
 
-/// `Ok(None)` when the entry does not exist.
 #[cfg(not(windows))]
-fn store_read(account: &str) -> Result<Option<Secret<String>>> {
+fn system_read(account: &str) -> Result<Option<Secret<String>>> {
     let output = if cfg!(target_os = "macos") {
         let arguments = ["find-generic-password", "-s", SERVICE, "-a", account, "-w"];
         run("security", &arguments, None)
@@ -220,7 +239,7 @@ fn store_read(account: &str) -> Result<Option<Secret<String>>> {
 }
 
 #[cfg(not(windows))]
-fn store_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
+fn system_write(account: &str, value: &Secret<String>, exclusive: bool) -> Result<()> {
     let failed = || failure("backup_keychain_write_failed");
     if exclusive && store_read(account)?.is_some() {
         return Err(failed());

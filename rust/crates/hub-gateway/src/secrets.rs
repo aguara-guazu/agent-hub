@@ -402,8 +402,12 @@ if ($null -eq $value) { exit 2 }
 [Console]::Out.Write($value)
 "#;
 
+/// A build for development finds nothing, unless `AGENTHUB_SYSTEM_CREDENTIALS` is set: a test does
+/// not reach the entries of who runs it.
 fn native_lookup(service: &str, account: &str) -> Result<Option<Secret>, String> {
-    if cfg!(windows) {
+    if cfg!(debug_assertions) && std::env::var_os("AGENTHUB_SYSTEM_CREDENTIALS").is_none() {
+        Ok(None)
+    } else if cfg!(windows) {
         windows_lookup(service, account)
     } else if cfg!(target_os = "macos") {
         let found = Command::new("security")

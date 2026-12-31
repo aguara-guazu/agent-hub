@@ -104,6 +104,11 @@ impl Issue {
         Self::new(Code::InvalidValue, message, false)
     }
 
+    pub(super) fn not_literal(value: &serde_json::Value) -> Self {
+        let message = format!("Invalid input: expected {value}");
+        Self::new(Code::InvalidValue, message, false)
+    }
+
     pub(super) fn too_small(origin: &str, bound: f64) -> Self {
         let unit = if origin == "string" {
             "characters"

@@ -5,10 +5,12 @@
 mod common;
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,7 @@ use hub_core::store::Store;
 use hub_gateway::native_process::{Inspection, inspect_native_process};
 use hub_js::{JsValue, parse, stringify};
 use hub_memory::data::{js, string};
+use regress::Regex;
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -29,7 +32,7 @@ const BOOTSTRAP: &str = "bootstrap of the tests";
 const UPDATE: &str = "update secret of the tests";
 const ORIGIN: &str = "http://localhost:5173";
 /// The headers that are compared.
-const SEEN: [&str; 14] = [
+const SEEN: [&str; 15] = [
     "access-control-allow-credentials",
     "access-control-allow-headers",
     "access-control-allow-methods",
@@ -44,6 +47,7 @@ const SEEN: [&str; 14] = [
     "location",
     "retry-after",
     "vary",
+    "x-agenthub-draining",
 ];
 
 fn console(console: &Path) {
@@ -130,6 +134,8 @@ struct Side {
     saved: HashMap<String, String>,
     /// The person has the name of the account that runs the tests.
     person: Vec<(String, &'static str)>,
+    /// A call of the tools that does not end.
+    held: Option<TcpStream>,
 }
 
 impl Side {
@@ -146,6 +152,7 @@ impl Side {
             folder,
             saved: given.into(),
             person: Vec::new(),
+            held: None,
         };
         // It listens before the memory is open.
         let limit = Instant::now() + Duration::from_secs(60);
@@ -181,6 +188,29 @@ impl Side {
             let memory = rusqlite::Connection::open(memory).unwrap();
             return format!("SQL {}", memory.execute(change, []).unwrap());
         }
+        match &*what {
+            "HOLD" => {
+                self.held = Some(self.hold());
+                return what;
+            }
+            "DROP" => {
+                self.held = None;
+                // The server knows once it reads the end of the connection.
+                std::thread::sleep(Duration::from_millis(200));
+                return what;
+            }
+            _ => {}
+        }
+        if let Some(query) = what.strip_prefix("ROWS ") {
+            return self.rows(query);
+        }
+        if let Some(query) = what.strip_prefix("WAIT ") {
+            let limit = Instant::now() + Duration::from_secs(20);
+            while self.rows(query) != "Integer(1)" && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return self.rows(query);
+        }
         let (body, more) = (item(&step, 1), item(&step, 2));
         let port = self.port;
         let mut head =
@@ -213,8 +243,48 @@ impl Side {
         }
         head.push_str("\r\n");
         let request = [head.into_bytes(), content].concat();
-        let answer = send(port, &request, more.get("open").is_some());
-        self.seen(&what, answer, more)
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = send(port, &request, more.get("open").is_some());
+            let awaited = string(more.get("until")).is_none_or(|state| {
+                let body = String::from_utf8_lossy(&answer.body);
+                body.contains(&format!("\"state\":\"{state}\""))
+            });
+            if awaited || Instant::now() > limit {
+                return self.seen(&what, answer, more);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn hold(&self) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let (port, memory) = (self.port, &self.saved["memory"]);
+        let request = format!(
+            "GET /api/memory/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: \
+             text/event-stream\r\nAuthorization: {memory}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        assert!(stream.read(&mut [0; 16]).unwrap() > 0);
+        stream
+    }
+
+    /// Of the memory, one in each line.
+    fn rows(&self, query: &str) -> String {
+        let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
+        let memory = rusqlite::Connection::open(memory).unwrap();
+        let mut rows = memory.prepare(query).unwrap();
+        let columns = rows.column_count();
+        let read = rows.query_map([], |row| {
+            let one = |at| {
+                row.get(at)
+                    .map(|value: rusqlite::types::Value| format!("{value:?}"))
+            };
+            let row: Result<Vec<_>, _> = (0..columns).map(one).collect();
+            Ok(row?.join(" | "))
+        });
+        let read: Vec<String> = read.unwrap().map(Result::unwrap).collect();
+        read.join("\n")
     }
 
     fn seen(&mut self, what: &str, answer: Answer, more: &JsValue) -> String {
@@ -283,6 +353,19 @@ impl Side {
     }
 }
 
+/// A port that this process just let go may still accept, while another of its threads starts a
+/// program that has a copy of it.
+fn attends(port: u16) -> bool {
+    let answer = || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        stream.read(&mut [0; 16])
+    };
+    answer().is_ok_and(|read| read > 0)
+}
+
 /// One of the two programs, as the app starts it, without others at hand.
 struct Program(Child);
 
@@ -294,14 +377,21 @@ impl Drop for Program {
 }
 
 /// Below the ports that the system gives to whoever connects, and never the same one twice: the
-/// tests run at once.
+/// tests run at once, also those of another copy of this repository. Each one keeps the file of its
+/// ports until it ends.
 fn free_port() -> u16 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static TAKEN: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    let taken = std::env::temp_dir().join("hub-test-ports");
+    std::fs::create_dir_all(&taken).unwrap();
     loop {
         let turn = NEXT.fetch_add(1, Ordering::Relaxed);
         let port = 15_000 + (std::process::id() * 37 + turn) % 15_000;
         let port = u16::try_from(port).unwrap();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let file = File::create(taken.join(port.to_string())).unwrap();
+        // Without listening on it: a program that starts meanwhile would keep it open.
+        if file.try_lock().is_ok() && TcpStream::connect(("127.0.0.1", port)).is_err() {
+            TAKEN.lock().unwrap().push(file);
             return port;
         }
     }
@@ -365,10 +455,13 @@ impl Program {
     }
 
     fn start(server: Command, folder: &Path, console: &Path, port: u16) -> Self {
-        let mut server = Self::command(server, folder, console, port);
+        Self::attending(Self::command(server, folder, console, port), port)
+    }
+
+    fn attending(mut server: Command, port: u16) -> Self {
         let mut program = Self(server.spawn().unwrap());
         let limit = Instant::now() + Duration::from_secs(60);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        while !attends(port) {
             assert_eq!(program.0.try_wait().unwrap(), None, "it left");
             assert!(Instant::now() < limit, "it does not listen");
             std::thread::sleep(Duration::from_millis(20));
@@ -1221,6 +1314,314 @@ fn both_servers_let_the_agents_talk() {
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
 
+/// Without what depends on the moment or on the system: the minute, which of the targets of a
+/// delivery is first, and the name of the zone, that 1.0.3 takes from ICU.
+fn scheduled(answer: &str) -> String {
+    let minute = Regex::new(r"(?<=(?:\d\d/\d\d ·|datos al) )\d\d:\d\d").unwrap();
+    let deliveries = Regex::new(r#"(?<="deliveries":)\[[^\]]*\]"#).unwrap();
+    let answer = answer.replace("America/Buenos_Aires", "America/Argentina/Buenos_Aires");
+    let answer = minute.replace_all(&answer, "MINUTE");
+    let due = Regex::new(r#"(?<="next_run_local":")[\d-]+T(?!00:30:00)[^"]*"#).unwrap();
+    let answer = due.replace_all(&answer, "DUE");
+    deliveries.replace_all_with(&answer, |found| {
+        let mut list: Vec<Value> = serde_json::from_str(&answer[found.range()]).unwrap();
+        list.sort_by_key(|it| it["target"].to_string());
+        for delivery in &mut list {
+            delivery["id"].take();
+        }
+        json!(list).to_string()
+    })
+}
+
+/// What runs at its time: who creates it, its clock, its switch and what a project delegates.
+#[test]
+fn both_servers_run_what_is_scheduled() {
+    let pages = Folder::new("schedules-pages");
+    console(&pages.0);
+    let work = Folder::new("schedules-work");
+    let place = std::fs::canonicalize(&work.0).unwrap();
+    let call = |agent: &str, tool: &str, input: Value| {
+        let mut call = called(&work.0, agent, tool, input, json!({}));
+        if !tool.starts_with("chat_") {
+            let arguments = call[1]["params"]["arguments"].as_object_mut();
+            arguments.unwrap().remove("session_key");
+        }
+        call
+    };
+    let owner = |what: &str, body: Value, more: Value| {
+        let mut options = json!({ "as": "owner" });
+        options
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!([what, body, options])
+    };
+    let asks = |what: &str| owner(what, Value::Null, json!({}));
+    let operation = |name: &str, input: Value, more: Value| {
+        owner(
+            "POST /api/memory/call",
+            json!({ "operation": name, "input": input }),
+            more,
+        )
+    };
+    let machine = json!({ "hostname": "mac-uno", "os": "darwin", "daemon_version": "1.0.3" });
+    let given = json!({ "save": { "daemon": "/token", "machine": "/machine/id" } });
+    let agents = json!([{ "cli_kind": "claude_code" }, { "cli_kind": "opencode" }]);
+    let places = json!({ "clau": "/0/id", "open": "/1/id" });
+    let daily = json!({ "type": "daily", "time": "00:30", "weekdays": [1, 6, 7] });
+    let schedule = |template: &str, request: &str, params: Value| {
+        json!({
+            "project_id": "{{project}}", "template": template, "title": format!("De {request}"),
+            "params": params, "recurrence": daily, "request_id": request,
+        })
+    };
+    let reminds =
+        |request: &str, message: &str| schedule("reminder", request, json!({ "message": message }));
+    let run_of = |name: &str| format!("GET /api/memory/schedules/runs?schedule_id={{{{{name}}}}}");
+    let due = |name: &str| {
+        json!([
+            format!(
+                "SQL UPDATE schedules SET next_run_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 seconds') WHERE id='{{{{{name}}}}}'"
+            ),
+            null
+        ])
+    };
+    let runs = json!([
+        "ROWS SELECT s.template,r.trigger,r.state,r.error_code,r.skip_reason FROM schedule_runs r \
+         JOIN schedules s ON s.id=r.schedule_id ORDER BY r.rowid",
+        null
+    ]);
+    let mut asked = vec![
+        owner("POST /api/machines/enroll", machine, given),
+        json!(["POST /api/machines/{{machine}}/agents", { "agents": agents }, { "as": "daemon", "save": places }]),
+    ];
+    for agent in ["clau", "open"] {
+        asked.push(hooked(
+            &work.0,
+            agent,
+            "SessionStart",
+            json!({ "source": "startup" }),
+        ));
+        asked.push(call(
+            agent,
+            "chat_set_nick",
+            json!({ "nickname": format!("Nick {agent}") }),
+        ));
+    }
+    asked.extend([
+        operation(
+            "create_entity",
+            json!({ "kind": "project", "title": "Alfa", "data": { "folders": [place] } }),
+            json!({ "save": { "project": "/id" } }),
+        ),
+        asks("GET /api/memory/schedules"),
+        call("clau", "schedule_create", reminds("r1", "Mirar el panel")),
+        call("clau", "schedule_create", reminds("r1", "Otra cosa")),
+        call("open", "schedule_create", reminds("r2", "MIRAR EL PANEL")),
+        call(
+            "open",
+            "schedule_create",
+            schedule("team_health", "r3", json!({})),
+        ),
+        owner(
+            "GET /api/memory/schedules",
+            Value::Null,
+            json!({ "save": { "first": "/items/0/id" } }),
+        ),
+        call(
+            "clau",
+            "schedule_get",
+            json!({ "schedule_id": "{{first}}" }),
+        ),
+        call(
+            "clau",
+            "schedule_update",
+            json!({ "schedule_id": "{{first}}", "expected_revision": 1, "title": "Otro título" }),
+        ),
+        call(
+            "open",
+            "schedule_pause",
+            json!({ "schedule_id": "{{first}}", "expected_revision": 1 }),
+        ),
+        call(
+            "open",
+            "schedule_pause",
+            json!({ "schedule_id": "{{first}}", "expected_revision": 2, "reason": "Un rato" }),
+        ),
+        call(
+            "clau",
+            "schedule_run_now",
+            json!({ "schedule_id": "{{first}}", "request_id": "n0" }),
+        ),
+        call(
+            "clau",
+            "schedule_resume",
+            json!({ "schedule_id": "{{first}}", "expected_revision": 3 }),
+        ),
+        call(
+            "clau",
+            "schedule_run_now",
+            json!({ "schedule_id": "{{first}}", "request_id": "n1" }),
+        ),
+        owner(
+            &run_of("first"),
+            Value::Null,
+            json!({ "until": "succeeded", "save": { "run": "/items/0/id" } }),
+        ),
+        call(
+            "clau",
+            "schedule_run_now",
+            json!({ "schedule_id": "{{first}}", "request_id": "n1" }),
+        ),
+        asks("GET /api/memory/schedules/runs/{{run}}"),
+        owner(
+            "PUT /api/memory/schedules/runs/{{run}}/read",
+            Value::Null,
+            json!({}),
+        ),
+        owner(
+            "DELETE /api/memory/schedules/runs/{{run}}/read",
+            Value::Null,
+            json!({}),
+        ),
+        owner(
+            "POST /api/memory/schedules/runs/read",
+            json!({ "read": true, "all": true }),
+            json!({}),
+        ),
+        asks("GET /api/memory/schedules/feed"),
+        asks("GET /api/memory/schedules/feed?after=0"),
+        // The clock finds it.
+        due("first"),
+        owner("POST /api/memory/schedules/kick", Value::Null, json!({})),
+        json!(["ROWS SELECT 1", null]),
+    ]);
+    asked.push(json!([
+        "WAIT SELECT count(*)=2 FROM schedule_runs WHERE state='succeeded'",
+        null
+    ]));
+    asked.push(asks(&run_of("first")));
+    asked.push(runs.clone());
+    for (name, template, params) in [
+        (
+            "synthesis",
+            "custom_synthesis",
+            json!({ "topic": "Lo que falta" }),
+        ),
+        ("status", "project_status", json!({})),
+        ("brief", "daily_brief", json!({})),
+        ("close", "daily_close", json!({})),
+    ] {
+        asked.push(call(
+            "clau",
+            "schedule_create",
+            schedule(template, name, params),
+        ));
+        let named = json!({ name: "/items/0/id" });
+        asked.push(owner(
+            "GET /api/memory/schedules?limit=1",
+            Value::Null,
+            json!({ "save": named }),
+        ));
+        let request = json!({ "request_id": format!("n-{name}") });
+        asked.push(owner(
+            &format!("POST /api/memory/schedules/{{{{{name}}}}}/run_now"),
+            request,
+            json!({}),
+        ));
+        asked.push(json!([format!("WAIT SELECT count(*)=1 FROM schedule_runs WHERE schedule_id='{{{{{name}}}}}' AND finished_at IS NOT NULL"), null]));
+        asked.push(asks(&run_of(name)));
+        // The requests that wait for an answer are read from the decisions, that are not here yet.
+        asked.push(json!([format!("ROWS SELECT kind,title,replace(body_md,', pedidos sin responder','') FROM schedule_artifacts WHERE run_id=(SELECT id FROM schedule_runs WHERE schedule_id='{{{{{name}}}}}')"), null]));
+    }
+    let spec = json!({ "cli": "claude_code", "model": "modelo", "effort": "high" });
+    let document = json!({
+        "schema_version": 1, "roster": { "coordinator": spec, "project_agent": spec },
+        "item_kinds": ["jira_worklog"], "repository_ids": [],
+        "limits": { "max_concurrent_plans": 2, "max_runtime_minutes": 60 },
+    });
+    let automation = "/api/memory/projects/{{project}}/automation";
+    let leads = json!([
+        "ROWS SELECT c.name,c.path LIKE '%automation-workspaces%',c.closed_at IS NULL,s.agent_id,s.capability \
+         FROM chat_channels c LEFT JOIN chat_sessions s ON s.id=c.leader_id WHERE c.scope_key LIKE 'automation:%' \
+         ORDER BY c.rowid",
+        null
+    ]);
+    asked.extend([
+        asks(&format!("GET {automation}")),
+        call("clau", "chat_create_channel", json!({ "name": "Uno", "task_key": "uno" })),
+        // Those of the same name have no order.
+        json!(["SQL UPDATE chat_channels SET name=name||rowid WHERE name<>'Uno'", null]),
+        operation("chat_channels", json!({}), json!({ "save": { "channel": "/items/0/id" } })),
+        owner(&format!("PUT {automation}"), json!({ "enabled": true, "expected_version": null, "channel_id": "{{channel}}", "document": document, "channel": { "name": "Automático", "objective": "Seguir" } }), json!({})),
+        leads.clone(),
+        asks(&format!("GET {automation}")),
+        call("clau", "project_automation_status", json!({ "project_id": "{{project}}" })),
+        call("clau", "push_propose", json!({ "project_id": "{{project}}", "repo_path": work.0, "branch": "x", "local_sha": "a".repeat(40), "reason": "Listo", "request_id": "p1" })),
+        owner(&format!("PUT {automation}"), json!({ "enabled": false, "expected_version": 1, "channel_id": null }), json!({})),
+        leads,
+    ]);
+    // While it is off nothing runs, and what is due waits.
+    for on in [false, true] {
+        asked.extend([
+            owner(
+                "PUT /api/automations",
+                json!({ "automations_enabled": on }),
+                json!({}),
+            ),
+            call(
+                "clau",
+                "schedule_create",
+                reminds(&format!("again-{on}"), &format!("Otra vez {on}")),
+            ),
+            owner("POST /api/memory/schedules/kick", Value::Null, json!({})),
+        ]);
+        if !on {
+            asked.push(due("status"));
+        }
+        if on {
+            asked.push(json!(["WAIT SELECT count(*)=2 FROM schedule_runs WHERE schedule_id='{{status}}' AND finished_at IS NOT NULL", null]));
+        }
+        asked.push(asks("GET /api/memory/schedules?limit=2"));
+        asked.push(runs.clone());
+    }
+    asked.extend([
+        json!(["SQL UPDATE schedule_runs SET state='running',finished_at=NULL WHERE schedule_id='{{status}}'", null]),
+        operation("context", json!({ "project_id": "{{project}}" }), json!({ "only": "/attention" })),
+        operation("delete_entity", json!({ "id": "{{project}}" }), json!({})),
+        json!(["ROWS SELECT template,state,cancelled_by FROM schedules ORDER BY rowid", null]),
+        runs,
+        asks("GET /api/memory/schedules"),
+        asks("GET /api/memory/schedule-constraints"),
+    ]);
+    let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
+    let asked = JsValue::Array(asked);
+    let programs = [
+        (ours as fn() -> Command, "schedules-ours"),
+        (theirs, "schedules-theirs"),
+    ];
+    let seen = programs.map(|(server, name)| {
+        let (asked, pages) = (asked.clone(), pages.0.clone());
+        std::thread::spawn(move || answers(server(), &Folder::new(name).0, &pages, &asked))
+    });
+    let [ours, theirs] = seen.map(|seen| {
+        let seen = seen.join().unwrap();
+        seen.iter()
+            .map(|answer| scheduled(answer))
+            .collect::<Vec<_>>()
+    });
+    if let Ok(kept) = std::env::var("SCHEDULES_TRACE") {
+        let steps = items(&asked).iter().map(stringify);
+        let lines = steps.zip(ours.iter().zip(&theirs));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        std::fs::write(kept, lines.collect::<String>()).unwrap();
+    }
+    let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
 /// What the programs of the computer tell of their quota and of what they used, who reads it, and
 /// what the person sees.
 #[test]
@@ -1842,6 +2243,96 @@ fn both_servers_answer_the_same() {
     let [ours, theirs] =
         programs.map(|(server, name)| answers(server, &Folder::new(name).0, &pages.0, &asked));
     let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// What is left of a lease, and the process that answers. The hub may have some work of its own under
+/// way at any moment: only more than one is what the steps leave running.
+fn without_moments(answer: String) -> String {
+    let mut clean = answer;
+    for name in ["expires_in_ms", "remaining_ms", "pid", "jobs_nonresumable"] {
+        let mark = format!("\"{name}\":");
+        if let Some(at) = clean.find(&mark) {
+            let start = at + mark.len();
+            let digits = clean[start..].find(|c: char| !c.is_ascii_digit()).unwrap();
+            assert!(digits > 0, "{clean}");
+            let digits = start..start + digits;
+            let held = name == "jobs_nonresumable" && !["0", "1"].contains(&&clean[digits.clone()]);
+            clean.replace_range(digits, if held { "2" } else { "0" });
+        }
+    }
+    clean
+}
+
+/// Each life of the program: what it is started with, what it is asked, and whether it leaves on
+/// its own.
+fn lives(server: fn() -> Command, folder: &Path, pages: &Path, asked: &JsValue) -> Vec<String> {
+    let mut answers = Vec::new();
+    let mut saved: HashMap<String, String> = HashMap::new();
+    for life in items(asked) {
+        let port = free_port();
+        let mut command = server();
+        let mut environment = Vec::new();
+        if let Some(JsValue::Object(given)) = life.get("env") {
+            environment.extend(given.iter().map(|(name, value)| {
+                let value = string(Some(value)).unwrap();
+                (
+                    name.to_string_lossy(),
+                    saved.get(&value).cloned().unwrap_or(value),
+                )
+            }));
+        }
+        command = Program::command(command, folder, pages, port);
+        command.envs(environment);
+        let mut program = Program::attending(command, port);
+        let mut side = Side::new(port, folder);
+        side.saved.extend(saved.clone());
+        side.enter();
+        answers.extend(
+            items(life.get("asked").unwrap())
+                .iter()
+                .map(|step| without_moments(side.ask(step))),
+        );
+        saved = side.saved;
+        if life.get("leaves").is_none() {
+            program.leave();
+            continue;
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = program.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < limit, "it is still here");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status}");
+    }
+    answers
+}
+
+/// An update and a person who leaves, from the notice to the next start.
+#[test]
+fn both_servers_stop_and_come_back() {
+    let pages = Folder::new("stop-pages");
+    console(&pages.0);
+    let asked = steps("stop-steps.json");
+    let programs = [
+        (ours as fn() -> Command, "stop-ours"),
+        (theirs, "stop-theirs"),
+    ];
+    let [ours, theirs] = programs
+        .map(|(server, name)| {
+            let (pages, asked) = (pages.0.clone(), asked.clone());
+            std::thread::spawn(move || lives(server, &Folder::new(name).0, &pages, &asked))
+        })
+        .map(|side| side.join().unwrap());
+    let all = items(&asked)
+        .iter()
+        .flat_map(|life| items(life.get("asked").unwrap()));
+    let all = JsValue::Array(all.cloned().collect());
+    let different = compare(&all, ours, theirs, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }

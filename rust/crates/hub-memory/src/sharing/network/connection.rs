@@ -23,7 +23,7 @@ use crate::cancel::Cancel;
 use crate::data::{js, object, string as string_of, to_text, truthy};
 use crate::error::{Error, Result};
 use crate::sharing::policy::{active, field, items, member, role, text_of};
-use crate::sharing::projects::{Book, Project, net};
+use crate::sharing::projects::{Book, Imported, Project, net};
 use crate::sharing::publications::{apply_pending, in_transaction};
 use crate::sql::{one, text};
 
@@ -212,8 +212,7 @@ impl Link {
                 .await;
             }
             let project_id = id.clone();
-            let positions = self.peer.positions && comparable;
-            let (packet, last, told) = in_transaction(&self.inner.store, move |book| {
+            let (packet, last) = in_transaction(&self.inner.store, move |book| {
                 let packet = book.invitation(&project_id)?;
                 let row = one(
                     book.sql,
@@ -221,11 +220,7 @@ impl Link {
                     &[project_id.as_str().into()],
                 )?;
                 let last = row.and_then(|row| row.number("seq")).unwrap_or_default();
-                let told = match positions {
-                    true => Some(position_rows(book, &project_id)?),
-                    false => None,
-                };
-                Ok((packet, JsValue::Number(last), told))
+                Ok((packet, JsValue::Number(last)))
             })
             .await?;
             let policy = items(&packet, "policies").last().cloned();
@@ -240,10 +235,15 @@ impl Link {
                 }
                 talk.offered.insert(id.clone(), revision);
             }
-            locked(&self.shared).transfers.entry(id).or_default();
+            locked(&self.shared)
+                .transfers
+                .entry(id.clone())
+                .or_default();
             let mut frame = vec![("type", js("offer")), ("packet", packet), ("last", last)];
-            if let Some(told) = told {
-                frame.push(("positions", positions_value(&told)));
+            // Read only for an offer that is sent: it walks every contribution of the project.
+            if self.peer.positions && comparable {
+                let told = in_transaction(&self.inner.store, move |book| position_rows(book, &id));
+                frame.push(("positions", positions_value(&told.await?)));
             }
             self.send(frame).await?;
         }
@@ -281,7 +281,12 @@ impl Link {
         let listed = self.inner.joined().contains(&id) && self.projects.contains(&id);
         check(listed, "Proyecto no anunciado", 403)?;
         let imported = in_transaction(&self.inner.store, move |book| book.import(&packet, false));
-        imported.await?.answer()?;
+        let imported = imported.await?;
+        let applied = matches!(imported, Imported::Applied { .. });
+        imported.answer()?;
+        if applied && let Some(extension) = &self.inner.extension {
+            extension.reconcile_projects().await?;
+        }
         if self.data_access(&id).await?.is_none() {
             return Ok(());
         }

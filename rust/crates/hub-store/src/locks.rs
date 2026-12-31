@@ -5,6 +5,7 @@
 //! the process dies. Every acquisition blocks the calling thread.
 
 use crate::durable;
+use crate::log::At;
 use crate::paths::{FileIdentity, database_lock_path, resolve, sibling, sort_as_text};
 use crate::platform::stat_path;
 use crate::restore::{read_json, restore_published_state_block, string};
@@ -95,7 +96,8 @@ fn ensure_lock_database(path: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(path.parent().unwrap_or(Path::new(".")))?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    builder.create(folder).at(folder)?;
     if sibling(path, "-wal").exists() {
         return Err(Error::rejected("snapshot_lock_wal_present"));
     }
@@ -104,12 +106,12 @@ fn ensure_lock_database(path: &Path) -> Result<()> {
             Ok(info) if info.is_file() => return Ok(()),
             Ok(_) => break,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error).at(path),
         }
         match durable::create_new(path) {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error).at(path),
         }
     }
     Err(Error::rejected("snapshot_lock_unavailable"))

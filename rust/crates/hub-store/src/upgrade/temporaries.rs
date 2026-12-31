@@ -4,9 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use super::files::{At, is_there, look, stage_identity};
+use super::files::{is_there, look, stage_identity};
 use super::{previous_file, require_offline};
 use crate::locks::{LockOptions, acquire_file_locks};
+use crate::log::At;
 use crate::paths::MEMORY_FILE;
 use crate::snapshot::is_snapshot_id;
 use crate::{Result, durable};

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hub_js::JsValue;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use super::{
@@ -15,8 +15,9 @@ use super::{
 };
 use crate::chat::bridge::{BridgeOptions, run_chat_bridge};
 use crate::chat::hook::{HookCall, HookHost, local_chat_hook};
+use crate::chat::line::{Key, LineEditor};
 use crate::chat::terminal::{ChatOptions, Ingest, Terminal, TerminalSignal, run_chat_terminal};
-use crate::chat::tui::console::{VirtualOutput, size};
+use crate::chat::tui::console::{RawMode, VirtualOutput, size};
 use crate::chat::tui::{Host, HostEvent, TuiOptions, passes_through, run_chat_tui, run_native};
 use crate::config::gateway_launch;
 use crate::consumption::ConsumptionClient;
@@ -250,11 +251,14 @@ fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
         .map_err(|error| Error(error.to_string()))?;
     #[cfg(unix)]
     {
+        use crate::chat::tui::console::Cooked;
         use tokio::signal::unix::{SignalKind, signal};
         let listen = |kind| signal(kind).map_err(|error| Error(error.to_string()));
         let mut resized = listen(SignalKind::window_change())?;
         let mut terminate = listen(SignalKind::terminate())?;
         let mut hangup = listen(SignalKind::hangup())?;
+        let mut interrupt = listen(SignalKind::interrupt())?;
+        let cooked = Cooked::capture().map_err(|error| Error(error.to_string()))?;
         tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
@@ -264,6 +268,8 @@ fn attend(events: mpsc::Sender<HostEvent>) -> Result<(), Error> {
                     }
                     _ = terminate.recv() => HostEvent::Terminate,
                     _ = hangup.recv() => HostEvent::Terminate,
+                    // Ctrl-C arrives as a key, so this one comes from another process.
+                    _ = interrupt.recv() => cooked.end_by(SignalKind::interrupt()),
                 };
                 if events.send(event).await.is_err() {
                     return;
@@ -325,18 +331,31 @@ pub(super) fn chat(arguments: &Arguments) -> Result<i32, Error> {
     })
 }
 
-fn terminal_signals() -> Result<mpsc::Receiver<TerminalSignal>, Error> {
+fn terminal_signals()
+-> Result<(mpsc::Sender<TerminalSignal>, mpsc::Receiver<TerminalSignal>), Error> {
     let (sender, signals) = mpsc::channel(4);
+    let raised = sender.clone();
     #[cfg(unix)]
     {
+        use crate::chat::tui::console::Cooked;
         use tokio::signal::unix::{SignalKind, signal};
         let listen = |kind| signal(kind).map_err(|error| Error(error.to_string()));
         let mut interrupt = listen(SignalKind::interrupt())?;
         let mut terminate = listen(SignalKind::terminate())?;
+        // A terminal is read in raw mode, so its Ctrl-C arrives as a key and this signal comes
+        // from another process.
+        let cooked = std::io::stdin()
+            .is_terminal()
+            .then(Cooked::capture)
+            .transpose()
+            .map_err(|error| Error(error.to_string()))?;
         tokio::spawn(async move {
             loop {
                 let found = tokio::select! {
-                    _ = interrupt.recv() => TerminalSignal::Interrupt,
+                    _ = interrupt.recv() => match &cooked {
+                        Some(cooked) => cooked.end_by(SignalKind::interrupt()),
+                        None => TerminalSignal::Interrupt,
+                    },
                     _ = terminate.recv() => TerminalSignal::Terminate,
                 };
                 if sender.send(found).await.is_err() {
@@ -353,7 +372,79 @@ fn terminal_signals() -> Result<mpsc::Receiver<TerminalSignal>, Error> {
             }
         }
     });
-    Ok(signals)
+    Ok((raised, signals))
+}
+
+type Typed = Box<dyn AsyncBufRead + Unpin + Send>;
+/// The modes of the terminal, restored when dropped.
+type Restored = Option<(RawMode, VirtualOutput)>;
+
+/// The lines the person writes and what restores the terminal. A terminal is read in raw mode, so
+/// Ctrl-C arrives as a key and a line has no limit.
+fn typed_input(signals: mpsc::Sender<TerminalSignal>) -> Result<(Typed, Restored), Error> {
+    if !std::io::stdin().is_terminal() {
+        return Ok((Box::new(BufReader::new(tokio::io::stdin())), None));
+    }
+    let failed = |error: std::io::Error| Error(error.to_string());
+    let raw = RawMode::enter_input().map_err(failed)?;
+    let output = VirtualOutput::enter().map_err(failed)?;
+    let (lines, mut written) = tokio::io::duplex(65_536);
+    tokio::spawn(async move {
+        let mut keyboard = tokio::io::stdin();
+        let mut editor = LineEditor::default();
+        let mut read = [0; 4096];
+        loop {
+            let count = match keyboard.read(&mut read).await {
+                Ok(count) if count > 0 => count,
+                _ => return,
+            };
+            let columns = size().map_or(80, |(columns, _)| usize::from(columns));
+            let fed = editor.feed(read.get(..count).unwrap_or_default(), columns);
+            if !fed.echo.is_empty() {
+                write_to(std::io::stdout().lock(), fed.echo.as_bytes());
+            }
+            for key in fed.keys {
+                match key {
+                    Key::Line(line) => {
+                        let line = format!("{line}\n");
+                        if written.write_all(line.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                    Key::Interrupt => {
+                        if signals.send(TerminalSignal::Interrupt).await.is_err() {
+                            return;
+                        }
+                    }
+                    // Dropping the writer ends the input.
+                    Key::End => return,
+                    Key::Suspend => suspend(),
+                }
+            }
+        }
+    });
+    Ok((Box::new(BufReader::new(lines)), Some((raw, output))))
+}
+
+/// Stops the process group as the terminal does for Ctrl-Z, with the terminal as it was.
+fn suspend() {
+    #[cfg(unix)]
+    {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let stdin = std::io::stdin();
+        let Ok(raw) = tcgetattr(&stdin) else {
+            return;
+        };
+        let mut cooked = raw.clone();
+        cooked.local_modes.insert(
+            rustix::termios::LocalModes::ICANON
+                | rustix::termios::LocalModes::ECHO
+                | rustix::termios::LocalModes::ISIG,
+        );
+        let _ = tcsetattr(&stdin, OptionalActions::Now, &cooked);
+        let _ = rustix::process::kill_current_process_group(rustix::process::Signal::TSTP);
+        let _ = tcsetattr(&stdin, OptionalActions::Now, &raw);
+    }
 }
 
 pub(super) fn chat_protocol(arguments: &Arguments) -> Result<i32, Error> {
@@ -384,9 +475,11 @@ pub(super) fn chat_protocol(arguments: &Arguments) -> Result<i32, Error> {
             env: environment(),
             ingest: Some(ingest),
         };
+        let (raised, signals) = terminal_signals()?;
+        let (input, _restored) = typed_input(raised)?;
         let terminal = Terminal {
-            input: BufReader::new(tokio::io::stdin()),
-            signals: terminal_signals()?,
+            input,
+            signals,
             output: Arc::new(|line| write_to(std::io::stdout().lock(), line.as_bytes())),
             errors: Arc::new(|line| write_to(std::io::stderr().lock(), line.as_bytes())),
             interactive: std::io::stdin().is_terminal(),

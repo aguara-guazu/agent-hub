@@ -13,13 +13,14 @@ use hub_js::{JsValue, parse_date};
 use serde_json::{Value, json};
 use tokio::time::{MissedTickBehavior, interval};
 
-use super::allowance::{Allowance, Ingested, observation};
+use super::allowance::{Allowance, Ingested, Transition, observation};
 use super::chat::Chat;
 use super::consumption::{self, BATCH, Batch, PROGRAMS};
 use super::operations::Clients;
 use super::quota::QuotaChange;
 use super::room::{Asker, Room, id_of, open};
 use super::spending::{self, Group, RANGES, Range, Scope};
+use super::teams::Teams;
 use crate::caller::AgentContext;
 use crate::cancel::{Cancel, CancelHandle};
 use crate::data::{Data, js, object as value};
@@ -242,7 +243,7 @@ impl Report {
         room: &Room<'_, '_>,
         provider: &str,
         sources: &[&str],
-    ) -> Result<(JsValue, bool)> {
+    ) -> Result<(JsValue, Vec<Transition>)> {
         let (binding, seen) = (&self.input["binding"], &self.input["observation"]);
         let of = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
         let id = of(binding, "binding_id");
@@ -262,7 +263,7 @@ impl Report {
         for change in changes(&done) {
             room.tell_quota(&change)?;
         }
-        Ok((done.told(), !done.transitions.is_empty()))
+        Ok((done.told(), done.transitions))
     }
 }
 
@@ -311,14 +312,16 @@ fn changes(done: &Ingested) -> Vec<QuotaChange> {
 pub struct Usage {
     chat: Chat,
     clients: Arc<dyn Clients>,
+    teams: Teams,
     cleaning: Mutex<Option<CancelHandle>>,
 }
 
 impl Usage {
-    pub fn new(chat: Chat, clients: Arc<dyn Clients>) -> Self {
+    pub fn new(chat: Chat, clients: Arc<dyn Clients>, teams: Teams) -> Self {
         Self {
             chat,
             clients,
+            teams,
             cleaning: Mutex::default(),
         }
     }
@@ -471,13 +474,21 @@ impl Usage {
                 report.own_session(room)?;
             }
             match report.of("action") {
-                "bind" => Ok((report.bind(room, provider)?, false)),
+                "bind" => Ok((report.bind(room, provider)?, Vec::new())),
                 _ => report.observe(room, provider, sources),
             }
         });
         let (answer, moved) = done.await?;
-        if moved {
+        if !moved.is_empty() {
             self.chat.changed();
+            // Whoever tells what it uses does not wait for the agents that go on because of it.
+            let teams = self.teams.clone();
+            tokio::spawn(async move {
+                if let Err(error) = teams.quota_changed(&moved).await {
+                    let line = format!("[fleet-recovery] {error}");
+                    teams.log(&line);
+                }
+            });
         }
         Ok(answer)
     }

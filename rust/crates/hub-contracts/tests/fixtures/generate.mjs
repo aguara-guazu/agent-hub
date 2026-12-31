@@ -1,5 +1,6 @@
 // Records what the TypeScript reference answers for synthetic inputs. Needs `npm run build`.
 // node rust/crates/hub-contracts/tests/fixtures/generate.mjs
+import { createRequire } from "node:module"
 import process from "node:process"
 import { URL } from "node:url"
 import { writeFile } from "node:fs/promises"
@@ -11,6 +12,8 @@ const memory = await load("packages/memory/dist/contracts.js")
 const shared = await load("packages/shared/dist/index.js")
 const assistants = await load("packages/shared/dist/assistants.js")
 const modules = await load("packages/shared/dist/modules/index.js")
+
+const { z } = createRequire(new URL("packages/memory/package.json", root))("zod")
 
 const SYSTEM_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
 const UUID = "11111111-2222-4333-8444-555555555555"
@@ -62,6 +65,11 @@ const URLS = [
 ]
 
 const EXTRA = {
+  unions: [
+    { kind: ["A"] }, { kind: ["a", "b", "c"] }, { kind: ["A", "b", "c"] }, { kind: ["A", "B"] }, { kind: [1, "A"] }, { revision: "A".repeat(64) }, { revision: "VIRTUAL" },
+    { runs: { read: true, ids: [] } }, { runs: { read: true, ids: ["x", UUID, "y"] } }, { runs: { read: false, all: true } }, { runs: { read: true, all: true, id: "x" } },
+    { runs: { read: true, ids: [UUID], all: true } }, { runs: { read: 1, ids: [] } },
+  ],
   importInput: [{ original: null }, { original: 0 }, { url: "abc" }, { url: "http://" }, { url: "  https://a.b  " }, { text: repeat("a", 100001) }, ...URLS.map(url => ({ url }))],
   searchInput: [{ limit: "101" }, { limit: [] }, { limit: ["5"] }, { limit: null }, { limit: true }, { limit: {} }, { offset: "-1" }, { offset: "1000001" }, { limit: "1.5" }],
   fields: [[{ key: "a", label: "A", type: "text" }, { key: "a", label: "B", type: "number" }], [{ key: "A", label: "A", type: "text" }, { key: "A", label: "B", type: "text" }], fill({ key: "a", label: "A", type: "text" }, 65)],
@@ -74,6 +82,10 @@ const EXTRA = {
 
 const PERSON = { external_id: "p1", name: "Persona sintética" }
 const BASES = {
+  unions: [
+    { generation: UUID, revision: "a".repeat(40), kind: "word", since: "2026-12-29", runs: { read: false, ids: [UUID] } },
+    { generation: "none", revision: "virtual", kind: ["word"], since: "2026-12-29T10:00:00Z", runs: { read: true, all: true, id: UUID } },
+  ],
   id: [UUID], kind: ["project"], instant: ["2026-12-29T10:00:00-03:00"], jsonObject: [{ a: [1, { b: null }] }],
   fields: [[{ key: "name", label: " Nombre ", type: "text" }]],
   entityInput: [{ kind: "project", title: "  Proyecto  " }, { kind: "note", title: "t", data: { z: 1, a: 2 }, project_ids: [UUID], allow_duplicate: true, assigned_project_override: "motivo suficiente" }],
@@ -95,7 +107,21 @@ const BASES = {
   consumptionEvent: [{ dedupe_key: "k", hub_session_id: "h", native_session_id: "n", cli_kind: "kiro", model: "m", occurred_at: "2026-12-29T10:00:00.000Z", unit: "credits", input: 0, output: 1.5, cache_write: 0, cache_write_1h: 0, cache_read: 0, credits: 2, context_tokens: null, context_window: 10, context_pct: 5.5, compaction: false, model_calls: 1, breakdown: { model: 1.25, unknown: 0.75 }, source: "acp" }],
 }
 
+/** Unions as 1.0.1 writes them inside the inputs of its operations. */
+const word = z.string().regex(/^[a-z_]{1,40}$/)
+const unions = z.object({
+  generation: z.union([memory.id, z.literal("none")]).optional(),
+  revision: z.union([z.string().regex(/^[a-f0-9]{40,64}$/i), z.literal("virtual")]).optional(),
+  kind: z.union([word, z.array(word).max(2)]).optional(),
+  since: z.union([memory.instant, z.iso.date()]).optional(),
+  runs: z.union([
+    z.object({ read: z.boolean(), ids: z.array(memory.id).min(1).max(2) }).strict(),
+    z.object({ read: z.literal(true), all: z.literal(true), id: memory.id.optional() }).strict(),
+  ]).optional(),
+}).strict()
+
 const schemas = {
+  unions,
   id: memory.id, kind: memory.kindSchema, instant: memory.instant, jsonObject: memory.jsonObject, fields: memory.fieldsSchema,
   entityInput: memory.entityInput, entityPatch: memory.entityPatch, linkInput: memory.linkInput, participantInput: memory.participantInput,
   fragmentInput: memory.fragmentInput, importInput: memory.importInput, searchInput: memory.searchInput, recordInput: memory.recordInput,

@@ -23,6 +23,7 @@ use hub_memory::service::admission::{Admission, Work};
 use hub_memory::service::revisions::Revisions;
 use hub_memory::service::{Config, Memory, Open, ROUTES, Wiring};
 use hub_memory::skills::Skills;
+use hub_memory::stop::Arrival;
 use hub_memory::{
     Body, Busy, Call, Cancel, Clock, Doors, Host, Module, Reply, Request, Response, Route, Signals,
     Switches, SystemClock,
@@ -103,6 +104,7 @@ fn config_with(folder: &Path, switches: Arc<dyn Switches>, engines: Arc<Machine>
             ..SnapshotOptions::default()
         },
         engines,
+        arrival: Arrival::default(),
     }
 }
 

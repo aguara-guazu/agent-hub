@@ -2,6 +2,8 @@
 
 use std::cell::Cell;
 use std::io::{BufRead, IsTerminal, Write};
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hub_js::JsValue;
@@ -11,7 +13,11 @@ use super::{Arguments, EXIT_ERROR, EXIT_OK, say, variable, warn};
 use crate::Error;
 use crate::adapters::{Applied, sweep_stale_temporaries};
 use crate::app::{DaemonApp, Pass, SyncReport, diff_for, normalize_tool_name};
+#[cfg(unix)]
+use crate::chat::line::{Key, LineEditor};
 use crate::chat::tui::console::HiddenInput;
+#[cfg(unix)]
+use crate::chat::tui::console::{Cooked, RawMode};
 use crate::consumption::{Sources, run_consumption_collectors};
 use crate::js::field;
 use crate::sync::Source;
@@ -155,6 +161,10 @@ fn ask(question: &str, secret: bool) -> Result<String, Error> {
     let mut output = std::io::stdout().lock();
     let _ = write!(output, "{question}").and_then(|()| output.flush());
     let terminal = std::io::stdin().is_terminal();
+    #[cfg(unix)]
+    if secret && terminal {
+        return ask_secret();
+    }
     let hidden = (secret && terminal)
         .then(HiddenInput::enter)
         .transpose()
@@ -170,6 +180,74 @@ fn ask(question: &str, secret: bool) -> Result<String, Error> {
     }
     line.truncate(line.trim_end_matches(['\r', '\n']).len());
     Ok(line)
+}
+
+/// A line read in raw mode without echo, so it has no limit and Ctrl-C leaves the terminal as it
+/// was.
+#[cfg(unix)]
+fn ask_secret() -> Result<String, Error> {
+    use std::io::Read;
+    use tokio::signal::unix::SignalKind;
+
+    let failed = |error: std::io::Error| Error(error.to_string());
+    let cooked = Arc::new(Cooked::capture().map_err(failed)?);
+    restore_when_signalled(cooked.clone()).map_err(failed)?;
+    let raw = RawMode::enter_input().map_err(failed)?;
+    let mut keyboard = std::io::stdin().lock();
+    let mut editor = LineEditor::default();
+    let mut read = [0; 1024];
+    let answer = loop {
+        let count = keyboard.read(&mut read).map_err(failed)?;
+        if count == 0 {
+            break Some(String::new());
+        }
+        let fed = editor.feed(read.get(..count).unwrap_or_default(), usize::MAX);
+        let found = fed.keys.into_iter().find_map(|key| match key {
+            Key::Line(line) => Some(Some(line)),
+            Key::End => Some(Some(String::new())),
+            Key::Interrupt => Some(None),
+            Key::Suspend => None,
+        });
+        if let Some(found) = found {
+            break found;
+        }
+    };
+    drop(raw);
+    let _ = writeln!(std::io::stdout());
+    match answer {
+        Some(line) => Ok(line),
+        // The process ends by the signal the key stands for.
+        None => cooked.end_by(SignalKind::interrupt()),
+    }
+}
+
+/// Ends the process by SIGINT or SIGTERM with the terminal as it is now. The handlers stay for the
+/// rest of the process, so this is only for a command that ends after its question.
+#[cfg(unix)]
+fn restore_when_signalled(cooked: Arc<Cooked>) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    // The caller blocks its runtime while it reads, so the signals need one of their own.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (mut interrupt, mut terminate) = {
+        let _inside = runtime.enter();
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    std::thread::Builder::new().spawn(move || {
+        let kind = runtime.block_on(async {
+            tokio::select! {
+                _ = interrupt.recv() => SignalKind::interrupt(),
+                _ = terminate.recv() => SignalKind::terminate(),
+            }
+        });
+        cooked.end_by(kind)
+    })?;
+    Ok(())
 }
 
 pub(super) async fn enroll(app: &DaemonApp, arguments: &Arguments) -> Result<i32, Error> {

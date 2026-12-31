@@ -165,7 +165,19 @@ pub trait Template: Send + Sync {
         None
     }
 
-    fn render(&self, run: &RunContext, package: &RunPackage, synthesis: Option<&JsValue>) -> Draft;
+    /// `model` is the one that answered `synthesis`.
+    fn render(
+        &self,
+        run: &RunContext,
+        package: &RunPackage,
+        synthesis: Option<&JsValue>,
+        model: Option<&str>,
+    ) -> Draft;
+
+    /// Whether an answer has the form [`Template::synthesis`] asked for.
+    fn accepts(&self, _answer: &JsValue) -> bool {
+        true
+    }
 }
 
 pub type Templates = Vec<Arc<dyn Template>>;
@@ -280,15 +292,14 @@ pub trait Effects: Send + Sync {
     fn carryover_items(&self) -> Reply<'_, Vec<AttentionLine>, crate::Error>;
 }
 
-/// The teams the scheduler and the activation of a project move.
+/// What the schedules ask of the teams of the agents.
 pub trait Teams: Send + Sync {
-    /// Closes every open derived plan; the ids that stopped and those that stayed uncertain.
-    fn close_all_derived<'a>(&'a self, reason: &'a str) -> Reply<'a, JsValue, crate::Error>;
-    fn close_derived_for_project<'a>(
-        &'a self,
-        project: &'a str,
-        reason: &'a str,
-    ) -> Reply<'a, JsValue, crate::Error>;
-    fn ensure_project_leader<'a>(&'a self, project: &'a str) -> Reply<'a, (), crate::Error>;
-    fn retire_project_leader<'a>(&'a self, project: &'a str) -> Reply<'a, (), crate::Error>;
+    /// Gives the project a coordinator of its own.
+    fn lead<'a>(&'a self, project: &'a str) -> Reply<'a, ()>;
+
+    fn stop_leading<'a>(&'a self, project: &'a str) -> Reply<'a, ()>;
+
+    /// Closes the open derived plans, of one project or of all: `closed` and `failed` ids.
+    fn close_derived<'a>(&'a self, project: Option<&'a str>, reason: &'a str)
+    -> Reply<'a, JsValue>;
 }

@@ -29,11 +29,15 @@ fn plain(value: &JsValue) -> Value {
     serde_json::from_str(&stringify(value)).unwrap()
 }
 
-fn mode(path: &Path, bits: u32) {
-    #[cfg(not(unix))]
-    let _ = (path, bits);
-    #[cfg(unix)]
-    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(bits)).unwrap();
+#[cfg(unix)]
+fn mode(path: &Path, bits: u32) -> std::io::Result<()> {
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(bits))
+}
+
+/// There it only fails when nothing has that name.
+#[cfg(not(unix))]
+fn mode(path: &Path, _: u32) -> std::io::Result<()> {
+    fs::metadata(path).map(drop)
 }
 
 async fn run(store: &Store, root: &Path, name: &str, args: &[Value]) -> Result<Value, Error> {
@@ -83,7 +87,7 @@ async fn run(store: &Store, root: &Path, name: &str, args: &[Value]) -> Result<V
         }
         "lock" | "unlock" => {
             let bits = if name == "lock" { 0o500 } else { 0o700 };
-            mode(&memory.join("recordings").join(text(0)), bits);
+            mode(&memory.join("recordings").join(text(0)), bits)?;
             Value::Null
         }
         other => panic!("unknown step {other}"),
@@ -105,8 +109,9 @@ fn files(path: &Path, shown: &str, out: &mut Vec<Value>) {
         let label = format!("{shown}/{name}");
         #[cfg(unix)]
         let bits = std::os::unix::fs::PermissionsExt::mode(&found.permissions()) & 0o777;
+        // What Node tells there of a file that can be written.
         #[cfg(not(unix))]
-        let bits = 0;
+        let bits = 0o666;
         let content = (!found.is_dir()).then(|| fs::read_to_string(&inner).unwrap());
         out.push(json!([label, format!("{bits:o}"), content]));
         if found.is_dir() {

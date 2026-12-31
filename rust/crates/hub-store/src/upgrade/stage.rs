@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use hub_js::{JsValue, parse, stringify};
 
-use super::files::{At, fail, look, origin, stage_identity, stamp};
+use super::files::{fail, look, origin, stage_identity, stamp};
 use super::receipt::{Receipt, TEMPORARY, object, text};
 use super::{Meter, Upgrade, image, previous_file, stage_folder};
 use crate::engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
 use crate::locks::{LockProbe, probe_lock_state};
+use crate::log::At;
 use crate::migrations::{
     MigrationOptions, VersionState, migrate_file, read_versions, validate_versions,
 };

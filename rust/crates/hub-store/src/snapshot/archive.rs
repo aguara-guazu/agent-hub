@@ -7,6 +7,7 @@ use super::format::{
 use super::progress::{Progress, SnapshotProgress, Transfer};
 use crate::backup_key::{BackupAuthKey, backup_auth_keys};
 use crate::error::gzip_failure;
+use crate::log::At;
 use crate::platform::{stat_file, stat_path};
 use crate::vault::Vault;
 use crate::{Error, Result, durable};
@@ -104,7 +105,7 @@ pub(super) fn write_entry_observed(
     read: &mut dyn FnMut(u64),
 ) -> Result<Entry> {
     safe_entry_name(name)?;
-    let mut raw = Hashing::new(File::open(source)?);
+    let mut raw = Hashing::new(File::open(source).at(source)?);
     let mut encoder = zstd::stream::write::Encoder::new(Hashing::new(payload), ZSTD_LEVEL)?;
     chunks(&mut raw, |chunk| {
         read(chunk.len() as u64);

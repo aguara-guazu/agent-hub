@@ -1,5 +1,6 @@
 //! Room needed by a backup, as `projects/backup-space.ts` estimates it.
 
+use crate::log::At;
 use crate::platform::available_space;
 use crate::{Error, Result};
 use std::fs;
@@ -12,7 +13,7 @@ fn size(path: &Path, visited: &dyn Fn()) -> Result<u128> {
     let info = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error).at(path),
     };
     visited();
     if info.is_file() {
@@ -25,7 +26,7 @@ fn size(path: &Path, visited: &dyn Fn()) -> Result<u128> {
         });
     }
     let mut bytes = 0;
-    for entry in fs::read_dir(path)? {
+    for entry in fs::read_dir(path).at(path)? {
         bytes += size(&entry?.path(), visited)?;
     }
     Ok(bytes)

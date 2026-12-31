@@ -850,7 +850,7 @@ fn visit() -> Vec<Key> {
 }
 
 fn terminated() -> Vec<Key> {
-    vec![Key::After("PASTED", ""), Key::Terminate(2500)]
+    vec![Key::After("PASTED", ""), Key::Terminate(6000)]
 }
 
 fn fake_claude(directory: &Path) -> PathBuf {
@@ -1205,5 +1205,96 @@ async fn the_connected_terminal_of_the_binary_matches_the_reference() {
         results.push(record);
     }
     assert_eq!(results[1], results[0]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Keys through `chat-protocol` in a terminal of its own, on each command line: what the CLI was
+/// prompted with, the signals it got and the exit code.
+fn protocol_keys(directory: &Path, bin: &Path, ported: bool) -> (Vec<String>, usize, u32) {
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    let node = String::from_utf8(node.stdout).unwrap().trim().to_owned();
+    let mut command = if ported {
+        CommandBuilder::new(env!("CARGO_BIN_EXE_agenthub-daemon"))
+    } else {
+        let mut command = CommandBuilder::new(&node);
+        command.arg(manifest().join("../../../packages/daemon/dist/cli.js"));
+        command
+    };
+    command.args(["chat-protocol", "--agent", "agent-1", "--state-dir"]);
+    command.arg(directory);
+    command.cwd(directory);
+    command.env_clear();
+    command.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    command.env("HOME", directory.join("home"));
+    command.env("TERM", "xterm-256color");
+    let pair = native_pty_system().openpty(pty_size()).unwrap();
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let output = collect(pair.master.try_clone_reader().unwrap());
+    let mut keys = pair.master.take_writer().unwrap();
+    let mut press = |typed: &str| {
+        keys.write_all(typed.as_bytes()).unwrap();
+        keys.flush().unwrap();
+    };
+    wait_for(&output, "/exit para cerrar.", 1);
+    press(&format!("{}\r", "a".repeat(3000)));
+    wait_for(&output, "turn 1", 1);
+    press("hold\r");
+    wait_for(&output, "holding", 1);
+    press("\u{3}");
+    wait_for(&output, "Turno cancelado", 1);
+    press("par");
+    std::thread::sleep(Duration::from_millis(200));
+    press("\u{3}");
+    wait_for(&output, "Turno cancelado", 2);
+    press("cial\r");
+    wait_for(&output, "turn 2", 1);
+    // An insertion in the middle, an erasure and a line taken back from the history.
+    press("hoax\u{7f}\u{1b}[Dl\r");
+    wait_for(&output, "turn 3", 1);
+    press("\u{1b}[A\r");
+    wait_for(&output, "turn 4", 1);
+    press("\u{4}");
+    let code = child.wait().unwrap().exit_code();
+    let received = lines(&directory.join("cli.jsonl"));
+    let prompted = received
+        .iter()
+        .filter_map(|line| line["params"]["prompt"][0]["text"].as_str())
+        .filter_map(|text| text.rsplit('\n').next())
+        .map(str::to_owned)
+        .collect();
+    let signals = received
+        .iter()
+        .filter(|line| !line["signal"].is_null())
+        .count();
+    (prompted, signals, code)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_keys_of_the_connected_terminal_match_the_reference() {
+    let base = std::env::temp_dir().join(format!("hub-protocol-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let broker = Broker::start();
+    let mut results = Vec::new();
+    for ported in [false, true] {
+        let directory = base.join(format!("{ported}"));
+        std::fs::create_dir_all(directory.join("home")).unwrap();
+        let bin = fake_bin(&directory);
+        state(&directory, &broker, "gemini_cli");
+        broker.script(&json!({})).await;
+        let observed = tokio::task::block_in_place(|| protocol_keys(&directory, &bin, ported));
+        broker.log().await;
+        results.push(observed);
+    }
+    assert_eq!(results[1], results[0]);
+    let long = "a".repeat(3000);
+    let expected = [&long, "hold", "parcial", "hola", "hola"];
+    assert_eq!(results[1].0, expected);
     let _ = std::fs::remove_dir_all(base);
 }

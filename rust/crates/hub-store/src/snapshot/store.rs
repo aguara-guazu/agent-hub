@@ -20,6 +20,7 @@ use crate::locks::{
     LockOptions, acquire_file_lock, acquire_shared_locks, lock_file_identity, lock_owner,
     recording_activity_path, recordings_lock_path,
 };
+use crate::log::At;
 use crate::paths::MEMORY_FILE;
 use crate::platform::stat_path;
 use crate::process::alive;
@@ -926,10 +927,11 @@ impl SnapshotStore {
     }
 
     fn list_verified(&self) -> Result<Vec<Listed>> {
-        let entries = match fs::read_dir(self.backups()) {
+        let backups = self.backups();
+        let entries = match fs::read_dir(&backups) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error).at(&backups),
         };
         let mut names = Vec::new();
         for entry in entries {

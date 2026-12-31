@@ -13,10 +13,13 @@ use common::{context, fixtures, repository};
 use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, parse, parse_date, stringify};
+use hub_memory::schedules::activation::{Activations, Session, Sessions};
 use hub_memory::schedules::admin::{Admin, Waker};
 use hub_memory::schedules::contract::{
-    Availabilities, Availability, DecisionRequest, DeliveryReceipt, Effects, Refusal, Templates,
+    Availabilities, Availability, DecisionRequest, DeliveryReceipt, Effects, Refusal, Teams,
+    Templates,
 };
+use hub_memory::schedules::git::{Git, Probe};
 use hub_memory::schedules::operations::Schedules;
 use hub_memory::schedules::templates::{CustomSynthesis, Reminder};
 use hub_memory::sql::{json as row_json, read, write};
@@ -34,6 +37,82 @@ struct World {
     automations_off: AtomicBool,
     availability: Mutex<Value>,
     woken: Mutex<Vec<String>>,
+    git: Mutex<serde_json::Map<String, Value>>,
+    sessions: Mutex<serde_json::Map<String, Value>>,
+    teams: Mutex<Vec<String>>,
+    teams_fail: AtomicBool,
+}
+
+/// Replies of a scripted git: by directory and arguments, or by arguments alone.
+impl Git for World {
+    fn run<'a>(&'a self, args: &'a [&'a str], directory: &'a Path) -> Reply<'a, Probe, Error> {
+        let table = self.git.lock().unwrap();
+        let line = args.join(" ");
+        let reply = table
+            .get(&format!("{}|{line}", directory.display()))
+            .or_else(|| table.get(&line));
+        let probe = reply.map_or_else(
+            || Probe {
+                code: Some(1),
+                stdout: String::new(),
+            },
+            |reply| Probe {
+                code: reply["code"].as_i64().map(|code| code as i32),
+                stdout: reply["stdout"].as_str().unwrap_or_default().to_owned(),
+            },
+        );
+        Box::pin(async { Ok(probe) })
+    }
+}
+
+impl Sessions for World {
+    fn session<'a>(
+        &'a self,
+        agent: &'a AgentContext,
+        _: Option<&'a str>,
+    ) -> Reply<'a, Option<Session>, Error> {
+        let table = self.sessions.lock().unwrap();
+        let session = table.get(&agent.agent_id).map(|row| Session {
+            id: row["id"].as_str().unwrap().to_owned(),
+            channel_id: row["channel_id"].as_str().unwrap().to_owned(),
+            left: !row["closed_at"].is_null(),
+        });
+        Box::pin(async { Ok(session) })
+    }
+}
+
+impl World {
+    fn team(&self, line: String) -> Result<(), ContractError> {
+        self.teams.lock().unwrap().push(line);
+        match self.teams_fail.load(Ordering::SeqCst) {
+            true => Err(ContractError::internal()),
+            false => Ok(()),
+        }
+    }
+}
+
+impl Teams for World {
+    fn lead<'a>(&'a self, project: &'a str) -> Reply<'a, ()> {
+        let answer = self.team(format!("lead {project}"));
+        Box::pin(async { answer })
+    }
+    fn stop_leading<'a>(&'a self, project: &'a str) -> Reply<'a, ()> {
+        self.teams.lock().unwrap().push(format!("stop {project}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn close_derived<'a>(
+        &'a self,
+        project: Option<&'a str>,
+        reason: &'a str,
+    ) -> Reply<'a, JsValue> {
+        let project = project.unwrap_or("all");
+        self.teams
+            .lock()
+            .unwrap()
+            .push(format!("close {project} {reason}"));
+        let none = JsValue::from(&json!({ "closed": [], "failed": [] }));
+        Box::pin(async { Ok(none) })
+    }
 }
 
 impl Clock for World {
@@ -189,8 +268,14 @@ fn fill(answers: &[Value], value: &Value) -> Value {
 
 fn failure(error: &ContractError) -> Value {
     let mut answer = json!({ "status": error.status, "detail": error.message });
-    if let Some(code) = &error.code {
-        answer["code"] = json!(code);
+    for (name, value) in [
+        ("code", &error.code),
+        ("field", &error.field),
+        ("reason", &error.reason),
+    ] {
+        if let Some(value) = value {
+            answer[name] = json!(value);
+        }
     }
     answer
 }
@@ -238,13 +323,21 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
             store: store.clone(),
         }),
     ];
-    let schedules = Arc::new(Schedules::new(Admin {
+    let admin = Admin {
         store: store.clone(),
         templates: Arc::new(templates),
         effects: Some(world.clone()),
         zone: Arc::new(move || zone.to_owned()),
         waker: world.clone(),
-    }));
+    };
+    let activations = Activations {
+        store: store.clone(),
+        sessions: world.clone(),
+        teams: Some(world.clone()),
+        admin: admin.clone(),
+        git: world.clone(),
+    };
+    let schedules = Arc::new(Schedules::new(admin, activations));
     let modules: Vec<Arc<dyn Module>> = vec![schedules];
     // The registry keeps the module on, so that the admission of the module itself is reached.
     let registry = Registry::new(modules, Arc::new(store), Arc::new(Admitted), || {}).unwrap();
@@ -264,6 +357,15 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
                 .unwrap();
         } else if let Some(on) = step["automations"].as_bool() {
             world.automations_off.store(!on, Ordering::SeqCst);
+        } else if let Some(replies) = step["git"].as_object() {
+            world.git.lock().unwrap().extend(replies.clone());
+        } else if let Some(known) = step["sessions"].as_object() {
+            world.sessions.lock().unwrap().extend(known.clone());
+        } else if let Some(fail) = step["teams_fail"].as_bool() {
+            world.teams_fail.store(fail, Ordering::SeqCst);
+        } else if step["teams"] == true {
+            let log = world.teams.lock().unwrap().drain(..).collect::<Vec<_>>();
+            answer = JsValue::from(&json!({ "teams": log }));
         } else if let Some(said) = step.get("availability") {
             *world.availability.lock().unwrap() = said.clone();
         } else if let Some(tool) = step["tool"].as_str() {
@@ -315,6 +417,10 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
         "schedule_constraints",
         "schedule_artifacts",
         "schedule_deliveries",
+        "project_automation",
+        "project_delegations",
+        "project_repositories",
+        "push_candidates",
     ] {
         let rows = read(&db, move |sql| {
             let rows = sql.query(&format!("SELECT * FROM {table} ORDER BY rowid"), &[])?;
@@ -356,6 +462,29 @@ fn numbered(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Replaces the instants `now()` of SQL writes, which follow the real clock on both sides.
+fn unclocked(lines: Vec<String>) -> Vec<String> {
+    const HOUR_MS: i64 = 3_600_000;
+    let pattern = Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").unwrap();
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut out = line.clone();
+            for found in pattern.find_iter(&line) {
+                let at = &line[found.range()];
+                if parse_date(at).is_some_and(|at| (at - real).abs() < HOUR_MS) {
+                    out = out.replace(at, "now");
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 async fn compare(steps: &[Value], zone: &'static str) {
     let folder = std::env::temp_dir().join(format!("hub-schedules-{}", uuid::Uuid::new_v4()));
     let (mine, theirs) = (folder.join("rust"), folder.join("reference"));
@@ -382,8 +511,8 @@ async fn compare(steps: &[Value], zone: &'static str) {
         .map(|line| stringify(&parse(line).unwrap()))
         .collect();
     let (ours, expected) = (
-        numbered(&ours(&mine, steps, zone).await),
-        numbered(&expected),
+        unclocked(numbered(&ours(&mine, steps, zone).await)),
+        unclocked(numbered(&expected)),
     );
     std::fs::remove_dir_all(&folder).unwrap();
     for (at, (ours, expected)) in ours.iter().zip(&expected).enumerate() {
@@ -708,6 +837,309 @@ fn steps() -> Vec<Value> {
     step(fill_up("bbbbbbbb", "agent-other", format!("100-({live})")));
     step(create(&two, reminder("q2", "cupo total", daily.clone())));
     steps
+}
+
+const CHANNEL: &str = "55555555-5555-4555-8555-555555555555";
+const ELSEWHERE: &str = "66666666-6666-4666-8666-666666666666";
+const DELTA: &str = "77777777-7777-4777-8777-777777777777";
+const REPOSITORY_ID: &str = "88888888-8888-4888-8888-888888888888";
+
+/// Activation, repositories and push candidates over scripted git replies.
+fn automation_steps(first: &str, second: &str) -> Vec<Value> {
+    let one = json!({ "agent_id": "agent-one", "cli_kind": "claude_code", "client": "claude", "session_id": "session-one" });
+    let two = json!({ "agent_id": "agent-two", "cli_kind": "kiro", "client": "kiro", "session_id": "session-two" });
+    let run = json!({ "agent_id": "agent-run", "cli_kind": "schedule", "client": "claude", "session_id": "run" });
+    let mut steps = vec![
+        json!({ "clock": "2026-09-04T13:20:07.000Z" }),
+        json!({ "sql": format!("INSERT INTO entities(id,kind,title) VALUES('{PROJECT}','project','Alfa'),('{OTHER}','company','Beta'),('{DELTA}','project','Delta')") }),
+        json!({ "sql": format!("INSERT INTO chat_channels(id,project_id,scope_key,name) VALUES('{CHANNEL}','{PROJECT}','one','Canal'),('{ELSEWHERE}','{DELTA}','two','Ajeno')") }),
+        json!({ "sessions": { "agent-one": { "id": "s-one", "channel_id": CHANNEL }, "agent-two": { "id": "s-two", "channel_id": ELSEWHERE } } }),
+    ];
+    let mut step = |value: Value| {
+        steps.push(value);
+        format!("@{}", steps.len() - 1)
+    };
+    let ok = |stdout: &str| json!({ "code": 0, "stdout": stdout });
+    let url = "https://example.test/alfa.git";
+    let sha = "a".repeat(40);
+    let other = "b".repeat(40);
+    let top = |path: &str| format!("{path}|rev-parse --show-toplevel");
+    step(json!({ "git": {
+        top(first): ok(&format!("{first}\n")),
+        top(second): ok(&format!("{second}\n")),
+        "remote get-url --all origin": ok(&format!("{url}\n")),
+        "remote get-url --push --all origin": ok(&format!("{url}\n")),
+        "remote get-url --all doble": ok("https://example.test/a.git\nhttps://example.test/b.git\n"),
+        "remote get-url --push --all doble": ok("https://example.test/a.git\n"),
+        "remote get-url --all claro": ok("http://example.test/a.git\n"),
+        "remote get-url --push --all claro": ok("http://example.test/a.git\n"),
+        "remote get-url --all secreto": ok("https://u:p@example.test/a.git\n"),
+        "remote get-url --push --all secreto": ok("https://u:p@example.test/a.git\n"),
+        "remote get-url --all corto": ok("git@example.test:grupo/alfa.git\n"),
+        "remote get-url --push --all corto": ok("git@example.test:grupo/alfa.git\n"),
+        "remote get-url --all mudo": ok("ssh://git@example.test/mudo.git\n"),
+        "remote get-url --push --all mudo": ok("ssh://git@example.test/mudo.git\n"),
+        format!("ls-remote --symref {url} HEAD"): ok(&format!("ref: refs/heads/main\tHEAD\n{sha}\tHEAD\n")),
+        "ls-remote --symref git@example.test:grupo/alfa.git HEAD": ok(&format!("ref: refs/heads/trunk\tHEAD\n{sha}\tHEAD\n")),
+        "for-each-ref --format=%(refname:short) refs/heads/": ok("main\nfeature/x\n\n"),
+    } }));
+    let http = |method: &str, path: String, body: Value| json!({ "http": format!("{method} /api/memory/projects/{path}"), "body": body });
+    let get = |path: String| json!({ "http": format!("GET /api/memory/projects/{path}") });
+    let repositories = format!("{PROJECT}/repositories");
+    let entry = |path: &str, remote: Option<&str>, branches: Value| {
+        let mut entry = json!({ "repo_path": path, "allowed_branches": branches });
+        if let Some(remote) = remote {
+            entry["remote_name"] = json!(remote);
+        }
+        entry
+    };
+    step(get(format!("{PROJECT}/automation")));
+    step(get(format!("{NOTHING}/automation")));
+    step(get(format!("{OTHER}/automation")));
+    step(get("nada/automation".into()));
+    for (path, remote, branches) in [
+        ("relativo", None, json!(["feature/*"])),
+        ("/no/existe/nunca", None, json!(["feature/*"])),
+        (first, Some("-x"), json!(["feature/*"])),
+        (first, Some("doble"), json!(["feature/*"])),
+        (first, Some("claro"), json!(["feature/*"])),
+        (first, Some("secreto"), json!(["feature/*"])),
+        (first, Some("mudo"), json!(["feature/*"])),
+        (first, Some("nadie"), json!(["feature/*"])),
+        (first, None, json!([])),
+        (first, None, json!(["main"])),
+        (first, None, json!(["ma/*", "*"])),
+        (first, None, json!(["ok", "a..b"])),
+        (first, None, json!(["x.lock"])),
+        (first, None, json!(["release/"])),
+    ] {
+        step(http(
+            "POST",
+            repositories.clone(),
+            entry(path, remote, branches),
+        ));
+    }
+    step(http(
+        "POST",
+        repositories.clone(),
+        json!({ "repo_path": first }),
+    ));
+    step(http(
+        "POST",
+        format!("{NOTHING}/repositories"),
+        entry(first, None, json!(["feature/*"])),
+    ));
+    step(http(
+        "POST",
+        repositories.clone(),
+        entry(first, None, json!(["feature/*", "release", "release"])),
+    ));
+    step(
+        json!({ "sql": format!("UPDATE project_repositories SET id='{REPOSITORY_ID}', created_at='2026-09-01T00:00:00.000Z'") }),
+    );
+    step(http(
+        "PUT",
+        format!("{repositories}/{REPOSITORY_ID}"),
+        json!({ "allowed_branches": ["feature/*"] }),
+    ));
+    step(http(
+        "PUT",
+        format!("{repositories}/{REPOSITORY_ID}"),
+        json!({ "allowed_branches": ["feature/*"], "remote_name": "corto" }),
+    ));
+    step(http(
+        "PUT",
+        format!("{repositories}/{REPOSITORY_ID}"),
+        json!({ "allowed_branches": ["feature/*"], "remote_name": "origin" }),
+    ));
+    step(http(
+        "PUT",
+        format!("{repositories}/nada"),
+        json!({ "allowed_branches": ["feature/*"] }),
+    ));
+    step(get(format!("{repositories}/branches?repo_path={first}")));
+    step(get(format!("{repositories}/branches?repo_path={second}")));
+    step(get(format!("{repositories}/branches")));
+
+    let status = |agent: &Value, project: &str| json!({ "tool": "project_automation_status", "agent": agent, "args": { "project_id": project } });
+    let spec = json!({ "cli": "claude_code", "model": "modelo", "effort": "high" });
+    let document = json!({
+        "schema_version": 1,
+        "roster": { "coordinator": spec, "project_agent": { "cli": "kiro", "model": " otro " } },
+        "item_kinds": ["jira_worklog", "git_push"],
+        "repository_ids": [REPOSITORY_ID],
+        "limits": { "max_concurrent_plans": 2, "max_runtime_minutes": 60 },
+    });
+    let activate = |agent: &Value, extra: Value| {
+        let mut args = json!({ "project_id": PROJECT, "human_instruction": "Activa el proyecto", "expected_version": null, "delegation": document, "request_id": "r1" });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        json!({ "tool": "project_automation_activate", "agent": agent, "args": args })
+    };
+    let push = |agent: &Value, extra: Value| {
+        let mut args = json!({ "project_id": PROJECT, "repo_path": first, "branch": "feature/x", "local_sha": sha, "reason": "listo\n para   subir", "request_id": "p1" });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        json!({ "tool": "push_propose", "agent": agent, "args": args })
+    };
+    step(status(&one, PROJECT));
+    step(json!({ "tool": "project_automation_status", "args": {} }));
+    step(push(&one, json!({})));
+    step(activate(&run, json!({})));
+    step(activate(&one, json!({ "human_instruction": "   " })));
+    step(activate(&one, json!({ "expected_version": 3 })));
+    step(activate(&one, json!({ "project_id": NOTHING })));
+    step(activate(
+        &one,
+        json!({ "delegation": { "schema_version": "1" } }),
+    ));
+    step(activate(&one, json!({ "surplus": true })));
+    step(activate(
+        &one,
+        json!({ "delegation": { "schema_version": 1, "roster": { "coordinator": spec, "project_agent": spec }, "item_kinds": ["git_push"], "repository_ids": [NOTHING], "limits": { "max_concurrent_plans": 1, "max_runtime_minutes": 5 } } }),
+    ));
+    step(activate(
+        &one,
+        json!({ "channel": { "name": "Auto", "objective": "Seguir" } }),
+    ));
+    step(json!({ "teams": true }));
+    step(activate(
+        &one,
+        json!({ "expected_version": 1, "channel": { "name": "Auto", "objective": "Seguir" } }),
+    ));
+    step(json!({ "teams": true }));
+    step(activate(&one, json!({ "expected_version": 1 })));
+    step(json!({ "teams": true }));
+    step(json!({ "teams_fail": true }));
+    step(activate(
+        &one,
+        json!({ "expected_version": 2, "channel": { "name": "Auto", "objective": "Seguir" } }),
+    ));
+    step(json!({ "teams_fail": false }));
+    step(json!({ "teams": true }));
+    step(activate(
+        &two,
+        json!({ "expected_version": 2, "channel": { "name": "Auto", "objective": "Seguir" } }),
+    ));
+    step(json!({ "teams": true }));
+    step(status(&two, PROJECT));
+    step(http(
+        "DELETE",
+        format!("{repositories}/{REPOSITORY_ID}"),
+        json!(null),
+    ));
+    step(push(&run, json!({})));
+    step(push(&one, json!({ "repo_path": second })));
+    step(push(&one, json!({ "branch": "main" })));
+    step(push(&one, json!({ "branch": "otra" })));
+    step(push(&one, json!({ "branch": "feature/" })));
+    step(push(&one, json!({ "local_sha": "xyz" })));
+    step(push(&one, json!({})));
+    step(
+        json!({ "git": { format!("{first}|rev-parse --verify --quiet refs/heads/feature/x^{{commit}}"): ok(&format!("{sha}\n")) } }),
+    );
+    step(push(&one, json!({ "local_sha": other })));
+    step(push(&one, json!({})));
+    step(push(&two, json!({})));
+    step(
+        json!({ "git": { format!("{first}|rev-parse --verify --quiet refs/heads/feature/x^{{commit}}"): ok(&format!("{other}\n")) } }),
+    );
+    step(push(&two, json!({ "local_sha": other })));
+    step(status(&one, PROJECT));
+
+    let replace = |entries: Value, digest: String| {
+        http(
+            "PUT",
+            repositories.clone(),
+            json!({ "repositories": entries, "expected_ids_digest": digest }),
+        )
+    };
+    let seen = step(get(format!("{PROJECT}/automation")));
+    let digest = format!("{seen}.repositories_digest");
+    step(replace(json!([]), "0".repeat(64)));
+    step(replace(json!([]), "0".repeat(63)));
+    step(replace(json!([]), digest.clone()));
+    step(replace(
+        json!([
+            entry(first, None, json!(["feature/*"])),
+            entry(first, None, json!(["x"]))
+        ]),
+        digest.clone(),
+    ));
+    step(replace(
+        json!([
+            entry(first, None, json!(["feature/*"])),
+            entry(second, None, json!(["x"]))
+        ]),
+        digest.clone(),
+    ));
+    step(
+        json!({ "sql": format!("UPDATE project_repositories SET id='99999999-8888-4888-8888-888888888888' WHERE repo_path='{second}'") }),
+    );
+    step(get(format!("{PROJECT}/automation")));
+    step(http(
+        "DELETE",
+        format!("{repositories}/99999999-8888-4888-8888-888888888888"),
+        json!(null),
+    ));
+    step(http("DELETE", format!("{repositories}/nada"), json!(null)));
+
+    let put = |body: Value| http("PUT", format!("{PROJECT}/automation"), body);
+    let owner = |version: Value, channel: Value, extra: Value| {
+        let mut body = json!({ "enabled": true, "expected_version": version, "channel_id": channel, "document": document });
+        for (key, value) in extra.as_object().unwrap() {
+            match value {
+                Value::Null => drop(body.as_object_mut().unwrap().remove(key)),
+                value => body[key] = value.clone(),
+            }
+        }
+        put(body)
+    };
+    step(owner(json!(3), json!(ELSEWHERE), json!({})));
+    step(owner(json!(3), json!(null), json!({ "document": null })));
+    step(owner(
+        json!(3),
+        json!(null),
+        json!({ "document": { "schema_version": 2, "item_kinds": [] } }),
+    ));
+    step(owner(json!(1), json!(null), json!({})));
+    step(put(json!({ "enabled": true })));
+    step(owner(json!(3), json!(CHANNEL), json!({})));
+    step(json!({ "teams": true }));
+    // Switched off without revoking the version.
+    step(json!({ "sql": "UPDATE project_automation SET enabled=0" }));
+    step(push(&one, json!({})));
+    step(get(format!("{PROJECT}/automation")));
+    step(json!({ "sql": "UPDATE project_automation SET enabled=1" }));
+    step(put(
+        json!({ "enabled": false, "expected_version": 4, "channel_id": null }),
+    ));
+    step(json!({ "teams": true }));
+    step(put(
+        json!({ "enabled": false, "expected_version": null, "channel_id": null }),
+    ));
+    step(json!({ "teams": true }));
+    step(status(&one, PROJECT));
+    step(push(&one, json!({})));
+    step(activate(&one, json!({ "enabled": true })));
+    step(get(format!("{PROJECT}/automation")));
+    steps
+}
+
+#[tokio::test]
+async fn activations_match_the_reference() {
+    let folder = std::env::temp_dir().join(format!("hub-repositories-{}", uuid::Uuid::new_v4()));
+    let real = |name: &str| {
+        let path = folder.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let steps = automation_steps(&real("alfa"), &real("beta"));
+    compare(&steps, "America/Argentina/Buenos_Aires").await;
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[tokio::test]

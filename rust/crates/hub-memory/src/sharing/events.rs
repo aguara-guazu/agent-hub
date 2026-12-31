@@ -354,17 +354,20 @@ impl Book<'_, '_> {
         let who = self.identity()?;
         let me = who.public().id.clone();
         let agent_id = agent.map(|agent| agent.agent_id.as_str());
+        // Messages and receipts have no key: asking for none leaves the documents, of megabytes, unread.
         let rows = self.sql.query(
             "SELECT id,document,payload FROM shared_events
-             WHERE project_id=$1 AND payload->>'kind'='message' AND payload->>'expires_at'>now()
+             WHERE project_id=$1 AND payload->>'key' IS NULL
+             AND payload->>'kind'='message' AND payload->>'expires_at'>now()
              AND (payload->>'to_member' IS NULL OR payload->>'to_member'=$2 OR document->>'author'=$2)
              AND ($3 IS NULL OR payload->>'to_agent' IS NULL OR payload->>'to_agent'=$3 OR \
              (document->>'author'=$2 AND payload->>'agent'=$3))
-             ORDER BY seq DESC",
+             ORDER BY +seq DESC",
             &[project_id.into(), me.as_str().into(), agent_id.into()],
         )?;
         let receipts = self.sql.query(
-            "SELECT payload FROM shared_events WHERE project_id=$1 AND payload->>'kind'='receipt'
+            "SELECT payload FROM shared_events WHERE project_id=$1 AND payload->>'key' IS NULL
+             AND payload->>'kind'='receipt'
              AND document->>'author'=$2 AND payload->>'agent' IS $3",
             &[project_id.into(), me.as_str().into(), agent_id.into()],
         )?;
@@ -464,7 +467,8 @@ impl Book<'_, '_> {
         let agent_id = agent.map(|agent| agent.agent_id.as_str());
         let done = exists(
             self.sql,
-            "SELECT id FROM shared_events WHERE project_id=$1 AND payload->>'kind'='receipt'
+            "SELECT id FROM shared_events WHERE project_id=$1 AND payload->>'key' IS NULL
+             AND payload->>'kind'='receipt'
              AND payload->>'message'=$2 AND document->>'author'=$3 AND payload->>'agent' IS $4 \
              AND (payload->>'state'=$5 OR payload->>'state'='handled')",
             &[

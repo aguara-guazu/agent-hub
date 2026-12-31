@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod ai;
+pub mod assistants;
 pub mod caller;
 pub mod cancel;
 pub mod clis;
@@ -11,6 +12,7 @@ pub mod data;
 pub mod decisions;
 pub mod engines;
 pub mod error;
+pub mod interhub;
 pub mod jobs;
 pub mod log;
 pub mod module;
@@ -24,6 +26,7 @@ pub mod service;
 pub mod sharing;
 pub mod skills;
 pub mod sql;
+pub mod stop;
 pub mod store;
 pub mod system;
 pub mod transcriptions;

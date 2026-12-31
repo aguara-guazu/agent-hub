@@ -1,6 +1,7 @@
 //! Restore markers and journals that keep a database closed while a restore is pending.
 
 use crate::durable;
+use crate::log::At;
 use crate::paths::{database_lock_path, resolve};
 use crate::{Error, Result};
 use hub_js::JsValue;
@@ -141,7 +142,7 @@ fn entries(directory: &Path) -> Result<Vec<String>> {
             Ok(names)
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).at(directory),
     }
 }
 
