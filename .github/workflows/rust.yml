@@ -21,7 +21,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
       # The recorded cases read dates without offset in this zone.
@@ -50,9 +50,9 @@ jobs:
         working-directory: rust
       - run: cargo fmt --check
         working-directory: rust
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --exclude hub-app --all-targets --all-features --locked -- -D warnings
         working-directory: rust
-      - run: cargo test --workspace --all-features --locked --no-fail-fast
+      - run: cargo test --workspace --exclude hub-app --all-features --locked --no-fail-fast
         if: ${{ !cancelled() }}
         working-directory: rust
       # The vendored peer-to-peer stack is its own workspace.
@@ -72,3 +72,45 @@ jobs:
         env:
           HUB_REF_RUNNER: node
           REPO: ${{ github.workspace }}
+
+  # The app with its window, which needs the web view and the screen of each system.
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      TZ: America/Argentina/Buenos_Aires
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+      - run: npm run build
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev xvfb dbus-x11
+        if: ${{ runner.os == 'Linux' }}
+      - run: rustup toolchain install
+        working-directory: rust
+      - run: cargo clippy -p hub-app --all-targets --locked -- -D warnings
+        working-directory: rust
+      - run: cargo build -p hub-app -p hub-core -p hub-daemon --bins --locked
+        if: ${{ !cancelled() }}
+        working-directory: rust
+      - run: cargo test -p hub-app --locked
+        if: ${{ !cancelled() }}
+        working-directory: rust
+      - run: cargo test -p hub-app --locked --test app -- --ignored --nocapture
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        working-directory: rust
+      - run: dbus-run-session -- xvfb-run -a cargo test -p hub-app --locked --test app -- --ignored --nocapture
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        working-directory: rust
