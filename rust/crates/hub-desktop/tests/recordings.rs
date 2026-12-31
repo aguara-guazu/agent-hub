@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::Scratch;
 use hub_desktop::i18n::{Language, Texts};
@@ -570,10 +570,37 @@ async fn run(scenario: &Value, folder: &Path) -> Vec<Value> {
     std::mem::take(&mut *stage.world.trace.lock().unwrap())
 }
 
+/// Only macOS moves the creation of a file back with its last change. Elsewhere what a recording
+/// takes from it is the time of the test and not the one of the scenario.
+fn without_creation(value: &mut Value, since: &str) {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| without_creation(item, since)),
+        Value::Object(fields) => {
+            let began = fields.get("started_at").and_then(Value::as_str);
+            if began.is_some_and(|began| began > since) {
+                fields["started_at"] = json!("CREATED");
+                let title = fields.get("title").and_then(Value::as_str);
+                if title.is_some_and(|title| title.starts_with("Reunión del ")) {
+                    fields["title"] = json!("CREATED");
+                }
+            }
+            fields
+                .values_mut()
+                .for_each(|field| without_creation(field, since));
+        }
+        _ => {}
+    }
+}
+
 /// What happens at the same moment has no order; the names of the folder and of the recordings are
 /// others each time.
 fn in_order(trace: &[Value], folder: &Path, scenario: &str) -> Vec<String> {
-    let text = Value::Array(trace.to_vec());
+    let mut text = Value::Array(trace.to_vec());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let since = i64::try_from(now.as_millis()).unwrap() - 30 * 60_000;
+    without_creation(&mut text, &hub_js::iso_string(since).unwrap());
     let mut text = common::canonical(&text);
     let folder = json!(folder).to_string();
     text = text.replace(folder.trim_matches('"'), "FOLDER");
