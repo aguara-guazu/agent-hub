@@ -54,8 +54,9 @@ const EVIDENCE = z.toJSONSchema(z.object({ code: z.string() }))
 
 async function run([what, ...given]) {
   if (what === "script") return void writeFileSync(join(folder, "script.json"), JSON.stringify(given[0]))
-  if (what === "away") return void renameSync(join(folder, "bin", given[0]), join(folder, given[0]))
-  if (what === "back") return void renameSync(join(folder, given[0]), join(folder, "bin", given[0]))
+  const file = given[0] + (process.platform === "win32" ? ".cmd" : "")
+  if (what === "away") return void renameSync(join(folder, "bin", file), join(folder, file))
+  if (what === "back") return void renameSync(join(folder, file), join(folder, "bin", file))
   if (what === "key") return void (keys[given[0]] = given[1])
   if (what === "ahead") return void (ahead += given[0])
   if (what === "status") return await runtime.status(given[0])

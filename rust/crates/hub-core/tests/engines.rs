@@ -1,13 +1,13 @@
 //! The programs and services of the person against 1.0.3, with programs that stand in for theirs:
 //! what each one is given, what is understood of its answer and what the person reads when it
 //! fails. Needs `node` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
@@ -218,7 +218,7 @@ impl Ours {
             }
             "away" | "back" => {
                 let (there, away) = (
-                    self.folder.join("bin").join(text(1)),
+                    self.folder.join("bin").join(file_of(text(1))),
                     self.folder.join(text(1)),
                 );
                 let (from, to) = if text(0) == "away" {
@@ -483,6 +483,10 @@ const NAMES: [(&str, &str); 3] = [
 
 /// Whether this computer has the program where both sides look for it besides `PATH`: without its
 /// stand-in, the one of the person would run.
+fn file_of(program: &str) -> String {
+    format!("{program}{}", if cfg!(windows) { ".cmd" } else { "" })
+}
+
 fn is_here(program: &str) -> bool {
     let mut folders = ["/opt/homebrew/bin", "/usr/local/bin"].iter();
     folders.any(|folder| Path::new(folder).join(program).exists())
@@ -512,22 +516,16 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
-fn node() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap();
-    let mut folders = std::env::split_paths(&path).map(|folder| folder.join("node"));
-    folders.find(|node| node.is_file()).unwrap()
-}
-
 /// Each side in a process of its own: what the person has here never gets in.
 fn command(program: &Path, folder: &Path) -> Command {
     let mut command = Command::new(program);
-    let bin = folder.join("bin");
-    let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]);
     command
         .env_clear()
-        .env("PATH", path.unwrap())
-        .env("HOME", folder.join("home"))
-        .env("TMPDIR", folder.join("tmp"))
+        .envs(stand_in::of_the_system(
+            &folder.join("home"),
+            &folder.join("tmp"),
+        ))
+        .env("PATH", stand_in::search_path(&folder.join("bin")))
         .env("STAND_IN", folder)
         .env("CLAUDECODE", "1")
         .env("CLAUDE_CODE_ENTRYPOINT", "cli")
@@ -545,17 +543,9 @@ fn prepare(folder: &Path) {
     for name in ["bin", "home", "memory", "tmp"] {
         std::fs::create_dir_all(folder.join(name)).unwrap();
     }
-    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/engine.mjs");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/engine.mjs");
     for name in PROGRAMS {
-        let program = folder.join("bin").join(name);
-        let (node, stand_in) = (node(), &stand_in);
-        let script = format!(
-            "#!/bin/sh\nexec '{}' '{}' {name} \"$@\"\n",
-            node.display(),
-            stand_in.display()
-        );
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stand_in::stand_in(&folder.join("bin"), name, &script);
     }
 }
 
@@ -599,11 +589,6 @@ fn is_of_opencode(step: &Value) -> bool {
     step[0] == "script" || step[0].as_str().unwrap().starts_with("open ")
 }
 
-fn alive(pid: &str) -> bool {
-    let told = Command::new("/bin/kill").args(["-0", pid]).output();
-    told.unwrap().status.success()
-}
-
 fn check(name: &str, steps: Vec<Value>) {
     let run = |side: &str, program: &Path, arguments: &[&std::ffi::OsStr]| {
         let place = Folder::new(&format!("engines-{name}-{side}"));
@@ -633,7 +618,7 @@ fn check(name: &str, steps: Vec<Value>) {
             _ => output.stdout,
         };
         let pids = std::fs::read_to_string(folder.join("pids")).unwrap_or_default();
-        let left: Vec<_> = pids.lines().filter(|pid| alive(pid)).collect();
+        let left: Vec<_> = pids.lines().filter(|pid| stand_in::is_alive(pid)).collect();
         assert!(left.is_empty(), "{side} left {left:?} running");
         let mut left = names(&folder.join("memory/cli-extraction"));
         // Only the first program that runs removes it.
@@ -650,7 +635,7 @@ fn check(name: &str, steps: Vec<Value>) {
     };
     let reference =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/engines-reference.mjs");
-    let theirs = run("theirs", &node(), &[reference.as_os_str()]);
+    let theirs = run("theirs", &stand_in::found("node"), &[reference.as_os_str()]);
     let own = ["--exact", "the_engines_of_this_side", "--ignored"].map(AsRef::as_ref);
     let ours = run("ours", &std::env::current_exe().unwrap(), &own);
     let mut different = Vec::new();

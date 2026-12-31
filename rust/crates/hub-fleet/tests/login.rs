@@ -1,6 +1,5 @@
 //! The session of Claude Code when it expires, with this crate and with 1.0.3. The program is
 //! simulated: the real one is never started. Needs `node` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod common;

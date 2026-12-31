@@ -4,7 +4,6 @@
 //! build (`REPO` set).
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stderr)]
-#![cfg(unix)]
 
 use hub_store::snapshot::*;
 use hub_store::{Database, DatabaseOptions};

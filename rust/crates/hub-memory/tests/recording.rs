@@ -1,7 +1,6 @@
 //! The job that turns a recording into a meeting, with this crate and with 1.0.3, each on a memory
 //! of its own. The models and the decoder answer what the files say. Needs `node` and the compiled
 //! packages; the decoder of the steps is a script, which Windows does not run.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;

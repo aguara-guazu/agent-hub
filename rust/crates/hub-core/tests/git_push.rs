@@ -1,7 +1,6 @@
 //! The push of an approved commit behaves as that of 1.0.3 over the same repositories, cuts of the
 //! hub included. Needs `git`, `node` and the compiled packages. Every remote is a folder of the test
 //! or an address that is never asked.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::HashMap;

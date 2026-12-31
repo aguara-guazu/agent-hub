@@ -1,14 +1,14 @@
 //! The teams of agents with the same steps here and in 1.0.3, over programs that only pretend to
 //! be Claude Code, Codex and Kiro. Needs `node`, `git` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 #[path = "../../hub-memory/tests/common/talk.rs"]
 mod talk;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -155,27 +155,16 @@ impl Place {
         git(&uno, &["init", "-q", "-b", "main"]);
         commit(&uno, "uno");
         commit(&uno, "dos");
-        let node = node();
-        let worker = fixtures().join("worker.mjs");
         for name in ["claude", "codex", "kiro-cli"] {
-            let (path, node) = (self.at("bin").join(name), node.display());
-            let script = format!(
-                "#!/bin/sh\nexec '{node}' '{}' {name} \"$@\"\n",
-                worker.display()
-            );
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stand_in::stand_in(&self.at("bin"), name, &fixtures().join("worker.mjs"));
         }
     }
 
     /// The hub has variables that the programs should not see.
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        let bin = self.at("bin");
-        let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display());
-        let mut given = vec![
-            ("PATH".into(), path.into()),
-            ("HOME".into(), self.at("home").into()),
-            ("TMPDIR".into(), self.at("tmp").into()),
+        let mut given = stand_in::of_the_system(&self.at("home"), &self.at("tmp"));
+        given.extend([
+            ("PATH".into(), stand_in::search_path(&self.at("bin"))),
             ("FAKE_DIR".into(), self.at("fake").into()),
             ("AGENTHUB_JWT_SECRET".into(), "private".into()),
             ("ORCA_WORKTREE_ID".into(), "of-the-hub".into()),
@@ -183,7 +172,7 @@ impl Place {
             ("CLAUDECODE".into(), "1".into()),
             ("ELECTRON_RUN_AS_NODE".into(), "1".into()),
             ("NODE_ENV".into(), "test".into()),
-        ];
+        ]);
         for name in ["TZ", "LC_ALL"] {
             given.extend(std::env::var_os(name).map(|value| (name.into(), value)));
         }

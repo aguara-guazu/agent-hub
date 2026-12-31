@@ -1,6 +1,5 @@
 //! The same orders to the same programs with this crate and with 1.0.3. The programs are simulated:
 //! each follows its steps and notes what it is told. Needs `node` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod common;
