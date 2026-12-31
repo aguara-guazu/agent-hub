@@ -165,7 +165,10 @@ impl Workspaces {
             let marked = match fs::symlink_metadata(folder.join(".git")) {
                 Ok(_) => true,
                 Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) => return Err(broken(error)),
+                Err(_) => {
+                    let message = "No se pudo verificar el marcador Git de la carpeta.";
+                    return Err(refused(500, message));
+                }
             };
             let message = "La carpeta pertenece a un repositorio Git inválido. Reparalo antes de \
                            continuar; no se crea un espacio virtual.";

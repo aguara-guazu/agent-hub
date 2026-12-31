@@ -19,6 +19,7 @@ use crate::locks::{
     admission_for_lock, data_lock_paths, inspect_pause_lock, is_reserved_recordings_lock_name,
     lock_owner, probe_lock_state, recordings_lock_path,
 };
+use crate::log::At;
 use crate::process::alive;
 use crate::restore::{
     clear_restore_markers, remove_restore_marker, restore_marker_path, restore_pending_reason,
@@ -2609,7 +2610,7 @@ impl<'a> Engine<'a> {
         let found = match fs::read_dir(&backups) {
             Ok(_) => names(&backups),
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error).at(&backups),
         };
         let databases = self.store.targets.databases();
         if found.iter().any(|name| {
