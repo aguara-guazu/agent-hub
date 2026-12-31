@@ -91,7 +91,7 @@ pub fn output_schema() -> Value {
     })
 }
 
-static ANSWER: LazyLock<Schema> = LazyLock::new(|| {
+pub(crate) static ANSWER: LazyLock<Schema> = LazyLock::new(|| {
     let words = |max: u32| string().trim().min(1).max(max);
     let transition = object(vec![
         ("to_category", one_of(&["done"])),
