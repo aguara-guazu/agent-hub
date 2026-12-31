@@ -181,6 +181,6 @@ async function reference({ positions, local, voided, steps }, corrected) {
 for (const item of cases) {
   const pure = await reference(item, false)
   item.expected = await reference(item, true)
-  item.differs = JSON.stringify(pure) !== JSON.stringify(item.expected)
+  item.differs = JSON.stringify(pure) !== JSON.stringify({ ...item.expected, used: [] })
 }
 process.stdout.write(`${JSON.stringify({ channel: CH, local: pub(L), peer: pub(B), members, cases })}\n`)
