@@ -180,11 +180,16 @@ fn pattern(source: &str, flags: &str) -> Option<Regex> {
     Regex::with_flags(source, flags).ok()
 }
 
+/// `JSON.parse` of what a client writes: unpaired surrogates and deep nesting are accepted.
+fn read(text: &str) -> Option<Value> {
+    hub_js::parse(text).ok().map(|value| value.to_serde())
+}
+
 /// `util.stripVTControlCharacters`.
 pub(super) fn plain(text: &str) -> String {
     static CONTROLS: LazyLock<Option<Regex>> = LazyLock::new(|| {
         pattern(
-            r"[\u001B\u009B][\[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))",
+            r"[\u001B\u009B][\[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/#&.:=?%@~_]*)*)?(?:\u0007|\u001B\u005C|\u009C))|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))",
             "",
         )
     });
@@ -327,7 +332,7 @@ impl Reading {
 
     pub fn line(&mut self, line: &str) -> Result<()> {
         // Startup notices, hooks and progress share the output.
-        let Ok(event) = serde_json::from_str::<Value>(&plain(line)) else {
+        let Some(event) = read(&plain(line)) else {
             return Ok(());
         };
         if self.bridge.is_some() && event["jsonrpc"] == "2.0" {
@@ -644,7 +649,7 @@ pub(super) fn answer_from_text(text: &str, schema: &JsValue) -> Result<Value> {
         .last()
         .and_then(|found| found.group(1))
         .and_then(|range| trimmed.get(range));
-    if let Ok(value) = serde_json::from_str(fenced.unwrap_or(trimmed)) {
+    if let Some(value) = read(fenced.unwrap_or(trimmed)) {
         return Ok(value);
     }
     // Some models answer in prose after using tools. Only a conversation accepts that.
