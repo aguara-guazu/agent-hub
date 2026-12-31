@@ -29,8 +29,8 @@ fn places_things_as_the_reference() {
         expected["desktop"]
     );
     assert_eq!(
-        linux_path(Path::new("/home/a/.config")).to_str().unwrap(),
-        expected["autostart"]
+        linux_path(Path::new("/home/a/.config")),
+        Path::new(expected["autostart"].as_str().unwrap())
     );
     let binaries = Path::new("/x/Agent Hub.app/Contents/MacOS");
     let paths = resolve(binaries, resources, "macos");
