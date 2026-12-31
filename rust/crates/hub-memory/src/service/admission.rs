@@ -135,6 +135,19 @@ impl Admission {
     async fn publish(&self) -> Result<()> {
         let _turn = self.publishing.lock().await;
         let closed = self.state().closed.clone();
+        let what = match closed {
+            Some(_) => "el cierre",
+            None => "la reapertura",
+        };
+        let written = self.write(closed).await;
+        if let Err(error) = &written {
+            let line = format!("[admission] no se pudo publicar {what} al worker: {error}");
+            self.context.signals.log(&line);
+        }
+        written
+    }
+
+    async fn write(&self, closed: Option<(String, i64)>) -> Result<()> {
         let db = &self.context.db;
         match closed {
             Some((token, until)) => {
