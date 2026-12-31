@@ -717,11 +717,8 @@ impl Desktop {
             if tokio::time::Instant::now() >= limit {
                 console("[desktop] hay una versión anterior de Agent Hub abierta; no se inicia");
                 if !hidden_update_launch(&self.launch.arguments) {
-                    self.surface.error_box(
-                        APP_NAME,
-                        "Hay una versión anterior de Agent Hub abierta. Cerrala y volvé a abrir la \
-                         aplicación.",
-                    );
+                    let message = self.texts.text("legacy_running", &[]);
+                    self.surface.error_box(APP_NAME, &message);
                 }
                 self.surface.exit(0);
                 return false;
