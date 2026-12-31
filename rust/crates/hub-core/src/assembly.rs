@@ -42,6 +42,7 @@ use hub_memory::projects::tasks::jira::Jira;
 use hub_memory::schedules::activation::{Activations, Delegated};
 use hub_memory::schedules::admin::{Admin, Zone};
 use hub_memory::schedules::contract::Templates;
+use hub_memory::schedules::daily::JiraGuard;
 use hub_memory::schedules::daily::brief::DailyBrief;
 use hub_memory::schedules::daily::close::DailyClose;
 use hub_memory::schedules::daily::project::ProjectStatus;
@@ -64,6 +65,7 @@ use hub_store::Transaction;
 
 use crate::assistant_reads::AssistantReadTools;
 use crate::companions::Book;
+use crate::effects::jira_guard::Guard;
 use crate::store::PRIORITY;
 use crate::team_client;
 use crate::upstream::Upstream;
@@ -224,7 +226,8 @@ fn modules(
     let transcriptions = transcriptions.naming(outside.infer.clone());
     let transcriptions = Arc::new(transcriptions.reading_calendars(google.clone(), web.clone()));
     let fleet = fleet(&chat, wiring, outside, &book);
-    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, &book);
+    let jira: Arc<dyn JiraGuard> = Arc::new(Guard::new(upstream.clone()));
+    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, (&book, &jira));
     let calendars = Arc::new(CalendarAvailability::new(
         store.clone(),
         google.clone(),
@@ -234,6 +237,7 @@ fn modules(
         calendars,
         upstream: upstream.clone(),
         here: here.clone(),
+        jira,
     };
     let (assistants, grants) = assistants(&fleet, wiring, outside, around);
     // Whether a member goes on depends on what became of its process.
@@ -310,7 +314,7 @@ fn schedules(
     teams: &Teams,
     store: &Store,
     outside: &Outside,
-    book: &Book,
+    (book, jira): (&Book, &Arc<dyn JiraGuard>),
 ) -> (Arc<Schedules>, Arc<Clock>) {
     let zone: Zone = Arc::new(|| system_zone().name().to_owned());
     let (git, teams) = (Arc::new(InstalledGit), Arc::new(teams.clone()));
@@ -328,13 +332,13 @@ fn schedules(
             store: store.clone(),
             zone: zone.clone(),
             effects: None,
-            jira: None,
+            jira: Some(jira.clone()),
         }),
         Arc::new(DailyClose {
             store: store.clone(),
             zone: zone.clone(),
             automation: Some(Arc::new(delegated)),
-            jira: None,
+            jira: Some(jira.clone()),
             workday_hours: Arc::new(move || Some(settings.workday_hours())),
         }),
         Arc::new(ProjectStatus {
@@ -381,6 +385,7 @@ struct Around {
     calendars: Arc<CalendarAvailability>,
     upstream: Arc<Upstream>,
     here: Here,
+    jira: Arc<dyn JiraGuard>,
 }
 
 fn assistants(
@@ -393,6 +398,7 @@ fn assistants(
         calendars,
         upstream,
         here,
+        jira,
     } = around;
     let store = &wiring.store;
     let terminal = CliTerminal {
@@ -447,7 +453,7 @@ fn assistants(
             store: store.clone(),
             zone,
             automation: Some(Arc::new(delegated)),
-            jira: None,
+            jira: Some(jira),
         },
     };
     (Assistants::new(store.clone(), surroundings), grants)
