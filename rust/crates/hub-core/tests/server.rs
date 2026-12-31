@@ -216,7 +216,40 @@ impl Side {
             }
             return self.rows(query);
         }
-        let (body, more) = (item(&step, 1), item(&step, 2));
+        if what == "MEANWHILE" {
+            // The second one is asked while the first one waits.
+            let [first, second] = [0, 1].map(|at| item(item(&step, 1), at).clone());
+            let (port, request) = (self.port, self.request(&first));
+            let waiting = std::thread::spawn(move || send(port, &request, false));
+            std::thread::sleep(Duration::from_millis(300));
+            let second = self.ask(&second);
+            let first = self.seen(&what, waiting.join().unwrap(), item(&first, 2));
+            return format!("{first}\n{second}");
+        }
+        let (more, port) = (item(&step, 2), self.port);
+        let request = self.request(&step);
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = send(port, &request, more.get("open").is_some());
+            let body = String::from_utf8_lossy(&answer.body);
+            let awaited = string(more.get("until"))
+                .is_none_or(|state| body.contains(&format!("\"state\":\"{state}\"")));
+            // Some work of the hub is under way. Whoever updates asks again too.
+            let busy = r#"{"ok":false,"reasons":[{"code":"jobs_nonresumable""#;
+            let still = more.get("idle").is_some() && !body.contains(r#""jobs_nonresumable":0,"#);
+            let awaited =
+                awaited && !still && !(more.get("save").is_some() && body.starts_with(busy));
+            if awaited || Instant::now() > limit {
+                return self.seen(&what, answer, more);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// What is sent for a step.
+    fn request(&self, step: &JsValue) -> Vec<u8> {
+        let what = string(Some(item(step, 0))).unwrap();
+        let (body, more) = (item(step, 1), item(step, 2));
         let port = self.port;
         let mut head =
             format!("{what} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
@@ -247,23 +280,7 @@ impl Side {
             }
         }
         head.push_str("\r\n");
-        let request = [head.into_bytes(), content].concat();
-        let limit = Instant::now() + Duration::from_secs(60);
-        loop {
-            let answer = send(port, &request, more.get("open").is_some());
-            let body = String::from_utf8_lossy(&answer.body);
-            let awaited = string(more.get("until"))
-                .is_none_or(|state| body.contains(&format!("\"state\":\"{state}\"")));
-            // Some work of the hub is under way. Whoever updates asks again too.
-            let busy = r#"{"ok":false,"reasons":[{"code":"jobs_nonresumable""#;
-            let still = more.get("idle").is_some() && !body.contains(r#""jobs_nonresumable":0,"#);
-            let awaited =
-                awaited && !still && !(more.get("save").is_some() && body.starts_with(busy));
-            if awaited || Instant::now() > limit {
-                return self.seen(&what, answer, more);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        [head.into_bytes(), content].concat()
     }
 
     fn hold(&self) -> TcpStream {
