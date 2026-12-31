@@ -35,6 +35,18 @@ struct World {
     slow: AtomicBool,
     closed: AtomicBool,
     opened: Mutex<Vec<String>>,
+    /// The person does not answer what window.
+    waits: AtomicBool,
+    /// What was asked was dropped.
+    left: Arc<AtomicBool>,
+}
+
+struct Left(Arc<AtomicBool>);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl World {
@@ -75,7 +87,16 @@ impl Chooser for World {
     fn choose(&self, windows: Vec<Window>) -> BoxFuture<'_, Choice> {
         *self.offered.lock().unwrap() = windows.into_iter().map(|window| window.title).collect();
         let choice = self.choice.lock().unwrap().unwrap_or(Choice::Nothing);
-        Box::pin(async move { choice })
+        let left = self
+            .waits
+            .load(Ordering::SeqCst)
+            .then(|| Left(self.left.clone()));
+        Box::pin(async move {
+            if left.is_some() {
+                std::future::pending::<()>().await;
+            }
+            choice
+        })
     }
 
     fn mark(&self, _: Frame) -> BoxFuture<'_, Option<Region>> {
@@ -344,4 +365,29 @@ async fn the_tab_takes_the_place_of_the_window_until_the_end() {
     choose(&world, &names, AUTOMATIC).await;
     talk(&world, &names, 20_000).await;
     assert_eq!(world.reads(), []);
+}
+
+#[tokio::test]
+async fn what_is_asked_of_the_person_ends_with_the_recording() {
+    let (world, names) = world();
+    world.waits.store(true, Ordering::SeqCst);
+    names.choose(Source::Window).await.unwrap();
+    settle().await;
+    assert!(!world.left.load(Ordering::SeqCst));
+    names.close().await;
+    settle().await;
+    assert!(world.left.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_drag_marks_a_part_of_the_picture() {
+    let marked = |from, to| Region::dragged(from, to, 1_000, 500).map(|it| (it.x, it.y, it.width));
+    assert_eq!(marked((0.5, 0.4), (0.25, 0.2)), Some((0.25, 0.2, 0.25)));
+    assert_eq!(marked((-1.0, -1.0), (0.5, 0.25)), Some((0.0, 0.0, 0.5)));
+    // Narrower than 16 points, lower than 8 and taller than 0.35 of the picture.
+    assert_eq!(marked((0.0, 0.0), (0.015, 0.1)), None);
+    assert_eq!(marked((0.0, 0.0), (0.1, 0.015)), None);
+    assert_eq!(marked((0.0, 0.0), (0.1, 0.36)), None);
+    assert!(marked((0.0, 0.0), (0.016, 0.016)).is_some());
+    assert!(marked((0.0, 0.0), (0.1, 0.35)).is_some());
 }

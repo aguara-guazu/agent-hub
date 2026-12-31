@@ -138,6 +138,13 @@ impl Facts {
         found
     }
 
+    /// The program that runs the local models, and their native libraries.
+    pub fn models(&self) -> (PathBuf, PathBuf) {
+        let paths = self.paths();
+        let name = format!("agenthub-infer{}", std::env::consts::EXE_SUFFIX);
+        (paths.core_command.with_file_name(name), paths.libraries)
+    }
+
     pub fn launch(&self, version: String) -> Launch {
         let paths = self.paths();
         Launch {

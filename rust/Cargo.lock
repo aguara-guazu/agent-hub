@@ -2540,6 +2540,7 @@ name = "hub-app"
 version = "0.0.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "block2",
  "gtk",
  "hub-capture",
@@ -2547,7 +2548,9 @@ dependencies = [
  "hub-daemon",
  "hub-desktop",
  "hub-gateway",
+ "hub-infer",
  "hub-js",
+ "hub-mcp",
  "keepawake",
  "libc",
  "notify-rust",

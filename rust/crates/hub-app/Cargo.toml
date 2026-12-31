@@ -11,12 +11,15 @@ name = "agent-hub"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 hub-capture.workspace = true
 hub-contracts.workspace = true
 hub-daemon.workspace = true
 hub-desktop.workspace = true
 hub-gateway.workspace = true
+hub-infer.workspace = true
 hub-js.workspace = true
+hub-mcp.workspace = true
 keepawake.workspace = true
 open.workspace = true
 reqwest.workspace = true

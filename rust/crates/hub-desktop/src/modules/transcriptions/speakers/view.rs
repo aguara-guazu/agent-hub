@@ -40,6 +40,28 @@ pub struct Sample {
     pub tile: bool,
 }
 
+impl Region {
+    /// The rectangle between two corners, in fractions of a picture of `width` by `height` points;
+    /// `None` when it is too small or too tall to be the name of who speaks.
+    #[must_use]
+    pub fn dragged(from: (f64, f64), to: (f64, f64), width: usize, height: usize) -> Option<Self> {
+        let inside = |at: f64| at.clamp(0.0, 1.0);
+        let (from, to) = (
+            (inside(from.0), inside(from.1)),
+            (inside(to.0), inside(to.1)),
+        );
+        let region = Self {
+            x: from.0.min(to.0),
+            y: from.1.min(to.1),
+            width: (to.0 - from.0).abs(),
+            height: (to.1 - from.1).abs(),
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let small = region.width * (width as f64) < 16.0 || region.height * (height as f64) < 8.0;
+        (!small && region.height <= 0.35).then_some(region)
+    }
+}
+
 /// A rectangle of a picture, in its points.
 #[derive(Clone, Copy)]
 struct Part {

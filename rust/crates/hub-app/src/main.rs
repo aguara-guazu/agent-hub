@@ -8,6 +8,7 @@ mod dialogs;
 mod downloads;
 mod facts;
 mod notices;
+mod picker;
 mod power;
 #[cfg(debug_assertions)]
 mod probe;

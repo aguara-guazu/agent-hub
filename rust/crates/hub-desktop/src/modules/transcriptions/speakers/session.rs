@@ -258,8 +258,8 @@ impl Names {
         let own = self.own.upgrade().ok_or("the recording ended")?;
         // The person answers when they want to: nothing waits for it.
         tokio::spawn(async move {
-            let choice = own.parts.chooser.choose(windows).await;
-            own.chosen(choice).await;
+            let choice = own.cancel.1.or(own.parts.chooser.choose(windows)).await;
+            own.chosen(choice.unwrap_or(Choice::Nothing)).await;
         });
         Ok(())
     }
@@ -291,7 +291,8 @@ impl Names {
         if self.state().selection != selection {
             return;
         }
-        let region = self.parts.chooser.mark(picture).await;
+        let region = self.cancel.1.or(self.parts.chooser.mark(picture)).await;
+        let region = region.flatten();
         let mut state = self.state();
         if state.selection != selection {
             return;
