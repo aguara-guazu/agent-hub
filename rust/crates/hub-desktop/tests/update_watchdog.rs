@@ -575,11 +575,16 @@ exit $code
                 .lines()
                 .map(|line| steady(&line[line.find("[updater]").unwrap()..], root))
                 .collect();
-            // The order of what two apps write at once is not part of the outcome.
+            // The order of what two apps write at once is not part of the outcome, nor whether the
+            // watchdog had already left when the restored app looked for it.
             let notes: std::collections::BTreeSet<String> = self
                 .notes()
                 .lines()
-                .map(|line| steady(line, root))
+                .map(|line| {
+                    steady(line, root)
+                        .replace("rolled_back_pending_watchdog", "rolled_back")
+                        .replace("rolled_back_cleaned", "rolled_back")
+                })
                 .collect();
             let apps = format!("{root}/apps/");
             let running = list_processes()
