@@ -122,13 +122,14 @@ jobs:
           find squashfs-root -maxdepth 3 -not -path "*/share/*"
           export APPIMAGE_EXTRACT_AND_RUN=1
           dbus-run-session -- xvfb-run -a node packaging/check.mjs "$image" squashfs-root/usr/bin
-      # The machine that builds has libraries that other systems do not.
+      # The machine that builds has libraries that other systems do not. The server of Xorg brings the
+      # ones of the graphics card, which any desktop has.
       - name: Open the AppImage in another system
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           docker run --rm --shm-size=1g -v "$PWD:/w:ro" -v "$(dirname "$(dirname "$(which node)")"):/node:ro" debian:12 sh -ec '
             apt-get update -q > /dev/null
-            apt-get install -yq --no-install-recommends xvfb dbus-daemon procps lsof libasound2 libfontconfig1 libfribidi0 libharfbuzz0b fonts-dejavu-core > /dev/null
+            apt-get install -yq --no-install-recommends xvfb xserver-xorg-core dbus-x11 dbus-daemon procps lsof libasound2 libfontconfig1 libfribidi0 libharfbuzz0b libgpg-error0 fonts-dejavu-core > /dev/null
             export PATH="$PATH:/node/bin" DISPLAY=:77
             Xvfb :77 -screen 0 1280x800x24 > /dev/null 2>&1 &
             sleep 3
