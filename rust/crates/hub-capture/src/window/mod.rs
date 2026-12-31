@@ -6,6 +6,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos;
+#[cfg(any(windows, test))]
+mod once;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
