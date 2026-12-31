@@ -25,7 +25,9 @@ const GRACE: Duration = Duration::from_secs(1);
 fn command(program: &OsString, arguments: &[OsString]) -> Option<Command> {
     let resident = std::env::var(RESIDENT_TURN).ok().filter(|turn| turn == "1");
     let mut overrides = vec![(RESIDENT_TURN.to_owned(), resident)];
-    let current: Vec<(String, String)> = std::env::vars().collect();
+    let current: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",

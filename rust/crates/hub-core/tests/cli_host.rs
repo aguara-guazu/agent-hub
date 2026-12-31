@@ -102,3 +102,22 @@ fn what_the_program_leaves_behind_ends_with_it() {
     assert_eq!(child.wait().unwrap().code(), Some(0));
     assert!(gone(&left));
 }
+
+#[test]
+fn a_variable_that_is_not_text_does_not_stop_the_host() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agenthub-core"))
+        .args(["cli-host", "/bin/sh", "-c", "echo ok"])
+        .env("RARO", std::ffi::OsStr::from_bytes(b"a\xffb"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The host ends the program when its input closes.
+    let _input = child.stdin.take();
+    let mut output = String::new();
+    let mut pipe = child.stdout.take().unwrap();
+    pipe.read_to_string(&mut output).unwrap();
+    assert_eq!(output, "ok\n");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}

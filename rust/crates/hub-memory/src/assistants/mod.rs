@@ -3,12 +3,15 @@
 pub mod agenda;
 pub mod attention;
 pub mod cases;
+mod cli_events;
+pub mod cli_terminal;
 pub mod clock;
 pub mod context;
 pub mod developer;
 pub mod inbox;
 pub mod jira;
 pub mod model;
+pub mod notifications;
 pub mod notion;
 pub mod notion_reader;
 pub mod portfolio;
