@@ -66,6 +66,7 @@
           recordings.at(-1),
         ],
         question: await invoke("bridge", { name: "probe", args: ["question"] }),
+        picker: await invoke("bridge", { name: "probe", args: ["picker"] }),
         saved: [await saved("primero"), await saved("segundo")],
         opens: window.open("file:///etc/hosts"),
         api: await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status),

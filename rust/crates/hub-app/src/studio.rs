@@ -2,16 +2,23 @@
 
 use std::sync::Arc;
 
-use hub_capture::Recorder;
+use hub_capture::{Recorder, SystemScreens};
 use hub_desktop::BoxFuture;
 use hub_desktop::lifecycle::Dialog;
+use hub_desktop::modules::transcriptions::speakers::reader::Reader;
+use hub_desktop::modules::transcriptions::speakers::session::{Names, Parts};
 use hub_desktop::modules::transcriptions::{
     Capture, Click, Decide, Ear, Question, Source, Studio, Told, View,
 };
 
+use hub_infer::download::Source as Published;
+use hub_infer::model::{IDLE, Shared};
+use hub_infer::worker::Program;
+
+use crate::picker::Person;
 use crate::question::{self, Texted};
 use crate::shell::{Shell, lock};
-use crate::{dialogs, window};
+use crate::{dialogs, facts, window};
 
 impl Studio for Shell {
     fn is_leaving(&self) -> bool {
@@ -23,7 +30,13 @@ impl Studio for Shell {
     }
 
     fn capture(&self, ear: Ear) -> BoxFuture<'_, Result<Arc<dyn Capture>, String>> {
-        Box::pin(async move { Ok(Arc::new(Recorder::new(ear)) as Arc<dyn Capture>) })
+        let recorder = Recorder::new(ear.clone());
+        // Without the names the recording goes on.
+        let recorder = match self.names(ear) {
+            Some(names) => recorder.naming(names),
+            None => recorder,
+        };
+        Box::pin(async move { Ok(Arc::new(recorder) as Arc<dyn Capture>) })
     }
 
     fn tell(&self, told: Told) {
@@ -69,6 +82,34 @@ impl Studio for Shell {
 }
 
 impl Shell {
+    /// What reads who speaks in one recording.
+    fn names(&self, ear: Ear) -> Option<Arc<Names>> {
+        let (executable, libraries) = self.facts.models();
+        let client = hub_mcp::network::download_client().ok()?;
+        let models = Shared {
+            program: Program {
+                executable,
+                libraries,
+            },
+            source: Published {
+                client,
+                mirror: None,
+            },
+            idle: IDLE,
+        };
+        Some(Names::new(Parts {
+            screens: Arc::new(SystemScreens),
+            chooser: Arc::new(Person {
+                app: self.app.clone(),
+                texts: self.texts.clone(),
+            }),
+            reader: Arc::new(Reader::new(&self.facts.memory_dir(), Arc::new(models))),
+            heard: Arc::new(ear),
+            texts: self.texts.clone(),
+            now: facts::clock(),
+        }))
+    }
+
     fn offer_sources(&self, id: String) {
         let Some(shell) = self.me().upgrade() else {
             return;

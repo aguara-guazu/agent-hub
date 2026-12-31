@@ -180,6 +180,10 @@ fn the_app_opens_its_page_and_ends_in_order() {
             "stopped": true,
             "closed": [false, true],
         },
+        "picker": {
+            "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
+            "left": 0,
+        },
         "recording": [
             {
                 "supported": true,
