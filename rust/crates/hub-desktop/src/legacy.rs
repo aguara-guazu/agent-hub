@@ -19,6 +19,9 @@ const KEPT: &str = "interface-preferences.json";
 const STORAGE: &str = "Local Storage/leveldb";
 const REMOVED: &str = "Local Storage/removed";
 
+/// How the names of an import of a JSON backup start.
+const IMPORT: &str = ".legacy-import-";
+
 /// The choices of the page by their key of `localStorage`.
 pub type Choices = BTreeMap<String, String>;
 
@@ -246,6 +249,9 @@ pub fn remove_leftovers(state_dir: &Path) -> io::Result<Vec<&'static str>> {
             removed.push(*name);
         }
     }
+    if copied && remove_import(&state_dir.join("memory"))? {
+        removed.push(IMPORT);
+    }
     let files: &[&'static str] = if copied { &FILES } else { &[] };
     for name in files {
         let path = state_dir.join(name);
@@ -253,6 +259,35 @@ pub fn remove_leftovers(state_dir: &Path) -> io::Result<Vec<&'static str>> {
             fs::remove_file(&path)?;
             removed.push(*name);
         }
+    }
+    Ok(removed)
+}
+
+/// Removes what an import of a JSON backup that 1.0.x did not finish left in the folder of the
+/// memory: its copies of what the file has, and the journal to undo it.
+fn remove_import(memory: &Path) -> io::Result<bool> {
+    let mut removed = false;
+    if !is_folder(memory) {
+        return Ok(removed);
+    }
+    for entry in fs::read_dir(memory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(IMPORT)) else {
+            continue;
+        };
+        let found = entry.file_type()?;
+        if rest == "journal.json" && found.is_file() {
+            fs::remove_file(entry.path())?;
+        } else if found.is_dir()
+            && !rest.is_empty()
+            && rest.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            continue;
+        }
+        removed = true;
     }
     Ok(removed)
 }
