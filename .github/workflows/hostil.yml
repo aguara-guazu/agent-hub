@@ -1,0 +1,88 @@
+name: Hostile
+
+on:
+  push:
+    branches: ["aguara-guazu/win-*"]
+
+concurrency:
+  group: win-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, test: interhub, turn: 1 }
+          - { os: ubuntu-latest, test: interhub, turn: 2 }
+          - { os: ubuntu-latest, test: interhub, turn: 3 }
+          - { os: windows-latest, test: interhub, turn: 1 }
+          - { os: windows-latest, test: interhub, turn: 2 }
+          - { os: windows-latest, test: hostile_peer, turn: 1 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUST_BACKTRACE: "1"
+      TZ: America/Argentina/Buenos_Aires
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/reference
+      - run: rustup toolchain install
+        working-directory: rust
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq gdb
+      - run: cargo test -p hub-memory --test ${{ matrix.test }} --all-features --locked --no-run
+        working-directory: rust
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "1"
+          CARGO_PROFILE_DEV_DEBUG: "1"
+      - run: |
+          test=$(find "$PWD/target/debug" -name "$NAME-*" \( -name "*.exe" -o -perm -u+x \) -type f | grep -v "\.d$" | head -1)
+          echo "$test"
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
+          [ "$RUNNER_OS" = Linux ] || ls -l "$cdb" || true
+          cd crates/hub-memory
+          for round in $(seq 1 25); do
+            pids=""
+            for one in 1 2 3; do
+              "$test" --nocapture > "$RUNNER_TEMP/$round-$one.log" 2>&1 &
+              pids="$pids $!"
+            done
+            waited=0
+            while [ $waited -lt 200 ]; do
+              left=""
+              for pid in $pids; do if kill -0 $pid 2> /dev/null; then left="$left $pid"; fi; done
+              [ -n "$left" ] || break
+              sleep 2
+              waited=$((waited + 2))
+            done
+            for one in 1 2 3; do
+              grep -h -A3 "did not end\|test result\|panicked" "$RUNNER_TEMP/$round-$one.log" || { echo "== no result in $one"; tail -30 "$RUNNER_TEMP/$round-$one.log" | cut -c1-600; }
+            done
+            if [ -n "$left" ]; then
+              for pid in $left; do
+                echo "===== $pid did not end"
+                if [ "$RUNNER_OS" = Linux ]; then
+                  sudo gdb -p $pid -batch -ex "thread apply all bt 45" 2>&1 | grep -v "^\[New\|^warning" | cut -c1-260
+                else
+                  "$cdb" -p "$(cat /proc/$pid/winpid)" -lines -y "$(cygpath -w "$(dirname "$test")")" -c "~*kc 45; q" 2>&1 | cut -c1-260
+                fi
+              done
+              exit 1
+            fi
+          done
+          ! grep -l "FAILED" "$RUNNER_TEMP"/*-*.log
+        shell: bash
+        working-directory: rust
+        env:
+          NAME: ${{ matrix.test }}
