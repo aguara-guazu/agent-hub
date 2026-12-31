@@ -4,11 +4,18 @@
 
 pub mod contract;
 pub mod feed;
+pub mod health;
 pub mod hint;
 pub mod journal;
+pub mod lease;
+pub mod probe;
+#[cfg(unix)]
+pub mod recovery;
 pub mod report;
 pub mod silent;
 pub mod store;
 pub mod text;
 pub mod trust;
 pub mod updater;
+#[cfg(unix)]
+pub mod watchdog;

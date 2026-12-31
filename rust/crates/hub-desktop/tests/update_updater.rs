@@ -1507,7 +1507,7 @@ fn keeps_the_pure_rules_of_the_reference() {
             .iter()
             .map(|reason| UpdateReason {
                 code: reason["code"].as_str().unwrap().to_owned(),
-                count: reason["count"].as_u64(),
+                count: reason["count"].as_i64(),
             })
             .collect();
         postponed_line(&list)
