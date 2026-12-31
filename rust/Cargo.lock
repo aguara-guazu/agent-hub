@@ -2686,6 +2686,7 @@ dependencies = [
  "libc",
  "objc2-foundation",
  "objc2-service-management",
+ "regress",
  "reqwest",
  "serde",
  "serde_json",
