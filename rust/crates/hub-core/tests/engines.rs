@@ -216,6 +216,19 @@ impl Ours {
                 self.keys.lock().unwrap()[text(1)] = whole(2);
                 Ok(Value::Null)
             }
+            "away" | "back" => {
+                let (there, away) = (
+                    self.folder.join("bin").join(text(1)),
+                    self.folder.join(text(1)),
+                );
+                let (from, to) = if text(0) == "away" {
+                    (there, away)
+                } else {
+                    (away, there)
+                };
+                std::fs::rename(from, to).unwrap();
+                Ok(Value::Null)
+            }
             "ahead" => {
                 ahead(step[1].as_u64().unwrap()).await;
                 Ok(Value::Null)
@@ -395,6 +408,8 @@ fn known_models() -> Value {
         "claude": [claude_models(&json!({ "request_id": "models", "subtype": "success", "response": { "models": [
             { "value": "default", "resolvedModel": "claude-x", "displayName": "X", "description": "  The one  ", "supportsEffort": true, "supportedEffortLevels": ["low", "high", "high", "odd"], "context_window_tokens": 200000 },
             { "value": "opus", "isDefault": true, "supportedEffortLevels": ["low"], "context_window_tokens": 1.5, "rate_multiplier": "2" },
+            { "value": "large", "context_window_tokens": 9_007_199_254_740_991_u64, "rate_multiplier": 0 },
+            { "value": "endless", "context_window_tokens": 9_007_199_254_740_992_u64, "rate_multiplier": "Infinity" },
             { "value": "-bad" }, { "value": 7 }, { "value": "two words" },
             { "value": "again", "resolvedModel": "claude-x", "displayName": "X two" },
         ] } })), { "when": "", "out": [claude_says(GOOD)] }],
@@ -465,6 +480,37 @@ const NAMES: [(&str, &str); 3] = [
     ("codex_cli", "codex"),
     ("kiro", "kiro-cli"),
 ];
+
+/// Whether this computer has the program where both sides look for it besides `PATH`: without its
+/// stand-in, the one of the person would run.
+fn is_here(program: &str) -> bool {
+    let mut folders = ["/opt/homebrew/bin", "/usr/local/bin"].iter();
+    folders.any(|folder| Path::new(folder).join(program).exists())
+}
+
+/// What earlier runs left in the folder of the programs, of which one is old enough to go.
+fn leave(folder: &Path) {
+    let folder = folder.join("memory/cli-extraction");
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 3600);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("run-file"), "").unwrap();
+    for name in ["run-old", "run-new", "kept"] {
+        std::fs::create_dir(folder.join(name)).unwrap();
+    }
+    for name in ["run-old", "run-file", "kept"] {
+        let file = std::fs::File::open(folder.join(name)).unwrap();
+        file.set_modified(old).unwrap();
+    }
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
 
 fn node() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap();
@@ -549,6 +595,10 @@ fn plain(steps: &[Value], results: &Value) -> Vec<String> {
     common::plain(told, false)
 }
 
+fn is_of_opencode(step: &Value) -> bool {
+    step[0] == "script" || step[0].as_str().unwrap().starts_with("open ")
+}
+
 fn alive(pid: &str) -> bool {
     let told = Command::new("/bin/kill").args(["-0", pid]).output();
     told.unwrap().status.success()
@@ -560,6 +610,7 @@ fn check(name: &str, steps: Vec<Value>) {
         // The home of a process on macOS is told without its links.
         let folder = place.0.canonicalize().unwrap();
         prepare(&folder);
+        leave(&folder);
         std::fs::write(folder.join("steps.json"), json!(steps).to_string()).unwrap();
         let output = command(program, &folder)
             .args(arguments)
@@ -587,10 +638,16 @@ fn check(name: &str, steps: Vec<Value>) {
         let pids = std::fs::read_to_string(folder.join("pids")).unwrap_or_default();
         let left: Vec<_> = pids.lines().filter(|pid| alive(pid)).collect();
         assert!(left.is_empty(), "{side} left {left:?} running");
-        for kept in ["memory/cli-extraction", "memory/opencode"] {
-            let folders = std::fs::read_dir(folder.join(kept)).into_iter().flatten();
-            assert_eq!(folders.count(), 0, "{side} left folders in {kept}");
+        let mut left = names(&folder.join("memory/cli-extraction"));
+        // Only the first program that runs removes it.
+        if steps
+            .iter()
+            .all(|step| step[0] == "web" || is_of_opencode(step))
+        {
+            left.retain(|name| name != "run-old");
         }
+        assert_eq!(left, ["kept", "run-file", "run-new"], "{side}");
+        assert!(names(&folder.join("memory/opencode")).is_empty(), "{side}");
         let results = String::from_utf8(results).unwrap();
         plain(&steps, &serde_json::from_str(&results).unwrap())
     };
@@ -714,6 +771,19 @@ fn the_models_of_each_program() {
             step("choose", json!([cli, "claude-x"])),
         ]);
     }
+    steps.push(step("catalog", json!([])));
+    for (cli, program) in NAMES {
+        if !is_here(program) {
+            steps.extend([
+                step("away", json!([program])),
+                step("status", json!([cli])),
+                step("fleet", json!([cli])),
+                step("choose", json!([cli, "claude-x"])),
+                step("catalog", json!([])),
+                step("back", json!([program])),
+            ]);
+        }
+    }
     check("models", steps);
 }
 
@@ -767,6 +837,8 @@ fn the_models_of_kiro_for_a_team() {
             fine,
             json!([
                 { "id": 1, "result": { "sessionId": "sess_1" } }, { "method": "session/update" },
+                { "method": "session/update", "params": { "sessionId": "sess_1", "update": { "sessionUpdate": "config_option_update", "configOptions": "none" } } },
+                { "method": "session/update", "params": { "sessionId": "sess_1", "update": { "sessionUpdate": "another", "configOptions": [{ "id": "model", "options": [{ "value": "of another" }] }] } } },
                 update("sess_9", json!([{ "value": "another" }])), update("sess_1", json!([{ "value": "after" }])),
             ])
         )]),
@@ -1186,7 +1258,7 @@ fn the_services() {
         json!([{ "body": {} }]),
         json!([]),
         json!([{ "status": 429 }]),
-        json!([{ "status": 503 }]),
+        json!([{ "status": 500 }]),
     ] {
         web(&ollama, answers);
     }

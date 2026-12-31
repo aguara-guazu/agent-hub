@@ -1,6 +1,6 @@
 // Runs the steps of argv[3] with the engines of 1.0.3 over the folder of argv[2], with programs
 // that stand in for the ones of the person. Prints what each step answered.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -54,6 +54,8 @@ const EVIDENCE = z.toJSONSchema(z.object({ code: z.string() }))
 
 async function run([what, ...given]) {
   if (what === "script") return void writeFileSync(join(folder, "script.json"), JSON.stringify(given[0]))
+  if (what === "away") return void renameSync(join(folder, "bin", given[0]), join(folder, given[0]))
+  if (what === "back") return void renameSync(join(folder, given[0]), join(folder, "bin", given[0]))
   if (what === "key") return void (keys[given[0]] = given[1])
   if (what === "ahead") return void (ahead += given[0])
   if (what === "status") return await runtime.status(given[0])
