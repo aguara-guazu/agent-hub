@@ -26,6 +26,7 @@ pub mod service;
 pub mod sharing;
 pub mod skills;
 pub mod sql;
+pub mod stop;
 pub mod store;
 pub mod system;
 pub mod transcriptions;

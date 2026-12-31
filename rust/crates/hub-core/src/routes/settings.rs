@@ -13,14 +13,12 @@ use super::{Answer, Endpoint, ok, quick, slow};
 use crate::events::Scope;
 use crate::hub::Hub;
 use crate::input::{invalid, refuse};
-use crate::store::{AUTOMATIONS, COLLABORATION, PRIORITY, Sql};
+use crate::store::{AUTOMATIONS, COLLABORATION, PRIORITY, Sql, WORKDAY_HOURS};
 use crate::{jira_server, session};
 
 const NOTIFY_CREATED: &str = "automations_notify_schedule_created";
 const NOTIFY_DELIVERY: &str = "automations_notify_delivery";
 const KEEP_AWAKE: &str = "automations_keep_awake";
-const WORKDAY_HOURS: &str = "automations_workday_hours";
-const DEFAULT_WORKDAY_HOURS: f64 = 8.0;
 
 /// The setting of each switch of the automations.
 const FLAGS: [(&str, &str); 4] = [
@@ -159,18 +157,12 @@ fn save_collaboration(hub: Arc<Hub>, request: Request) -> Answer {
 }
 
 fn automation(hub: &Hub) -> JsValue {
-    let hours = hub.store.setting(WORKDAY_HOURS);
-    let hours = hours.and_then(|hours| hours.parse::<f64>().ok());
-    let hours = hours.filter(|hours| (1.0..=24.0).contains(hours));
     let on = |name: &'static str, setting| (name, js(hub.store.on(setting)));
     object([
         on("automations_enabled", AUTOMATIONS),
         on("notify_schedule_created", NOTIFY_CREATED),
         on("notify_delivery", NOTIFY_DELIVERY),
-        (
-            "workday_hours",
-            JsValue::Number(hours.unwrap_or(DEFAULT_WORKDAY_HOURS)),
-        ),
+        ("workday_hours", JsValue::Number(hub.store.workday_hours())),
         on("keep_awake", KEEP_AWAKE),
     ])
 }

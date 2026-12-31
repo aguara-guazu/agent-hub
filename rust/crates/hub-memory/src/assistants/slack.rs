@@ -555,9 +555,11 @@ impl Access {
             let asked = answer.header("retry-after").and_then(|v| v.parse().ok());
             let seconds: f64 = asked.filter(|s| *s != 0.0).unwrap_or(60.0);
             let pause = (seconds.max(1.0) * 1000.0) as i64;
+            // Counted from the answer, not from the request.
+            let answered = self.slack.store.context.clock.now_ms();
             let cooldown = self.slack.cooldown.lock();
             let mut cooldown = cooldown.unwrap_or_else(PoisonError::into_inner);
-            cooldown.insert(bucket, now.saturating_add(pause));
+            cooldown.insert(bucket, answered.saturating_add(pause));
             drop(cooldown);
             if write {
                 let message = "Slack rechazó el envío por límite de frecuencia";

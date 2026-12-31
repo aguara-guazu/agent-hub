@@ -797,3 +797,29 @@ async fn the_clock_matches_the_reference() {
         compare(&steps(), zone).await;
     }
 }
+
+/// 1.0.3 writes the name of the zone that ICU gives, and here it is the one of the system.
+#[tokio::test]
+async fn what_is_due_outlives_another_name_of_its_zone() {
+    let agent = json!({ "agent_id": "agent-one", "cli_kind": "claude_code", "client": "claude", "session_id": "session-one" });
+    let daily = json!({ "type": "daily", "time": "08:00" });
+    let reminder = json!({ "project_id": PROJECT, "template": "reminder", "title": "d", "params": { "message": "diario" }, "recurrence": daily, "request_id": "z" });
+    for (left, runs) in [("America/Buenos_Aires", 1), ("Europe/Madrid", 0)] {
+        let left = format!("UPDATE settings SET value='\"{left}\"' WHERE key='schedule_timezone'");
+        let steps = [
+            json!({ "clock": "2026-09-04T13:20:07.123Z" }),
+            json!({ "sql": format!("INSERT INTO entities(id,kind,title) VALUES('{PROJECT}','project','Alfa')") }),
+            json!({ "run": "tick" }),
+            json!({ "tool": "schedule_create", "agent": agent, "args": reminder }),
+            json!({ "sql": left }),
+            json!({ "clock": "2026-09-05T11:05:00.000Z" }),
+            json!({ "run": "tick" }),
+        ];
+        let folder = std::env::temp_dir().join(format!("hub-clock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let lines = ours(&folder, &steps, "America/Argentina/Buenos_Aires").await;
+        std::fs::remove_dir_all(&folder).unwrap();
+        let table: Value = serde_json::from_str(&lines[steps.len() + 1]).unwrap();
+        assert_eq!(table.as_array().unwrap().len(), runs, "{left}: {table}");
+    }
+}

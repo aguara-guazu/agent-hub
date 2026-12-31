@@ -77,6 +77,11 @@ impl Running {
         })
     }
 
+    /// Resolves once an update that was committed asks this process to leave.
+    pub fn left(&self) -> Cancel {
+        self.hub.memory.drain().left().clone()
+    }
+
     /// Lets what is in course end, and closes the databases.
     pub async fn stop(mut self) -> Result<()> {
         self.stop.cancel();

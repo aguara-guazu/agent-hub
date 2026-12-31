@@ -13,6 +13,7 @@ use hub_memory::Host;
 use hub_memory::engines::Engines;
 use hub_memory::log::Log;
 use hub_memory::service::{self, recover_restore};
+use hub_memory::stop::Arrival;
 use hub_store::snapshot::SnapshotOptions;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -27,6 +28,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Without a parent nobody else ends a stop that does not end.
 const ORPHAN_LIMIT: Duration = Duration::from_secs(10);
 const PARENT_EVERY: Duration = Duration::from_secs(2);
+/// The update that waits for the end of this process has made sure that nothing is in course.
+const UPDATE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Where the logs of this process are, for the parts that only take a function.
 static LOGS: OnceLock<(Log, Log)> = OnceLock::new();
@@ -58,6 +61,20 @@ pub struct Settings {
     pub starter: bool,
     /// It leaves when its standard input ends.
     pub lifeline: bool,
+    pub arrival: Arrival,
+}
+
+fn is_transaction(text: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    (8..=64).contains(&text.len()) && text.bytes().all(plain)
+}
+
+/// Ends the process if it is still here after `limit`.
+fn end_after(limit: Duration, code: i32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        std::process::exit(code);
+    });
 }
 
 impl Settings {
@@ -88,6 +105,14 @@ impl Settings {
         let origins = origins.unwrap_or("http://localhost:5173,http://127.0.0.1:5173");
         let origins = origins.split(',').map(str::trim);
         let redirect = text("AGENTHUB_OAUTH_REDIRECT_URL");
+        let transaction = text("AGENTHUB_UPDATE_TX");
+        if transaction
+            .as_deref()
+            .is_some_and(|given| !is_transaction(given))
+        {
+            let message = "AGENTHUB_UPDATE_TX no es un identificador de transacción válido";
+            return Err(message.to_owned());
+        }
         let starter = variable("AGENTHUB_STARTER_CATALOG");
         let starter = starter.map(|value| value.trim().to_lowercase());
         Ok(Self {
@@ -111,6 +136,10 @@ impl Settings {
             starter: starter
                 .is_none_or(|value| !["0", "false", "no", ""].contains(&value.as_str())),
             lifeline: variable("AGENTHUB_STDIN_LIFELINE").as_deref() == Some("1"),
+            arrival: Arrival {
+                transaction,
+                previous_stop: text("AGENTHUB_PREVIOUS_STOP_SOURCE"),
+            },
             host,
             port,
             database,
@@ -210,6 +239,7 @@ pub async fn start(
         secrets: Arc::new(SecretResolver::default()),
         log: Arc::new(Log::new(&logs.join("core.log"))),
     };
+    let arrival = settings.arrival;
     let hub = Hub::open(config, |store, upstream| {
         let config = service::Config {
             directory: memory,
@@ -223,12 +253,15 @@ pub async fn start(
             google_redirect_url: format!("{base}/api/memory/google/callback"),
             snapshots,
             engines,
+            arrival,
         };
         assembly::memory(config, outside, upstream)
     });
     let hub = hub.map_err(|error| error.to_string())?;
     hub.stock(settings.starter)
         .map_err(|error| error.to_string())?;
+    let arrived = hub.memory.arrive().await;
+    arrived.map_err(|error| error.message)?;
     let listener = match listener {
         Some(listener) => listener,
         None => listen(&settings.host, settings.port).await?,
@@ -299,12 +332,21 @@ pub async fn run(
         // Nothing is half done that the next start does not finish.
         _ = &mut leave => return Ok(()),
     };
-    if leave.await {
+    let updated = running.left();
+    let is_orphan = tokio::select! {
+        is_orphan = leave => is_orphan,
+        () = updated.cancelled() => {
+            end_after(UPDATE_LIMIT, 0);
+            // The swap goes on whatever this is.
+            if let Err(error) = running.stop().await {
+                note("[core] ", &format!("cierre para la actualización: {error}"));
+            }
+            return Ok(());
+        }
+    };
+    if is_orphan {
         note("[core] ", "el proceso padre terminó; apagado ordenado");
-        std::thread::spawn(|| {
-            std::thread::sleep(ORPHAN_LIMIT);
-            std::process::exit(1);
-        });
+        end_after(ORPHAN_LIMIT, 1);
     }
     tokio::select! {
         stopped = running.stop() => stopped.map_err(|error| error.to_string()),

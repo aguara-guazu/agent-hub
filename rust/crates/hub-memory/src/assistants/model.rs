@@ -27,6 +27,7 @@ pub enum Expected {
     Assessment { citations: Vec<String> },
     Work { citations: Vec<String> },
     Edits,
+    Chat,
 }
 
 pub struct Turn<'a> {
@@ -40,7 +41,11 @@ pub struct Turn<'a> {
     pub remote_allowed: bool,
     /// The owner asked for this turn.
     pub owner: bool,
-    /// The only directory the turn may read, without a team.
+    /// Turns of one conversation continue the same session of the program.
+    pub conversation: Option<&'a str>,
+    /// Without it the turn is shared by projects, and forms no teams.
+    pub team: bool,
+    /// The only directory the turn may read.
     pub worktree: Option<&'a Path>,
 }
 

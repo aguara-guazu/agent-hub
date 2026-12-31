@@ -13,6 +13,8 @@ use hub_fleet::launch::Launcher;
 /// The first argument with which this program is the head of the session of a worker.
 #[cfg(unix)]
 const FLEET_HOST: &str = "fleet-host";
+/// The first argument with which this program is the head of one run of a command line program.
+const CLI_HOST: &str = "cli-host";
 
 /// This same program, which is the one that is known to be here.
 fn launcher() -> Result<Launcher, String> {
@@ -27,10 +29,12 @@ fn launcher() -> Result<Launcher, String> {
 
 fn attend() -> Result<(), String> {
     let settings = Settings::read(|name| std::env::var(name).ok())?;
+    let nearby = Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default()));
     let outside = Outside {
         infer: Arc::new(Absent),
         web: Arc::new(Network::new()?),
-        programs: Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default())),
+        programs: nearby.clone(),
+        processes: nearby,
         catalog: Arc::new(Absent),
         launcher: launcher()?,
     };
@@ -46,6 +50,10 @@ fn attend() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|first| first == CLI_HOST) {
+        return ExitCode::from(hub_core::cli_host::run(arguments));
+    }
     #[cfg(unix)]
     {
         let mut arguments = std::env::args_os().skip(1);

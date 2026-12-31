@@ -92,7 +92,7 @@ const answers = []
 for (const [name, ...args] of steps) {
   const keep = run[name].length < args.length ? args.pop() : undefined
   // The lists are ordered by times of one millisecond.
-  await new Promise((resolve) => setTimeout(resolve, 2))
+  await new Promise((resolve) => setTimeout(resolve, process.platform === "win32" ? 20 : 2))
   told = 0
   let answer
   try { answer = (await run[name](...(await fill(args)))) ?? null } catch (error) {

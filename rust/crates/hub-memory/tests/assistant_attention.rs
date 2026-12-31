@@ -93,7 +93,7 @@ impl AgentModel for World {
                 Expected::Assessment { citations } | Expected::Work { citations } => {
                     citations.clone()
                 }
-                Expected::Edits => Vec::new(),
+                Expected::Edits | Expected::Chat => Vec::new(),
             };
             self.call(
                 "model",
@@ -223,6 +223,14 @@ impl Desk for Sources {
                 resolved: live["resolved"].as_bool(),
             })
         })
+    }
+
+    fn contracts_enabled(&self) -> bool {
+        true
+    }
+
+    fn activities<'a>(&'a self, _: &'a str) -> Reply<'a, Vec<JsValue>, Error> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn jira_enabled(&self) -> bool {

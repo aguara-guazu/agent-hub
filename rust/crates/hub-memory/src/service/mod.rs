@@ -39,6 +39,8 @@ use crate::module::{Access, Call, Module, Request, Response, Route, Scope};
 use crate::registry::{Doors, Registry};
 use crate::report::{Problem, build};
 use crate::sql::{count, json, one, text};
+use crate::stop::Arrival;
+use crate::stop::drain::Drain;
 use crate::store::Store;
 use admission::Admission;
 use backups::Backups;
@@ -84,6 +86,7 @@ pub struct Config {
     pub google_redirect_url: String,
     pub snapshots: SnapshotOptions,
     pub engines: Arc<dyn Engines>,
+    pub arrival: Arrival,
 }
 
 /// What the modules are built with.
@@ -91,6 +94,9 @@ pub struct Wiring {
     pub store: Store,
     pub snapshots: Arc<SnapshotStore>,
     pub admission: Arc<Admission>,
+    pub backups: Arc<Backups>,
+    pub drain: Arc<Drain>,
+    pub arrival: Arrival,
     /// Moves when something a shared project publishes may have changed.
     pub sharing: Arc<Wake>,
 }
@@ -113,6 +119,7 @@ pub struct Memory {
     log: Arc<Log>,
     snapshots: Arc<SnapshotStore>,
     signals: Arc<Bus>,
+    drain: Arc<Drain>,
     build: Box<Build>,
     current: tokio::sync::Mutex<State>,
 }
@@ -157,7 +164,7 @@ fn lost<T>(_: T) -> Error {
     Error::Store(hub_store::Error::rejected("worker_lost"))
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     tokio::task::spawn_blocking(work).await.map_err(lost)?
@@ -281,21 +288,44 @@ impl Memory {
             app_version: Some(config.host.version.clone()),
             ..config.snapshots.clone()
         };
+        let signals = Arc::new(Bus {
+            jobs: Arc::default(),
+            sharing: Arc::default(),
+            revisions: Revisions::default(),
+            log: Log::new(&config.logs.join("core.log")),
+        });
         Self {
             vault: Arc::new(Vault::new(directory)),
             host: Arc::new(config.host.clone()),
             log: Arc::new(Log::new(&config.logs.join("hub.log"))),
             snapshots: Arc::new(SnapshotStore::new(directory, directory, options)),
-            signals: Arc::new(Bus {
-                jobs: Arc::default(),
-                sharing: Arc::default(),
-                revisions: Revisions::default(),
-                log: Log::new(&config.logs.join("core.log")),
-            }),
+            drain: Arc::new(Drain::new(Arc::new(SystemClock), signals.clone())),
+            signals,
             build: Box::new(build),
             current: tokio::sync::Mutex::default(),
             config,
         }
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.config.directory
+    }
+
+    pub(crate) fn arrival(&self) -> &Arrival {
+        &self.config.arrival
+    }
+
+    pub(crate) fn log(&self) -> &Log {
+        &self.log
+    }
+
+    pub(crate) fn note(&self, line: &str) {
+        self.signals.log(line);
+    }
+
+    /// What closes the tools for an update.
+    pub fn drain(&self) -> &Arc<Drain> {
+        &self.drain
     }
 
     /// Opens it if it is not. A failure is not kept: the next request tries again.
@@ -374,20 +404,24 @@ impl Memory {
             log: self.log.clone(),
         };
         let store = Store::new(context.clone());
+        let admission = Arc::new(Admission::new(context.clone()));
+        let backups = Arc::new(Backups::new(
+            store.clone(),
+            self.snapshots.clone(),
+            admission.clone(),
+        ));
         let wiring = Wiring {
             store: store.clone(),
             snapshots: self.snapshots.clone(),
-            admission: Arc::new(Admission::new(context.clone())),
+            admission,
+            backups: backups.clone(),
+            drain: self.drain.clone(),
+            arrival: self.config.arrival.clone(),
             sharing: self.signals.sharing.clone(),
         };
         let jobs = self.signals.jobs.clone();
         let wake = jobs.clone();
         let (stop, stopping) = Cancel::pair();
-        let backups = Arc::new(Backups::new(
-            store.clone(),
-            self.snapshots.clone(),
-            wiring.admission.clone(),
-        ));
         let mut modules = (self.build)(&wiring);
         modules.push(Arc::new(backups::Doors(backups.clone())));
         let setup = Arc::new(Setup::new(
@@ -407,6 +441,7 @@ impl Memory {
             ContractError::internal()
         })?);
         backups.watch(&registry);
+        self.drain.attach(&backups).await;
         registry.prepare().await?;
         wiring.admission.forget_previous().await?;
         Ok(Arc::new(Open {
@@ -465,13 +500,17 @@ impl Memory {
         Ok(status.into_value())
     }
 
-    /// `route` is one of [`ROUTES`].
+    /// `route` is one of [`ROUTES`] or of [`update::ROUTES`](crate::stop::update::ROUTES).
     pub async fn handle(
         &self,
         route: &'static Route,
         request: Request,
         doors: &dyn Doors,
     ) -> Result<Response, ContractError> {
+        if route.access == Access::Update {
+            doors.update(&request).await?;
+            return self.drain.answer(route, &request).await;
+        }
         let actor = doors.session(&request).await?;
         let answer = match route.path {
             "/api/memory/status" => self.status().await?,

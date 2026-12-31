@@ -10,8 +10,10 @@ use super::super::room::{Room, id_of, refused};
 use super::plans::{Invitation, STOP_UNCONFIRMED, generation};
 use super::rules::{Coordinator, NOBODY, Trail};
 use super::{Inner, Teams};
-use crate::data::{Data, head, new_id};
+use crate::data::{Data, head, js, new_id, object};
 use crate::error::Result;
+use crate::module::Reply;
+use crate::schedules::contract;
 use crate::sql::{one, text};
 
 const CONTINUED: &str = "--- Continuation after quota ---";
@@ -386,5 +388,38 @@ impl Teams {
             super::view::view(room, &plan, &Coordinator::of(&leader)).map(Data::into_value)
         });
         read.await
+    }
+}
+
+/// What the automation of the projects asks of the teams.
+impl contract::Teams for Teams {
+    fn lead<'a>(&'a self, project: &'a str) -> Reply<'a, ()> {
+        Box::pin(async move {
+            Self::lead(self, project).await?;
+            Ok(())
+        })
+    }
+
+    fn stop_leading<'a>(&'a self, project: &'a str) -> Reply<'a, ()> {
+        Box::pin(async move { Ok(Self::stop_leading(self, project).await?) })
+    }
+
+    fn close_derived<'a>(
+        &'a self,
+        project: Option<&'a str>,
+        reason: &'a str,
+    ) -> Reply<'a, JsValue> {
+        let which = Which::Derived {
+            project: project.map(str::to_owned),
+            reason: reason.to_owned(),
+        };
+        Box::pin(async move {
+            let told = self.close_all(which).await?;
+            let ids = |ids: Vec<String>| JsValue::Array(ids.into_iter().map(js).collect());
+            Ok(object([
+                ("closed", ids(told.closed)),
+                ("failed", ids(told.failed)),
+            ]))
+        })
     }
 }
