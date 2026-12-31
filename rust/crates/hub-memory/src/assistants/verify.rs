@@ -73,6 +73,7 @@ fn spoken(command: &Command) -> String {
 }
 
 /// What a program has to clean up after itself before it is killed.
+#[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(2);
 
 /// Asks the program to leave, so that git removes its locks, and kills it when it does not.
@@ -282,6 +283,7 @@ pub async fn verify_worktree(
     let temp = std::env::temp_dir().join(format!("hub-verify-{suffix}"));
     // It is the home of the command: only its owner reads it.
     let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&temp)?;

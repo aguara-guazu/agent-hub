@@ -128,6 +128,7 @@ fn team(env: &[(String, String)]) -> Result<Option<(Bridge, Grant)>> {
     )?;
     let folder = std::env::temp_dir().join(format!("agenthub-resident-{}", crate::data::new_id()));
     let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&folder)?;

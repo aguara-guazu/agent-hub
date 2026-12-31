@@ -267,6 +267,7 @@ fn temporary_folder(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
             .collect();
         let path = parent.join(format!("{prefix}{suffix}"));
         let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&path) {

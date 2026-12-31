@@ -320,7 +320,10 @@ fn checkout(side: &Path) -> String {
     std::fs::write(repo.join("file.txt"), "uno\ndos\ndos\n").unwrap();
     std::fs::write(repo.join("sub/other.txt"), "tres\n").unwrap();
     std::fs::write(repo.join("big.txt"), "x".repeat(56_000)).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("file.txt", repo.join("link.txt")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file("file.txt", repo.join("link.txt")).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["add", "."]);
     git(
