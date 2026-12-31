@@ -1,4 +1,4 @@
-//! Per signer positions of a log (`sharing/positions.ts`), which reveal a hole that equal heads
+//! Per signer positions of a log, which reveal a hole that equal heads
 //! cannot.
 
 use std::collections::BTreeMap;

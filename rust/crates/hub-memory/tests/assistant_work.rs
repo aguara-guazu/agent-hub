@@ -388,10 +388,14 @@ fn line(value: &Value, side: &Path, base: &str) -> String {
         .replace(&twice, "$SIDE")
         .replace(&once, "$SIDE")
         .replace(&for_a_shell(side), "$SHELL");
-    stringify(&JsValue::from(&level(
+    let text = stringify(&JsValue::from(&level(
         &parse(&text).unwrap().to_serde(),
         base,
-    )))
+    )));
+    // On Linux what failed is told with its sandbox, where 1.0.3 lets the repository be written.
+    let sandbox = r#"(?<=--bind \$SIDE/assistant-work/\* \$SIDE/assistant-work/\*) [^"]*"#;
+    let sandbox = regress::Regex::new(sandbox).unwrap();
+    sandbox.replace_all(&text, "")
 }
 
 async fn ours(side: &Path, steps: &[Value], base: &str) -> Vec<String> {

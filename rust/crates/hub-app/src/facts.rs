@@ -140,9 +140,8 @@ impl Facts {
             // The programs are built together, and the rest is where the repository has it.
             let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
             found.console = repository.join("frontend").join("dist");
-            found.entry = repository.join("desktop/dist/entry.js");
             let icon = found.icon.file_name().unwrap_or_default().to_owned();
-            found.icon = repository.join("desktop/assets").join(icon);
+            found.icon = repository.join("packaging/assets").join(icon);
             found.libraries = folder("AGENTHUB_MODEL_LIBRARIES").unwrap_or(found.libraries);
         }
         found

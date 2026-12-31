@@ -1,5 +1,3 @@
-//! `process-identity.ts` and the process probes of `update-rollback.ts`.
-//!
 //! A process is told apart from another that reuses its pid by its start time. On macOS and Linux
 //! it is the text of `ps -o lstart=`, compared as it is: the journals of the updater keep it.
 

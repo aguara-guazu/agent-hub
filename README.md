@@ -140,21 +140,28 @@ La delegación del líder no cambia las políticas de aprobación o sandbox de l
 - [Cuotas de uso](docs/usage-quotas.md)
 - [Archivos y evidencia](docs/memory-files.md) · [Procesamiento audiovisual](docs/media-processing.md)
 - [Asistencia de proyectos](docs/project-assistance.md) · [Mantenimiento de memoria](docs/memory-maintenance.md)
-- [Arquitectura](docs/TYPESCRIPT_ARCHITECTURE.md) · [Contrato HTTP](docs/API_CONTRACT.md)
+- [Contrato HTTP](docs/API_CONTRACT.md)
 
 ## Desarrollo
 
 Cada función se mantiene y se activa por módulo. Consultá la [guía de desarrollo por módulos](docs/modulos.md) para ubicar su código, sus ajustes y sus pruebas.
 
-Node.js 22.18+ de la rama 22, o 24+, y npm.
+Rust, con la versión que fija `rust/rust-toolchain.toml`, CMake, Node.js 22.18+ de la rama 22, o 24+, y npm. La aplicación está en Rust; Node.js compila la interfaz y prepara las pruebas.
 
 ```sh
 npm ci
-npm run dev         # compila y abre Electron
-npm test
+npm run dev         # compila y abre la app
+npm test            # la interfaz
 npm run typecheck
 npm run lint
 npm run package     # bundle local; no publica una release
+```
+
+Las pruebas de Rust comparan con la última versión en TypeScript, que se prepara una vez:
+
+```sh
+npm run reference
+cd rust && cargo test --workspace --all-features
 ```
 
 `make help` lista los atajos del Makefile. En macOS, `make install-app` empaqueta e instala en `/Applications`; con `SKIP_PACKAGE=1` reutiliza el bundle que ya está en `release/`.

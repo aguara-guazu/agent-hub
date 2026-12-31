@@ -48,7 +48,7 @@ Deshabilitar `usage_status` para un cliente detiene su colección y avisos, y ev
 
 ## Contrato y validación
 
-`packages/shared/src/usage-quota.ts` define observaciones, ventanas, bindings, alcance de modelos y transiciones. `UsageQuotas` persiste el estado; el endpoint nativo autenticado `/api/memory/usage/native` valida CLI, agente, sesión, perfil y versión del binding. La ruta `/api/memory/usage/installed` autentica daemon, máquina, cliente y política de cuotas sin exigir una conversación. No existe una herramienta MCP para inventar observaciones. La transición y los avisos se guardan en la misma transacción antes de despertar al líder.
+`rust/crates/hub-contracts/src/usage.rs` define observaciones, ventanas, bindings, alcance de modelos y transiciones. `rust/crates/hub-memory/src/agents/quota.rs` persiste el estado; el endpoint nativo autenticado `/api/memory/usage/native` valida CLI, agente, sesión, perfil y versión del binding. La ruta `/api/memory/usage/installed` autentica daemon, máquina, cliente y política de cuotas sin exigir una conversación. No existe una herramienta MCP para inventar observaciones. La transición y los avisos se guardan en la misma transacción antes de despertar al líder.
 
 Las regresiones cubren ventanas simultáneas, frescura, cambios de cuenta, perfiles sin lectura, alcance de modelos, filtros correlacionados, backup, OFF, deduplicación de avisos, límites durante el lanzamiento, statusline, cancelación y propiedad de leases. Los fixtures validan contratos sin consumir inferencia. Las CLI sin fuente comprobada siguen explícitamente desconocidas.
 

@@ -10,7 +10,7 @@ import { DeepseekKeyRow, KiroKeyRow } from "./Credentials"
 import { SettingRow, SettingsSection, useErrorDetail } from "../../pages/settings/SettingRow"
 import { useMemoryAction } from "../../pages/settings/memory"
 
-/** Espeja el identificador de `packages/memory/src/embedding-model.ts`; el servidor lo usa para elegir el motor integrado. */
+/** Espeja el identificador de `rust/crates/hub-memory`; el servidor lo usa para elegir el motor integrado. */
 const NATIVE_EMBEDDING_MODEL = "embeddinggemma-2-native-q8-v1"
 const OLLAMA_EMBEDDING_DEFAULT = "nomic-embed-text"
 const CLI_PROVIDERS = ["claude_code", "codex_cli", "opencode", "kiro"] as const

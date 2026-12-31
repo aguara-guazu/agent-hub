@@ -1,4 +1,4 @@
-//! Durable local delivery to the memory (`memory-outbox.ts`). Only memory writes and Jira reads
+//! Durable local delivery to the memory. Only memory writes and Jira reads
 //! are replayed, never Jira mutations. The folder is shared with other gateways and with 1.0.1.
 
 use std::io;

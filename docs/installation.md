@@ -26,7 +26,7 @@ El instalador no pide permisos de administrador y deja la app en el menú Inicio
 curl -fL "https://github.com/aguara-guazu/agent-hub/releases/latest/download/AgentHub-$(uname -m | sed 's/aarch64/arm64/').AppImage" -o ~/AgentHub.AppImage && chmod +x ~/AgentHub.AppImage && ~/AgentHub.AppImage
 ```
 
-La AppImage es portable. En Linux ARM64 necesita `libz.so`. Si al abrirla aparece `libz.so: cannot open shared object file`, en Debian ejecutá `sudo apt install zlib1g-dev` y volvé a abrirla.
+La AppImage es portable. Necesita glibc 2.35 o posterior, la de Ubuntu 22.04 y Debian 12.
 
 En Debian y Ubuntu también podés descargar el paquete `.deb` e instalarlo con `sudo apt install ./AgentHub-amd64.deb` en x64 o `sudo apt install ./AgentHub-arm64.deb` en ARM64. El ícono queda en la bandeja del sistema.
 

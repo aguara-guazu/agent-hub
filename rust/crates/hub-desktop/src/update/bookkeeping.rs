@@ -1,4 +1,4 @@
-//! `main.ts`, what the app does about the updater when it starts: the recovery of an interrupted
+//! What the app does about the updater when it starts: the recovery of an interrupted
 //! transaction, the health of a version just installed and the way back that its watchdog asks
 //! for.
 

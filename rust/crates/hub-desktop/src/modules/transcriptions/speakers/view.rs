@@ -1,4 +1,4 @@
-//! `speaker-view.ts` without a page: when a picture of the call is taken and which part of it is
+//! When a picture of the call is taken and which part of it is
 //! read.
 
 use crate::active_tile::{Picture, active_tile};

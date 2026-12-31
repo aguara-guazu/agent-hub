@@ -1,4 +1,4 @@
-//! `modules/transcriptions/desktop.ts`: records a meeting when the person asks for it, reminds them
+//! Records a meeting when the person asks for it, reminds them
 //! that it goes on and gives it to the core.
 
 mod delivery;

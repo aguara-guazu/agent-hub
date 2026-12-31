@@ -1,4 +1,4 @@
-//! `modules/schedules/desktop.ts`: tells what was scheduled and what is ready, keeps the computer
+//! Tells what was scheduled and what is ready, keeps the computer
 //! awake meanwhile, and tells the clock of the core that the computer woke up.
 
 pub mod awake;

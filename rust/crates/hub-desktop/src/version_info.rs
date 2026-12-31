@@ -1,4 +1,4 @@
-//! `version-info.ts`: the version in use and the last one published. It downloads nothing and does
+//! The version in use and the last one published. It downloads nothing and does
 //! not touch the updater.
 
 use std::cmp::Ordering;

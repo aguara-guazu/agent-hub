@@ -2,8 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api, ApiError } from "../../lib/api"
 
 /**
- * Activación por proyecto del brief y el cierre. Formas alineadas con `packages/memory/src/schedules/project-automation.ts`
- * (ProjectAutomationView, DelegationDocument, ProjectRepositoryView). Los errores los muestra quien llama.
+ * Activación por proyecto del brief y el cierre. Formas alineadas con `rust/crates/hub-memory/src/schedules`. Los errores los muestra quien llama.
  */
 
 export type DelegatedItemKind = "jira_worklog" | "jira_transition" | "jira_comment" | "git_push"
@@ -57,7 +56,7 @@ export function automationErrorCode(error: unknown): AutomationErrorCode | null 
   return (AUTOMATION_ERROR_CODES as readonly string[]).includes(code ?? "") ? code as AutomationErrorCode : null
 }
 
-/** Clientes que el backend acepta en el equipo de la delegación (`agentSpec` en `packages/memory/src/schedules/project-automation.ts`). */
+/** Clientes que el backend acepta en el equipo de la delegación. */
 export const ROSTER_CLIS = ["claude_code", "codex_cli", "kiro"] as const
 const MODEL_MAX = 300
 const JIRA_KINDS: readonly DelegatedItemKind[] = ["jira_worklog", "jira_transition", "jira_comment"]

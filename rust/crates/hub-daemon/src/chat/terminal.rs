@@ -1,4 +1,4 @@
-//! A small terminal front end of the persistent protocols of the clients (`chat-terminal.ts`).
+//! A small terminal front end of the persistent protocols of the clients.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};

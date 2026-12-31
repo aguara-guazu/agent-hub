@@ -1,4 +1,4 @@
-//! `SharedPublications` of `sharing/publications.ts`: the sources, tables and tasks a shared
+//! The sources, tables and tasks a shared
 //! project exchanges, and their local copies. Whoever reads or writes originals is to hold them
 //! locked ([`crate::store::Store::with_originals`]).
 

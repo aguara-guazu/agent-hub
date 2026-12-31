@@ -1,4 +1,4 @@
-//! `packages/shared/src/interhub*.ts`: channels shared between hubs, their chat payloads and transport envelopes.
+//! Channels shared between hubs, their chat payloads and transport envelopes.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

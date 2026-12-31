@@ -77,7 +77,7 @@ fn version_number(version: &str) -> Option<u32> {
         .checked_add(patch)
 }
 
-/// `sourceHash` of `snapshot.ts`: the hash of a source file, reporting the bytes read.
+/// The hash of a source file, reporting the bytes read.
 pub(super) fn file_sha256_observed(path: &Path, progress: &Progress) -> Result<String> {
     image_sha256(path, None, progress)
 }

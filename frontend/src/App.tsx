@@ -30,7 +30,7 @@ function LocalSession() {
 
 
 /** Árbol de rutas del rediseño. Las rutas previas redirigen a su destino nuevo para no romper enlaces
- *  de notificaciones, del proceso de escritorio (`desktop/src/navigation.ts`) ni de la memoria. */
+ *  de notificaciones, del proceso de escritorio (`rust/crates/hub-desktop/src/navigation.rs`) ni de la memoria. */
 export function App() {
   return (
     <ToastProvider>

@@ -1,4 +1,4 @@
-//! What the daemon keeps in its state directory (`state.ts`): the machine credentials, the last
+//! What the daemon keeps in its state directory: the machine credentials, the last
 //! snapshot of each agent (the degraded mode), what it wrote for each one and the stable port and
 //! token of each listener. Files are shared with 1.0.x and replaced atomically.
 

@@ -87,7 +87,7 @@ pub fn invitation_schema() -> Schema {
     .strict()
 }
 
-/// `rosterSchema` of `interhub/network.ts`.
+/// The members of a channel, as they travel.
 fn roster_schema() -> Schema {
     let datetime = || schema::string().datetime(false);
     let hub_id = || schema::string().regex(HEX_64);

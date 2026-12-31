@@ -31,7 +31,7 @@ siguen produciendo deriva. Una modificación de una entrada previamente gestiona
 tampoco se acepta como copia recuperable. El modo HTTP no usa esta migración.
 En esos casos se conserva el archivo para que la persona decida cómo resolverlo.
 
-Las pruebas de `packages/daemon/src/adapters/antigravity.test.ts` cubren la
+Las pruebas de `rust/crates/hub-daemon/tests/adapters.rs` cubren la
 planificación real del daemon, argumentos Windows con espacios y barras inversas,
 preservación de Blender, respaldo, registro del manifiesto, idempotencia y cambios
 concurrentes. Ejecutarlas en macOS no equivale a probar la aplicación Antigravity

@@ -1,4 +1,4 @@
-//! The input schema as a client accepts it (`tool-schema.ts`).
+//! The input schema as a client accepts it.
 
 use serde_json::{Map, Value};
 

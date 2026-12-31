@@ -1,10 +1,13 @@
 /* global Buffer */
 import { lstat, readdir, readFile, readlink, stat as follow } from "node:fs/promises"
+import { createRequire } from "node:module"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import toml from "@iarna/toml"
+import { ROOT } from "./hub.mjs"
 import { backupMask, INSTANT, jsonFormat, Normalizer, SIDECAR, unorderedEvidence, UUID } from "./lib.mjs"
 import { content, digest } from "./payload.mjs"
+
+const toml = createRequire(join(ROOT, "package.json"))("@iarna/toml")
 
 /** What is left of an item without the parts that are random or timed. */
 const stable = item => JSON.stringify(item).replace(INSTANT, "").replace(/[\w+/-]{32,}={0,2}/g, "")

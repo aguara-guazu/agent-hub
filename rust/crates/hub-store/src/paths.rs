@@ -1,4 +1,4 @@
-//! Physical identity of database files, as `database-path.ts` resolves it.
+//! Physical identity of database files.
 
 use crate::platform::{Stat, stat_path};
 use crate::{Error, Result};

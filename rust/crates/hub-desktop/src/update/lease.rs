@@ -1,4 +1,4 @@
-//! `update-lease.ts`: the client of the drain of the core for an update. It takes the lease, confirms
+//! The client of the drain of the core for an update. It takes the lease, confirms
 //! it before every step that cannot be taken back, asks the core to stop under it and waits for that
 //! same process to leave.
 

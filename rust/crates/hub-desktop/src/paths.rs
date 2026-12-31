@@ -1,4 +1,4 @@
-//! `paths.ts`: where the parts of an installed app are.
+//! Where the parts of an installed app are.
 //!
 //! The layout under `app/` is the one of 1.0.x, which the launcher of the gateway and the client
 //! configurations depend on. The core and the daemon are now programs next to the one of the app.

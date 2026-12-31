@@ -1,4 +1,4 @@
-//! Names exposed to the clients (`naming.ts`). The limit of 64 characters counts the prefix each
+//! Names exposed to the clients. The limit of 64 characters counts the prefix each
 //! client adds, and the alias has no underscore because Gemini splits on the first one.
 
 /// The single alias under which the hub is registered in every client.

@@ -1,5 +1,5 @@
-//! Binding of the conversation id of a client to the Hub identity of its terminal
-//! (`tui-session.ts`). No tokens are stored.
+//! Binding of the conversation id of a client to the Hub identity of its terminal.
+//! No tokens are stored.
 
 use std::path::Path;
 

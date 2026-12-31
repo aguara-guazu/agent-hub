@@ -1,5 +1,7 @@
 # Equipos mixtos de Agent Hub
 
+> Registro histórico. Las rutas de `packages/` son de la versión en TypeScript, hasta la 1.0.x.
+
 Estado: contrato actualizado, 2026-10-22. Responsable: Faro Austral.
 
 El líder consulta la disponibilidad real, propone una composición concreta y la

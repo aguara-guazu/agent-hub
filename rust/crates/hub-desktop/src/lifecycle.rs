@@ -1,4 +1,4 @@
-//! `main.ts`, the order of the start and of the close of the app, and what joins the pieces of
+//! The order of the start and of the close of the app, and what joins the pieces of
 //! this crate. The windows, the tray, the dialogs, the lock of the single instance and the
 //! relaunch belong to the shell, which is asked through [`Surface`].
 

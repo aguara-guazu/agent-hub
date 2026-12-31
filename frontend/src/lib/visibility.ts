@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 
-/** Real window visibility from Electron; hidden windows must not keep polling local or schedule state. */
+/** Real window visibility from the desktop app; hidden windows must not keep polling local or schedule state. */
 export function useDocumentVisible(): boolean {
   const bridge = typeof window === "undefined" ? undefined : window.agentHub
   const bridged = typeof bridge?.getWindowVisibility === "function"

@@ -1,4 +1,4 @@
-//! The workspace identity Orca exports to its terminals (`orca-workspace.ts`).
+//! The workspace identity Orca exports to its terminals.
 
 fn is_uuid_shaped(text: &str) -> bool {
     text.len() == 36

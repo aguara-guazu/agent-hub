@@ -1,5 +1,4 @@
-//! The split of the input of a response among the origins of its characters
-//! (`usage-consumption/origins.ts`).
+//! The split of the input of a response among the origins of its characters.
 
 use hub_js::JsValue;
 

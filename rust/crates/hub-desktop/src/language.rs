@@ -1,4 +1,4 @@
-//! `main.ts` and `i18n.ts`: the language that the person chose in the settings.
+//! The language that the person chose in the settings.
 
 use std::path::PathBuf;
 use std::sync::Mutex;

@@ -1,4 +1,4 @@
-//! Identity of a live process (`native-process.ts`). Absence is only reported when proved, never
+//! Identity of a live process. Absence is only reported when proved, never
 //! inferred from a timeout.
 
 /// Prefix of the Linux birth identity: boot id plus start time in ticks since boot.

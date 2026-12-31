@@ -1,4 +1,4 @@
-import type { LocalUnmanaged } from "@agenthub/shared"
+import type { LocalUnmanaged } from "../generated/contracts/types"
 import { useQuery } from "@tanstack/react-query"
 import { api } from './api'
 import { useDocumentVisible } from "./visibility"

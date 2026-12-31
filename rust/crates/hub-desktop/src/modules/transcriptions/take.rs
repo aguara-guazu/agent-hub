@@ -1,4 +1,4 @@
-//! `recording.ts`: the recording in course. Each track is written in pieces as they arrive, in
+//! The recording in course. Each track is written in pieces as they arrive, in
 //! order, and `meta.json` tells when each began.
 
 use std::fs;

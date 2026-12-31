@@ -1,4 +1,4 @@
-//! `speaker-window.ts`: the name in the text of a picture.
+//! The name in the text of a picture.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;

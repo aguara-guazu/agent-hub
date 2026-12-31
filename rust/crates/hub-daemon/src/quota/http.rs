@@ -1,4 +1,4 @@
-//! The quota of the clients that publish it over HTTP (`usage-quota-http.ts`). Credentials stay
+//! The quota of the clients that publish it over HTTP. Credentials stay
 //! in this process, go only to the given origins, and no raw error leaves it.
 
 use std::path::{Path, PathBuf};

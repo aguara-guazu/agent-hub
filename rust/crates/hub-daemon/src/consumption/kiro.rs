@@ -1,4 +1,4 @@
-//! The usage a Kiro ACP session reports in its updates (`usage-consumption/kiro.ts`).
+//! The usage a Kiro ACP session reports in its updates.
 
 use hub_contracts::usage::{ConsumptionEvent, KiroSessionContext, parse_kiro_session_info};
 use serde_json::Value;

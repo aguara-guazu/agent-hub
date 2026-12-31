@@ -1,5 +1,5 @@
-//! The native quota answers of each client as `UsageQuotaObservation` values
-//! (`usage-quota-adapters.ts`). `now` is in milliseconds.
+//! The native quota answers of each client as `UsageQuotaObservation` values.
+//! `now` is in milliseconds.
 
 use hub_js::{JsValue, iso_string, parse_date};
 use sha2::{Digest, Sha256};

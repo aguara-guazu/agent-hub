@@ -6,7 +6,7 @@ import type { ChipTone } from "../../../components/ui"
 import { useFormat, useT } from "../../../i18n"
 import { useOverview } from "../../../lib/local"
 import { useMemoryStatus } from "../../../lib/memory"
-import type { CoreState, CoreStatus, VersionState } from "../../../electron"
+import type { CoreState, CoreStatus, VersionState } from "../../../desktop-bridge"
 import { workerActive, workerRetrying } from "../memory"
 import { SettingRow, SettingsSection, useErrorDetail } from "../SettingRow"
 

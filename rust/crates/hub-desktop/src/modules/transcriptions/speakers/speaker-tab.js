@@ -1,6 +1,5 @@
 "use strict";
 (() => {
-  // desktop/src/active-tile.ts
   function activeTile(data, width, height) {
     const edges = [];
     const color = (x, y) => {
@@ -34,7 +33,6 @@
     return found;
   }
 
-  // desktop/src/modules/transcriptions/speaker-view.ts
   var sizeOf = (frame) => frame instanceof HTMLVideoElement ? { width: frame.videoWidth, height: frame.videoHeight } : frame;
   var SpeakerView = class {
     constructor(bridge) {
@@ -247,7 +245,6 @@
     }
   };
 
-  // desktop/src/modules/transcriptions/speaker-tab-page.ts
   var button = (id) => document.getElementById(id);
   var start = button("start");
   var mark = button("region");

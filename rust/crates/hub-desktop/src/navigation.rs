@@ -1,4 +1,4 @@
-//! `navigation.ts`: what the app asks the interface to open, from a notification or the tray. Only
+//! What the app asks the interface to open, from a notification or the tray. Only
 //! the routes of a list, and one of them waits while the interface is not listening.
 
 use std::sync::Mutex;

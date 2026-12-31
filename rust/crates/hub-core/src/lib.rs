@@ -1,4 +1,4 @@
-//! Local server of the hub (`packages/core`): who may use what, and the routes over HTTP.
+//! Local server of the hub: who may use what, and the routes over HTTP.
 
 pub mod assembly;
 pub mod assistant_reads;

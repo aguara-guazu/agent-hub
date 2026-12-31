@@ -1,4 +1,4 @@
-//! `use_skill`: skills for a client that has no skills folder (part of `server.ts`).
+//! `use_skill`: skills for a client that has no skills folder.
 
 use std::path::{Component, Path, PathBuf};
 

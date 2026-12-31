@@ -1,4 +1,4 @@
-//! `SharedEvents` of `sharing/events.ts`: the signed log of each shared project, its messages,
+//! The signed log of each shared project, its messages,
 //! receipts and claims.
 
 use std::collections::HashMap;

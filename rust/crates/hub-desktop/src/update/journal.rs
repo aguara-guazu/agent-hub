@@ -1,4 +1,4 @@
-//! `update-transaction.ts`: the durable primitives of the journal, the two sides of an exchange,
+//! The durable primitives of the journal, the two sides of an exchange,
 //! the blacklist and the lock of the exchange. The app and the watchdog use them; what they read and
 //! write is synchronous, as the order of the writes is the contract.
 

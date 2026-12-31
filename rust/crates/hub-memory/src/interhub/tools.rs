@@ -1,4 +1,4 @@
-//! `interhub/tools.ts`: the tools of the channels between hubs, and the module that serves them with
+//! The tools of the channels between hubs, and the module that serves them with
 //! the routes of the console. A tool always acts as the session of the agent that calls it.
 
 use std::sync::LazyLock;

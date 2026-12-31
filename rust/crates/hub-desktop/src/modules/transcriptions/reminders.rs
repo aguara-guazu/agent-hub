@@ -1,4 +1,4 @@
-//! `calendar-end-reminder.ts` and the clock of the recordings: tells that a recording goes on after
+//! The clock of the recordings: tells that a recording goes on after
 //! its meeting ended, or without anybody talking. It never ends one by itself.
 
 use std::time::Duration;

@@ -1,4 +1,4 @@
-//! `autostart.ts`: start of the app when the person logs in.
+//! Start of the app when the person logs in.
 //!
 //! macOS and Windows go through the login item of the system, behind a trait; Linux has no API and
 //! gets a `.desktop` file under `autostart`.

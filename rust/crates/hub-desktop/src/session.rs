@@ -1,4 +1,4 @@
-//! `session.ts`: the wait for the core to answer and give the desktop its session, and the calls
+//! The wait for the core to answer and give the desktop its session, and the calls
 //! that the desktop makes with it.
 
 use std::sync::{Arc, Mutex};

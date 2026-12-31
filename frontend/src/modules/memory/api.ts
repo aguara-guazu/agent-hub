@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import type { EntitySummary } from "@agenthub/shared"
+import type { EntitySummary } from "../../generated/contracts/types"
 import type status from "../../i18n/locales/es/status"
 import type { ChipTone } from "../../components/ui"
 import { memoryCall, type MemoryEntity, type Page } from "../../lib/memory"

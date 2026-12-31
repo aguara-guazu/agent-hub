@@ -1,4 +1,4 @@
-//! OAuth 2.1 of protected MCP servers, as `gateway/src/oauth.ts` over `client/auth.js`.
+//! OAuth 2.1 of protected MCP servers.
 //!
 //! The console authorizes in interactive mode. The probe and the gateway run in passive mode:
 //! they use and refresh the saved tokens, and never register a client or produce a URL to open.

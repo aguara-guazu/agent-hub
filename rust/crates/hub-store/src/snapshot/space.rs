@@ -1,4 +1,4 @@
-//! Room needed by a backup, as `projects/backup-space.ts` estimates it.
+//! Room needed by a backup.
 
 use crate::log::At;
 use crate::platform::available_space;

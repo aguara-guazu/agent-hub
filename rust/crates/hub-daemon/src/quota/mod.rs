@@ -1,5 +1,5 @@
 //! Account quota telemetry of the installed clients: it owns only short lived metadata processes
-//! and never prompts nor writes into a native terminal (`usage-quota-collector.ts`).
+//! and never prompts nor writes into a native terminal.
 
 pub mod adapters;
 pub mod claude;

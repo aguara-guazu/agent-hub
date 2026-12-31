@@ -1,4 +1,4 @@
-//! `parseFrontmatter` of `packages/shared/src/skill-files.ts`.
+//! The metadata at the start of a skill.
 
 use std::sync::LazyLock;
 

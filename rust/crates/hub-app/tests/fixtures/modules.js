@@ -89,12 +89,13 @@
       await until(() => location.hash === "#/home", "home")
       await press('nav.side a[href="#/settings"]')
       await until(() => document.querySelector(`.page nav a[href$="section=${ids[0]}"]`), "settings")
-      found.sidebar = [sidebar()]
       found.sections = {}
       for (const id of ids) {
         await open(id)
         found.sections[id] = read()
       }
+      // Until the page knows the modules it draws the links of all of them.
+      found.sidebar = [sidebar()]
       found.recording = [await recording(false)]
       for (const id of ids) await flip(id, true)
       await until(() => sidebar().length > found.sidebar[0].length, "sidebar")

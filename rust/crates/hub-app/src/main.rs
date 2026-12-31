@@ -1,4 +1,4 @@
-//! The desktop app: `main.ts` of 1.0.3 on Tauri. What it does without windows is in `hub-desktop`.
+//! The desktop app, on Tauri. What it does without windows is in `hub-desktop`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

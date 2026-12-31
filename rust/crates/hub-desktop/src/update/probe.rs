@@ -1,4 +1,4 @@
-//! `update-probe.ts`: a health probe of the memory MCP that changes nothing: `initialize` and
+//! A health probe of the memory MCP that changes nothing: `initialize` and
 //! `tools/list` with the credential the gateways use, not the session token of the desktop.
 
 use std::path::{Path, PathBuf};

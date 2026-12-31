@@ -1,4 +1,4 @@
-//! `sharing/archive.ts`: a shared project as one encrypted and signed file, and its restore.
+//! A shared project as one encrypted and signed file, and its restore.
 
 use std::sync::LazyLock;
 

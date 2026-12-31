@@ -1,4 +1,4 @@
-//! `update-trust.ts`: the set of Ed25519 keys, the manifest signed over its exact bytes and the
+//! The set of Ed25519 keys, the manifest signed over its exact bytes and the
 //! authenticity of what is downloaded.
 //!
 //! Without keys and without a signature required, the manifest only gives size and SHA-256. With

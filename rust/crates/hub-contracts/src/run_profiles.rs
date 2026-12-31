@@ -1,4 +1,4 @@
-//! `packages/shared/src/run-profiles.ts`: the fixed capability of the scheduler's run identities.
+//! The fixed capability of the scheduler's run identities.
 //! A profile is applied after the owner's and client's rules, and denies whatever it does not list.
 
 use crate::core::text_enum;

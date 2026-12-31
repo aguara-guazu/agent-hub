@@ -1,4 +1,4 @@
-//! `desktop/src/modules`: what the desktop does for each module of the core.
+//! What the desktop does for each module of the core.
 
 pub mod agents;
 pub mod assistants;

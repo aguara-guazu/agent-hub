@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import type { Role } from "@agenthub/shared/assistants"
+import type { Role } from "../../generated/contracts/types"
 import { Button, Dialog, Field, Select, Textarea, describeError, useToast } from "../../components/ui"
 import { useT } from "../../i18n"
 import { api } from "../../lib/api"

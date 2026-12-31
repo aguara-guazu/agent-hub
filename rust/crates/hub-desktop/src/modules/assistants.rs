@@ -1,4 +1,4 @@
-//! `modules/assistants/desktop.ts`: shows what the assistants want to tell, one notice at a time, and
+//! Shows what the assistants want to tell, one notice at a time, and
 //! tells the core that it was shown.
 
 use std::sync::atomic::{AtomicBool, Ordering};

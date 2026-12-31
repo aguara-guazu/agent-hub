@@ -1,5 +1,3 @@
-//! Cases of `platform.test.ts`.
-
 #[cfg(unix)]
 use std::process::Command;
 

@@ -1,4 +1,4 @@
-//! `packages/shared/src/assistants.ts`: settings, project profiles and the cases of the resident assistants.
+//! Settings, project profiles and the cases of the resident assistants.
 
 use std::sync::LazyLock;
 
@@ -441,7 +441,7 @@ pub struct CaseRow {
     pub score: f64,
     pub reason: String,
     pub state: CaseState,
-    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, any>"))]
     pub source: Map<String, Value>,
     pub evidence: Vec<Evidence>,
     pub fingerprint: String,

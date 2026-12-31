@@ -1,4 +1,4 @@
-//! `keep-awake.ts`: the computer does not sleep by itself while something scheduled runs. Closing the
+//! The computer does not sleep by itself while something scheduled runs. Closing the
 //! lid does put it to sleep.
 //!
 //! Each run has its own limit: if the core stops telling, or dies, the computer sleeps again.

@@ -1,4 +1,4 @@
-//! `packages/shared/src/index.ts`: client kinds, the policy snapshot and its hashing.
+//! Client kinds, the policy snapshot and its hashing.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

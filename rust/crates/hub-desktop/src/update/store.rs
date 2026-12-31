@@ -1,4 +1,4 @@
-//! `update-state.ts`: the persistent state of the updater under `<state>/update`.
+//! The persistent state of the updater under `<state>/update`.
 //!
 //! `state.json` keeps the highest version ever installed, the blacklist, the preference, whether a
 //! signature is mandatory and the adopted keys. Every write is a temporary file, flush, rename and

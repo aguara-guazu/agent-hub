@@ -1,4 +1,4 @@
-//! `calendar-end-notice.ts`: a small window in a corner that stays until the person answers.
+//! A small window in a corner that stays until the person answers.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

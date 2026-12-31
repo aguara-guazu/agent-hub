@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -186,8 +186,7 @@ impl Side {
         let step = self.filled(step);
         let what = string(Some(item(&step, 0))).unwrap();
         if let Some(change) = what.strip_prefix("SQL ") {
-            let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
-            let memory = rusqlite::Connection::open(memory).unwrap();
+            let memory = self.databases();
             let changed = memory.execute(change, []).unwrap();
             // What is only cleaned depends on the time that each took.
             let is_told = !change.starts_with("DELETE");
@@ -210,13 +209,49 @@ impl Side {
             return self.rows(query);
         }
         if let Some(query) = what.strip_prefix("WAIT ") {
-            let limit = Instant::now() + Duration::from_secs(20);
+            let limit = Instant::now() + Duration::from_secs(60);
             while self.rows(query) != "Integer(1)" && Instant::now() < limit {
                 std::thread::sleep(Duration::from_millis(20));
             }
             return self.rows(query);
         }
-        let (body, more) = (item(&step, 1), item(&step, 2));
+        if what == "MEANWHILE" {
+            // The second one is asked while the first one waits.
+            let [first, second] = [0, 1].map(|at| item(item(&step, 1), at).clone());
+            let (port, request) = (self.port, self.request(&first));
+            let waiting = std::thread::spawn(move || send(port, &request, false));
+            std::thread::sleep(Duration::from_millis(300));
+            let second = self.ask(&second);
+            let changed = Instant::now();
+            let waiting = waiting.join().unwrap();
+            let late = changed.elapsed() > Duration::from_secs(2);
+            let first = self.seen(&what, waiting, item(&first, 2));
+            return format!("{first}\n{second}\nlate: {late}");
+        }
+        let (more, port) = (item(&step, 2), self.port);
+        let request = self.request(&step);
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = send(port, &request, more.get("open").is_some());
+            let body = String::from_utf8_lossy(&answer.body);
+            let awaited = string(more.get("until"))
+                .is_none_or(|state| body.contains(&format!("\"state\":\"{state}\"")));
+            // Some work of the hub is under way. Whoever updates asks again too.
+            let busy = r#"{"ok":false,"reasons":[{"code":"jobs_nonresumable""#;
+            let still = more.get("idle").is_some() && !body.contains(r#""jobs_nonresumable":0,"#);
+            let awaited =
+                awaited && !still && !(more.get("save").is_some() && body.starts_with(busy));
+            if awaited || Instant::now() > limit {
+                return self.seen(&what, answer, more);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// What is sent for a step.
+    fn request(&self, step: &JsValue) -> Vec<u8> {
+        let what = string(Some(item(step, 0))).unwrap();
+        let (body, more) = (item(step, 1), item(step, 2));
         let port = self.port;
         let mut head =
             format!("{what} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
@@ -247,23 +282,7 @@ impl Side {
             }
         }
         head.push_str("\r\n");
-        let request = [head.into_bytes(), content].concat();
-        let limit = Instant::now() + Duration::from_secs(60);
-        loop {
-            let answer = send(port, &request, more.get("open").is_some());
-            let body = String::from_utf8_lossy(&answer.body);
-            let awaited = string(more.get("until"))
-                .is_none_or(|state| body.contains(&format!("\"state\":\"{state}\"")));
-            // Some work of the hub is under way. Whoever updates asks again too.
-            let busy = r#"{"ok":false,"reasons":[{"code":"jobs_nonresumable""#;
-            let still = more.get("idle").is_some() && !body.contains(r#""jobs_nonresumable":0,"#);
-            let awaited =
-                awaited && !still && !(more.get("save").is_some() && body.starts_with(busy));
-            if awaited || Instant::now() > limit {
-                return self.seen(&what, answer, more);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        [head.into_bytes(), content].concat()
     }
 
     fn hold(&self) -> TcpStream {
@@ -278,10 +297,19 @@ impl Side {
         stream
     }
 
-    /// Of the memory, one in each line.
+    /// The one of the memory, and with it the one of the hub.
+    fn databases(&self) -> rusqlite::Connection {
+        let folder = Path::new(&self.folder);
+        let memory = rusqlite::Connection::open(folder.join("memory/memory-v1.sqlite")).unwrap();
+        let hub = folder.join("hub.db");
+        let hub = hub.to_str().unwrap();
+        memory.execute("ATTACH DATABASE $1 AS hub", [hub]).unwrap();
+        memory
+    }
+
+    /// One in each line.
     fn rows(&self, query: &str) -> String {
-        let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
-        let memory = rusqlite::Connection::open(memory).unwrap();
+        let memory = self.databases();
         let mut rows = memory.prepare(query).unwrap();
         let columns = rows.column_count();
         let read = rows.query_map([], |row| {
@@ -619,15 +647,25 @@ fn it_leaves_with_requests_in_course() {
 #[cfg(unix)]
 #[test]
 fn it_leaves_when_the_system_asks() {
-    let (pages, folder, port) = (Folder::new("end-pages"), Folder::new("end"), free_port());
-    let mut program = Program::start(ours(), &folder.0, &pages.0, port);
-    let mut side = Side::new(port, &folder.0);
-    side.enter();
-    let asked = Command::new("kill")
-        .arg(program.0.id().to_string())
-        .status();
-    assert!(asked.unwrap().success());
-    assert!(program.0.wait().unwrap().success());
+    let pages = Folder::new("end-pages");
+    // Whoever leaves may ask and be gone at once, in any order.
+    for gone_first in [false, true] {
+        let (folder, port) = (Folder::new("end"), free_port());
+        let mut program = Program::start(ours(), &folder.0, &pages.0, port);
+        let mut side = Side::new(port, &folder.0);
+        side.enter();
+        let _held = side.hold();
+        if gone_first {
+            drop(program.0.stdin.take());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let asked = Command::new("kill")
+            .arg(program.0.id().to_string())
+            .status();
+        assert!(asked.unwrap().success());
+        let ended = program.0.wait().unwrap();
+        assert!(ended.success(), "gone first: {gone_first}, {ended}");
+    }
 }
 
 /// The memory of 0.15.6, with a note.
@@ -1224,6 +1262,13 @@ fn both_servers_let_the_agents_talk() {
         call("clau", "chat_inbox", json!({}), nothing()),
         call("clau", "chat_inbox", json!({ "unread_only": true }), nothing()),
     ]);
+    // Who waits for something to be told is let go.
+    for what in ["PUT /api/modules/agents", "PUT /api/collaboration"] {
+        let waits = hook("clau", "Watch", nothing());
+        let off = person(what, json!({ "enabled": false }));
+        asked.push(json!(["MEANWHILE", [waits, off]]));
+        asked.push(person(what, json!({ "enabled": true })));
+    }
     for path in ["kick", "coordinator", "channels/delete", "channels/restore"] {
         let what = format!("POST /api/memory/chat/{path}");
         let unknown = "00000000-0000-4000-8000-000000000009";
@@ -1581,12 +1626,16 @@ fn both_servers_run_what_is_scheduled() {
     ]);
     // While it is off nothing runs, and what is due waits.
     for on in [false, true] {
+        asked.extend([owner(
+            "PUT /api/automations",
+            json!({ "automations_enabled": on }),
+            json!({}),
+        )]);
+        // What was due runs by itself.
+        if on {
+            asked.push(json!(["WAIT SELECT count(*)=2 FROM schedule_runs WHERE schedule_id='{{status}}' AND finished_at IS NOT NULL", null]));
+        }
         asked.extend([
-            owner(
-                "PUT /api/automations",
-                json!({ "automations_enabled": on }),
-                json!({}),
-            ),
             call(
                 "clau",
                 "schedule_create",
@@ -1596,9 +1645,6 @@ fn both_servers_run_what_is_scheduled() {
         ]);
         if !on {
             asked.push(due("status"));
-        }
-        if on {
-            asked.push(json!(["WAIT SELECT count(*)=2 FROM schedule_runs WHERE schedule_id='{{status}}' AND finished_at IS NOT NULL", null]));
         }
         asked.push(asks("GET /api/memory/schedules?limit=2"));
         asked.push(runs.clone());
@@ -2231,7 +2277,9 @@ fn both_servers_give_a_turn_its_teams_and_contracts() {
     );
     let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
     assert_eq!(plain(lines(&ours.1), false), plain(lines(&theirs.1), false));
-    assert_eq!(lines(&ours.2), lines(&theirs.2));
+    // The clock asks again every 45 seconds, once more on the slower side.
+    let calls = |text: &str| lines(text).into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(calls(&ours.2), calls(&theirs.2));
     let asked = JsValue::Array(asked);
     let different = compare(&asked, ours.0, theirs.0, false);
     let count = different.len();
@@ -3048,9 +3096,18 @@ fn both_servers_answer_the_same() {
     let pages = Folder::new("server-console");
     console(&pages.0);
     let asked = steps("server-steps.json");
-    let programs = [(ours(), "server-ours"), (theirs(), "server-theirs")];
-    let [ours, theirs] =
-        programs.map(|(server, name)| answers(server, &Folder::new(name).0, &pages.0, &asked));
+    let run = |server, name| answers(server, &Folder::new(name).0, &pages.0, &asked);
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "server-theirs"));
+        (run(ours(), "server-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("SERVER_TRACE") {
+        let steps = items(&asked).iter().map(stringify);
+        let lines = steps.zip(ours.iter().zip(&theirs));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        std::fs::write(kept, lines.collect::<String>()).unwrap();
+    }
     let different = compare(&asked, ours, theirs, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));

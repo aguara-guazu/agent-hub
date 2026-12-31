@@ -1,4 +1,4 @@
-//! `update-report.ts`: what is shown of an update and the pure rules of the main process.
+//! What is shown of an update and the pure rules of the main process.
 
 use std::path::MAIN_SEPARATOR;
 

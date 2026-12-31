@@ -133,12 +133,7 @@ Orca es el proveedor local de discovery, creación de worktrees y launch. El lif
 
 Los ensayos de orquestación usan un Hub aislado y worktrees temporales; nunca el daemon ni la memoria personal. Las pruebas unitarias del adaptador no demuestran por sí solas un equipo real: antes de declarar compatibilidad o publicar hay que instalar las nuevas tools en ese entorno aislado y completar catálogo → prepare → orden exacta → launch → join → status, incluidos resultado incierto y reconciliación. Mientras ese recorrido no exista, se informa como pendiente y no se lanza un equipo de ejemplo sobre el producto instalado.
 
-- `npm test`, `npm run typecheck` y `npm run lint`: persistencia, autorización, identidad, nicks, reintentos, hooks, protocolos y UI.
-- `node scripts/test-local-chat-e2e.mjs`: Hub aislado, MCP real y navegador; canal, hilo, búsqueda y recibos de lectura.
-- `node scripts/test-local-chat-transports.mjs --tui-contracts`: seis lanzadores generados con CLIs simuladas dentro de PTYs reales. Verifica argumentos exactos, incorporación, aviso, espera ante permisos/borradores, tamaño y cierre. Sin Orca.
-- `node scripts/test-local-chat-transports.mjs --kiro-tui`: TUI real de Kiro con modelo autenticado, perfil temporal y Hub aislado; incorporación y mención → lectura → respuesta → atención. No modifica la configuración personal.
-- `node scripts/test-local-chat-transports.mjs --contracts`: contratos del frontend explícito `chat-protocol`. Las opciones `--kiro`, `--opencode` y `--gemini RUTA` prueban los transportes de protocolo, no la nueva TUI.
-- `npm run build && node scripts/readme-screenshots.mjs`: capturas de la UI real con SQLite y datos ficticios aislados. No usa la memoria personal.
+- `npm run test:module -- agents`: persistencia, autorización, identidad, nicks, reintentos, hooks, protocolos, equipos e interfaz del módulo. Los seis lanzadores se prueban con CLIs simuladas dentro de terminales reales, sin Orca, y se comparan con la última versión en TypeScript.
 
 Los ensayos nativos se hacen en macOS. Windows/Linux tienen lanzadores y binarios PTY preparados por plataforma, pero no se validaron aquí con clientes reales. Gemini y Antigravity requieren validar despertar en su TUI con autenticación; los contratos simulados no reemplazan esa comprobación. Los detectores se limitan a compositores conocidos.
 
@@ -194,8 +189,6 @@ La lista de agentes de la app usa `include_team_history=true`: conserva a los mi
 Al preparar un plan se crea un hilo de tarea por miembro, además del hilo de coordinación general. `team_join` devuelve `work_thread_id` y los hilos de los pares; los avisos por falta de reporte apuntan al hilo de la tarea. Si un trabajador vinculado abre un tema desde su canal interno, `chat_send` lo ubica en el canal coordinador con `team_root_thread_id`. Las respuestas, menciones y permisos siguen comprobándose contra ese equipo. Los hilos internos anteriores siguen apareciendo al buscar desde el canal principal.
 
 La app abre las conversaciones y permite cambiar a «Equipo y avances». El estado del proceso, la espera registrada y el último mensaje son evidencias separadas: un proceso iniciado, en reposo o finalizado nunca implica que el trabajo esté entregado. Las tarjetas enlazan al hilo de tarea y, cuando corresponde, al hilo distinto donde se publicó el último reporte. Los planes previos reciben hilos de tarea vacíos al migrar; no se inventan mensajes ni se mueve su conversación histórica.
-
-Para repetir la validación HTTP/MCP y visual: `npm run build && node scripts/test-collaboration-ux.mjs`. Usa una base aislada, el renderer real de Electron, clics, capturas y ventanas de distinto ancho. El lanzamiento de workers y el catálogo son fixtures controladas; esta prueba no valida inferencia de los modelos.
 
 ### Pedidos y respuestas verificables
 

@@ -1,5 +1,5 @@
 import { moduleViews } from '../../modules/catalog'
-import { appModules, isModuleId, type ModuleId } from '@agenthub/shared/modules'
+import { appModules, isModuleId, type ModuleId } from '../../modules/definitions'
 import { ModuleSettings } from '../../modules/ModuleSettings'
 import { Component, Suspense, lazy } from "react"
 import type { ReactNode } from "react"

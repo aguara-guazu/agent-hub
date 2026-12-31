@@ -1,4 +1,4 @@
-//! `clients.ts`: starts Claude Desktop again so that it reads its list of tools, which it reads once.
+//! Starts Claude Desktop again so that it reads its list of tools, which it reads once.
 //! It is asked to close and never forced.
 //!
 //! On Windows its processes are told by their folder, not only by their name: the installer of

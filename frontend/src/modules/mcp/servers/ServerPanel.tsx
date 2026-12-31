@@ -148,7 +148,7 @@ export function ServerPanel({ server, row, toolRows, clients, onClose, onDelete,
   const authorize = () => run("auth", async () => {
     const result = await startOAuth(server.id)
     if (result.authorization_url) {
-      // En Electron abre el navegador del sistema; en un navegador, una pestaña nueva.
+      // En la app abre el navegador del sistema; en un navegador, una pestaña nueva.
       window.open(result.authorization_url, "_blank", "noopener")
       toast.info(t("toast.authBrowser"), t("toast.authBrowserDetail"))
     } else toast.success(t("toast.authorized"))
