@@ -1,5 +1,5 @@
 import type { ComponentType, LazyExoticComponent } from 'react'
-import type { ModuleId } from '@agenthub/shared/modules'
+import type { ModuleId } from './definitions'
 import agents from './agents'
 import assistants from './assistants'
 import connections from './connections'

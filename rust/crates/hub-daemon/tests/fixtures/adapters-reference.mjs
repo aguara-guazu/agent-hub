@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url"
 
 const dist = (file) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/daemon/dist/adapters/${file}`).href)
 const A = await dist("index.js")
-const { planMemoryHooks, hookCommand } = await dist("memory-hooks.js")
+const { planMemoryHooks } = await dist("memory-hooks.js")
 const { planUsageStatusline } = await dist("usage-statusline.js")
 
 let input = ""

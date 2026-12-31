@@ -9,75 +9,37 @@
   },
   "homepage": "https://github.com/aguara-guazu/agent-hub",
   "type": "module",
-  "main": "desktop/dist/entry.js",
-  "desktopName": "io.craftech.agenthub.desktop",
   "workspaces": [
-    "packages/*",
-    "desktop",
-    "frontend",
-    "testdata"
+    "frontend"
   ],
   "engines": {
     "node": "^22.18.0 || >=24.0.0"
   },
   "scripts": {
-    "assistants": "node packages/core/dist/modules/assistants/cli.js",
-    "memory:dev": "npm run build && node scripts/memory.mjs dev",
-    "memory:up": "npm run build --workspace @agenthub/memory && node scripts/memory.mjs up",
-    "memory:down": "node scripts/memory.mjs down",
-    "memory:demo": "npm run build && node scripts/memory.mjs demo",
-    "test:memory": "npm run build --workspace @agenthub/memory && node scripts/memory.mjs test",
-    "dev": "npm run build -w @agenthub/shared -w @agenthub/frontend && cargo build --manifest-path rust/Cargo.toml -p hub-core -p hub-daemon -p hub-models --bins && cargo run --manifest-path rust/Cargo.toml -p hub-app",
-    "start": "npm run start --workspace @agenthub/daemon",
-    "agenthub": "tsx packages/daemon/src/cli.ts",
-    "seed": "tsx packages/core/src/seed.ts",
-    "test": "vitest run --exclude \"**/dist/**\" packages desktop/src testdata/src && npm run test --workspace @agenthub/frontend",
+    "dev": "npm run build && cargo build --manifest-path rust/Cargo.toml -p hub-core -p hub-daemon -p hub-models --bins && cargo run --manifest-path rust/Cargo.toml -p hub-app",
+    "build": "npm run build --workspace @agenthub/frontend",
+    "test": "npm run test --workspace @agenthub/frontend",
     "test:module": "node scripts/test-module.mjs",
-    "test:unit": "npm test",
-    "test:e2e": "npm run build && vitest run tests/e2e",
-    "test:sharing:e2e": "npm run build && node scripts/test-sharing-e2e.mjs",
-    "typecheck": "tsc -b && npm run typecheck --workspace @agenthub/frontend",
+    "reference": "node scripts/reference.mjs",
+    "typecheck": "npm run typecheck --workspace @agenthub/frontend",
     "lint": "eslint .",
-    "build": "npm run build --workspaces --if-present",
     "package": "node packaging/package.mjs --dir",
     "dist": "node packaging/package.mjs",
-    "clean": "node scripts/clean.mjs",
-    "benchmark:memory": "npm run build --workspace @agenthub/memory && node scripts/benchmark-memory.mjs"
-  },
-  "dependencies": {
-    "@agenthub/core": "1.0.3",
-    "@agenthub/daemon": "1.0.3",
-    "@agenthub/gateway": "1.0.3",
-    "@agenthub/memory": "1.0.3",
-    "@agenthub/shared": "1.0.3",
-    "@fastify/cors": "11.1.0",
-    "@fastify/static": "10.1.3",
-    "@iarna/toml": "2.2.5",
-    "@modelcontextprotocol/sdk": "1.30.0",
-    "@node-rs/argon2": "2.0.2",
-    "fastify": "5.12.3",
-    "jose": "6.1.0",
-    "yaml": "2.9.0",
-    "zod": "4.1.5"
+    "clean": "node scripts/clean.mjs"
   },
   "devDependencies": {
     "@eslint/js": "9.35.0",
     "@tauri-apps/cli": "2.13.1",
-    "@types/node": "22.18.1",
-    "electron": "44.3.0",
     "electron-builder": "26.15.3",
-    "esbuild": "0.25.12",
     "eslint": "9.35.0",
-    "jsdom": "25.0.1",
-    "tar": "7.5.22",
-    "tsx": "4.20.5",
+    "globals": "14.0.0",
+    "onnxruntime-node": "1.30.0",
+    "sharp": "0.35.5",
+    "sherpa-onnx-node": "2.0.1",
     "typescript": "5.9.2",
-    "typescript-eslint": "8.42.0",
-    "vite": "6.4.3",
-    "vitest": "5.0.0"
+    "typescript-eslint": "8.42.0"
   },
   "allowScripts": {
-    "electron@44.3.0": true,
     "esbuild": true
   }
 }

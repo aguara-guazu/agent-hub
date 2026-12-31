@@ -22,7 +22,7 @@ const { platform } = process
 const { arch } = options
 const windows = platform === "win32"
 const mac = platform === "darwin"
-const { version } = JSON.parse(readFileSync(join(root, "desktop", "package.json"), "utf8"))
+const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
 
 const triples = {
   darwin: { arm64: "aarch64-apple-darwin" },
@@ -39,8 +39,7 @@ const run = (command, args, more = {}) => execFileSync(command, args, { cwd: roo
 const npm = (args) => run(windows ? "npm.cmd" : "npm", args, { shell: windows })
 
 function build() {
-  npm(["run", "build", "-w", "@agenthub/shared"])
-  npm(["run", "build", "-w", "@agenthub/frontend"])
+  npm(["run", "build"])
   const packages = ["hub-app", "hub-core", "hub-daemon", "hub-desktop", "hub-models"].flatMap(name => ["-p", name])
   run("cargo", ["build", "--release", "--locked", "--bins", ...target.flatMap(name => ["--target", name]), "--features", "tauri/custom-protocol", ...packages], {
     cwd: join(root, "rust"),
@@ -75,8 +74,7 @@ async function assemble() {
   cpSync(join(root, "frontend", "dist"), join(content, "frontend", "dist"), { recursive: true })
   const assets = join(content, "desktop", "assets")
   mkdirSync(assets, { recursive: true })
-  for (const name of ["icon.icns", "icon.ico", "icon.png"]) copyFileSync(join(root, "desktop", "assets", name), join(assets, name))
-  cpSync(join(root, "desktop", "assets", "licenses"), join(assets, "licenses"), { recursive: true })
+  for (const name of ["icon.icns", "icon.ico", "icon.png"]) copyFileSync(join(root, "packaging", "assets", name), join(assets, name))
   // The launchers that 1.0.x left in the configurations of the clients look for this file, and nobody runs it.
   const entry = join(content, "desktop", "dist", "entry.js")
   mkdirSync(dirname(entry), { recursive: true })
@@ -87,7 +85,7 @@ async function assemble() {
 }
 
 function seal({ app, resources }) {
-  copyFileSync(join(root, "desktop", "assets", "icon.icns"), join(resources, "icon.icns"))
+  copyFileSync(join(root, "packaging", "assets", "icon.icns"), join(resources, "icon.icns"))
   const plist = join(app, "Contents", "Info.plist")
   copyFileSync(join(root, "packaging", "macos", "Info.plist"), plist)
   for (const key of ["CFBundleShortVersionString", "CFBundleVersion"]) run("/usr/bin/plutil", ["-replace", key, "-string", version, plist])

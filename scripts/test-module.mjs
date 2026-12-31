@@ -1,30 +1,36 @@
-import { spawnSync } from 'node:child_process'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
-import { fileURLToPath, URL } from 'node:url'
+import { spawnSync } from "node:child_process"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
+/** The tests of each module: those inside `hub-memory/src`, the ones of each crate, and the folder of the interface. */
 const suites = {
-  assistants: ['packages/memory/src/assistants/', 'packages/memory/test/assistants', 'packages/core/test/assistants', 'desktop/src/modules/assistants/', 'frontend/src/modules/assistants/'],
-  connections: ['packages/memory/test/connectors', 'packages/memory/test/google-', 'packages/memory/test/gmail-', 'packages/core/test/jira-server-route'],
-  agents: ['packages/daemon/src/local-chat-hook.test', 'packages/daemon/src/adapters/memory-hooks.test', 'packages/memory/test/local-chat', 'packages/memory/test/chat-read-access', 'packages/memory/test/team-', 'packages/memory/test/fleet-', 'packages/memory/test/usage-'],
-  memory: ['packages/memory/test/extraction-cli-path', 'packages/core/test/project-archive','packages/memory/test/project-archive','frontend/src/modules/memory/projects/','packages/memory/test/remember', 'packages/memory/test/memory.test', 'packages/memory/test/global-search', 'packages/memory/test/project-assistance', 'packages/memory/test/attachments', 'packages/memory/test/work-tracking'],
-  mcp: ['packages/core/test/probe', 'packages/core/test/oauth', 'packages/gateway/src/server.test', 'packages/gateway/src/tool-schema', 'packages/gateway/src/memory-bridge'],
-  skills: ['packages/core/test/skill-sync', 'packages/memory/test/skill.test', 'packages/daemon/src/adapters/skills.test'],
-  transcriptions: ['desktop/src/modules/transcriptions/', 'packages/memory/test/media-', 'packages/memory/test/recording-', 'packages/memory/test/transcript', 'packages/memory/test/diarization-'],
-  schedules: ['desktop/src/modules/schedules/', 'packages/memory/test/schedule-', 'packages/memory/test/project-automation', 'packages/core/test/automations', 'packages/core/test/effects-schedule', 'packages/core/test/effects-delivery'],
-  sharing: ['packages/memory/test/sharing.test'],
+  agents: { inside: "agents::", crates: { "hub-memory": ["chat", "usage"], "hub-core": ["teams", "team_client"], "hub-fleet": ["*"], "hub-daemon": ["chat", "consumption", "quota", "session", "tui_detect"] } },
+  assistants: { inside: "assistants::", crates: { "hub-memory": ["assistant*"], "hub-core": ["assistant_*"] } },
+  connections: { inside: "connectors::", crates: { "hub-memory": ["connectors"], "hub-core": ["connected"] } },
+  mcp: { crates: { "hub-mcp": ["*"], "hub-gateway": ["*"] } },
+  memory: { inside: "projects::", crates: { "hub-memory": ["analysis", "archive", "extraction", "jobs", "search", "store"] } },
+  schedules: { inside: "schedules::", crates: { "hub-memory": ["schedule*", "decision*", "upcoming"], "hub-core": ["delivery", "effects", "git_push", "jira_guard", "wiring"] } },
+  sharing: { inside: "sharing::", crates: { "hub-memory": ["console", "hostile_peer", "interhub", "publications", "shared_network", "sharing"], "hub-net": ["*"] } },
+  skills: { inside: "skills::", crates: { "hub-daemon": ["adapters", "inventory", "person_files"] } },
+  transcriptions: { inside: "transcriptions::", crates: { "hub-memory": ["media", "recording*"], "hub-desktop": ["recordings", "speaker*"], "hub-infer": ["*"] } },
 }
 
 const [id, ...options] = process.argv.slice(2)
 if (!Object.hasOwn(suites, id)) {
-  console.error('Elegí un módulo con npm run test:module -- <id>. Disponibles: ' + Object.keys(suites).join(', '))
-  process.exitCode = 2
-} else {
-  const require = createRequire(import.meta.url)
-  const vitest = join(dirname(require.resolve('vitest/package.json')), 'vitest.mjs')
-  const result = spawnSync(process.execPath, [vitest, 'run', '--exclude', '**/dist/**', ...suites[id], ...options], {
-    cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'inherit',
-  })
-  if (result.error) throw result.error
-  process.exitCode = result.status ?? 1
+  console.error(`Elegí un módulo con npm run test:module -- <id>. Disponibles: ${Object.keys(suites).join(", ")}`)
+  process.exit(2)
 }
+const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+const windows = process.platform === "win32"
+let failed = false
+const run = (command, args, more) => {
+  const { error, status } = spawnSync(command, args, { stdio: "inherit", ...more })
+  if (error) throw error
+  failed ||= status !== 0
+}
+const cargo = args => run("cargo", ["test", "--no-fail-fast", ...args, "--", ...options], { cwd: join(root, "rust") })
+const { inside, crates } = suites[id]
+if (inside) cargo(["-p", "hub-memory", "--lib", inside])
+for (const [name, tests] of Object.entries(crates)) cargo(["-p", name, ...tests.flatMap(test => ["--test", test])])
+run(windows ? "npx.cmd" : "npx", ["vitest", "run", "--passWithNoTests", `src/modules/${id}/`], { cwd: join(root, "frontend"), shell: windows })
+process.exitCode = failed ? 1 : 0

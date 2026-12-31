@@ -1,6 +1,6 @@
 import { useCallback } from "react"
 import { useSearchParams } from "react-router-dom"
-import type { InterhubProjectUnlinkReason } from "@agenthub/shared"
+import type { InterhubProjectUnlinkReason } from "../../../generated/contracts/types"
 import type { Page } from "../../../lib/memory"
 import type { Channel, Message, Thread } from "./chatTypes"
 import type { InterhubAgentRole, InterhubMessageOrigin } from "../../sharing/project/interhubData"

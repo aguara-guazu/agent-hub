@@ -67,7 +67,7 @@ fn keep_stalled(folder: &Path, app: u32) {
 #[cfg(target_os = "macos")]
 fn shut(program: &Path, repository: &Path) -> Command {
     let home = std::env::var("HOME").unwrap();
-    let readable = ["frontend/dist", "desktop/assets"]
+    let readable = ["frontend/dist", "packaging/assets"]
         .map(|folder| format!("(subpath \"{}\")", repository.join(folder).display()));
     let profile = format!(
         "(version 1)(allow default)(deny network*)\

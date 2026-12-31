@@ -75,7 +75,7 @@ if (target === "restore") {
 // The hub everyone else starts from: it owns the project and has something to export.
 const owner = await memory(0)
 await owner.db.query("INSERT INTO entities(id,kind,title,data) VALUES($1,'project','Synthetic','{}')", [PROJECT])
-const created = await owner.sharing.create(PROJECT)
+await owner.sharing.create(PROJECT)
 const change = async (to, role, revoke = false) => owner.db.transaction(() => owner.sharing.changeMember(PROJECT, to, role, false, revoke))
 await change(B, "maintainer")
 await change(R, "reader")

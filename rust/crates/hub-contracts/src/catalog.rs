@@ -52,7 +52,7 @@ pub struct TitledRef {
 pub struct ProjectSummary {
     pub company: Option<TitledRef>,
     /// Linked content by kind, archived excluded.
-    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, number>"))]
     pub content_by_kind: Map<String, Value>,
     pub content_total: i64,
     /// People linked to the project or participating in its content.

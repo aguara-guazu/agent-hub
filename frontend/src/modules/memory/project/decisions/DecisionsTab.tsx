@@ -1,5 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query"
-import type { EntitySummary } from "@agenthub/shared"
+import type { EntitySummary } from "../../../../generated/contracts/types"
 import { Link, useNavigate } from "react-router-dom"
 import {
   Button, Chip, Dl, Empty, EmptyFiltered, ErrorState, List, Loading, MoreMenu, Panel, PanelBody, PanelHeader, Row, RowLink, Seg, SkeletonRows,

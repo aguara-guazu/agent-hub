@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { api } from "../../lib/api"
-import type { CaseRow, Evidence, NoticeEntry, PortfolioPolicy, Profile, Role } from "@agenthub/shared/assistants"
+import type { CaseRow, Evidence, NoticeEntry, PortfolioPolicy, Profile, Role } from "../../generated/contracts/types"
 import type { ChipTone } from "../../components/ui"
 
 export interface Project {

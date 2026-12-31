@@ -1,4 +1,5 @@
 // Runs before the page, with what it shows in `shown`.
+/* global shown */
 addEventListener("DOMContentLoaded", () => {
   const add = (parent, name, text) => {
     const made = document.createElement(name)

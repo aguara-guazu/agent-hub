@@ -1,4 +1,4 @@
-import { operationModules } from '@agenthub/shared/modules'
+import { operationModules } from '../modules/definitions'
 import { useModules } from '../modules/state'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from "react"

@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from "react"
 import { Link } from "react-router-dom"
-import type { CaseRow, Evidence } from "@agenthub/shared/assistants"
+import type { CaseRow, Evidence } from "../../generated/contracts/types"
 import { describeError, useToast, type ChipTone } from "../../components/ui"
 import { useFormat, useT } from "../../i18n"
 import { ownerDismissed, safeLink, type Work } from "./data"

@@ -441,7 +441,7 @@ pub struct CaseRow {
     pub score: f64,
     pub reason: String,
     pub state: CaseState,
-    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, any>"))]
     pub source: Map<String, Value>,
     pub evidence: Vec<Evidence>,
     pub fingerprint: String,

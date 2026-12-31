@@ -1,6 +1,6 @@
 // Generated from the Rust crate hub-contracts. Do not edit.
 
-export type CaseRow = { id: string, project_id: string, source_key: string, kind: SignalKind, title: string, score: number, reason: string, state: CaseState, source: Record<string, unknown>, evidence: Array<Evidence>, fingerprint: string, draft: string | null, revision: number, send_id: string | null, receipt: string | null, updated_at: string, };
+export type CaseRow = { id: string, project_id: string, source_key: string, kind: SignalKind, title: string, score: number, reason: string, state: CaseState, source: Record<string, any>, evidence: Array<Evidence>, fingerprint: string, draft: string | null, revision: number, send_id: string | null, receipt: string | null, updated_at: string, };
 
 export type CaseState = "open" | "handled" | "sent" | "sending" | "uncertain" | "closed";
 
@@ -60,7 +60,7 @@ export type ProjectSummary = { company: TitledRef | null,
 /**
  * Linked content by kind, archived excluded.
  */
-content_by_kind: Record<string, unknown>, content_total: number, 
+content_by_kind: Record<string, number>, content_total: number, 
 /**
  * People linked to the project or participating in its content.
  */

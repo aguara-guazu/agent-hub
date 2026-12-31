@@ -9,7 +9,7 @@ import { HashRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App from './App'
-import { moduleStates, type ModuleId } from '@agenthub/shared/modules'
+import { appModules, type ModuleId } from './modules/definitions'
 import { setToken } from './lib/api'
 import type { User } from './lib/types'
 
@@ -61,7 +61,7 @@ function stubApi(me: User | null, disabled?: ModuleId): void {
       if (url.endsWith('/api/auth/me')) {
         return me ? jsonResponse(me) : new Response('{"detail":"token invalido"}', { status: 401 })
       }
-      if (url.endsWith('/api/modules')) return jsonResponse({ ...moduleStates(id => id !== disabled), can_manage: true })
+      if (url.endsWith('/api/modules')) return jsonResponse({ ...Object.fromEntries(appModules.map(({ id }) => [id, id !== disabled])), can_manage: true })
       if (url.endsWith('/memory/sharing/call')) return jsonResponse({ identity: { id: 'me', name: 'Dev' }, network: { settings: { enabled: true, bootstrap: [] }, peers: [], connected_peers: 0 }, projects: [] })
       if (url.endsWith('/local/overview')) return jsonResponse({hostname:'Mi Mac', clients:[], rows:[]})
       return jsonResponse([])

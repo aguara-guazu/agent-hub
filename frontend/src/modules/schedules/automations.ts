@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import type { ScheduleRestoreInfo } from "@agenthub/shared"
+import type { ScheduleRestoreInfo } from "../../generated/contracts/types"
 import { api, ApiError } from "../../lib/api"
 import { useDocumentVisible } from "../../lib/visibility"
 import { useToast } from "../../components/Toast"

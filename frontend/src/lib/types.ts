@@ -1,4 +1,4 @@
-/** Tipos que reflejan los esquemas de `packages/core` y `@agenthub/shared`. */
+/** Tipos que reflejan lo que responde el hub (`rust/crates/hub-core`). */
 
 export type OrgRole = 'owner' | 'admin' | 'member'
 export type SquadRole = 'lead' | 'member'

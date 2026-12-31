@@ -8,7 +8,7 @@ fn main() -> ExitCode {
         println!("cargo:rustc-link-arg-bins=-Wl,-weak_framework,CoreAudio");
     }
     // Its version is the one of the app, and a change of it alone would not build it again.
-    println!("cargo:rerun-if-changed=../../../desktop/package.json");
+    println!("cargo:rerun-if-changed=../../../package.json");
     let commands = tauri_build::AppManifest::new().commands(&["bridge"]);
     let attributes = tauri_build::Attributes::new().app_manifest(commands);
     match tauri_build::try_build(attributes) {

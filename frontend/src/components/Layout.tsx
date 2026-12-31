@@ -1,6 +1,6 @@
 import { Loading, ErrorState } from "./ui/display"
 import { Suspense, useCallback, useEffect, useState } from "react"
-import { dependencies, destinationModule } from '@agenthub/shared/modules'
+import { dependencies, destinationModule } from '../modules/definitions'
 import { useModules } from '../modules/state'
 import { Navigate, Outlet, useLocation } from "react-router-dom"
 import { useDesktopNavigation } from "../lib/desktop"
