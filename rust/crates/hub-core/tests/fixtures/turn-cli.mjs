@@ -1,13 +1,22 @@
 // Stands in for Claude Code in a turn: it calls the team tool it is given and records what it got.
 // The test writes it as `claude`, after the line that names `node`, or as the script of its npm
-// package.
+// package. Asked for its models it is `engine.mjs`, and for what a member of a team needs,
+// `worker.mjs`.
 import { spawn } from "node:child_process"
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
+import { pathToFileURL } from "node:url"
 
 const args = process.argv.slice(2)
-if (!args.includes("--print")) process.exit(1)
+if (args.includes("--input-format") || !args.includes("--print")) {
+  const member = !args.includes("--input-format") || args.includes("--session-id") || args.includes("--resume")
+  const other = member ? process.env.FAKE_WORKER : process.env.FAKE_ENGINE
+  if (!other) process.exit(1)
+  process.argv.splice(2, 0, "claude")
+  await import(pathToFileURL(other).href)
+  await new Promise(() => {})
+}
 const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
 let prompt = ""
 for await (const chunk of process.stdin) prompt += chunk
@@ -28,6 +37,32 @@ const probes = [
   { operation: "boss" },
 ]
 
+/** Plans and launches a team of one, and closes it. */
+async function formed(call) {
+  const catalog = await call({ operation: "catalog" })
+  const member = { worktree_name: "review", cli: "claude_code", model: modelOf(catalog), role: "Reviewer", task: "Revisar", prompt: "Revisá el repositorio" }
+  const prepared = await call({ operation: "prepare", input: { objective: "Revisar", members: [member] } })
+  const plan = read(prepared)
+  const asked = { plan_id: plan?.plan_id ?? plan?.id ?? absent, digest: plan?.digest ?? "" }
+  const launched = await call({ operation: "launch", input: asked })
+  const listed = await call({ operation: "list" })
+  const closed = await call({ operation: "close", input: { ...asked, reason: "Listo" } })
+  return [catalog, prepared, launched, listed, closed]
+}
+
+const read = (result) => {
+  try {
+    return JSON.parse(result.content[0].text)
+  } catch {
+    return undefined
+  }
+}
+
+/** The first model the catalog offers for Claude Code. */
+function modelOf(catalog) {
+  return read(catalog)?.models?.find((model) => model.cli === "claude_code")?.id ?? "none"
+}
+
 /** What the team server of the turn lists and answers. */
 async function team(server) {
   const child = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ["pipe", "pipe", "inherit"] })
@@ -43,7 +78,8 @@ async function team(server) {
   const tools = (await request("tools/list", {})).tools
   const call = (asked) => request("tools/call", { name: "team", arguments: asked })
   const answers = []
-  for (const asked of probes) answers.push(await call(asked))
+  if (prompt.includes("EQUIPO")) answers.push(...(await formed(call)))
+  else for (const asked of probes) answers.push(await call(asked))
   child.stdin.end()
   await new Promise((done) => child.on("close", done))
   return { tools, answers }
