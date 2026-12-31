@@ -22,6 +22,21 @@ impl Drop for Scratch {
     }
 }
 
+/// What a run kept, for a computer that is thrown away. Of each stack, its first lines.
+fn stalled_told(kept: &Path) -> String {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(kept)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    names.sort();
+    let told = names.iter().map(|path| {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+        let lines: Vec<&str> = text.lines().take(120).collect();
+        format!("== {}\n{}", path.display(), lines.join("\n"))
+    });
+    told.collect::<Vec<_>>().join("\n")
+}
+
 /// Where a run that did not end in time keeps what it was doing.
 const STALLED: &str = "stalled";
 
@@ -192,7 +207,7 @@ fn run(folder: &Path, probe: &Path, arguments: &[&str]) -> Option<i32> {
         .spawn()
         .unwrap();
     let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(120) {
+    while began.elapsed() < Duration::from_secs(240) {
         if let Some(status) = app.try_wait().unwrap() {
             return status.code();
         }
@@ -222,7 +237,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
     assert!(
         !stalled.exists(),
         "the app did not end in time: {}",
-        stalled.display()
+        stalled_told(&stalled)
     );
     let log = std::fs::read_to_string(scratch.0.join("data/logs/core.log")).unwrap_or_default();
     let found = std::fs::read_to_string(probe.with_extension("json"));

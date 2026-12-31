@@ -97,12 +97,16 @@ fn hooks_off<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Turns off the conversion of line ends, so the worktree holds the bytes that `git show` gives the
-/// proposal. It goes in the environment, after what is already there: the errors of git name their
-/// arguments.
-fn keep_line_ends(command: &mut Command) {
+/// proposal, and the program that a repository can name to watch its files. It goes in the
+/// environment, after what is already there: the errors of git name their arguments.
+fn settle(command: &mut Command) {
     let count = std::env::var("GIT_CONFIG_COUNT").ok();
     let count: usize = count.and_then(|count| count.parse().ok()).unwrap_or(0);
-    let settings = [("core.autocrlf", "false"), ("core.eol", "lf")];
+    let settings = [
+        ("core.autocrlf", "false"),
+        ("core.eol", "lf"),
+        ("core.fsmonitor", "false"),
+    ];
     command.env("GIT_CONFIG_COUNT", (count + settings.len()).to_string());
     for (at, (key, value)) in (count..).zip(settings) {
         command.env(format!("GIT_CONFIG_KEY_{at}"), key);
@@ -121,7 +125,7 @@ async fn run_git(
         .args(args)
         .current_dir(directory)
         .env("GIT_TERMINAL_PROMPT", "0");
-    keep_line_ends(&mut command);
+    settle(&mut command);
     let told = completed(command, GIT_LIMIT, output_limit, cancel).await?;
     Ok(String::from_utf8_lossy(&told).into_owned())
 }
@@ -496,7 +500,14 @@ pub fn develop<'a>(
             if !scope.verify.is_empty() {
                 verify_worktree(&scope.verify, &directory, input.home, cancel).await?;
             }
-            let status = ["status", "--porcelain", "--untracked-files=no"];
+            // The commit of a submodule counts and its files do not: looking at them runs git with
+            // the configuration that the verification left there.
+            let status = [
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=dirty",
+            ];
             let untouched = git(&directory, &["rev-parse", "HEAD"], cancel).await? == sha
                 && git(&directory, &status, cancel).await?.is_empty();
             require(untouched, 409, "La verificación modificó la revisión")?;

@@ -1994,7 +1994,7 @@ impl HyperDhtHandle {
         if let Some(address) = near {
             let dht = self.dht.clone();
             nearby.spawn(async move {
-                let answered = dht.ping(&address.host, address.port).await;
+                let answered = dht.ping_nearby(&address.host, address.port).await;
                 answered.is_ok().then_some(address)
             });
         }
@@ -2072,16 +2072,15 @@ impl HyperDhtHandle {
         //      `analyze(false)` is true we send a single final
         //      `punching=true` round, then race the local `puncher.punch()`
         //      against incoming `HolepunchEvent::Connected`/`Aborted` events,
-        //      bounded by `HOLEPUNCH_TOTAL_DEADLINE`.
+        //      until `LAST_PROBES` after our own probes end.
         //   4. `reply.error` is decoded each round: `ERROR_NONE` continues,
         //      `ERROR_TRY_LATER` is retried in the next probe round,
         //      `ERROR_ABORTED` returns `HolepunchAborted`, anything else
         //      returns `HolepunchFailed`.
 
-        /// Maximum wall-clock time spent in the full holepunch flow (probes +
-        /// final punch + waiting for Connected).
-        /// Past the 35 s that the probes to a NAT that changes the port take.
-        const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+        /// How long the probes of the other side have once ours end: both take
+        /// the same, and a busy computer takes longer.
+        const LAST_PROBES: std::time::Duration = std::time::Duration::from_secs(10);
         /// Maximum number of `punching=false` probe rounds before we either
         /// transition to the final punch round or give up.
         const HOLEPUNCH_MAX_PROBE_ROUNDS: u32 = 3;
@@ -2128,8 +2127,6 @@ impl HyperDhtHandle {
             },
             None => Vec::new(),
         };
-
-        let deadline = tokio::time::Instant::now() + HOLEPUNCH_TOTAL_DEADLINE;
 
         // State carried between probe rounds.
         let mut cached_reply_token: Option<[u8; 32]> = None;
@@ -2307,7 +2304,7 @@ impl HyperDhtHandle {
             puncher.destroy();
             return Err(HyperDhtError::HolepunchFailed);
         }
-        let _turn = if ours || theirs {
+        let turn = if ours || theirs {
             let Some(turn) = self.random_punch() else {
                 puncher.destroy();
                 return Err(HyperDhtError::HolepunchAborted);
@@ -2389,18 +2386,18 @@ impl HyperDhtHandle {
             }
         }
 
-        // Spawn the local punch loop and race it against Connected / Aborted
-        // events and the global deadline. The pinned `punch_fut` mutably
-        // borrows `puncher` for the duration of the inner scope; on timeout
-        // we exit the scope so the borrow is released before we call
-        // `puncher.destroy()`.
+        // Race the local punch loop against Connected / Aborted events. The
+        // pinned `punch_fut` mutably borrows `puncher` for the duration of the
+        // inner scope; on timeout we exit the scope so the borrow is released
+        // before we call `puncher.destroy()`.
 
-        let timed_out = {
+        if let Some(turn) = &turn {
+            turn.punches(true);
+        }
+        {
             let punch_fut = puncher.punch(&pool, runtime);
             tokio::pin!(punch_fut);
-            let mut punch_done = false;
-            let deadline_sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(deadline_sleep);
+            let mut last_probes = None;
 
             loop {
                 tokio::select! {
@@ -2440,24 +2437,33 @@ impl HyperDhtHandle {
                             }
                         }
                     }
-                    _ = punch_fut.as_mut(), if !punch_done => {
-                        punch_done = true;
-                        tracing::debug!("local punch loop completed, awaiting Connected event");
+                    probed = punch_fut.as_mut(), if last_probes.is_none() => {
+                        tracing::debug!(probed, "local punch loop completed");
+                        if let (false, Some(turn)) = (probed, &turn) {
+                            turn.punches(false);
+                        }
+                        // Node `connect.js`: without a way to probe there is
+                        // nothing to wait for, but one that landed already.
+                        if !probed && event_rx.is_empty() {
+                            break;
+                        }
+                        last_probes = Some(tokio::time::Instant::now() + LAST_PROBES);
                     }
-                    _ = deadline_sleep.as_mut() => {
-                        break true;
+                    () = async {
+                        match last_probes {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        break;
                     }
                 }
             }
-        };
-
-        if timed_out {
-            tracing::debug!("punch deadline elapsed");
-            puncher.destroy();
-            return Err(HyperDhtError::HolepunchFailed);
         }
 
-        unreachable!("holepunch select loop exited without return or timeout");
+        tracing::debug!("no probe landed");
+        puncher.destroy();
+        Err(HyperDhtError::HolepunchFailed)
     }
 
     /// Establish an encrypted connection to a peer via a relay node.

@@ -144,6 +144,9 @@ function appImage({ app, resources }) {
   // Opened while running, so nothing says that the programs need them: the tray, and what the web view draws with.
   const opened = ["libayatana-appindicator3.so.1", "libGLESv2.so.2"]
   const libraries = execFileSync("pkg-config", ["--variable=libdir", "ayatana-appindicator3-0.1"], { encoding: "utf8" }).trim()
+  const files = Object.fromEntries(opened.map(name => [`/usr/lib/${name}`, join(libraries, name)]))
+  // GTK ends the app when it cannot tell the type of its own pictures, and only a desktop is sure to have this.
+  files["/usr/share/mime/mime.cache"] = "/usr/share/mime/mime.cache"
   const players = join(beside, "players")
   mkdirSync(players, { recursive: true })
   for (const name of PLAYERS) copyFileSync(join(libraries, "gstreamer-1.0", `libgst${name}.so`), join(players, `libgst${name}.so`))
@@ -153,7 +156,7 @@ function appImage({ app, resources }) {
       category: "DeveloperTool",
       externalBin: programs,
       resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" },
-      linux: { appimage: { bundleMediaFramework: true, files: Object.fromEntries(opened.map(name => [`/usr/lib/${name}`, join(libraries, name)])) } },
+      linux: { appimage: { bundleMediaFramework: true, files } },
     },
   }
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")

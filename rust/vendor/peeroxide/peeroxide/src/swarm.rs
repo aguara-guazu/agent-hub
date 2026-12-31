@@ -19,7 +19,7 @@ use peeroxide_dht::hyperdht::{
 use peeroxide_dht::hyperdht_messages::{
     encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchInfo,
     HolepunchMessage, HolepunchPayload, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
-    ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM,
+    ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM,
     FIREWALL_UNKNOWN, MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
 };
 use peeroxide_dht::messages::Ipv4Peer;
@@ -86,7 +86,7 @@ const MAX_SERVER_SETUPS: usize = 4_096;
 
 /// How long a dial has, all of it, before it counts as failed and is tried
 /// again later. Each step of one has its own limit (a handshake 4 s, the
-/// holepunch 30 s, a relay 15 s from its connection to its pairing, the
+/// holepunch 10 s past its probes, that take 35 s at most, a relay 15 s from its connection to its pairing, the
 /// stream's setup 20 s), but a dial goes through as many candidates as it
 /// finds, two at a time, so this is a policy rather than a bound on a
 /// dial that would succeed: it keeps a dial from holding one of the
@@ -2438,13 +2438,17 @@ impl SwarmActor {
         // runs a long-lived probe loop, so the puncher is moved out and
         // owned by the task — subsequent rounds just keep building replies.
         let server_firewall = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
-        let mut refused = false;
+        let mut error = ERROR_NONE;
         if let Some(mut puncher) = entry.puncher.take_if(|_| remote_hp.punching) {
-            let firewalls = [remote_hp.firewall, server_firewall, puncher.firewall()];
-            let random = firewalls.contains(&FIREWALL_RANDOM);
-            let turn = random.then(|| self.dht.random_punch());
-            if matches!(turn, Some(None)) {
-                refused = true;
+            let random = |firewall: u64| firewall >= FIREWALL_RANDOM;
+            let ours = random(server_firewall) || random(puncher.firewall());
+            let theirs = random(remote_hp.firewall);
+            let turn = (ours != theirs).then(|| self.dht.random_punch());
+            if ours && theirs {
+                error = ERROR_ABORTED;
+                puncher.destroy();
+            } else if matches!(turn, Some(None)) {
+                error = ERROR_TRY_LATER;
                 puncher.destroy();
             } else {
                 // From here on it is up to its probes, which go on for longer.
@@ -2456,7 +2460,10 @@ impl SwarmActor {
                 let over_tx = self.passive_hp_event_tx.clone();
                 let id = msg.id;
                 tokio::spawn(async move {
-                    let _turn = turn;
+                    let turn = turn.flatten();
+                    if let Some(turn) = &turn {
+                        turn.punches(true);
+                    }
                     let pool = SocketPool::new("0.0.0.0".into());
                     let probes = async {
                         let probed = match UdxRuntime::new() {
@@ -2465,6 +2472,9 @@ impl SwarmActor {
                         };
                         // Without a way to probe, the client's may still land.
                         if !probed {
+                            if let Some(turn) = &turn {
+                                turn.punches(false);
+                            }
                             tokio::time::sleep(PUNCH_WAIT).await;
                         }
                     };
@@ -2481,13 +2491,13 @@ impl SwarmActor {
         }
 
         let reply_hp = HolepunchPayload {
-            // Node aborts it so while another one punches a NAT that changes
-            // the port; the client comes back.
-            error: if refused { ERROR_TRY_LATER } else { ERROR_NONE },
+            // Node aborts it so between two NATs that change the port, and
+            // while another one punches one; then the client comes back.
+            error,
             firewall: server_firewall,
             round: remote_hp.round,
             connected: false,
-            punching: remote_hp.punching && !refused,
+            punching: remote_hp.punching && error == ERROR_NONE,
             addresses: Some(entry.local_punch_addrs.clone()),
             remote_address: Some(peer_address.clone()),
             token: Some(entry.payload.token(&peer_address.host)),
@@ -2522,7 +2532,7 @@ impl SwarmActor {
         };
 
         let _ = reply_tx.send(encode_holepunch_msg_to_bytes(&reply_msg).ok());
-        if refused {
+        if error != ERROR_NONE {
             let _ = self
                 .passive_hp_event_tx
                 .send(PassiveHolepunchEvent::Abort { id: msg.id });

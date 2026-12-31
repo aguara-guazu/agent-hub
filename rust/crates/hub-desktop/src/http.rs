@@ -5,7 +5,7 @@ use std::io;
 
 /// A client that does not use the proxies of the environment, like `fetch`.
 pub fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    hub_mcp::network::builder()
         .no_proxy()
         .build()
         .map_err(|error| error.to_string())
