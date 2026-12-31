@@ -5,11 +5,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hub_desktop::modules::transcriptions::speakers::screens::Window;
+use hub_desktop::modules::transcriptions::speakers::session::Choice;
+use hub_desktop::modules::transcriptions::speakers::view::{Frame, Region};
 use hub_desktop::modules::transcriptions::{Decision, Question as _};
 use serde_json::{Value, json};
 use tauri::{Manager as _, WebviewWindow};
 
 use crate::facts;
+use crate::picker;
 use crate::question::{self, Texted};
 use crate::shell::{Shell, lock};
 
@@ -29,7 +33,8 @@ pub fn run(window: &WebviewWindow) {
     }
 }
 
-/// `keep` writes a value, `saved` is what was downloaded, `choose` is a choice of the tray, and
+/// `picker` opens the windows that ask what is read for the names, over a picture that does not
+/// come from the screen, answers them and tells what came of it. `keep` writes a value, `saved` is what was downloaded, `choose` is a choice of the tray, and
 /// `question` opens one, answers it and tells what came of it.
 pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
     match args {
@@ -44,6 +49,7 @@ pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
             return saved.into();
         }
         [Value::String(what)] if what == "question" => return question(shell).await,
+        [Value::String(what)] if what == "picker" => return picker(shell).await,
         _ => {}
     }
     Value::Null
@@ -90,4 +96,110 @@ async fn question(shell: &Arc<Shell>) -> Value {
     drop(asked);
     tokio::time::sleep(Duration::from_millis(300)).await;
     json!({ "seen": seen, "text": *lock(&text), "stopped": stopped, "closed": [before, find().is_none()] })
+}
+
+/// A click on an element, a press of Esc or a drag over the picture, once the page has it.
+fn does(what: &str) -> String {
+    format!(
+        "(() => {{
+           const picture = document.querySelector('img')
+           if (!document.body || (picture && !picture.getBoundingClientRect().width)) return
+           {what}
+         }})()"
+    )
+}
+
+fn drag(left: f64, top: f64, right: f64, bottom: f64) -> String {
+    does(&format!(
+        "if (!picture) return
+         const box = picture.getBoundingClientRect()
+         const at = (type, x, y) => picture.dispatchEvent(new PointerEvent(type, {{
+           bubbles: true, clientX: box.left + box.width * x, clientY: box.top + box.height * y
+         }}))
+         at('pointerdown', {left}, {top}); at('pointerup', {right}, {bottom})"
+    ))
+}
+
+/// Runs `script` in the window until `asked` answers.
+async fn answered<T>(
+    shell: &Arc<Shell>,
+    asked: impl Future<Output = T>,
+    script: &str,
+) -> Option<T> {
+    let mut asked = std::pin::pin!(asked);
+    let began = Instant::now();
+    while began.elapsed() < SOON {
+        tokio::select! {
+            answer = &mut asked => return Some(answer),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        for (label, window) in shell.app.webview_windows() {
+            if label.starts_with("picker-") {
+                let _ = window.eval(script);
+            }
+        }
+    }
+    None
+}
+
+async fn picker(shell: &Arc<Shell>) -> Value {
+    let windows = |titles: &[&str]| {
+        let window = |(id, title): (usize, &&str)| Window {
+            id: id as u64 + 7,
+            title: (*title).to_owned(),
+        };
+        titles.iter().enumerate().map(window).collect::<Vec<_>>()
+    };
+    let choose = || {
+        let windows = windows(&["<b>Faro</b>", "Zoom Meeting"]);
+        picker::choose(&shell.app, &shell.texts, windows)
+    };
+    let mark = || {
+        let picture = Frame {
+            points: vec![120; 640 * 360 * 4],
+            width: 640,
+            height: 360,
+        };
+        picker::mark(&shell.app, &shell.texts, picture)
+    };
+    let click = |id: &str| does(&format!("document.getElementById('{id}')?.click()"));
+    let escape = does("dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+    let chosen = |choice: Option<Choice>| match choice {
+        Some(Choice::Window { id, marks }) => json!([id, marks]),
+        Some(Choice::Without) => "without".into(),
+        Some(Choice::Nothing) => "nothing".into(),
+        None => Value::Null,
+    };
+    let marked = |region: Option<Option<Region>>| match region {
+        Some(Some(it)) => {
+            let rounded = |at: f64| (at * 100.0).round();
+            json!([it.x, it.y, it.width, it.height].map(rounded))
+        }
+        Some(None) => "nothing".into(),
+        None => Value::Null,
+    };
+    // A drag that is too tall leaves the window for the one that follows it.
+    let too_tall = drag(0.1, 0.1, 0.6, 0.9);
+    let name = drag(0.5, 0.4, 0.25, 0.2);
+    let both =
+        format!("window.drags = (window.drags || 0) + 1; window.drags > 1 ? {name} : {too_tall}");
+    let told = json!([
+        chosen(answered(shell, choose(), &click("marked-1")).await),
+        chosen(answered(shell, choose(), &click("automatic-0")).await),
+        chosen(answered(shell, choose(), &click("without")).await),
+        chosen(answered(shell, choose(), &escape).await),
+        marked(answered(shell, mark(), &both).await),
+        marked(answered(shell, mark(), &escape).await),
+    ]);
+    let open = || {
+        let labels = shell.app.webview_windows().into_keys();
+        labels.filter(|label| label.starts_with("picker-")).count()
+    };
+    // A window leaves once the thread of the windows gets to it.
+    let began = Instant::now();
+    while open() > 0 && began.elapsed() < SOON {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left = open();
+    json!({ "told": told, "left": left })
 }

@@ -63,27 +63,45 @@ fn command(program: &OsString, arguments: &[OsString]) -> Option<Command> {
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
+    command.creation_flags(0x0800_0000 | hub_fleet::job::SUSPENDED);
     Some(command)
 }
 
-/// Ends the program and what it started. On Windows the tree ends at once.
+/// The program and all that it starts, also once it is gone.
 #[cfg(unix)]
-fn end(program: u32, kill: bool) {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    let group = i32::try_from(program).ok().and_then(Pid::from_raw);
-    if let Some(group) = group {
+struct Tree(rustix::process::Pid);
+
+#[cfg(unix)]
+impl Tree {
+    fn of(program: &Child) -> Option<Self> {
+        let group = i32::try_from(program.id()?).ok()?;
+        rustix::process::Pid::from_raw(group).map(Self)
+    }
+
+    fn end(&self, kill: bool) {
+        use rustix::process::{Signal, kill_process_group};
         let signal = if kill { Signal::KILL } else { Signal::TERM };
         // An error means nobody is left in the group.
-        let _ = kill_process_group(group, signal);
+        let _ = kill_process_group(self.0, signal);
     }
 }
 
+/// `taskkill` only finds what hangs from a program that is still there, and takes its time.
 #[cfg(windows)]
-fn end(program: u32, _: bool) {
-    use hub_gateway::platform::{Signal, kill_tree};
-    // The fallback is the kill of the child itself.
-    let _ = kill_tree(program, Signal::Kill);
+struct Tree(hub_fleet::job::Job);
+
+#[cfg(windows)]
+impl Tree {
+    fn of(program: &Child) -> Option<Self> {
+        let job = hub_fleet::job::Job::new().ok()?;
+        job.take(program).ok()?;
+        Some(Self(job))
+    }
+
+    /// Windows has no way to ask them to leave.
+    fn end(&self, _: bool) {
+        self.0.end();
+    }
 }
 
 /// Resolves when this process is asked to leave.
@@ -142,7 +160,10 @@ async fn forward(
 }
 
 async fn attend(mut child: Child) -> Option<i32> {
-    let program = child.id()?;
+    let Some(tree) = Tree::of(&child) else {
+        let _ = child.start_kill();
+        return None;
+    };
     let (input, output, errors) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (written, asked) = mpsc::unbounded_channel();
     tokio::spawn(feed(input?, asked));
@@ -167,7 +188,7 @@ async fn attend(mut child: Child) -> Option<i32> {
                 !stopping && !matches!(sent, Ok(true))
             }
             () = &mut late, if stopping => {
-                end(program, true);
+                tree.end(true);
                 let _ = child.start_kill();
                 late.as_mut().reset(tokio::time::Instant::now() + GRACE);
                 false
@@ -175,13 +196,12 @@ async fn attend(mut child: Child) -> Option<i32> {
         };
         if stop {
             stopping = true;
-            end(program, false);
+            tree.end(false);
             late.as_mut().reset(tokio::time::Instant::now() + GRACE);
         }
     };
-    // The group outlives its leader.
-    #[cfg(unix)]
-    end(program, true);
+    // They outlive the program.
+    tree.end(true);
     if outputs {
         let _ = output.await;
     }

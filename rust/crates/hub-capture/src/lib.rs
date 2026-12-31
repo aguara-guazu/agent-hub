@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hub_desktop::BoxFuture;
+use hub_desktop::modules::transcriptions::speakers::session::Names;
 use hub_desktop::modules::transcriptions::{Capture, Ear, Source, Track};
 use tokio::task::AbortHandle;
 
@@ -20,6 +21,8 @@ use self::track::{Input, Running, Shared};
 pub use self::window::SystemScreens;
 
 const LEVELS_EVERY: Duration = Duration::from_secs(2);
+/// How often the reader of names is told how loud the others are.
+const NAMES_EVERY: Duration = Duration::from_millis(100);
 const STOP: Duration = Duration::from_secs(8);
 
 /// What [`Recorder`] tells. It never waits.
@@ -60,6 +63,8 @@ pub struct Recorder {
     inputs: Mutex<Option<Inputs>>,
     running: Mutex<Vec<Running>>,
     levels: Mutex<Option<AbortHandle>>,
+    names: Option<Arc<Names>>,
+    naming: Mutex<Option<AbortHandle>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,13 +88,32 @@ impl Recorder {
             inputs: Mutex::new(Some(inputs)),
             running: Mutex::default(),
             levels: Mutex::default(),
+            names: None,
+            naming: Mutex::default(),
         }
+    }
+
+    /// With who reads the names of who speaks.
+    #[must_use]
+    pub fn naming(mut self, names: Arc<Names>) -> Self {
+        self.names = Some(names);
+        self
     }
 
     fn cancel(&self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        if let Some(levels) = lock(&self.levels).take() {
-            levels.abort();
+        for task in [&self.levels, &self.naming] {
+            if let Some(task) = lock(task).take() {
+                task.abort();
+            }
+        }
+        // The sound does not wait for the reader to leave.
+        if let Some(names) = self.names.clone() {
+            names.end();
+            // One that is dropped may be outside the runtime, and then the reader goes with it.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move { names.close().await });
+            }
         }
     }
 }
@@ -111,6 +135,16 @@ impl Capture for Recorder {
             }
         });
         *lock(&self.levels) = Some(levels.abort_handle());
+        if let Some(names) = self.names.clone() {
+            let shared = self.shared.clone();
+            let naming = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(NAMES_EVERY).await;
+                    names.level(shared.played());
+                }
+            });
+            *lock(&self.naming) = Some(naming.abort_handle());
+        }
     }
 
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
@@ -133,8 +167,13 @@ impl Capture for Recorder {
         self.cancel();
     }
 
-    fn read_names(&self, _: Source) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Err("the names are not read yet".to_owned()) })
+    fn read_names(&self, source: Source) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match &self.names {
+                Some(names) => names.choose(source).await,
+                None => Err("the names are not read".to_owned()),
+            }
+        })
     }
 }
 

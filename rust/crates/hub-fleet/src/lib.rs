@@ -8,7 +8,7 @@ pub mod fleet;
 #[cfg(unix)]
 pub mod host;
 #[cfg(windows)]
-mod job;
+pub mod job;
 mod kiro;
 pub mod launch;
 pub mod login;

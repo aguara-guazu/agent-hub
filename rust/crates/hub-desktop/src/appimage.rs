@@ -1,11 +1,13 @@
 //! What an AppImage adds to the environment so that this app finds the libraries of the image. The
 //! programs of the person that are opened from here would load those instead of theirs.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
+use std::path::Path;
 use std::process::Command;
 
-/// The image sets them without naming its folder.
-const WITHOUT_FOLDER: [&str; 2] = ["GDK_BACKEND", "GTK_THEME"];
+/// The image sets them without naming its folder. A program that kept `APPIMAGE` would take this app
+/// for its own image.
+const WITHOUT_FOLDER: [&str; 5] = ["GDK_BACKEND", "GTK_THEME", "APPIMAGE", "ARGV0", "OWD"];
 
 /// Each variable to change, with what remains of it.
 pub fn changes(
@@ -57,6 +59,19 @@ pub fn clean(command: &mut Command) {
 
 /// The file to open to start this app again: inside the image it is gone when the app ends.
 pub fn image() -> Option<OsString> {
-    let image = std::env::var_os("APPIMAGE");
-    image.filter(|image| cfg!(target_os = "linux") && image != OsStr::new(""))
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let executable = std::env::current_exe().ok()?;
+    let folder = std::env::var_os("APPDIR")?;
+    // The executable is told without links.
+    let folder = std::fs::canonicalize(&folder).map_or(folder, OsString::from);
+    image_of(&executable, folder, std::env::var_os("APPIMAGE")?)
+}
+
+/// The image that `executable` was started from: another one leaves the same variables to what is
+/// opened from it.
+pub fn image_of(executable: &Path, folder: OsString, image: OsString) -> Option<OsString> {
+    let inside = !folder.is_empty() && executable.starts_with(folder);
+    (inside && !image.is_empty()).then_some(image)
 }

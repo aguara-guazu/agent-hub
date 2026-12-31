@@ -11,8 +11,12 @@ use hub_desktop::{Clock, Log};
 
 pub const APP_NAME: &str = "Agent Hub";
 
+/// Without the image of another program, whose terminal opened this one.
 pub fn variable(name: &str) -> Option<String> {
-    let value = std::env::var_os(name)?;
+    let value = match name {
+        "APPIMAGE" => hub_desktop::appimage::image(),
+        _ => std::env::var_os(name),
+    }?;
     Some(value.to_string_lossy().into_owned())
 }
 
@@ -142,6 +146,13 @@ impl Facts {
             found.libraries = folder("AGENTHUB_MODEL_LIBRARIES").unwrap_or(found.libraries);
         }
         found
+    }
+
+    /// The program that runs the local models, and their native libraries.
+    pub fn models(&self) -> (PathBuf, PathBuf) {
+        let paths = self.paths();
+        let name = format!("agenthub-infer{}", std::env::consts::EXE_SUFFIX);
+        (paths.core_command.with_file_name(name), paths.libraries)
     }
 
     pub fn launch(&self, version: String) -> Launch {
