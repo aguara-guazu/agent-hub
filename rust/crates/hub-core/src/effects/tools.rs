@@ -31,6 +31,30 @@ pub trait EffectTools: Send + Sync {
     fn call<'a>(&'a self, name: &'a str, arguments: JsValue) -> Reply<'a, CallResult, ToolFailure>;
 }
 
+/// Where the tools of the effects identity are found.
+pub trait EffectServers: Send + Sync {
+    /// The servers that publish every one of `tools`, turned on, for the identity now.
+    fn candidates(&self, tools: &[&str]) -> Vec<String>;
+
+    fn for_server(&self, server: &str, trace: CallTrace) -> Arc<dyn EffectTools>;
+}
+
+/// The servers of the catalog of the person.
+pub struct Catalog(pub Arc<Upstream>);
+
+impl EffectServers for Catalog {
+    fn candidates(&self, tools: &[&str]) -> Vec<String> {
+        let servers = seen(&self.0).map(|(_, servers)| servers);
+        let servers = servers.unwrap_or_default().into_iter();
+        let publishes = |server: &Usable| tools.iter().all(|tool| named(server, tool).is_some());
+        servers.filter(publishes).map(|server| server.id).collect()
+    }
+
+    fn for_server(&self, server: &str, trace: CallTrace) -> Arc<dyn EffectTools> {
+        Arc::new(ServerTools::new(self.0.clone(), server.to_owned(), trace))
+    }
+}
+
 /// The tools of one server. What they allow is computed again on each call.
 pub struct ServerTools {
     upstream: Arc<Upstream>,
@@ -56,6 +80,19 @@ fn identity(sql: &Sql<'_>, owner: &str) -> Result<Option<String>> {
     Ok(Some(agent))
 }
 
+/// The identity and its servers; none without the connections module or before the person has a
+/// machine.
+fn seen(upstream: &Upstream) -> Option<(String, Vec<Usable>)> {
+    let store = upstream.switches();
+    if !store.enabled(ModuleId::Connections) {
+        return None;
+    }
+    let owner = upstream.owner();
+    let agent = store.work(|sql| identity(sql, owner)).ok().flatten()?;
+    let servers = upstream.servers(Some(&agent)).unwrap_or_default();
+    Some((agent, servers))
+}
+
 impl ServerTools {
     pub fn new(upstream: Arc<Upstream>, server: String, trace: CallTrace) -> Self {
         Self {
@@ -65,17 +102,11 @@ impl ServerTools {
         }
     }
 
-    /// The identity and the server as it sees it; no server without the connections module.
+    /// The identity and the server as it sees it.
     fn seen(&self) -> (Option<String>, Option<Usable>) {
-        let store = self.upstream.switches();
-        if !store.enabled(ModuleId::Connections) {
-            return (None, None);
-        }
-        let owner = self.upstream.owner();
-        let Ok(Some(agent)) = store.work(|sql| identity(sql, owner)) else {
+        let Some((agent, servers)) = seen(&self.upstream) else {
             return (None, None);
         };
-        let servers = self.upstream.servers(Some(&agent)).unwrap_or_default();
         let server = servers.into_iter().find(|server| server.id == self.server);
         (Some(agent), server)
     }
