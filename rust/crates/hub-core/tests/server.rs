@@ -256,7 +256,9 @@ impl Side {
                 .is_none_or(|state| body.contains(&format!("\"state\":\"{state}\"")));
             // Some work of the hub is under way. Whoever updates asks again too.
             let busy = r#"{"ok":false,"reasons":[{"code":"jobs_nonresumable""#;
-            let awaited = awaited && !(more.get("save").is_some() && body.starts_with(busy));
+            let still = more.get("idle").is_some() && !body.contains(r#""jobs_nonresumable":0,"#);
+            let awaited =
+                awaited && !still && !(more.get("save").is_some() && body.starts_with(busy));
             if awaited || Instant::now() > limit {
                 return self.seen(&what, answer, more);
             }
@@ -2709,6 +2711,8 @@ fn two_programs_write_in_the_same_database() {
                         sql.set_setting(&key, &servers.len().to_string())
                     });
                     done.unwrap();
+                    // A lock that is taken again at once never lets the other one in.
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             });
         }
