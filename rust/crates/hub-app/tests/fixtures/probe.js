@@ -25,10 +25,12 @@
     }
     return found
   }
+  const at = step => invoke("bridge", { name: "probe", args: ["stage", step] })
   const failure = asked => asked.then(value => ({ value }), error => ({ name: error.name, message: error.message }))
   try {
     const hub = window.agentHub
     const before = sessionStorage.getItem("before")
+    await at(sessionStorage.getItem("before") ? "page again" : "page")
     const drawn = await until(() => document.getElementById("root")?.childElementCount)
     const core = await hub.getCoreStatus()
     if (!before) {
@@ -55,7 +57,7 @@
         unknown: await failure(invoke("bridge", { name: "other", args: [] })),
         refused: await failure(invoke("plugin:app|version")).then(({ value }) => value === undefined),
         outside: await failure(hub.syncNow()),
-        recording: [
+        recording: (await at("recording"), [
           await hub.setRecordingEnabled(true).then(hub.getRecordingStatus),
           await hub.setRecordingEnabled(false).then(hub.getRecordingStatus).then(status => status.enabled),
           await hub.startRecording("none").then(status => status.phase),
@@ -64,20 +66,23 @@
           await hub.chooseRecordingCalendar("none", null).then(status => status.calendar === undefined),
           (await failure(hub.setRecordingEnabled("yes"))).message,
           recordings.at(-1),
-        ],
-        question: await invoke("bridge", { name: "probe", args: ["question"] }),
-        picker: await invoke("bridge", { name: "probe", args: ["picker"] }),
-        saved: [await saved("primero"), await saved("segundo")],
-        opens: window.open("file:///etc/hosts"),
-        api: await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status),
+        ]),
+        question: (await at("question"), await invoke("bridge", { name: "probe", args: ["question"] })),
+        picker: (await at("picker"), await invoke("bridge", { name: "probe", args: ["picker"] })),
+        saved: (await at("saved"), [await saved("primero"), await saved("segundo")]),
+        opens: (await at("opens"), window.open("file:///etc/hosts")),
+        api: (await at("api"), await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status)),
       }
       sessionStorage.setItem("before", JSON.stringify({ answers, pid: core.pid }))
       const kept = { answers, pid: core.pid, heard }
       window.addEventListener("pagehide", () => sessionStorage.setItem("before", JSON.stringify(kept)))
+      await at("restart")
       await hub.restartCore()
+      await at("restarted")
       return
     }
     const { answers, pid, heard } = JSON.parse(before)
+    await at("keep")
     await keep({ ...answers, heard, restarted: core.state === "running" && core.pid !== pid })
     await invoke("bridge", { name: "probe", args: ["choose", "quit"] })
   } catch (error) {
