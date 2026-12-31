@@ -53,6 +53,9 @@ const RECONCILE_WAIT: Duration = Duration::from_secs(3);
 const RETRY_LIMIT: Duration = Duration::from_secs(3);
 const HINT_LIMIT: Duration = Duration::from_secs(35);
 const TICK: Duration = Duration::from_secs(1);
+/// How long a start that comes from an update gives the 1.0.x app to end.
+const LEGACY_EXIT_WAIT: Duration = Duration::from_secs(10);
+const LEGACY_EXIT_POLL: Duration = Duration::from_millis(250);
 
 /// A dialog of the system; the answer is the index of a button.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,6 +459,7 @@ impl Desktop {
                 calls: session.clone(),
                 drain_secret: secret(&drain_secret),
                 publisher_keys,
+                drop_legacy: launch.packaged && override_safe,
                 timing: Timing::default(),
                 log: log.clone(),
             });
@@ -700,7 +704,37 @@ impl Desktop {
         (true, false)
     }
 
+    /// The shell only sees its own instances: over the data folder of a 1.0.x app that runs,
+    /// this one ends without writing. `false` ends the start.
+    async fn without_legacy_instance(&self) -> bool {
+        let wait = if self.argument("--updated") {
+            LEGACY_EXIT_WAIT
+        } else {
+            Duration::ZERO
+        };
+        let limit = tokio::time::Instant::now() + wait;
+        while crate::legacy::running(&self.state_dir, &self.launch.executable) {
+            if tokio::time::Instant::now() >= limit {
+                console("[desktop] hay una versión anterior de Agent Hub abierta; no se inicia");
+                if !hidden_update_launch(&self.launch.arguments) {
+                    self.surface.error_box(
+                        APP_NAME,
+                        "Hay una versión anterior de Agent Hub abierta. Cerrala y volvé a abrir la \
+                         aplicación.",
+                    );
+                }
+                self.surface.exit(0);
+                return false;
+            }
+            tokio::time::sleep(LEGACY_EXIT_POLL).await;
+        }
+        true
+    }
+
     async fn open(self: &Arc<Self>) -> Result<(), Error> {
+        if !self.without_legacy_instance().await {
+            return Ok(());
+        }
         let inherited_update = self
             .variable("AGENTHUB_UPDATE_TX")
             .filter(|id| !id.is_empty());
