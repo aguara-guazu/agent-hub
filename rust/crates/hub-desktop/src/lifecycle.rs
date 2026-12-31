@@ -529,8 +529,83 @@ impl Desktop {
         self.launch.arguments.iter().any(|found| found == name)
     }
 
-    fn core_line(&self, line: &str) {
+    /// Writes a line of the app to `core.log`, or to the console before the start opens it.
+    pub fn core_line(&self, line: &str) {
         write(&self.core_log, line);
+    }
+
+    pub fn core_pid(&self) -> Option<u32> {
+        self.core.pid()
+    }
+
+    pub fn texts(&self) -> &Arc<Texts> {
+        &self.texts
+    }
+
+    /// A session asked to the core again, for the interface.
+    pub async fn session(self: &Arc<Self>) -> Result<Secret, Error> {
+        self.wait_for_session().await
+    }
+
+    /// Restarts the daemon and the core. The answer is the session that the window loads again,
+    /// or `None` when there was no restart: a close or an update is in course, another
+    /// maintenance was running, or the app started to close meanwhile.
+    pub async fn restart_core(self: &Arc<Self>) -> Result<Option<Secret>, Error> {
+        let stopping = lock(&self.quit_stop).run.is_some();
+        if self.quitting()
+            || self.application.exiting()
+            || self.application.active_stop().is_some()
+            || stopping
+        {
+            (self.log)(
+                "[core] reinicio omitido: hay un cierre, una parada coordinada o una \
+                 actualización en curso",
+            );
+            return Ok(None);
+        }
+        let Ok(_running) = self.maintenance.try_lock() else {
+            drop(self.maintenance.lock().await);
+            return Ok(None);
+        };
+        self.daemon.stop().await;
+        self.core.stop().await;
+        if self.quitting() {
+            return Ok(None);
+        }
+        self.core.start();
+        let token = self.wait_for_session().await?;
+        if self.quitting() {
+            return Ok(None);
+        }
+        self.daemon.start();
+        Ok(Some(token))
+    }
+
+    /// Cancels the coordinated stop of a close of the person. Without effect from its commit on.
+    pub fn cancel_quit(&self) {
+        let run = lock(&self.quit_stop).run.clone();
+        if let Some(run) = run {
+            run.cancel("cancelled_by_user");
+        }
+    }
+
+    pub fn auto_update(&self) -> Result<bool, Error> {
+        self.store.is_enabled()
+    }
+
+    /// What the console shows of the updates: the switch and the last report.
+    pub fn update_status(&self) -> Result<(bool, UpdateReport), Error> {
+        Ok((self.auto_update()?, self.application.report()))
+    }
+
+    /// Changes the switch of the updates; turning it on checks now.
+    pub fn set_auto_update(self: &Arc<Self>, enabled: bool) -> Result<bool, Error> {
+        let enabled = self.application.set_auto_update(enabled)?;
+        if enabled {
+            let desktop = self.clone();
+            tokio::spawn(async move { desktop.silent.run().await });
+        }
+        Ok(enabled)
     }
 
     /// The whole start. A failure is logged, shown unless the app comes from an update, and ends
