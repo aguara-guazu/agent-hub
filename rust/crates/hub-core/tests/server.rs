@@ -1920,7 +1920,11 @@ fn both_servers_switch_every_module() {
         project,
         { "as": "owner", "save": { "faro": "/id" } },
     ])];
-    // The first review of the project comes at a moment of each one.
+    // The first review of the project would come at a moment of each one.
+    first.push(person(
+        "POST /api/assistants/projects/{{faro}}/scan",
+        json!({}),
+    ));
     first.push(json!([
         "WAIT SELECT count(*)>0 AND count(*)=count(last_scan) FROM assistant_profiles",
         null

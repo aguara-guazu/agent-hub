@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::transport::Interhub;
 use crate::data::{js, object as value};
 use crate::error::Result;
-use crate::module::{Access, Request, Response, Route};
+use crate::module::{Access, Request, Response, Route, uncached};
 
 const ORPHANS: &str = "/api/memory/interhub/orphans";
 const ROSTER: &str = "/api/memory/interhub/channels/:id/roster";
@@ -45,10 +45,10 @@ pub(super) async fn handle(
         return Err(ContractError::new(403, message).into());
     }
     let answer = match route.path {
-        ORPHANS => orphans(hub, &request).await?,
-        _ => roster(hub, &request).await?,
+        ORPHANS => orphans(hub, &request).await,
+        _ => roster(hub, &request).await,
     };
-    Ok(Response::json(200, answer).header("Cache-Control", "no-store"))
+    uncached(answer.map(|answer| Response::json(200, answer)))
 }
 
 async fn orphans(hub: &Interhub, request: &Request) -> Result<JsValue> {
