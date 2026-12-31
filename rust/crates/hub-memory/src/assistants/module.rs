@@ -37,7 +37,7 @@ use super::work::{Job, WorkQueue};
 use crate::ai::QueryVectors;
 use crate::connectors::http::Web;
 use crate::data::object as entries;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route};
 use crate::projects::operations::Tracking;
 use crate::projects::tasks::jira::JiraReader;
@@ -74,6 +74,14 @@ pub struct Surroundings {
 
 const fn route(method: &'static str, path: &'static str) -> Route {
     Route::new(method, path, Access::Session)
+}
+
+/// 1.0.3 tells the text of a refusal, but of what fails with status 500 none reaches who asked.
+pub(super) fn masked<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        Error::Refused(refused) if refused.status == 500 => ContractError::internal().into(),
+        other => other,
+    })
 }
 
 const SETTINGS: &str = "/api/assistants/settings";
@@ -866,7 +874,7 @@ impl Module for Assistants {
     }
 
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
-        Box::pin(async move { Ok(self.serve(route, request).await?) })
+        Box::pin(async move { Ok(masked(self.serve(route, request).await)?) })
     }
 
     fn start(&self) {
