@@ -83,6 +83,11 @@ impl Engines for Machine {
         Box::pin(async move { Ok(self.model(model)) })
     }
 
+    fn unload(&self, model: LocalModel) -> Reply<'_, ()> {
+        self.remember(format!("unload {}", name(model)));
+        Box::pin(async { Ok(()) })
+    }
+
     fn program<'a>(&'a self, program: Program, _: &'a Cancel) -> Reply<'a, JsValue> {
         let name = named(program);
         self.remember(format!("status {name}"));

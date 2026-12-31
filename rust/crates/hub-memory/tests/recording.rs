@@ -135,6 +135,9 @@ impl Engines for Fake {
     fn cancel(&self, _: LocalModel) -> Reply<'_, JsValue> {
         Box::pin(async { Ok(JsValue::Null) })
     }
+    fn unload(&self, _: LocalModel) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn program<'a>(&'a self, _: Program, _: &'a Cancel) -> Reply<'a, JsValue> {
         Box::pin(async { Ok(JsValue::Null) })
     }

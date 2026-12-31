@@ -429,7 +429,13 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
             // Switches the module off once the synthesis of the pass is under way.
             if let Some(module) = step["off"].as_str() {
                 let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
-                while !world.seen.lock().unwrap().iter().any(|seen| seen[0] == "synthesize") {
+                while !world
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|seen| seen[0] == "synthesize")
+                {
                     assert!(std::time::Instant::now() < limit, "no synthesis started");
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }

@@ -16,6 +16,7 @@ use std::time::Duration;
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
 use hub_contracts::memory::id;
+use hub_contracts::modules::ModuleId;
 use hub_contracts::schema::{Schema, any, array, coerced_number, object, string};
 use hub_js::JsValue;
 use hub_store::locks::admission_for_lock;
@@ -31,7 +32,7 @@ use crate::ai::{AiConfig, NATIVE_EMBEDDING_MODEL};
 use crate::cancel::{Cancel, CancelHandle};
 use crate::context::{Context, Host, Signals, Switches, SystemClock};
 use crate::data::{Data, head, js, object as value, to_text};
-use crate::engines::Engines;
+use crate::engines::{Engines, LocalModel};
 use crate::error::{Error, Result};
 use crate::jobs::{Runner, Wake, Worker};
 use crate::log::{Log, tail};
@@ -147,6 +148,17 @@ impl Signals for Bus {
     }
 }
 
+/// What the transcriptions module downloads.
+const MEDIA_MODELS: [LocalModel; 7] = [
+    LocalModel::Ocr,
+    LocalModel::Decoder,
+    LocalModel::Vision,
+    LocalModel::Audio,
+    LocalModel::Speech,
+    LocalModel::SpeechSmall,
+    LocalModel::Diarization,
+];
+
 /// An open memory.
 pub struct Open {
     pub store: Store,
@@ -155,6 +167,9 @@ pub struct Open {
     pub worker: Worker,
     pub backups: Arc<Backups>,
     pub setup: Arc<Setup>,
+    engines: Arc<dyn Engines>,
+    /// One change of the switches is applied at a time, in the order they arrive.
+    transition: tokio::sync::Mutex<()>,
     stop: CancelHandle,
     stopping: Cancel,
     background: Mutex<Vec<JoinHandle<()>>>,
@@ -451,6 +466,8 @@ impl Memory {
             admission: wiring.admission,
             backups,
             setup,
+            engines: self.config.engines.clone(),
+            transition: tokio::sync::Mutex::default(),
             stop,
             stopping,
             background: Mutex::default(),
@@ -673,6 +690,35 @@ impl Open {
             self.worker.start();
             background.push(tokio::spawn(self.setup.clone().keep()));
         }
+    }
+
+    /// To be called once the preference is stored. The jobs of a module switched off are cut at
+    /// once; the rest waits for the changes before it and reads the switches as they are then.
+    pub async fn modules_changed(&self, changed: ModuleId) -> Result<(), ContractError> {
+        self.worker.refresh_modules();
+        let _turn = self.transition.lock().await;
+        self.registry.modules_changed(changed).await?;
+        if !self.store.context.switches.enabled(changed) {
+            self.release_models(changed).await?;
+        }
+        Ok(())
+    }
+
+    /// Stops the downloads of a module that is off and frees the memory of the embeddings.
+    async fn release_models(&self, off: ModuleId) -> Result<(), ContractError> {
+        match off {
+            ModuleId::Memory => {
+                self.engines.cancel(LocalModel::Embeddings).await?;
+                self.engines.unload(LocalModel::Embeddings).await?;
+            }
+            ModuleId::Transcriptions => {
+                for model in MEDIA_MODELS {
+                    self.engines.cancel(model).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn counts(sql: &Transaction<'_>) -> Result<Data> {
