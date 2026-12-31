@@ -3,6 +3,8 @@
 pub mod agenda;
 pub mod attention;
 pub mod cases;
+mod cli_events;
+pub mod cli_terminal;
 pub mod clock;
 pub mod context;
 pub mod developer;
