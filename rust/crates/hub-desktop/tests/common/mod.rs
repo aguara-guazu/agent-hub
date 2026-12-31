@@ -22,7 +22,22 @@ pub fn command() -> Command {
 }
 
 pub fn reference(input: &Value) -> Value {
-    let mut child = command().spawn().unwrap();
+    answer(command(), input)
+}
+
+/// What the modules of the desktop do over each scenario.
+pub fn modules(scenarios: &[Value]) -> Vec<Value> {
+    let mut node = Command::new("node");
+    node.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/modules-reference.mjs"))
+        .env("REPOSITORY", repository())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let answers = answer(node, &Value::Array(scenarios.to_vec()));
+    answers.as_array().unwrap().clone()
+}
+
+fn answer(mut command: Command, input: &Value) -> Value {
+    let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).unwrap();
     drop(stdin);
