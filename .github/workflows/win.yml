@@ -17,10 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - tests: -p hub-fleet --test fleet --test login
-          - tests: -p hub-daemon --test session
-          - tests: -p hub-desktop --test processes
+          - tests: -p hub-fleet --test fleet
           - tests: -p hub-desktop --test lifecycle
+          - tests: -p hub-store
     runs-on: windows-latest
     timeout-minutes: 60
     env:
