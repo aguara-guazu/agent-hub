@@ -542,6 +542,30 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
                 let first = resident.scan(project, false, false);
                 let (first, second) = tokio::join!(first, resident.scan(project, true, false));
                 first.and(second)?;
+            } else if let Some(project) = step["joined"].as_str() {
+                // Two requests of one project at once, with a stop while the model answers or not.
+                let held = step["script"]["hold"].is_string();
+                let force = |n: usize| step["force"][n] == true;
+                let first = resident.scan(project, force(0), false);
+                let second = resident.scan(project, force(1), false);
+                let stop = async {
+                    if held {
+                        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                            while !world.holding.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        });
+                        assert!(waited.await.is_ok(), "the model is never asked");
+                        resident.stop().await;
+                    }
+                };
+                let (first, second, ()) = tokio::join!(first, second, stop);
+                let told = |done: Result<(), Error>| match done {
+                    Ok(()) => JsValue::Null,
+                    Err(Error::Refused(error)) => JsValue::from(&json!(error.message)),
+                    Err(error) => panic!("{error}"),
+                };
+                return Ok(JsValue::Array(vec![told(first), told(second)]));
             } else if let Some(project) = step["changed"].as_str() {
                 resident.tracking_changed(project);
             } else if let Some(asked) = step.get("chat") {
@@ -1318,6 +1342,7 @@ fn steps() -> Vec<Value> {
     steps.extend(progress(&assessment, &done));
     steps.extend(edges());
     steps.extend(chat_edges(&profile, &board, &assessment, &done));
+    steps.extend(follow_edges(&board, &assessment, &done));
     steps.push(json!({ "off": ["assistants"] }));
     steps.push(json!({ "scan": ALFA, "force": true }));
     steps.push(tick(true, script));
@@ -1593,6 +1618,97 @@ fn chat_edges(profile: &Value, board: &Value, assessment: &Value, done: &Value) 
     }
     steps.push(json!({ "dump": "SELECT role,body FROM assistant_overview_messages ORDER BY seq DESC LIMIT 3" }));
     steps.push(json!({ "dump": "SELECT project_id,role,body FROM assistant_messages ORDER BY seq DESC LIMIT 3" }));
+    steps
+}
+
+/// What a cycle leaves alone: low scores, archived projects, failed sources and joined requests.
+fn follow_edges(board: &Value, assessment: &Value, done: &Value) -> Vec<Value> {
+    let script = |more: Value| {
+        let mut script = json!({ "jira": board, "assessment": assessment, "work": done });
+        for (name, value) in more.as_object().into_iter().flatten() {
+            script[name] = value.clone();
+        }
+        script
+    };
+    let at = |time: &str| json!({ "clock": format!("2026-09-10T{time}:00.000Z") });
+    let open = |root: &str| json!({ "roots": [root], "threads": { root: thread(root, "¿Seguimos?", "U5", false, root) } });
+    let threshold = |value: u32| {
+        sql(format!(
+            "UPDATE assistant_profiles SET config=json_set(config,'$.threshold',{value}) WHERE project_id='{ALFA}'"
+        ))
+    };
+    let now = "2026-09-10T10:00:00.000Z";
+    let mut steps = vec![
+        sql("DELETE FROM assistant_work"),
+        sql("DELETE FROM assistant_cases"),
+        sql(format!(
+            "UPDATE assistant_profiles SET config=json_set(config,'$.active',json('true')) WHERE project_id='{BETA}'"
+        )),
+        // Nothing is queued for a case under the threshold of its project.
+        threshold(10),
+        at("10:00"),
+        tick(true, script(open("4100.1"))),
+    ];
+    steps.extend(dumps());
+    steps.push(json!({ "status": true, "script": script(json!({ "gap": "disabled" })) }));
+    steps.push(threshold(5));
+    // Sources that fail are reported, and contracts that cannot be read close none.
+    let policy = json!({ "version": 1, "config": { "notion_contracts": { "database": "collection://aaaaaaaa-1111-4111-8111-111111111111", "areas": ["DevOps"], "area_property": "" } } });
+    steps.extend([
+        sql(format!("INSERT INTO assistant_portfolio_policy(singleton,value) VALUES(1,'{policy}') ON CONFLICT(singleton) DO UPDATE SET value=excluded.value")),
+        sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,notify_after,updated_at) VALUES('00000030-1111-4111-8111-111111111111','{ALFA}','contract/x','contract','x',4,'Motivo','open','{{}}','[]','f','{now}','{now}')")),
+        at("10:30"),
+        tick(true, script(json!({ "prs_fail": "gh caído", "roots_fail": "Slack caído", "notion": [] }))),
+    ]);
+    steps.extend(dumps());
+    steps.push(sql("DELETE FROM assistant_portfolio_policy"));
+    // A handled thread settles the case of its own project and root, and no other.
+    for (n, project, key) in [
+        (31, ALFA, "slack/T11/C11/4200.1"),
+        (32, ALFA, "slack/T11/C11/4300.1"),
+        (33, GAMMA, "slack/T11/C11/4200.1"),
+    ] {
+        steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,notify_after,updated_at) VALUES('000000{n}-1111-4111-8111-111111111111','{project}','{key}','slack','{key}',4,'Motivo','closed','{{\"archive_recheck\":1}}','[]','f','{now}','{now}')")));
+    }
+    let settled = json!({ "roots": ["4200.1"], "threads": { "4200.1": thread("4200.1", "Gracias", "U11", true, "s1") } });
+    steps.extend([at("11:00"), tick(true, script(settled))]);
+    steps.extend(dumps());
+    // A request joins the one that runs: only a forced one that follows an unforced one reads again.
+    // The gap of a project is dropped from the status once the project is archived.
+    let archived = |on: bool| {
+        let state = if on { "archived" } else { "active" };
+        sql(format!(
+            "UPDATE entities SET data=json_set(data,'$.memory_state','{state}') WHERE id='{GAMMA}'"
+        ))
+    };
+    let disabled = script(json!({ "gap": "disabled" }));
+    steps.push(sql(format!("UPDATE assistant_profiles SET config=json_set(config,'$.active',json('true')) WHERE project_id='{GAMMA}'")));
+    steps.extend([archived(false), at("11:30"), tick(true, disabled.clone())]);
+    steps.push(json!({ "status": true, "script": disabled }));
+    steps.push(archived(true));
+    steps.push(json!({ "status": true }));
+    // Within the interval of Jira an unforced request joined to another reads nothing again.
+    steps.extend([
+        at("11:31"),
+        json!({ "joined": ALFA, "force": [false, false], "script": script(json!({})) }),
+    ]);
+    for (time, force) in [
+        ("12:00", [false, false]),
+        ("13:00", [true, true]),
+        ("14:00", [false, true]),
+    ] {
+        steps.extend([
+            at(time),
+            json!({ "joined": ALFA, "force": force, "script": script(json!({})) }),
+        ]);
+    }
+    let mut held = script(open("4400.1"));
+    held["hold"] = json!("assessment");
+    steps.extend([
+        at("15:00"),
+        json!({ "joined": ALFA, "force": [false, true], "script": held }),
+    ]);
+    steps.extend(dumps());
     steps
 }
 

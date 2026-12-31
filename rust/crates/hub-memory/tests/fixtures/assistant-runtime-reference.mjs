@@ -122,6 +122,15 @@ async function run(step) {
   if (step.scan) return void (await resident.scan(step.scan, step.force))
   if (step.now) return void (await resident.scanNow())
   if (step.pair) return void (await Promise.all([resident.scan(step.pair, false), resident.scan(step.pair, true)]))
+  if (step.joined) {
+    const waiting = new Promise((resume) => (holding = resume))
+    const running = step.force.map((force) => resident.scan(step.joined, force).then(() => null, (error) => error.message))
+    if (step.script?.hold) {
+      await waiting
+      await resident.stop()
+    }
+    return await Promise.all(running)
+  }
   if (step.changed) return void resident.trackingChanged(step.changed)
   if (step.chat) {
     const asked = step.chat
