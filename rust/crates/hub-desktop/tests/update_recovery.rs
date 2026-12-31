@@ -631,6 +631,74 @@ fn resolves_what_was_left_without_an_outcome() {
     }
 }
 
+/// The bundles change sides while the watchdog or the exchange are being ruled out.
+#[cfg(target_os = "macos")]
+#[test]
+fn looks_at_the_bundles_once_nothing_can_move_them() {
+    let cases = [
+        ("swap_intent", Phase::SwapIntent, "not-swapped", FROM),
+        ("ambiguous", Phase::Ambiguous, "not-swapped", FROM),
+        ("an exchange undone", Phase::Ambiguous, "swapped", TO),
+    ];
+    for during_gone in [false, true] {
+        for (name, phase, layout, running) in cases {
+            let install = build(&Case {
+                phase: Some(phase),
+                layout,
+                running,
+                watchdog: "dead",
+                state: "present",
+                extra: "",
+            });
+            let update = &install.update_dir;
+            let installed = install.installed.to_str().unwrap().to_owned();
+            let versions = || {
+                [&install.installed, &install.incoming].map(|path| journal::bundle_version(path))
+            };
+            let [before_installed, before_incoming] = versions();
+            let moved = std::cell::Cell::new(false);
+            let exchange = || {
+                if !moved.replace(true) {
+                    let aside = install.root.0.join("apps/aside");
+                    fs::rename(&install.installed, &aside).unwrap();
+                    fs::rename(&install.incoming, &install.installed).unwrap();
+                    fs::rename(&aside, &install.incoming).unwrap();
+                }
+            };
+            let found = recover_transaction(&RecoveryDeps {
+                state_dir: &install.state_dir,
+                update_dir: update,
+                installed: &installed,
+                version: running,
+                remove_tree: &journal::remove,
+                pid: std::process::id(),
+                alive: &|_| false,
+                gone: &|_| {
+                    if during_gone {
+                        exchange();
+                    }
+                    true
+                },
+                no_swap: &|| {
+                    if !during_gone {
+                        exchange();
+                    }
+                    true
+                },
+                patience: Duration::ZERO,
+                log: &|_| {},
+            })
+            .unwrap();
+            let name = format!("{name}, gone {during_gone}");
+            assert!(moved.get(), "{name}");
+            assert_eq!(found.name(), "ambiguous", "{name}");
+            assert_eq!(versions(), [before_incoming, before_installed], "{name}");
+            let after = journal::read_transaction(update).found().unwrap();
+            assert_eq!(after.phase, phase, "{name}");
+        }
+    }
+}
+
 /// The old version opened again before the exchange cancels the watchdog, and discards the
 /// download as soon as it ends.
 #[cfg(target_os = "macos")]
