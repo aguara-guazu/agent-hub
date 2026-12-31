@@ -52,7 +52,7 @@ fn reference(mode: &str, memory: &Path, folder: &Path) {
     let run = Command::new("node")
         .arg(manifest.join("tests/fixtures/real-models.mjs"))
         .args([mode.as_ref(), memory, folder])
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .status();
     assert!(run.unwrap().success(), "{mode}");
 }

@@ -45,7 +45,7 @@ async fn reads_and_writes_on_archived_projects_match_1_0_3() {
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/archive-reference.mjs"))
         .arg(&directory)
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

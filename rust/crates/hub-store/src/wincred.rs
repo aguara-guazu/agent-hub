@@ -97,7 +97,10 @@ mod tests {
     use windows_sys::Win32::Security::Credentials::CredDeleteW;
 
     fn script(name: &str) -> String {
-        let source = include_str!("../../../../packages/memory/src/os-secret.ts");
+        let source = include_str!(concat!(
+            env!("AGENTHUB_REFERENCE"),
+            "/packages/memory/src/os-secret.ts"
+        ));
         let start = format!("const {name} = `");
         let body = &source[source.find(&start).unwrap() + start.len()..];
         // The literals have no interpolation and no escaped characters.

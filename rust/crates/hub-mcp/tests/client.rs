@@ -13,7 +13,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 
 /// The SDK lives in the repository's `node_modules`; without it the test cannot run.
 fn repository() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    std::path::PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 #[tokio::test]

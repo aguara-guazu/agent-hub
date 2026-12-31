@@ -20,7 +20,7 @@ static REFERENCE: LazyLock<Value> = LazyLock::new(|| {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new("node")
         .arg(manifest.join("tests/fixtures/registry-reference.mjs"))
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     let text = String::from_utf8(output.stdout).unwrap();

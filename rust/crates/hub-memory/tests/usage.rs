@@ -133,7 +133,7 @@ async fn compare(seed: u32, steps: u32) {
         .arg(manifest.join("tests/fixtures/usage-reference.mjs"))
         .arg(&directory)
         .args([seed.to_string(), steps.to_string()])
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

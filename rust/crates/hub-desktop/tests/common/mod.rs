@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 pub fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 pub fn command() -> Command {

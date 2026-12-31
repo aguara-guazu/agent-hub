@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -120,8 +120,7 @@ fn requests() -> Vec<Value> {
 fn the_team_tool_is_served_as_1_0_3() {
     let folder = std::env::temp_dir().join(format!("hub-team-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    let reference = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../packages/memory/dist/assistants/team-client.js");
+    let reference = Path::new(env!("AGENTHUB_REFERENCE")).join("packages/memory/dist/assistants/team-client.js");
     let run = |name: &str, command: Command| {
         let (port, told) = hub(replies());
         let grant = folder.join(name);
@@ -162,8 +161,7 @@ fn the_team_tool_is_served_as_1_0_3() {
         let answers = session(own, &grant, &requests()[..4]);
         let mut node = Command::new("node");
         node.arg(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../packages/memory/dist/assistants/team-client.js"),
+            Path::new(env!("AGENTHUB_REFERENCE")).join("packages/memory/dist/assistants/team-client.js"),
         );
         assert_eq!(
             answers,

@@ -20,7 +20,7 @@ use hub_js::JsValue;
 use serde_json::{Value, json};
 
 fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 fn node(argument: &str) -> Command {

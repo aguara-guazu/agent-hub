@@ -9,7 +9,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 fn observe(fixture: &str, command: Value) -> Value {

@@ -280,7 +280,7 @@ async fn the_writings_of_jira_are_made_as_1_0_3() {
         .arg(crate_.join("tests/fixtures/effects-reference.mjs"))
         .arg(base.join("theirs"))
         .arg(&file)
-        .env("REPOSITORY", crate_.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     assert!(

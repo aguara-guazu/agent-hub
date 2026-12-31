@@ -893,7 +893,7 @@ fn theirs(place: &Place, given: &Value) -> Vec<String> {
         .arg(fixtures().join("teams-reference.mjs"))
         .args([place.at("memory"), file])
         .env_clear();
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repository = Path::new(env!("AGENTHUB_REFERENCE"));
     let output = command
         .envs(place.environment())
         .env("REPOSITORY", repository.canonicalize().unwrap())

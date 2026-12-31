@@ -27,7 +27,7 @@ async fn a_process_is_told_as_1_0_3_tells_it() {
     // The last three are of the system, or of nobody.
     pids.extend([std::process::id(), gone.id(), 4, pids[0] + 1, u32::MAX - 3]);
 
-    let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/gateway/dist");
+    let gateway = Path::new(env!("AGENTHUB_REFERENCE")).join("packages/gateway/dist");
     let gateway = gateway.join("native-process.js").canonicalize().unwrap();
     let script = "const { inspectNativeProcess } = await import(process.argv[1])\n\
         const told = []\n\

@@ -21,7 +21,7 @@ fn reference(request: &Value) -> Value {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut child = Command::new("node")
         .arg(manifest.join("tests/fixtures/adapters-reference.mjs"))
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("HOME", "/nonexistent")
         .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::piped())

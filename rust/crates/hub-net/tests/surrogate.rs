@@ -16,7 +16,7 @@ use hub_net::{
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn fixture() -> TestResult<JsValue> {
-    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repository = PathBuf::from(env!("AGENTHUB_REFERENCE"));
     let output =
         std::env::temp_dir().join(format!("agenthub-surrogate-1.0.1-{}", std::process::id()));
     let status = Command::new("node")

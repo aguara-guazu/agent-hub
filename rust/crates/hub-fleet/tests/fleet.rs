@@ -201,7 +201,7 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     reference
         .arg(fixtures().join("fleet-reference.mjs"))
         .arg(&folder)
-        .arg(fixtures().join("../../../../.."))
+        .arg(env!("AGENTHUB_REFERENCE"))
         .env_clear()
         .envs(environment(&folder, "theirs"));
     let reference = tokio::spawn(async move { reference.output().await.unwrap() });

@@ -56,7 +56,7 @@ fn reference() -> Command {
         .arg(manifest().join("tests/fixtures/quota-reference.mjs"))
         .env(
             "REPOSITORY",
-            manifest().join("../../..").canonicalize().unwrap(),
+            env!("AGENTHUB_REFERENCE"),
         );
     command
 }
@@ -437,7 +437,7 @@ impl Stage {
             .env_clear()
             .env(
                 "REPOSITORY",
-                manifest().join("../../..").canonicalize().unwrap(),
+                env!("AGENTHUB_REFERENCE"),
             )
             .env("HOME", home)
             // `ps` identifies the session of the hook and writes its start time in local time.

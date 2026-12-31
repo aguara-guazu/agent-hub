@@ -113,7 +113,7 @@ async fn compared(
     reference
         .arg(fixtures().join("login-reference.mjs"))
         .arg(&folder)
-        .arg(fixtures().join("../../../../.."))
+        .arg(env!("AGENTHUB_REFERENCE"))
         .env_clear()
         .envs(environment(&folder, "theirs"));
     let reference = tokio::spawn(async move { reference.output().await.unwrap() });

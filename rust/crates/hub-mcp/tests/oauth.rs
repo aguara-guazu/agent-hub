@@ -30,7 +30,7 @@ impl Drop for World {
 }
 
 fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 fn fixture(name: &str) -> PathBuf {

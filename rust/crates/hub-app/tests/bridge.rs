@@ -12,7 +12,7 @@ fn the_page_finds_the_bridge_of_1_0_3() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ran = Command::new("node")
         .arg(here.join("tests/fixtures/bridge-reference.mjs"))
-        .env("REPOSITORY", here.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("BRIDGE", here.join("src/bridge.js"))
         .output()
         .unwrap();

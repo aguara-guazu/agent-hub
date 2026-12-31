@@ -614,7 +614,7 @@ fn node(crate_: &Path, mode: &str, base: &Path, file: &Path) -> Vec<u8> {
         .arg(crate_.join("tests/fixtures/wiring-reference.mjs"))
         .arg(mode)
         .args([base, file])
-        .env("REPOSITORY", crate_.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     assert!(

@@ -18,7 +18,7 @@ fn node(argument: &str, state: &Path) -> Command {
     command
         .arg(manifest.join("tests/fixtures/chat-reference.mjs"))
         .arg(argument)
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("STATE", state);
     command
 }

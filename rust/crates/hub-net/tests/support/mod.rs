@@ -175,7 +175,7 @@ impl Drop for Fixture {
 }
 
 pub fn repository() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    PathBuf::from(env!("AGENTHUB_REFERENCE"))
 }
 
 pub async fn build_fixture() -> TestResult<Fixture> {

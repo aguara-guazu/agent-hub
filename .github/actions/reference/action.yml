@@ -1,0 +1,18 @@
+name: The version to compare with
+description: Builds the last version in TypeScript, 1.0.3, in a folder of its own. Needs the whole history.
+
+runs:
+  using: composite
+  steps:
+    - run: |
+        git worktree add --detach "$RUNNER_TEMP/reference" 75ce9e31bb1f3e0e5695ebf96ded4753e2bde315
+        echo "AGENTHUB_REFERENCE=$RUNNER_TEMP/reference" >> "$GITHUB_ENV"
+      shell: bash
+    - run: npm ci
+      shell: bash
+      working-directory: ${{ runner.temp }}/reference
+      env:
+        ONNXRUNTIME_NODE_INSTALL: skip
+    - run: npm run build
+      shell: bash
+      working-directory: ${{ runner.temp }}/reference

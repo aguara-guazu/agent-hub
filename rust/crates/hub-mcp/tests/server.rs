@@ -43,7 +43,7 @@ async fn serves_the_sdk_client() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut child = Command::new("node")
         .arg(manifest.join("tests/fixtures/sdk-client.mjs"))
-        .env("REPOSITORY", manifest.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -625,7 +625,7 @@ fn check(name: &str, steps: Vec<Value>) {
             )
             .env(
                 "REPOSITORY",
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+                env!("AGENTHUB_REFERENCE"),
             )
             .output()
             .unwrap();

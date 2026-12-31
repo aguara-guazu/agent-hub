@@ -1,12 +1,12 @@
-// Records what the TypeScript reference answers for synthetic inputs. Needs `npm run build`.
-// node rust/crates/hub-contracts/tests/fixtures/generate.mjs
+// Records what the published version, built, answers for synthetic inputs.
+// AGENTHUB_REFERENCE=<its folder> node rust/crates/hub-contracts/tests/fixtures/generate.mjs
 import { createRequire } from "node:module"
 import process from "node:process"
-import { URL } from "node:url"
+import { pathToFileURL, URL } from "node:url"
 import { writeFile } from "node:fs/promises"
 import { gzipSync } from "node:zlib"
 
-const root = new URL("../../../../../", import.meta.url)
+const root = pathToFileURL(`${process.env.AGENTHUB_REFERENCE}/`)
 const load = path => import(new URL(path, root).href)
 const memory = await load("packages/memory/dist/contracts.js")
 const shared = await load("packages/shared/dist/index.js")

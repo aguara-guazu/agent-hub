@@ -16,7 +16,7 @@ fn scenario(command: &[&str]) -> Value {
         .arg(json!(command).to_string())
         .env(
             "REPOSITORY",
-            manifest.join("../../..").canonicalize().unwrap(),
+            env!("AGENTHUB_REFERENCE"),
         )
         .output()
         .unwrap();
@@ -26,8 +26,7 @@ fn scenario(command: &[&str]) -> Value {
 
 #[test]
 fn the_memory_holds_the_same_through_both_gateways_and_after_a_repeated_delivery() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let original = manifest.join("../../../packages/gateway/dist/gateway-cli.js");
+    let original = Path::new(env!("AGENTHUB_REFERENCE")).join("packages/gateway/dist/gateway-cli.js");
     let old = scenario(&["node", original.to_str().unwrap()]);
     let new = scenario(&[env!("CARGO_BIN_EXE_agenthub-gateway")]);
 

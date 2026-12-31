@@ -489,7 +489,7 @@ async fn turns_of_the_terminal_match() {
         .arg(fixtures().join("assistant-terminal-reference.mjs"))
         .arg(&file)
         .arg(&programs)
-        .env("REPOSITORY", fixtures().join("../../../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     assert!(

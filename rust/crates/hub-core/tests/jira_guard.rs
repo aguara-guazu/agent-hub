@@ -61,7 +61,7 @@ async fn the_guard_answers_as_1_0_3() {
     let ran = Command::new("node")
         .arg(crate_.join("tests/fixtures/jira-guard-reference.mjs"))
         .arg(&file)
-        .env("REPOSITORY", crate_.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .output()
         .unwrap();
     assert!(

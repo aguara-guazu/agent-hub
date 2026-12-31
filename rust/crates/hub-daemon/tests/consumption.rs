@@ -25,7 +25,7 @@ fn reference() -> Command {
         .arg(manifest().join("tests/fixtures/consumption-reference.mjs"))
         .env(
             "REPOSITORY",
-            manifest().join("../../..").canonicalize().unwrap(),
+            env!("AGENTHUB_REFERENCE"),
         );
     command
 }

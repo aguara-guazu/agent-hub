@@ -354,7 +354,7 @@ fn node(crate_: &Path, home: &Path, mode: &str, root: &Path, file: &Path) -> Vec
         .arg(mode)
         .arg(root)
         .arg(file)
-        .env("REPOSITORY", crate_.join("../../.."))
+        .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
         .env("HOME", home)
         .output()
         .unwrap();
