@@ -104,6 +104,10 @@ pub fn of_the_system(home: &Path, temporary: &Path) -> Vec<(OsString, OsString)>
         for name in ["TEMP", "TMP"] {
             given.push((name.into(), temporary.into()));
         }
+        // Without what it knows of them, PowerShell reads every module of the computer.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let modules = system.join("WindowsPowerShell\\v1.0\\Modules");
+        given.push(("PSModulePath".into(), modules.into()));
     }
     given
 }
