@@ -11,6 +11,7 @@ pub mod developer;
 pub mod inbox;
 pub mod jira;
 pub mod model;
+pub mod notifications;
 pub mod notion;
 pub mod notion_reader;
 pub mod portfolio;
