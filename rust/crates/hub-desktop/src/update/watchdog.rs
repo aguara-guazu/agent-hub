@@ -446,6 +446,24 @@ fn ambiguous(args: &Args, reason: &str, mark: bool) -> Outcome {
     Outcome::Ambiguous
 }
 
+/// Records the new app that was opened, which may have recorded itself and gone on by now.
+pub fn record_launch(dir: &Path, id: &str, app: Identity) -> Result<Transaction, String> {
+    let current = read_transaction(dir).found();
+    let ahead = current.filter(|current| {
+        current.id == id
+            && matches!(current.phase, Phase::Admitting | Phase::Admitted)
+            && current.new_app.as_ref() == Some(&app)
+    });
+    if let Some(current) = ahead {
+        return Ok(current);
+    }
+    let patch = Patch {
+        new_app: Some(Some(app)),
+        ..Patch::default()
+    };
+    advance_phase(dir, id, Phase::Launched, patch)
+}
+
 impl Watch<'_> {
     fn log(&self, line: &str) {
         log(self.args, line);
@@ -471,13 +489,7 @@ impl Watch<'_> {
     }
 
     fn launched(&self, identity: Identity) -> Result<Transaction, String> {
-        self.advance(
-            Phase::Launched,
-            Patch {
-                new_app: Some(Some(identity)),
-                ..Patch::default()
-            },
-        )
+        record_launch(&self.args.update_dir, &self.args.transaction, identity)
     }
 
     fn launch(&self, transaction: &Transaction) -> Result<Identity, String> {

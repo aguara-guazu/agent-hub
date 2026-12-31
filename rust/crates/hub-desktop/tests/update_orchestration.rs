@@ -26,7 +26,7 @@ use hub_desktop::session::{Answered, Call, Core};
 use hub_desktop::stop_intent;
 use hub_desktop::update::apply::{Application, Setup, Shell};
 use hub_desktop::update::bookkeeping::Timing;
-use hub_desktop::update::contract::{Identity, TrustAuth};
+use hub_desktop::update::contract::{Identity, Phase, TrustAuth};
 use hub_desktop::update::hint;
 use hub_desktop::update::journal;
 use hub_desktop::update::lease::{self, DrainClient, DrainPorts};
@@ -34,6 +34,7 @@ use hub_desktop::update::silent::Applied;
 use hub_desktop::update::store::Store;
 use hub_desktop::update::text::Language;
 use hub_desktop::update::updater::{AutoUpdater, Downloaded, Options, Platform, Stage, Strategy};
+use hub_desktop::update::watchdog::record_launch;
 use hub_desktop::{BoxFuture, Log, process_identity};
 use serde_json::{Value, json};
 
@@ -1260,5 +1261,68 @@ async fn drops_what_1_0_x_left_only_once_this_version_stays() {
         if name != "a healthy mark that cannot be written" {
             assert_eq!(runtime.exists(), kept, "{name}");
         }
+    }
+}
+
+/// The watchdog of 1.0.x takes the version back when the app goes on before it is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn waits_for_the_watchdog_to_record_it() {
+    let me = own_identity().await;
+    let another = Identity {
+        start: "another process".to_owned(),
+        ..me.clone()
+    };
+    for (name, watchdog, waits) in [("alive", &me, true), ("gone", &another, false)] {
+        let mut scenario = Scenario::new(name, "bookkeeping");
+        scenario.routes = healthy();
+        let side = Side::new();
+        side.runtime_copy();
+        bundle(&side.incoming, PREVIOUS);
+        transaction(&side, "swapped", VERSION, &me, Some(watchdog));
+        let update = side.state_dir.join("update");
+        let phase = || {
+            journal::read_transaction(&update)
+                .found()
+                .map(|it| it.phase)
+        };
+        let recorded = async {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let before = phase();
+            assert_eq!(before == Some(Phase::Swapped), waits, "{name}: {before:?}");
+            if waits {
+                record_launch(&update, TX, me.clone()).unwrap();
+            }
+        };
+        let (found, ()) = tokio::join!(port(&scenario, &side), recorded);
+        // Without a watchdog another one is prepared, which this side has no program for.
+        assert_eq!(phase().is_none(), waits, "{name}: {}", found["logs"]);
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_goes_ahead_of_its_watchdog_did_start() {
+    let me = own_identity().await;
+    let another = Identity {
+        pid: me.pid + 1,
+        ..me.clone()
+    };
+    for (phase, app, expected) in [
+        ("swapped", &another, Some(Phase::Launched)),
+        ("launched", &another, Some(Phase::Launched)),
+        ("admitting", &me, Some(Phase::Admitting)),
+        ("admitted", &me, Some(Phase::Admitted)),
+        ("admitting", &another, None),
+        ("healthy", &me, None),
+    ] {
+        let side = Side::new();
+        side.runtime_copy();
+        transaction(&side, phase, VERSION, &me, None);
+        let update = side.state_dir.join("update");
+        let found = record_launch(&update, TX, app.clone()).ok();
+        assert_eq!(found.as_ref().map(|it| it.phase), expected, "{phase}");
+        if let Some(found) = found {
+            assert_eq!(found.new_app.as_ref(), Some(app), "{phase}");
+        }
+        assert!(record_launch(&update, "another", app.clone()).is_err());
     }
 }

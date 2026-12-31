@@ -12,6 +12,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::hub_stop::{self, Quitting};
+#[cfg(unix)]
+use crate::process_identity::{self, Identity as Probe};
 use crate::session::{Call, Method};
 use crate::stop_intent::{self, StopIntent};
 use crate::update::apply::Application;
@@ -39,6 +41,10 @@ use crate::update::updater::real_bundle_of;
 #[cfg(unix)]
 use crate::update::watchdog::{self, Settled, settled};
 use crate::{Error, lock};
+
+/// More than what a watchdog takes to identify the app that it opened.
+#[cfg(unix)]
+const RECORD_LIMIT: Duration = Duration::from_secs(10);
 
 /// The windows of the observations of health.
 #[derive(Clone, Copy, Debug)]
@@ -678,6 +684,7 @@ impl Application {
             Ok(())
         };
         let completed = self.clone();
+        self.wait_for_the_record(&transaction).await;
         let armed = confirm_when_healthy(HealthDeps {
             update_dir: setup.store.dir.clone(),
             transaction,
@@ -702,6 +709,29 @@ impl Application {
         });
         if let Err(error) = armed {
             self.log(&format!("[updater] arranque: {error}"));
+        }
+    }
+
+    /// The watchdog records this process a moment after it opens it. The one of 1.0.x takes for a
+    /// failed start that the app was admitted before that, and brings the old version back.
+    #[cfg(unix)]
+    async fn wait_for_the_record(&self, transaction: &Transaction) {
+        let Some(watchdog) = &transaction.watchdog else {
+            return;
+        };
+        let setup = &self.setup;
+        let limit = tokio::time::Instant::now() + RECORD_LIMIT;
+        let waits = || {
+            let found = read_transaction(&setup.store.dir).found();
+            found.is_some_and(|found| found.id == transaction.id && found.phase == Phase::Swapped)
+        };
+        while waits() && tokio::time::Instant::now() < limit {
+            match process_identity::probe(setup.runner.as_ref(), watchdog.pid).await {
+                Probe::Alive(start) if start == watchdog.start => {}
+                Probe::Unknown => {}
+                Probe::Alive(_) | Probe::Gone => return,
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
