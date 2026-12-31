@@ -232,6 +232,8 @@ fn the_app_opens_its_page_and_ends_in_order() {
     let probe = scratch.0.join("probe.js");
     std::fs::write(&probe, include_str!("fixtures/probe.js")).unwrap();
     std::fs::write(probe.with_extension("saved"), "lo que había").unwrap();
+    // A download that the person declines has where to be left.
+    std::fs::create_dir_all(scratch.0.join("Downloads")).unwrap();
     let ended = run(&scratch.0, &probe, &["--updated", "--hidden"]);
     let stalled = scratch.0.join(STALLED);
     assert!(
@@ -255,20 +257,33 @@ fn the_app_opens_its_page_and_ends_in_order() {
         "refused": true,
         "outside": { "value": null },
         "saved": ["primero", "segundo"],
+        "declined": "segundo",
+        "shown": false,
         "opens": null,
         "api": 200,
         "restarted": true,
         "question": {
-            "seen": { "focused": false, "visible": true },
+            "seen": {
+                "focused": false,
+                "visible": true,
+                "decorated": false,
+                "onTop": true,
+                "resizable": false,
+                "minimizable": false,
+                "maximizable": false,
+                "closable": false,
+            },
             "text": ["¿Seguimos?", "<b>Faro</b> & más", "Keep recording", "Stop and save"],
             "stopped": true,
             "closed": [false, true],
+            "dropped": true,
         },
         "picker": {
             "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
             "left": 0,
+            "under": false,
         },
-        "reopen": [0, 1],
+        "reopen": [0, 1, true],
         "recording": [
             {
                 "supported": true,
@@ -299,6 +314,8 @@ fn the_app_opens_its_page_and_ends_in_order() {
     let heard = found["heard"].as_array().unwrap();
     assert!(heard.iter().any(|state| state == "stopping"), "{heard:?}");
     assert_eq!(ended, Some(0), "{log}");
+    // Where the web view leaves a download whose place nobody changes.
+    assert!(!scratch.0.join("Downloads/rechazado.txt").exists());
     for failure in [
         "core_identity_unavailable",
         "se cierra igual",

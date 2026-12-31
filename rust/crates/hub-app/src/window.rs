@@ -45,6 +45,15 @@ pub fn is_own(console: &Url, target: &Url) -> bool {
     target.scheme() == "about" || target.origin() == console.origin()
 }
 
+/// Whether the window goes to `target`. What is not of the interface goes to `outside`.
+fn navigates(console: &Url, target: &Url, outside: impl FnOnce(&Url)) -> bool {
+    let own = is_own(console, target);
+    if !own {
+        outside(target);
+    }
+    own
+}
+
 fn script(seed: &str) -> String {
     let platform = hub_desktop::clients::Platform::current().name();
     let bridge = include_str!("bridge.js").replace("__PLATFORM__", platform);
@@ -125,13 +134,7 @@ pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<Web
         .on_document_title_changed(|window, title| {
             let _ = window.set_title(&title);
         })
-        .on_navigation(move |url| {
-            let own = is_own(&console, url);
-            if !own {
-                open_external(url);
-            }
-            own
-        })
+        .on_navigation(move |url| navigates(&console, url, open_external))
         .on_new_window(|url, _| {
             open_external(&url);
             NewWindowResponse::Deny
@@ -282,6 +285,52 @@ impl Drop for Upgrade {
     fn drop(&mut self) {
         if let Some(window) = self.0.get_webview_window(UPGRADE) {
             destroy(&window);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_system_is_given_only_links_that_it_does_not_run() {
+        for target in [
+            "http://example.com/a",
+            "https://example.com/a",
+            "mailto:someone@example.com",
+        ] {
+            assert!(external(target).is_some(), "{target}");
+        }
+        for target in [
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "slack://open",
+            "https://someone@example.com/",
+            "https://:word@example.com/",
+            "not an address",
+        ] {
+            assert!(external(target).is_none(), "{target}");
+        }
+    }
+
+    #[test]
+    fn the_window_stays_in_the_interface() {
+        let console = url("http://127.0.0.1:4000/#/home");
+        let goes = |target: &str| {
+            let mut left = None;
+            let own = navigates(&console, &url(target), |url| left = Some(url.to_string()));
+            (own, left)
+        };
+        for target in ["http://127.0.0.1:4000/#/memory", "about:blank"] {
+            assert_eq!(goes(target), (true, None), "{target}");
+        }
+        for target in ["http://127.0.0.1:4001/", "https://example.com/"] {
+            assert_eq!(goes(target), (false, Some(target.to_owned())), "{target}");
         }
     }
 }
