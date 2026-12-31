@@ -13,7 +13,7 @@ use tauri::{
 };
 
 use crate::shell::lock;
-use crate::window::apart;
+use crate::window::{apart, destroy, settled};
 
 const SIZE: (f64, f64) = (410.0, 174.0);
 const MARGIN: f64 = 14.0;
@@ -52,9 +52,10 @@ pub fn ask(app: &AppHandle, texts: &Arc<Texts>, texted: Texted, decide: Decide) 
     };
     let (app, texts) = (app.clone(), texts.clone());
     tauri::async_runtime::spawn(async move {
+        settled(&app).await;
         let opened = open(&app, &label, &texts, &texted, &shared);
         match opened {
-            Ok(window) if shared.closed.load(Ordering::SeqCst) => drop(window.destroy()),
+            Ok(window) if shared.closed.load(Ordering::SeqCst) => destroy(&window),
             Ok(window) => also_as_notification(&window, &texted),
             Err(_) => shared.closed.store(true, Ordering::SeqCst),
         }
@@ -173,7 +174,7 @@ impl Drop for Asked {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         if let Some(window) = self.app.get_webview_window(&self.label) {
-            let _ = window.destroy();
+            destroy(&window);
         }
     }
 }
