@@ -17,9 +17,9 @@ use hub_core::effects::executor::{
     ActionContext, Adapter, Outcome, REJECTED, SUCCEEDED, UNCERTAIN,
 };
 use hub_core::effects::review::ReviewError;
-use hub_core::effects::tools::{EffectServers, EffectTools};
+use hub_core::effects::tools::{EffectServers, EffectTools, ToolFailure};
 use hub_core::effects::wiring::{CoreEffects, Parts};
-use hub_gateway::runtime::CallTrace;
+use hub_gateway::runtime::{CallResult, CallTrace};
 use hub_js::{JsValue, iso_string, stringify};
 use hub_memory::connectors::google_auth::GoogleAuth;
 use hub_memory::connectors::http::{Web, WebAnswer, WebBody, WebRequest};
@@ -44,6 +44,7 @@ struct Outside {
     off: Mutex<Vec<String>>,
     automations: AtomicBool,
     approved: AtomicBool,
+    code: Mutex<String>,
 }
 
 impl Outside {
@@ -105,32 +106,66 @@ impl Web for Fake {
     }
 }
 
-struct NoServers;
+/// The server of Slack of a case that has one; it replies with the code it was sent.
+struct Servers {
+    outside: Arc<Outside>,
+    slack: bool,
+}
 
-impl EffectServers for NoServers {
+impl EffectServers for Servers {
     fn candidates(&self, _: &[&str]) -> Vec<String> {
-        Vec::new()
+        self.slack.then(|| "slack".to_owned()).into_iter().collect()
     }
     fn published(&self, _: &[&str]) -> bool {
-        false
+        self.slack
     }
     fn for_server(&self, _: &str, _: CallTrace) -> Arc<dyn EffectTools> {
-        Arc::new(NoTools)
+        Arc::new(Slack(self.outside.clone()))
     }
 }
 
-struct NoTools;
+struct Slack(Arc<Outside>);
 
-impl EffectTools for NoTools {
+impl EffectTools for Slack {
     fn enabled(&self, _: &str) -> bool {
-        false
+        true
     }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _: JsValue,
-    ) -> Reply<'a, hub_gateway::runtime::CallResult, hub_core::effects::tools::ToolFailure> {
-        panic!("no tool is published: {name}")
+    fn call<'a>(&'a self, name: &'a str, arguments: JsValue) -> Reply<'a, CallResult, ToolFailure> {
+        self.0.note(json!(["call", name]));
+        let answer = match name {
+            "slack_read_user_profile" => {
+                let user = json!({ "user": { "id": "U0AAAAAAA", "team_id": "T1" } });
+                let block = json!({ "type": "text", "text": user.to_string() });
+                CallResult {
+                    content: vec![JsValue::from(&block)],
+                    is_error: false,
+                    structured_content: None,
+                }
+            }
+            "slack_send_message" => {
+                let pattern = "[2-9A-HJ-NP-TV-Z]{4}-[2-9A-HJ-NP-TV-Z]{4}";
+                let sent = stringify(&arguments);
+                let pattern = regress::Regex::new(pattern).unwrap();
+                let code = pattern.find(&sent).unwrap().range();
+                sent[code].clone_into(&mut self.0.code.lock().unwrap());
+                structured(&json!({ "ts": "1700000000.000100", "channel": "D0BBBBBBB" }))
+            }
+            _ => {
+                let code = self.0.code.lock().unwrap().clone();
+                structured(&json!({ "messages": [{ "ts": "1700000000.000200",
+                    "thread_ts": "1700000000.000100", "user": "U0AAAAAAA", "team": "T1",
+                    "text": format!("{code} ok") }] }))
+            }
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn structured(content: &Value) -> CallResult {
+    CallResult {
+        content: Vec::new(),
+        is_error: false,
+        structured_content: Some(JsValue::from(content)),
     }
 }
 
@@ -307,7 +342,10 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
     let effects = CoreEffects::new(Parts {
         store: store.clone(),
         owner_id: "owner".to_owned(),
-        servers: Arc::new(NoServers),
+        servers: Arc::new(Servers {
+            outside: outside.clone(),
+            slack: case["slack"] == true,
+        }),
         google,
         web,
         automations: Arc::new(move || on.automations.load(Ordering::SeqCst)),

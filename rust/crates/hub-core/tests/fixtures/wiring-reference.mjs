@@ -32,6 +32,7 @@ const { Store } = await load("core/dist/store.js")
 const { ensureLocalOwner } = await load("core/dist/local.js")
 const { createCoreScheduleEffects } = await load("core/dist/effects/wiring.js")
 
+const CODE = /[2-9A-HJ-NP-TV-Z]{4}-[2-9A-HJ-NP-TV-Z]{4}/
 const SCHEDULE = "INSERT INTO schedules(id,scope,template,template_version,kind,title,recurrence,delivery,misfire,grace_minutes,target_key,state,created_by_kind) VALUES('s','owner','daily_close',1,'synthesis','T','{}','[]','skip',0,'s','active','system')"
 
 const cases = JSON.parse(readFileSync(file, "utf8"))
@@ -68,8 +69,25 @@ async function run(directory, one) {
   web = [...(one.web ?? [])]
   log = []
   const fetcher = globalThis.fetch
+  let code = ""
+  const replies = {
+    slack_read_user_profile: () => ({ content: [{ type: "text", text: JSON.stringify({ user: { id: "U0AAAAAAA", team_id: "T1" } }) }] }),
+    slack_send_message: () => ({ content: [], structured_content: { ts: "1700000000.000100", channel: "D0BBBBBBB" } }),
+    slack_read_thread: () => ({ content: [], structured_content: { messages: [{ ts: "1700000000.000200", thread_ts: "1700000000.000100", user: "U0AAAAAAA", team: "T1", text: `${code} ok` }] } }),
+  }
+  const pool = { callTool: async (_agent, _spec, tool, args) => {
+    log.push(["call", tool])
+    if (tool === "slack_send_message") code = JSON.stringify(args).match(CODE)[0]
+    return { is_error: false, ...replies[tool]() }
+  } }
+  if (one.slack) {
+    store.insertMachine({ user_id: ownerId, hostname: "test", os: "test", daemon_version: "test" })
+    const server = store.insertServer({ user_id: ownerId, slug: "slack", display_name: "Slack", description: "", transport: "http", auth: "none", url: "https://slack.com/mcp", command: "", args: [], env: {}, cwd: "", headers: {},
+      secret_refs: {}, requires_host_access: false, container_image: "", allow_hosts: [], allow_ports: [], read_mounts: [], write_mounts: [] })
+    for (const name of Object.keys(replies)) store.insertTool({ server_id: server.id, name, title: name, exposed_name: `slack_${name}`, description: "", input_schema: { type: "object" }, definition_hash: "h" })
+  }
   const effects = createCoreScheduleEffects({
-    store, pool: {}, ownerId,
+    store, pool, ownerId,
     automationsEnabled: () => automations,
     moduleEnabled: (name) => switches[name] !== false,
     adapters: [{
