@@ -28,7 +28,8 @@ fn main() {
     }
     // `ps` words the start times in the language of the process; the app opened from the Finder has
     // none set.
-    if std::env::var("LC_ALL").as_deref() != Ok("C") {
+    let spanish = std::env::args().any(|arg| arg == scenarios::SPANISH);
+    if !spanish && std::env::var("LC_ALL").as_deref() != Ok("C") {
         let status = std::process::Command::new(&exe)
             .args(std::env::args_os().skip(1))
             .env("LC_ALL", "C")
@@ -39,7 +40,11 @@ fn main() {
     if std::env::args().any(|arg| arg == "--list") {
         return;
     }
-    scenarios::run();
+    if spanish {
+        scenarios::run_in_spanish();
+    } else {
+        scenarios::run();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -54,7 +59,9 @@ mod app {
     use hub_desktop::update::health::{HealthDeps, StableHealth, confirm_when_healthy};
     use hub_desktop::update::journal::{self, Patch};
     use hub_desktop::update::recovery::{RecoveryDeps, recover_transaction};
-    use hub_desktop::update::watchdog::{same_process, start_time_of};
+    use hub_desktop::update::watchdog::{
+        no_swap_running, proven_gone, same_process, start_time_of,
+    };
     use serde_json::{Value, json};
 
     /// No app of a scenario outlives this.
@@ -103,6 +110,8 @@ mod app {
                 remove_tree: &|path| fs::remove_dir_all(path),
                 pid: self.me.pid,
                 alive: &same_process,
+                gone: &proven_gone,
+                no_swap: &no_swap_running,
                 log: &|line| self.note(line),
             });
             self.note(&format!("recovery {}", found.unwrap().name()));
@@ -293,7 +302,9 @@ mod scenarios {
     use hub_desktop::update::contract::{Identity, Phase};
     use hub_desktop::update::journal::{self, Patch};
     use hub_desktop::update::recovery::{Recovery, RecoveryDeps, recover_transaction};
-    use hub_desktop::update::watchdog::{self, Prepare, list_processes, same_process};
+    use hub_desktop::update::watchdog::{
+        self, Prepare, list_processes, no_swap_running, proven_gone, same_process,
+    };
     use serde_json::{Value, json};
 
     use super::common::repository;
@@ -834,6 +845,8 @@ exit $code
             remove_tree: &|path| fs::remove_dir_all(path),
             pid: std::process::id(),
             alive: &same_process,
+            gone: &proven_gone,
+            no_swap: &no_swap_running,
             log: &|_| {},
         })
         .unwrap()
@@ -1011,10 +1024,63 @@ exit $code
         println!("test preparation_failures ... ok");
     }
 
+    /// Runs the port alone, under a language in which 1.0.3 does not read the dates of `ps`.
+    pub const SPANISH: &str = "--spanish";
+
+    pub fn run_in_spanish() {
+        let found: Vec<(&str, Value)> = std::thread::scope(|scope| {
+            let running: Vec<_> = comparisons()
+                .into_iter()
+                .map(|scenario| {
+                    (
+                        scenario.name,
+                        scope.spawn(move || compare(scenario, Side::Port)),
+                    )
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|(name, outcome)| (name, outcome.join().unwrap()))
+                .collect()
+        });
+        for (name, outcome) in found {
+            println!("outcome\t{name}\t{outcome}");
+        }
+    }
+
+    /// Every scenario ends under `LANG=es_AR.UTF-8` as it ends without a language.
+    fn same_in_spanish(expected: &[(&str, Value)], failed: &mut Vec<String>) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg(SPANISH)
+            .env_remove("LC_ALL")
+            .env("LANG", "es_AR.UTF-8")
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let found: std::collections::HashMap<&str, Value> = printed
+            .lines()
+            .filter_map(|line| line.strip_prefix("outcome\t")?.split_once('\t'))
+            .map(|(name, outcome)| (name, serde_json::from_str(outcome).unwrap()))
+            .collect();
+        for (name, outcome) in expected {
+            if found.get(name) == Some(outcome) {
+                println!("test same_in_spanish::{name} ... ok");
+            } else {
+                let found = found.get(name).cloned().unwrap_or_default();
+                println!(
+                    "test same_in_spanish::{name} ... FAILED\nwithout language: {outcome:#}\nes_AR: {found:#}"
+                );
+                failed.push(format!("es_AR {name}"));
+            }
+        }
+    }
+
     pub fn run() {
         reference_helper();
         preparation_failures();
         let mut failed = Vec::new();
+        let mut ported = Vec::new();
         std::thread::scope(|scope| {
             let compared: Vec<_> = comparisons()
                 .into_iter()
@@ -1028,6 +1094,7 @@ exit $code
                 let name = scenario.name;
                 match (reference.join(), port.join()) {
                     (Ok(reference), Ok(port)) if reference == port => {
+                        ported.push((name, port.clone()));
                         println!(
                             "test same_as_reference::{name} ... ok (installed {}, {} log lines)",
                             port["installed"],
@@ -1044,6 +1111,7 @@ exit $code
                 }
             }
         });
+        same_in_spanish(&ported, &mut failed);
         std::thread::scope(|scope| {
             let cut: Vec<_> = cuts()
                 .into_iter()

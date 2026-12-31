@@ -30,7 +30,10 @@ use hub_desktop::update::journal::{self, Journal};
 use hub_desktop::update::lease::{DrainClient, DrainLease, DrainPorts, Request};
 use hub_desktop::update::probe::probe_memory_mcp;
 use hub_desktop::update::recovery::{RecoveryDeps, recover_transaction};
-use hub_desktop::update::watchdog::start_time_of;
+use hub_desktop::update::watchdog::{
+    executable_of, executable_under, list_processes, no_swap_running, proven_gone, ps_time,
+    same_process, start_time_of,
+};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -61,7 +64,7 @@ fn reference(input: &Value) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Case {
     phase: Option<Phase>,
     layout: &'static str,
@@ -269,6 +272,370 @@ fn without_system_errors(mut found: Value) -> Value {
     found
 }
 
+/// The cases where the port closes a transaction that 1.0.3 keeps.
+fn replaced_outside(case: &Case) -> bool {
+    let unverified = match case.phase {
+        Some(Phase::Staged) => matches!(case.watchdog, "none" | "dead"),
+        Some(Phase::WatchdogReady) => case.watchdog == "dead",
+        _ => false,
+    };
+    unverified
+        && case.running == TO
+        && matches!(case.layout, "swapped" | "gone-new")
+        && case.extra.is_empty()
+}
+
+/// The stuck transactions that the port discards and 1.0.3 keeps.
+fn abandoned_exchange(case: &Case) -> bool {
+    matches!(case.phase, Some(Phase::SwapIntent | Phase::Ambiguous))
+        && case.layout == "not-swapped"
+        && case.running == FROM
+        && case.watchdog == "dead"
+        && case.extra.is_empty()
+}
+
+/// A transaction left in `swap_intent` or `ambiguous`, and each condition that is missing to
+/// discard it.
+#[test]
+fn discards_an_exchange_that_never_happened() {
+    #[derive(Clone, Copy)]
+    struct Stuck {
+        case: Case,
+        swapping: bool,
+        opened: &'static str,
+    }
+    let base = Stuck {
+        case: Case {
+            phase: Some(Phase::Ambiguous),
+            layout: "not-swapped",
+            running: FROM,
+            watchdog: "dead",
+            state: "present",
+            extra: "",
+        },
+        swapping: false,
+        opened: "",
+    };
+    let with = |change: fn(&mut Stuck)| {
+        let mut stuck = base;
+        change(&mut stuck);
+        stuck
+    };
+    let cases = [
+        ("every condition", base, None),
+        (
+            "every condition in swap_intent",
+            with(|stuck| stuck.case.phase = Some(Phase::SwapIntent)),
+            None,
+        ),
+        (
+            "the old version wrote its start marker",
+            with(|stuck| stuck.opened = "old-marker"),
+            None,
+        ),
+        (
+            "a living watchdog",
+            with(|stuck| stuck.case.watchdog = "alive"),
+            Some("vigía"),
+        ),
+        (
+            "a watchdog that cannot be inspected",
+            with(|stuck| stuck.case.watchdog = "unknown"),
+            Some("vigía"),
+        ),
+        (
+            "no record of the watchdog",
+            with(|stuck| stuck.case.watchdog = "none"),
+            Some("vigía"),
+        ),
+        (
+            "an exchange running",
+            with(|stuck| stuck.swapping = true),
+            Some("intercambio en curso"),
+        ),
+        (
+            "the bundles exchanged",
+            with(|stuck| stuck.case.layout = "swapped"),
+            Some("las dos rutas"),
+        ),
+        (
+            "no download beside the bundle",
+            with(|stuck| stuck.case.layout = "gone-old"),
+            Some("las dos rutas"),
+        ),
+        (
+            "another version runs",
+            with(|stuck| stuck.case.running = TO),
+            Some("la app que corre"),
+        ),
+        (
+            "the new app recorded",
+            with(|stuck| stuck.opened = "record"),
+            Some("llegó a abrirse"),
+        ),
+        (
+            "a start marker of the new version",
+            with(|stuck| stuck.opened = "new-marker"),
+            Some("llegó a abrirse"),
+        ),
+        (
+            "an unreadable start marker",
+            with(|stuck| stuck.opened = "bad-marker"),
+            Some("llegó a abrirse"),
+        ),
+        (
+            "a health marker",
+            with(|stuck| stuck.opened = "healthy"),
+            Some("llegó a abrirse"),
+        ),
+    ];
+    for (name, stuck, missing) in cases {
+        let case = stuck.case;
+        let install = build(&case);
+        let update = &install.update_dir;
+        let marker = |version: &str| {
+            json!({ "transaction_id": ID, "version": version, "pid": NOBODY, "start": "before" })
+                .to_string()
+        };
+        let started = journal::started_file(update, ID);
+        match stuck.opened {
+            "old-marker" => fs::write(&started, marker(FROM)).unwrap(),
+            "new-marker" => fs::write(&started, marker(TO)).unwrap(),
+            "bad-marker" => fs::write(&started, "{").unwrap(),
+            "healthy" => fs::write(journal::healthy_file(update, ID), "{}").unwrap(),
+            "record" => {
+                let mut transaction = install.transaction(
+                    case.phase.unwrap(),
+                    Identity {
+                        pid: NOBODY,
+                        start: "before".to_owned(),
+                    },
+                );
+                transaction.watchdog = Some(Identity {
+                    pid: WATCHDOG,
+                    start: "then".to_owned(),
+                });
+                transaction.new_app = Some(Identity {
+                    pid: NOBODY,
+                    start: "new".to_owned(),
+                });
+                install.write(&transaction);
+            }
+            _ => {}
+        }
+        let incoming_before = install.incoming.exists();
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let logs = RefCell::new(Vec::new());
+        let found = recover_transaction(&RecoveryDeps {
+            state_dir: &install.state_dir,
+            update_dir: update,
+            installed: &installed,
+            version: case.running,
+            remove_tree: &|path| fs::remove_dir_all(path),
+            pid: std::process::id(),
+            alive: &|_| case.watchdog == "alive",
+            gone: &|_| case.watchdog == "dead",
+            no_swap: &|| !stuck.swapping,
+            log: &|line| logs.borrow_mut().push(line.to_owned()),
+        })
+        .unwrap();
+        assert!(install.installed.exists(), "{name}");
+        let journal = journal::journal_file(update).exists();
+        match missing {
+            None => {
+                assert_eq!(found.name(), "cleaned", "{name}");
+                assert!(!journal && !install.incoming.exists(), "{name}");
+            }
+            Some(reason) => {
+                assert_ne!(found.name(), "cleaned", "{name}");
+                assert!(journal, "{name}");
+                assert_eq!(install.incoming.exists(), incoming_before, "{name}");
+                let logs = logs.borrow();
+                assert!(
+                    logs.iter().any(|line| line.contains(reason)),
+                    "{name}: {logs:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sees_an_exchange_that_is_running() {
+    let scratch = common::Scratch::new();
+    let program = scratch.0.join("agenthub-swap");
+    fs::copy("/bin/sleep", &program).unwrap();
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["-s", "-", "-f"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    let mut child = Command::new(&program).arg("30").spawn().unwrap();
+    let seen = no_swap_running();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!seen);
+}
+
+/// The recovery of a version installed by hand over a prepared update, and each condition that is
+/// missing for it.
+#[test]
+fn closes_what_an_installation_by_hand_left_behind() {
+    let base = Case {
+        phase: Some(Phase::WatchdogReady),
+        layout: "swapped",
+        running: TO,
+        watchdog: "dead",
+        state: "present",
+        extra: "",
+    };
+    let staged = Case {
+        phase: Some(Phase::Staged),
+        watchdog: "none",
+        ..base
+    };
+    let cases = [
+        ("every condition", base, "cleaned"),
+        ("staged, before any watchdog", staged, "cleaned"),
+        (
+            "another phase",
+            Case {
+                phase: Some(Phase::SwapIntent),
+                ..base
+            },
+            "monitor",
+        ),
+        (
+            "a living watchdog",
+            Case {
+                watchdog: "alive",
+                ..base
+            },
+            "ambiguous",
+        ),
+        (
+            "a watchdog that cannot be inspected",
+            Case {
+                watchdog: "unknown",
+                ..base
+            },
+            "ambiguous",
+        ),
+        (
+            "no record of the watchdog it needs",
+            Case {
+                watchdog: "none",
+                ..base
+            },
+            "ambiguous",
+        ),
+        (
+            "run by the version that staged it",
+            Case {
+                running: FROM,
+                ..base
+            },
+            "ambiguous",
+        ),
+        (
+            "another bundle installed than the one that runs",
+            Case {
+                running: "1.2.0",
+                ..base
+            },
+            "ambiguous",
+        ),
+    ];
+    for (name, case, expected) in cases {
+        let install = build(&case);
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let found = recover_transaction(&RecoveryDeps {
+            state_dir: &install.state_dir,
+            update_dir: &install.update_dir,
+            installed: &installed,
+            version: case.running,
+            remove_tree: &|path| fs::remove_dir_all(path),
+            pid: std::process::id(),
+            alive: &|_| case.watchdog == "alive",
+            gone: &|_| case.watchdog == "dead",
+            no_swap: &|| true,
+            log: &|_| {},
+        })
+        .unwrap();
+        assert_eq!(found.name(), expected, "{name}");
+        let kept = expected != "cleaned";
+        assert_eq!(
+            journal::journal_file(&install.update_dir).exists(),
+            kept,
+            "{name}"
+        );
+        assert_eq!(install.incoming.exists(), kept, "{name}");
+        assert!(install.installed.exists(), "{name}");
+    }
+}
+
+/// The tests run under `es_AR.UTF-8`, where `ps` writes the dates in Spanish. The bundle sits
+/// under a path that `ps` escapes without a UTF-8 language.
+#[test]
+fn finds_the_processes_of_a_bundle_in_any_language() {
+    let scratch = common::Scratch::new();
+    let folder = scratch.0.join("Aplicación ñ/Hub.app/Contents/MacOS");
+    fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("Hub");
+    fs::copy("/bin/sleep", &program).unwrap();
+    let signed = Command::new("/usr/bin/codesign")
+        .args(["-s", "-", "-f"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    let mut child = Command::new(&program).arg("30").spawn().unwrap();
+    let pid = child.id();
+    let spoken = start_time_of(pid).unwrap();
+    let listed = list_processes()
+        .unwrap()
+        .into_iter()
+        .find(|process| process.pid == pid);
+    let bundle = scratch.0.join("Aplicación ñ/Hub.app");
+    let executable = executable_of(pid);
+    let both = listed.as_ref().map(|process| {
+        [spoken.clone(), process.start.clone()].map(|start| {
+            let identity = Identity { pid, start };
+            (same_process(&identity), proven_gone(&identity))
+        })
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert_eq!(ps_time(&spoken), None, "{spoken}");
+    let listed = listed.expect("the process of the bundle is not listed");
+    assert!(ps_time(&listed.start).is_some(), "{}", listed.start);
+    assert!(
+        executable_under(Some(&listed.executable), &bundle),
+        "{listed:?}"
+    );
+    assert!(
+        executable_under(executable.as_deref(), &bundle),
+        "{executable:?}"
+    );
+    assert_eq!(both, Some([(true, false); 2]));
+}
+
+#[test]
+fn only_an_answer_of_ps_proves_a_process_gone() {
+    let living = sleeper("5");
+    assert!(!proven_gone(&living));
+    let reused = |start: &str| Identity {
+        start: start.to_owned(),
+        pid: living.pid,
+    };
+    // A start recorded in another language than English cannot tell a reused pid apart.
+    assert!(proven_gone(&reused("Thu Jan 1 00:00:00 2026")));
+    assert!(!proven_gone(&reused("jue. 1 ene. 00:00:00 2026")));
+    assert!(proven_gone(&nobody()));
+}
+
 #[test]
 fn recovers_as_the_reference() {
     let cases = cases();
@@ -323,12 +690,16 @@ fn recovers_as_the_reference() {
             remove_tree: &remove,
             pid,
             alive: &|identity| case.watchdog == "alive" && identity.pid == WATCHDOG,
+            gone: &|identity| case.watchdog == "dead" && identity.pid == WATCHDOG,
+            no_swap: &|| true,
             log: &log,
         });
         let root = install.root.0.to_str().unwrap();
+        // Why a stuck transaction is kept is a line that 1.0.3 does not write.
         let logs: Vec<String> = logs
             .borrow()
             .iter()
+            .filter(|line| !line.contains("no se descarta la transacción"))
             .map(|line| steady(line, root))
             .collect();
         let ours = match found {
@@ -338,6 +709,17 @@ fn recovers_as_the_reference() {
             }
             Err(error) => json!({ "error": steady(&error, root), "logs": logs }),
         };
+        if replaced_outside(case) || abandoned_exchange(case) {
+            assert_eq!(ours["result"], "cleaned", "{case:?}");
+            assert_eq!(expected[index]["result"], "ambiguous", "{case:?}");
+            assert!(!install.incoming.exists(), "{case:?}");
+            assert!(
+                !journal::journal_file(&install.update_dir).exists(),
+                "{case:?}"
+            );
+            assert!(install.installed.exists(), "{case:?}");
+            continue;
+        }
         let other = theirs[index].root.0.to_str().unwrap();
         let reference: Value =
             serde_json::from_str(&steady(&expected[index].to_string(), other)).unwrap();
