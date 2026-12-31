@@ -20,3 +20,25 @@ fn refuses_to_grow_past_the_limit() {
     buffer.append(&vec![b'a'; MAX_BUFFER_BYTES]).unwrap();
     assert_eq!(buffer.append(b"a"), Err(BufferOverflow));
 }
+
+#[test]
+fn reads_the_same_however_the_lines_arrive() {
+    let text = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\r\n\nno json\n\
+                {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\"";
+    let read = |size: usize, at_once: usize| {
+        let (mut buffer, mut found) = (ReadBuffer::default(), Vec::new());
+        for chunk in text.as_bytes().chunks(size) {
+            buffer.append(chunk).unwrap();
+            found.extend((0..at_once).map_while(|_| buffer.next_message()));
+        }
+        found.extend(std::iter::from_fn(|| buffer.next_message()));
+        found
+    };
+    let whole = read(text.len(), usize::MAX);
+    assert_eq!(whole.len(), 4);
+    for size in 1..text.len() {
+        for at_once in [0, 1, usize::MAX] {
+            assert_eq!(read(size, at_once), whole, "pieces of {size}");
+        }
+    }
+}
