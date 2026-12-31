@@ -59,11 +59,7 @@ impl Team {
 
     async fn call(&self, input: Option<&JsValue>) -> Result<String, String> {
         let (url, token) = self.granted().await?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| UNREACHABLE)?;
+        let client = hub_mcp::network::loopback_client().map_err(|_| UNREACHABLE)?;
         let mut request = client
             .post(url)
             .bearer_auth(token)
