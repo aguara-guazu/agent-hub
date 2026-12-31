@@ -324,7 +324,7 @@ pub async fn sweep(store: &Store) -> Result<u32> {
 }
 
 /// Links the meeting of a recording to its calendar event once the calendar sync has imported it.
-async fn link_events(store: &Store) -> Result<()> {
+pub(crate) async fn link_events(store: &Store) -> Result<()> {
     let pending = store
         .read(|sql| {
             Ok(sql.query(

@@ -8,9 +8,12 @@ use crate::module::Reply;
 
 pub mod analysis;
 pub mod media;
+pub mod naming;
 pub mod operations;
 pub mod process;
 pub mod processing;
+pub mod recording;
+pub mod recording_audio;
 pub mod recordings;
 pub mod runtime;
 pub mod settings;
