@@ -1830,6 +1830,24 @@ fn both_servers_keep_the_assistants() {
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
 
+/// The answer with the keys of its body in order.
+fn in_order(answer: &str) -> String {
+    fn ordered(value: Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let fields = fields.into_iter().map(|(key, value)| (key, ordered(value)));
+                let sorted: std::collections::BTreeMap<_, _> = fields.collect();
+                Value::Object(sorted.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(ordered).collect()),
+            other => other,
+        }
+    }
+    let (head, body) = answer.split_once("\n{").unwrap();
+    let body = serde_json::from_str(&format!("{{{body}")).unwrap();
+    format!("{head}\n{}", ordered(body))
+}
+
 /// What tells each module apart: entries of its routes, its operations and its tools.
 fn every_module() -> Vec<Value> {
     let asks = |what: &str| person(what, Value::Null);
@@ -1844,8 +1862,7 @@ fn every_module() -> Vec<Value> {
     ]);
     vec![
         asks("GET /api/modules"),
-        // Its fields are those of another test; here, that it keeps attending.
-        json!(["GET /api/memory/status", null, { "as": "owner", "only": "/ready" }]),
+        asks("GET /api/memory/status"),
         // connections
         asks("GET /api/memory/jira-settings"),
         operation("list_connectors", json!({})),
@@ -1964,7 +1981,14 @@ fn both_servers_switch_every_module() {
             let mut side = Side::new(port, &folder.0);
             side.enter();
             side.saved.extend(project.take());
-            seen.extend(steps.by_ref().take(*size).map(|step| side.ask(step)));
+            seen.extend(steps.by_ref().take(*size).map(|step| {
+                let answer = side.ask(step);
+                // The status is built in another order, which nobody reads.
+                match string(Some(item(step, 0))).as_deref() {
+                    Some("GET /api/memory/status") => in_order(&answer),
+                    _ => answer,
+                }
+            }));
             project = side.saved.remove_entry("faro");
             program.leave();
         }
