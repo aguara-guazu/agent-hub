@@ -14,6 +14,7 @@ pub mod http;
 pub mod hub_stop;
 pub mod i18n;
 pub mod language;
+pub mod legacy;
 pub mod lifecycle;
 pub mod login_item;
 pub mod modules;

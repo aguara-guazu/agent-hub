@@ -103,7 +103,9 @@ async function webview({ resources }) {
   const path = join(resources, "MicrosoftEdgeWebview2Setup.exe")
   writeFileSync(path, Buffer.from(await answer.arrayBuffer()))
   const script = "$s = Get-AuthenticodeSignature -LiteralPath $env:SIGNED; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') { exit 1 }"
-  run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { env: { ...process.env, SIGNED: path } })
+  // PowerShell 7 leaves here the path of its modules, which this version cannot load.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "PSMODULEPATH"))
+  run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { env: { ...env, SIGNED: path } })
 }
 
 function installers({ app }) {

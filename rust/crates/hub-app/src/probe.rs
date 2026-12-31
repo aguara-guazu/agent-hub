@@ -2,7 +2,7 @@
 //! app, which find in a file what it answered.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hub_desktop::modules::transcriptions::{Decision, Question as _};
@@ -11,7 +11,7 @@ use tauri::{Manager as _, WebviewWindow};
 
 use crate::facts;
 use crate::question::{self, Texted};
-use crate::shell::Shell;
+use crate::shell::{Shell, lock};
 
 fn file() -> Option<PathBuf> {
     facts::variable("AGENTHUB_APP_PROBE").map(PathBuf::from)
@@ -56,6 +56,7 @@ async fn question(shell: &Arc<Shell>) -> Value {
     let began = Instant::now();
     let mut seen = Value::Null;
     let mut stopped = None;
+    let text = Arc::new(Mutex::new(Value::Null));
     while began.elapsed() < SOON && stopped.is_none() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Some((_, window)) = find() else { continue };
@@ -63,17 +64,19 @@ async fn question(shell: &Arc<Shell>) -> Value {
             "focused": window.is_focused().ok(),
             "visible": window.is_visible().ok(),
         });
-        // The page writes what it shows in its title, which is all that is read from here.
-        let _ = window.eval(
-            "if (document.getElementById('stop')?.textContent) {
-               document.title = [...document.querySelectorAll('h1, p, a')].map(it => it.textContent).join('|')
-               document.getElementById('stop').click()
-             }",
+        let shows = text.clone();
+        let _ = window.eval_with_callback(
+            "(() => {
+               const shown = [...document.querySelectorAll('h1, p, a')].map(it => it.textContent)
+               if (shown.at(-1)) document.getElementById('stop').click()
+               return shown
+             })()",
+            move |shown| *lock(&shows) = serde_json::from_str(&shown).unwrap_or_default(),
         );
         stopped = decided.try_recv().ok();
     }
     let before = asked.is_closed();
     drop(asked);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    json!({ "seen": seen, "stopped": stopped, "closed": [before, find().is_none()] })
+    json!({ "seen": seen, "text": *lock(&text), "stopped": stopped, "closed": [before, find().is_none()] })
 }

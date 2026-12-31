@@ -317,8 +317,8 @@ fn git(directory: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// A repository with the same commit on both sides.
-fn checkout(side: &Path) -> String {
+/// A repository with the same commit on both sides. `autocrlf` is what its configuration says.
+fn checkout(side: &Path, autocrlf: &str) -> String {
     let repo = side.join("repo");
     std::fs::create_dir_all(repo.join("sub")).unwrap();
     std::fs::write(repo.join("file.txt"), "uno\ndos\ndos\n").unwrap();
@@ -329,6 +329,7 @@ fn checkout(side: &Path) -> String {
     #[cfg(windows)]
     std::os::windows::fs::symlink_file("file.txt", repo.join("link.txt")).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "core.autocrlf", autocrlf]);
     git(&repo, &["add", "."]);
     git(
         &repo,
@@ -415,8 +416,10 @@ async fn compare(steps: &[Value]) -> Vec<String> {
     std::fs::create_dir_all(&folder).unwrap();
     let folder: PathBuf = hub_js::path::realpath_promises(&folder).unwrap();
     let (mine, theirs) = (folder.join("aaaa"), folder.join("bbbb"));
-    let base = checkout(&mine);
-    assert_eq!(base, checkout(&theirs));
+    // Deliberate difference with 1.0.3: it converts line ends as git is configured, and then its own
+    // worktree does not match the proposal. Only this side is configured to convert.
+    let base = checkout(&mine, "true");
+    assert_eq!(base, checkout(&theirs, "false"));
     let file = folder.join("steps.json");
     std::fs::write(&file, serde_json::to_vec(&placed(steps, &theirs)).unwrap()).unwrap();
     let output = Command::new("node")
@@ -637,7 +640,13 @@ fn change(path: &str, before: &str, after: &str) -> Value {
 fn developer_steps() -> Vec<Value> {
     let config = |files: Value, verify: Value| json!({ "repository": "$REPO", "files": files, "verify": verify });
     let files = json!(["sub/other.txt", "file.txt", "file.txt"]);
-    let good = config(files.clone(), json!(["grep", "-q", "cuatro", "file.txt"]));
+    // Windows has no sandbox for a command of the project: there only `git diff --check` verifies.
+    let check = if cfg!(windows) {
+        json!([])
+    } else {
+        json!(["grep", "-q", "cuatro", "file.txt"])
+    };
+    let good = config(files.clone(), check);
     let edit = json!([
         change("file.txt", "uno\n", "cuatro\n"),
         change("file.txt", "cuatro\n", "cuatro $&\n"),

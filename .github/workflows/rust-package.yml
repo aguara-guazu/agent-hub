@@ -54,7 +54,7 @@ jobs:
       - run: node packaging/package.mjs --arch ${{ matrix.arch }}
         env:
           AGENTHUB_UPDATE_TRUST: ${{ vars.AGENTHUB_UPDATE_TRUST }}
-      - run: ls -lR release | head -80
+      - run: ls -l release release/*
         shell: bash
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -109,6 +109,6 @@ jobs:
           image="release/AgentHub-${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}.AppImage"
           chmod +x "$image"
           "./$image" --appimage-extract > /dev/null
-          find squashfs-root -maxdepth 4 -not -path "*/share/*" | head -60
+          find squashfs-root -maxdepth 3 -not -path "*/share/*"
           export APPIMAGE_EXTRACT_AND_RUN=1
           dbus-run-session -- xvfb-run -a node packaging/check.mjs "$image"

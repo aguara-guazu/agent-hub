@@ -179,11 +179,12 @@ mod windows {
         Some(format!("{text}{:03}0Z", micros.rem_euclid(1000)))
     }
 
-    /// What the system says of a class, in words that align any of its structures.
-    fn asked(process: &OwnedHandle, class: PROCESSINFOCLASS) -> Option<Vec<u64>> {
-        let mut answer: Vec<u64> = vec![0; 64];
+    /// What the system says of a class, in words that align any of its structures. It takes only
+    /// the exact size of a structure, and says how much a text needs.
+    fn asked(process: &OwnedHandle, class: PROCESSINFOCLASS, bytes: usize) -> Option<Vec<u64>> {
+        let mut answer: Vec<u64> = vec![0; bytes.div_ceil(8)];
+        let mut size = u32::try_from(bytes).ok()?;
         for _ in 0..3 {
-            let size = u32::try_from(answer.len() * 8).ok()?;
             let mut needed = 0;
             // SAFETY: the handle is open and the buffer has the size that is told.
             let status = unsafe {
@@ -202,12 +203,13 @@ mod windows {
                 return None;
             }
             answer.resize(needed.div_ceil(8) as usize, 0);
+            size = needed;
         }
         None
     }
 
     fn command(process: &OwnedHandle) -> Option<String> {
-        let answer = asked(process, ProcessCommandLineInformation)?;
+        let answer = asked(process, ProcessCommandLineInformation, 512)?;
         // SAFETY: the answer begins with this structure, and the buffer is aligned for it.
         let text = unsafe { answer.as_ptr().cast::<UNICODE_STRING>().read() };
         let offset = (text.Buffer as usize).checked_sub(answer.as_ptr() as usize)?;
@@ -252,7 +254,11 @@ mod windows {
         if code != STILL_ACTIVE.cast_unsigned() {
             return Inspection::Exited;
         }
-        let Some(basic) = asked(&process, ProcessBasicInformation) else {
+        let Some(basic) = asked(
+            &process,
+            ProcessBasicInformation,
+            size_of::<PROCESS_BASIC_INFORMATION>(),
+        ) else {
             return Inspection::Unavailable;
         };
         // SAFETY: the answer begins with this structure, and the buffer is aligned for it.

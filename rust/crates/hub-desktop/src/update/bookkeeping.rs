@@ -457,17 +457,42 @@ impl Application {
         let application = self.clone();
         tokio::spawn(async move {
             let setup = &application.setup;
-            let collected = crate::gateway_runtime::collect(crate::gateway_runtime::Collect {
+            let wanted = crate::gateway_runtime::Collect {
                 state_dir: Path::new(&setup.state_dir),
                 startup,
                 keep: &keep,
                 runner: setup.runner.as_ref(),
-            })
-            .await;
+            };
+            let collected = if setup.drop_legacy {
+                crate::gateway_runtime::collect_without_electron(wanted).await
+            } else {
+                crate::gateway_runtime::collect(wanted).await
+            };
             if let Err(error) = collected {
                 application.log(&format!(
                     "[updater] recolección de runtimes omitida: {error}"
                 ));
+            }
+        });
+    }
+
+    /// Removes the caches of the Electron app, once this one is known to stay.
+    fn drop_legacy_caches(self: &Arc<Self>) {
+        if !self.setup.drop_legacy {
+            return;
+        }
+        let application = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let state = Path::new(&application.setup.state_dir);
+            match crate::legacy::remove_caches(state) {
+                Ok(removed) if removed.is_empty() => {}
+                Ok(removed) => application.log(&format!(
+                    "[updater] cachés de 1.0.x eliminadas: {}",
+                    removed.join(", ")
+                )),
+                Err(error) => application.log(&format!(
+                    "[updater] no se pudieron borrar las cachés de 1.0.x: {error}"
+                )),
             }
         });
     }
@@ -595,6 +620,17 @@ impl Application {
         let application = self.clone();
         when_stably_healthy(self.observation(timing.stable), move || {
             Box::pin(async move {
+                // A transaction in course can still go back to 1.0.x.
+                #[cfg(unix)]
+                let pending = !matches!(
+                    read_transaction(&application.setup.store.dir),
+                    Journal::Missing
+                );
+                #[cfg(not(unix))]
+                let pending = false;
+                if !pending {
+                    application.drop_legacy_caches();
+                }
                 if let Err(error) = application.require_signature() {
                     application.log(&format!(
                         "[updater] no se pudo fijar la firma obligatoria: {error}"
@@ -639,6 +675,7 @@ impl Application {
             if application.bundle().is_some() {
                 application.collect_runtimes(false, keep);
             }
+            application.drop_legacy_caches();
             Ok(())
         };
         let completed = self.clone();

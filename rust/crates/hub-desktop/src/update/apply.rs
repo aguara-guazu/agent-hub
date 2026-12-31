@@ -85,6 +85,8 @@ pub struct Setup {
     pub drain_secret: Secret,
     /// Whether the package of the app carries keys of the publisher.
     pub publisher_keys: bool,
+    /// Whether a confirmed start removes what 1.0.x left in the data folder.
+    pub drop_legacy: bool,
     pub timing: Timing,
     pub log: Log,
 }
