@@ -17,10 +17,12 @@ const FLEET_HOST: &str = "fleet-host";
 /// This same program, which is the one that is known to be here.
 fn launcher() -> Result<Launcher, String> {
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut host = vec![OsString::from(own)];
+    let host = [OsString::from(own)].into_iter();
     #[cfg(unix)]
-    host.push(FLEET_HOST.into());
-    Ok(Launcher { host })
+    let host = host.chain([FLEET_HOST.into()]);
+    Ok(Launcher {
+        host: host.collect(),
+    })
 }
 
 fn attend() -> Result<(), String> {

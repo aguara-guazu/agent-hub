@@ -2,10 +2,12 @@
 //! variables and defaults, in that order. The machine token is not held here, except
 //! `AGENTHUBD_TOKEN`, which is read into memory and never written.
 
-use crate::paths::Under;
 use std::path::{Path, PathBuf};
 
+use hub_js::path::is_absolute;
+
 use crate::Error;
+use crate::paths::Under;
 
 pub const APP_NAME: &str = "agenthub";
 pub const ENV_PREFIX: &str = "AGENTHUBD_";
@@ -89,7 +91,7 @@ pub struct GatewayLaunch {
 
 pub fn stable_gateway_runtime(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let path = PathBuf::from(env(GATEWAY_RUNTIME_ENV)?.trim());
-    (path.is_absolute() && path.exists()).then_some(path)
+    (is_absolute(&path) && path.exists()).then_some(path)
 }
 
 /// What a client is told to run. With the stable launcher it is the command 1.0.x wrote, so that

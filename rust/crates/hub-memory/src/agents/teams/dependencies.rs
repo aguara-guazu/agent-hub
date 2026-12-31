@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hub_contracts::core::sha256;
-use hub_js::path::{realpath_promises, resolve};
+use hub_js::path::{is_absolute, realpath_promises, resolve};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -63,7 +63,7 @@ fn inspect(root: &Path, folder: &Path, look: Look) -> io::Result<()> {
         if kind.is_symlink() {
             let target = fs::read_link(&path)?;
             let inside = resolve(&folder.join(&target))?;
-            if target.is_absolute() || inside == root || !inside.starts_with(root) {
+            if is_absolute(&target) || inside == root || !inside.starts_with(root) {
                 return Err(unfit("external_dependency"));
             }
             continue;

@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use hub_js::path::is_absolute;
 use regress::Regex;
 use tokio::process::Command;
 
@@ -105,7 +106,7 @@ pub fn executable(command: &str, environment: &Environment) -> Option<PathBuf> {
         let mut names = endings.iter().map(|ending| format!("{command}{ending}"));
         names.find_map(|name| Some(folder.join(name)).filter(|path| runs(path)))
     };
-    if Path::new(command).is_absolute() {
+    if is_absolute(command) {
         return in_folder(Path::new(""));
     }
     let folders = variable(environment, "PATH").unwrap_or_default();

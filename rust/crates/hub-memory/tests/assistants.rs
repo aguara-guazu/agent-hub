@@ -575,19 +575,22 @@ fn working_hours() {
             }
         }
     }
-    let program = "const { localClock } = await import(process.env.CONTRACTS); \
-                   for (const [p, at] of JSON.parse(process.env.CASES)) \
+    let program = "import { readFileSync } from 'node:fs'; const { localClock } = await import(process.env.CONTRACTS); \
+                   for (const [p, at] of JSON.parse(readFileSync(process.env.CASES, 'utf8'))) \
                    console.log(JSON.stringify(localClock(p, new Date(at))))";
     let contracts = repository().join("packages/memory/dist/assistants/contracts.js");
+    let given = std::env::temp_dir().join(format!("hub-hours-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&given, serde_json::to_string(&cases).unwrap()).unwrap();
     let output = Command::new("node")
         .args(["--input-type=module", "-e", program])
         .env(
             "CONTRACTS",
             url::Url::from_file_path(contracts).unwrap().as_str(),
         )
-        .env("CASES", serde_json::to_string(&cases).unwrap())
+        .env("CASES", &given)
         .output()
         .unwrap();
+    std::fs::remove_file(given).unwrap();
     assert!(
         output.status.success(),
         "{}",

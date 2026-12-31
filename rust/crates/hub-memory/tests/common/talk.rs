@@ -28,7 +28,7 @@ impl Folder {
         let folder = std::env::temp_dir().join(format!("hub-chat-{name}-{id}"));
         std::fs::create_dir_all(&folder).unwrap();
         // The temporary folder is behind a link on macOS.
-        Self(std::fs::canonicalize(folder).unwrap())
+        Self(hub_js::path::realpath_promises(&folder).unwrap())
     }
 }
 

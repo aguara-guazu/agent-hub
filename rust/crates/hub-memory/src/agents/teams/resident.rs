@@ -8,7 +8,7 @@ use hub_contracts::error::{check, parse};
 use hub_contracts::memory::id;
 use hub_contracts::schema::{Schema, object};
 use hub_js::JsValue;
-use hub_js::path::realpath_promises;
+use hub_js::path::{is_absolute, realpath_promises};
 use hub_store::Param;
 use serde_json::Value;
 
@@ -146,7 +146,7 @@ impl Teams {
         let known = KNOWN.iter().any(|key| raw.get(key).is_some());
         let message = "La identidad, la carpeta y la autorización las resuelve el Hub.";
         check(!known, message, 422)?;
-        let is_whole = Path::new(&errand.folder).is_absolute();
+        let is_whole = is_absolute(&errand.folder);
         let message = "El asistente necesita una carpeta local de proyecto.";
         check(is_whole, message, 409)?;
         let real = realpath_promises(Path::new(&errand.folder));
