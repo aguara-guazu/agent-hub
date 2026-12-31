@@ -253,6 +253,146 @@ fn steps() -> Vec<Value> {
     steps
 }
 
+/// What keeps a source from a remote model written as text, what belongs to another project or
+/// thread, and more of each kind than an answer takes.
+fn edge_steps() -> Vec<Value> {
+    let private = json!({ "remote_processing": "false" });
+    let plain = json!({});
+    let mut steps = vec![
+        entity(PROJECT, "project", "Uno", &plain, AT),
+        entity(OTHER, "project", "Dos", &private, AT),
+        sql(r#"INSERT INTO connectors(id,provider,name,config) VALUES('c2','drive','d','{"remote_processing":"false"}')"#.to_owned()),
+    ];
+    for (id, data) in [
+        ("own", private.clone()),
+        ("stale", json!({ "stale": "true" })),
+        ("conn", plain.clone()),
+        ("linked", plain.clone()),
+        ("placed", plain.clone()),
+        ("derived", plain.clone()),
+        ("elsewhere", plain.clone()),
+        ("origin", private.clone()),
+    ] {
+        steps.extend(document(
+            id,
+            "document",
+            "drive",
+            &data,
+            &format!("despliegue {id}"),
+        ));
+    }
+    steps.extend([
+        sql("UPDATE sources SET connector_id='c2' WHERE id='s-conn'".to_owned()),
+        link("linked", OTHER, "project", &plain),
+        sql(format!(
+            "INSERT INTO fragment_projects VALUES('f-placed','{OTHER}')"
+        )),
+        link("derived", "origin", "derived_from", &plain),
+        sql(format!(
+            "UPDATE fragment_projects SET project_id='{OTHER}' WHERE fragment_id='f-elsewhere'"
+        )),
+    ]);
+    for (id, thread) in [("here", "1.1"), ("there", "2.2")] {
+        let data = json!({ "channel": "C11", "thread_ts": thread, "occurred_at": AT });
+        steps.extend(document(
+            id,
+            "message",
+            "slack",
+            &data,
+            &format!("despliegue {id}"),
+        ));
+        steps.extend(record(
+            &format!("r-{id}"),
+            json!({ "text": format!("despliegue de {id}") }),
+            AT,
+            0,
+        ));
+        steps.push(link(&format!("r-{id}"), id, "derived_from", &plain));
+    }
+    steps.extend(record(
+        "r-own",
+        json!({ "text": "despliegue propio", "remote_processing": "false" }),
+        AT,
+        0,
+    ));
+    steps.extend(record(
+        "r-stale",
+        json!({ "text": "despliegue viejo", "stale": "true" }),
+        AT,
+        0,
+    ));
+    steps.extend(record(
+        "r-origin",
+        json!({ "text": "despliegue heredado" }),
+        AT,
+        0,
+    ));
+    steps.push(link("r-origin", "origin", "derived_from", &plain));
+    for hour in 10..20 {
+        let at = format!("2026-09-05T{hour}:00:00.000Z");
+        steps.extend(record(
+            &format!("n{hour}"),
+            json!({ "text": "despliegue numerado" }),
+            &at,
+            0,
+        ));
+    }
+    for hour in 10..16 {
+        let at = format!("2026-09-05T{hour}:00:00.000Z");
+        let source = json!({ "text": "despliegue en revisión", "at": at, "url": "https://example.test/pr", "sha": "abc" });
+        steps.push(sql(format!(
+            "INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,fingerprint,notify_after,updated_at) VALUES('c{hour}','{PROJECT}','pr:{hour}','pr','PR {hour}',5,'Falta revisar','open','{source}','f','{AT}','{AT}')"
+        )));
+    }
+    steps.push(link("own", PROJECT, "project", &plain));
+    for (id, source, at) in [
+        ("t-own", "'own'", "09"),
+        ("t-conn", "'conn'", "08"),
+        ("t-linked", "'linked'", "07"),
+        ("t-clean", "'here'", "06"),
+    ] {
+        steps.push(task(
+            id,
+            "pending",
+            "NULL",
+            source,
+            &format!("2026-09-06T{at}:00:00.000Z"),
+        ));
+    }
+    for hour in 1..6 {
+        let at = format!("2026-09-06T0{hour}:00:00.000Z");
+        steps.push(task(&format!("t{hour}"), "pending", "NULL", "NULL", &at));
+    }
+    steps.extend(document(
+        "filler",
+        "document",
+        "drive",
+        &plain,
+        "para sobre como",
+    ));
+    // An issue with the key of a task that belongs to another project only.
+    steps.push(entity(
+        "foreign",
+        "issue",
+        "Ajeno",
+        &json!({ "key": "ZZ-9", "remote_processing": false }),
+        AT,
+    ));
+    steps.push(link("foreign", OTHER, "project", &plain));
+    steps.push(task(
+        "t-key",
+        "jira",
+        "'ZZ-9'",
+        "NULL",
+        "2026-09-06T10:00:00.000Z",
+    ));
+    let question = "¿Cuándo sale el despliegue?";
+    steps.push(ask("para sobre como", json!({})));
+    steps.push(ask(question, json!({})));
+    steps.push(ask(question, json!({ "channel": "C11", "root": "1.1" })));
+    steps
+}
+
 async fn ours(folder: &std::path::Path, steps: &[Value]) -> Vec<String> {
     let store = Store::new(context(folder, Arc::new(Quiet), Arc::new(Quiet)));
     let queries = QueryVectors::new(Arc::new(common::Nobody));
@@ -286,23 +426,33 @@ async fn ours(folder: &std::path::Path, steps: &[Value]) -> Vec<String> {
     lines
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn evidence_of_a_question_matches() {
-    assert!(repository().exists());
+/// The answers of both sides to the same steps, which have to be the same.
+async fn compare(steps: &[Value]) -> Vec<String> {
     let folder = std::env::temp_dir().join(format!("hub-context-{}", uuid::Uuid::new_v4()));
     let (mine, theirs) = (folder.join("rust"), folder.join("reference"));
     std::fs::create_dir_all(&mine).unwrap();
     std::fs::create_dir_all(&theirs).unwrap();
     let file = folder.join("steps.json");
-    let steps = steps();
-    std::fs::write(&file, serde_json::to_vec(&steps).unwrap()).unwrap();
+    std::fs::write(&file, serde_json::to_vec(steps).unwrap()).unwrap();
     let output = reference("assistant-context-reference.mjs", &[&theirs, &file]);
     let expected = String::from_utf8(output).unwrap();
-    let ours = ours(&mine, &steps).await;
+    let ours = ours(&mine, steps).await;
     std::fs::remove_dir_all(&folder).unwrap();
     for (at, (ours, expected)) in ours.iter().zip(expected.lines()).enumerate() {
         assert_eq!(ours, expected, "question {at}");
     }
     assert_eq!(ours.len(), expected.lines().count());
+    ours
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_of_a_question_matches() {
+    assert!(repository().exists());
+    let ours = compare(&steps()).await;
     assert!(ours[0].contains("pr/case-1") && ours[0].contains("task/t-jira"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_at_its_edges_matches() {
+    compare(&edge_steps()).await;
 }

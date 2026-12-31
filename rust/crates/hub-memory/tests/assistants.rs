@@ -549,6 +549,48 @@ fn steps(checkout: &str) -> Vec<Value> {
     steps
 }
 
+/// Delegation reads what the history of a project may share: each project is private through one
+/// thing only, its flag written as text, and one has nothing private of its own.
+fn shared_history() -> Vec<Value> {
+    let private = json!({ "remote_processing": "false" });
+    let entity = |name: &str, data: &Value| {
+        sql(format!(
+            "INSERT INTO entities(id,kind,title,data) VALUES('{name}','note','{name}','{data}')"
+        ))
+    };
+    let link = |from: &str, to: &str, kind: &str| {
+        sql(format!(
+            "INSERT INTO links(id,from_id,to_id,type) VALUES('{from}-{kind}','{from}','{to}','{kind}')"
+        ))
+    };
+    let mut steps = vec![
+        project(20, "Propio", private.clone()),
+        project(21, "Con nota", json!({})),
+        project(23, "Con origen", json!({})),
+        project(24, "Con conexion", json!({})),
+        project(25, "Sin nada", json!({})),
+        entity("hn1", &private),
+        link("hn1", &id(21), "project"),
+        entity("hn2", &json!({})),
+        entity("hn3", &private),
+        link("hn2", &id(23), "project"),
+        link("hn2", "hn3", "derived_from"),
+        connector("privada", "drive", private.clone(), &[24]),
+        entity("hn4", &json!({})),
+        link("hn4", &id(25), "project"),
+        // Private evidence of the conversation of another project.
+        sql(format!(
+            "INSERT INTO assistant_messages(project_id,case_id,role,body,evidence,created_at) VALUES('{}',NULL,'owner','b','[{{\"remote\":false}}]','2026-09-06T14:00:00.000Z')",
+            id(20)
+        )),
+    ];
+    for number in [20, 21, 23, 24, 25] {
+        steps.push(json!({ "settings": id(number) }));
+        steps.push(json!({ "require": { "project": id(number), "delegates": true } }));
+    }
+    steps
+}
+
 /// The edges of who may be followed: an archived project, delegation with remote processing off,
 /// flags written as text, and the sources a saved profile no longer watches.
 fn edges() -> Vec<Value> {
@@ -569,6 +611,8 @@ fn edges() -> Vec<Value> {
     for number in [1, 2, 7] {
         steps.push(json!({ "require": { "project": id(number), "delegates": true } }));
     }
+    steps.push(sql(r#"INSERT OR REPLACE INTO settings(key,value) VALUES('ai','{"remote_processing_enabled":true}')"#.to_owned()));
+    steps.extend(shared_history());
     steps.extend([
         project(12, "Con texto", json!({ "homebrew": "true" })),
         project(13, "Sin texto", json!({ "homebrew": "false" })),
