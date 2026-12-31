@@ -6,24 +6,69 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: up-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  upgrade:
+  image:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            from: ubuntu-22.04
-            old: AgentHub-x86_64.AppImage
-          - os: ubuntu-24.04-arm
-            from: ubuntu-22.04-arm
-            old: AgentHub-arm64.AppImage
+          - { os: ubuntu-22.04, arch: x64 }
+          - { os: ubuntu-22.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CXX_aarch64_unknown_linux_gnu: clang++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev patchelf file xvfb dbus-x11 clang libgstreamer1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa gstreamer1.0-gl gstreamer1.0-pulseaudio
+          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools ffmpeg
+      - run: rustup toolchain install
+        working-directory: rust
+      - run: node packaging/package.mjs --arch ${{ matrix.arch }}
+      - run: |
+          mkdir -p samples
+          cp "$(which gst-launch-1.0)" samples/
+          sound="-f lavfi -i sine=frequency=440:duration=2"
+          picture="-f lavfi -i testsrc=duration=2:size=320x240:rate=10"
+          ffmpeg -v error $sound -c:a libopus samples/opus.webm
+          ffmpeg -v error $sound -c:a libvorbis samples/vorbis.ogg
+          ffmpeg -v error $sound samples/sound.mp3
+          ffmpeg -v error $sound -c:a aac samples/sound.m4a
+          ffmpeg -v error $sound samples/sound.wav
+          ffmpeg -v error $sound samples/sound.flac
+          ffmpeg -v error $sound $picture -c:v libx264 -pix_fmt yuv420p -c:a aac samples/h264.mp4
+          ffmpeg -v error $sound $picture -c:v libvpx-vp9 -c:a libopus samples/vp9.webm
+          ls -l samples release/*.AppImage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: image-${{ matrix.arch }}
+          path: |
+            release/*.AppImage
+            samples
+          retention-days: 3
+
+  upgrade:
+    needs: image
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, arch: x64, old: AgentHub-x86_64.AppImage }
+          - { os: ubuntu-24.04, arch: x64, old: AgentHub-x86_64.AppImage }
+          - { os: ubuntu-24.04-arm, arch: arm64, old: AgentHub-arm64.AppImage }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -34,24 +79,32 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: image-${{ matrix.arch }}
+          path: built
       - run: gh release download v1.0.1 --pattern ${{ matrix.old }} --dir published
-      - run: gh run download 52977566790 --name rust-${{ matrix.from }} --dir built
-      - if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          # The installer opens the app with the variables of the session, not with these.
-          setx AGENTHUB_MEMORY_WORKER 0
-          setx AGENTHUB_NO_AUTO_UPDATE 1
-          Start-Process "published\${{ matrix.old }}" -ArgumentList "/S" -Wait
-          $program = "$env:LOCALAPPDATA\Programs\agent-hub\Agent Hub.exe"
-          if (-not (Test-Path $program)) { Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Depth 1; throw "It is not in $program" }
-          node packaging/upgrade.mjs $program "built\${{ matrix.old }}"
-          exit $LASTEXITCODE
-      - if: ${{ runner.os == 'Linux' }}
-        run: |
+      - run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 xserver-xorg-core ${{ matrix.os == 'ubuntu-22.04' && 'libfuse2 libasound2' || 'libfuse2t64 libasound2t64' }}
+      - name: Play with what the image takes
+        run: |
+          chmod +x built/release/*.AppImage built/samples/gst-launch-1.0
+          ls /usr/lib/*/gstreamer-1.0 2>/dev/null | wc -l
+          (cd built && ./release/${{ matrix.old }} --appimage-extract > /dev/null)
+          image="$PWD/built/squashfs-root"
+          ls "$image/usr/lib/gstreamer-1.0"; ls "$image/usr/lib" | grep -i indicator
+          export LD_LIBRARY_PATH="$image/usr/lib" GST_PLUGIN_SYSTEM_PATH_1_0="$image/usr/lib/gstreamer-1.0" GST_PLUGIN_PATH_1_0="$image/usr/lib/gstreamer-1.0"
+          export GST_PLUGIN_SCANNER_1_0="$image/usr/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner" GST_REGISTRY_1_0="$RUNNER_TEMP/registry"
+          failed=0
+          for sample in "$PWD"/built/samples/*.*; do
+            case "$sample" in *gst-launch*) continue ;; esac
+            if timeout 60 built/samples/gst-launch-1.0 -q playbin "uri=file://$sample" audio-sink=fakesink video-sink=fakesink; then echo "ok $(basename "$sample")"; else echo "WRONG $(basename "$sample")"; failed=1; fi
+          done
+          exit $failed
+      - if: ${{ !cancelled() }}
+        run: |
           mkdir -p ~/Apps
           cp "published/${{ matrix.old }}" ~/Apps/AgentHub.AppImage
           chmod +x ~/Apps/AgentHub.AppImage
-          dbus-run-session -- xvfb-run -a node packaging/upgrade.mjs ~/Apps/AgentHub.AppImage "built/${{ matrix.old }}"
+          dbus-run-session -- xvfb-run -a node packaging/upgrade.mjs ~/Apps/AgentHub.AppImage "built/release/${{ matrix.old }}"
