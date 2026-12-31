@@ -11,7 +11,7 @@ use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -2436,7 +2436,7 @@ fn both_servers_form_a_team_from_a_turn() {
         // The turn of APAGAR waits while the person turns the agents off.
         let mut switching = Side::new(port, &folder_path);
         switching.enter();
-        let ended = AtomicBool::new(false);
+        let ended = std::sync::atomic::AtomicBool::new(false);
         let (seen, switched) = std::thread::scope(|scope| {
             let switched = scope.spawn(|| {
                 let waiting = folder_path.join("off");
