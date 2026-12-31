@@ -275,14 +275,16 @@ fn ticket(
 }
 
 /// `es-AR` date and time of an instant in a zone, as `d/m/yyyy, hh:mm:ss`.
+/// The hour runs from 01 to 12 and carries no day period, as ICU spells this locale.
 fn spoken_time(at: i64, zone: &str) -> Option<String> {
     let text = iso_string(at.checked_add(timezone::offset_millis(zone, at)?)?)?;
     let number = |part: &str| part.parse::<u32>().ok();
     let (day, month) = (number(text.get(8..10)?)?, number(text.get(5..7)?)?);
+    let hour = (number(text.get(11..13)?)? + 11) % 12 + 1;
     Some(format!(
-        "{day}/{month}/{}, {}",
+        "{day}/{month}/{}, {hour:02}{}",
         text.get(..4)?,
-        text.get(11..19)?
+        text.get(13..19)?
     ))
 }
 
