@@ -81,6 +81,9 @@ impl Engines for Fake {
             Ok(self.model(model))
         })
     }
+    fn unload(&self, _: LocalModel) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn program<'a>(&'a self, _: Program, _: &'a Cancel) -> Reply<'a, JsValue> {
         Box::pin(async { Err(ContractError::internal()) })
     }

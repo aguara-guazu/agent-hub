@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hub_core::assembly::Outside;
+use hub_core::assistants_client;
 use hub_core::companions::Nearby;
 use hub_core::start::{Settings, run};
 use hub_core::team_client;
@@ -118,8 +119,14 @@ fn main() -> ExitCode {
     if first.as_ref().is_some_and(|first| first == CLI_HOST) {
         return ExitCode::from(hub_core::cli_host::run(arguments));
     }
-    if first.is_some_and(|first| first == team_client::COMMAND) {
+    if first
+        .as_ref()
+        .is_some_and(|first| first == team_client::COMMAND)
+    {
         return team_client::run(arguments);
+    }
+    if first.is_some_and(|first| first == assistants_client::COMMAND) {
+        return assistants_client::run(arguments);
     }
     #[cfg(unix)]
     {

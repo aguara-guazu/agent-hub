@@ -1034,7 +1034,11 @@ fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
     for (step, (ours, theirs)) in steps.iter().zip(ours.iter().zip(&theirs)) {
         if ours != theirs {
             let step: String = step.to_string().chars().take(300).collect();
-            let (ours, theirs) = (around(ours, theirs), around(theirs, ours));
+            let (mut ours, mut theirs) = (ours.clone(), theirs.clone());
+            // The rest usually comes from the first one, which is told whole.
+            if !different.is_empty() {
+                (ours, theirs) = (around(&ours, &theirs), around(&theirs, &ours));
+            }
             different.push(format!("== {step}\n-- ours\n{ours}\n-- 1.0.3\n{theirs}"));
         }
     }

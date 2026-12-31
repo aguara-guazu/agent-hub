@@ -37,12 +37,12 @@ use super::work::{Job, WorkQueue};
 use crate::ai::QueryVectors;
 use crate::connectors::http::Web;
 use crate::data::object as entries;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route};
 use crate::projects::operations::Tracking;
 use crate::projects::tasks::jira::JiraReader;
 use crate::schedules::hours;
-use crate::service::admission::Admission;
+use crate::service::admission::{Admission, Work};
 use crate::sql::{count, exists, jsons, one, write};
 use crate::store::Store;
 
@@ -74,6 +74,14 @@ pub struct Surroundings {
 
 const fn route(method: &'static str, path: &'static str) -> Route {
     Route::new(method, path, Access::Session)
+}
+
+/// 1.0.3 tells the text of a refusal, but of what fails with status 500 none reaches who asked.
+pub(super) fn masked<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error {
+        Error::Refused(refused) if refused.status == 500 => ContractError::internal().into(),
+        other => other,
+    })
 }
 
 const SETTINGS: &str = "/api/assistants/settings";
@@ -419,6 +427,12 @@ impl Assistants {
         Ok(resident)
     }
 
+    /// The resident for what a stop waits for; an update that began turns it down.
+    async fn working(&self) -> Result<&Arc<Resident>> {
+        drop(self.inner.admission.enter(Work::Job)?);
+        self.resident().await
+    }
+
     fn clock(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
         let clock = self.inner.clock.lock();
         clock.unwrap_or_else(PoisonError::into_inner)
@@ -563,7 +577,7 @@ impl Assistants {
     async fn save_project(&self, request: &Request) -> Result<JsValue> {
         let project = project_of(request)?;
         let body = sent(request, &PROFILE_BODY)?;
-        let resident = self.resident().await?;
+        let resident = self.working().await?;
         let (version, config) = (whole(&body, "version"), body["config"].clone());
         let identities = self.inner.identities.clone();
         let (mut saved, changed) =
@@ -662,13 +676,13 @@ impl Assistants {
         match (route.method, route.path) {
             ("PUT", SETTINGS) => {
                 let body = sent(request, &POLICY_BODY)?;
-                let resident = self.resident().await?;
+                let resident = self.working().await?;
                 let result = self.change_policy(resident, body).await?;
                 self.wake();
                 Ok(result)
             }
             ("POST", SCAN) => {
-                self.resident().await?.scan_now().await?;
+                self.working().await?.scan_now().await?;
                 Ok(entries([("items", self.listed_projects().await?)]))
             }
             ("POST", CHAT) => {
@@ -684,12 +698,12 @@ impl Assistants {
                     rewrite,
                     revision: body["revision"].as_f64(),
                 };
-                self.resident().await?.overview(Some(input)).await
+                self.working().await?.overview(Some(input)).await
             }
             ("PUT", PROJECT) => self.save_project(request).await,
             ("POST", PROJECT_SCAN) => {
                 let project = project_of(request)?;
-                let resident = self.resident().await?;
+                let resident = self.working().await?;
                 resident.scan(&project, true, false).await?;
                 Ok(resident.settings(&project).await?.to_js())
             }
@@ -697,7 +711,7 @@ impl Assistants {
                 let body = sent(request, &CASE_IDS)?;
                 let ids = body["ids"].as_array().into_iter().flatten();
                 let ids = ids.filter_map(Value::as_str).map(str::to_owned).collect();
-                let attention = &self.resident().await?.parts.attention;
+                let attention = &self.working().await?.parts.attention;
                 let done = if route.path == DISMISS {
                     attention.dismiss(ids).await?
                 } else {
@@ -721,12 +735,12 @@ impl Assistants {
                     revision: body["revision"].as_f64(),
                     request: optional(&body, "request_id"),
                 };
-                self.resident().await?.chat(message).await
+                self.working().await?.chat(message).await
             }
             ("POST", APPROVE) => {
                 let case = case_of(request)?;
                 let body = sent(request, &APPROVE_BODY)?;
-                let resident = self.resident().await?;
+                let resident = self.working().await?;
                 let row = resident.parts.attention.get(&case).await?;
                 let project = crate::data::string(row.get("project_id")).unwrap_or_default();
                 let found = resident.settings(&project).await?;
@@ -743,7 +757,7 @@ impl Assistants {
             ("POST", PROJECT_WORK) => {
                 let project = project_of(request)?;
                 let body = sent(request, &TASK_BODY)?;
-                let resident = self.resident().await?;
+                let resident = self.working().await?;
                 let found = resident.settings(&project).await?;
                 if found.config["active"] != true {
                     return refused("El proyecto está pausado");
@@ -860,7 +874,7 @@ impl Module for Assistants {
     }
 
     fn handle(&self, route: &'static Route, request: Request) -> Reply<'_, Response> {
-        Box::pin(async move { Ok(self.serve(route, request).await?) })
+        Box::pin(async move { Ok(masked(self.serve(route, request).await)?) })
     }
 
     fn start(&self) {

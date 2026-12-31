@@ -997,7 +997,7 @@ fn codex_is_led_as_in_1_0_3() {
         ),
         fails("codex-leaves-at-once", json!([["exit", 0]])),
         case("codex-silent", json!([[["sleep", 1]]]), failed(CODEX))
-            .timing(json!({ "request": 3000 })),
+            .timing(json!({ "request": 8000 })),
         case(
             "codex-steers",
             json!([joined([

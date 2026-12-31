@@ -226,6 +226,15 @@ impl Engines for Local {
         })
     }
 
+    fn unload(&self, model: LocalModel) -> Reply<'_, ()> {
+        Box::pin(async move {
+            if let Module::Model(model) = self.module(model) {
+                model.unload().await;
+            }
+            Ok(())
+        })
+    }
+
     fn program<'a>(&'a self, _: Cli, _: &'a Cancel) -> Reply<'a, JsValue> {
         absent()
     }

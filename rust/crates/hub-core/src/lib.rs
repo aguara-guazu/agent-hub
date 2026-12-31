@@ -2,6 +2,7 @@
 
 pub mod assembly;
 pub mod assistant_reads;
+pub mod assistants_client;
 pub mod catalog;
 pub mod cli_host;
 pub mod companions;
