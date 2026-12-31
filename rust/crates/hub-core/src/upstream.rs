@@ -31,6 +31,10 @@ pub struct Usable {
 }
 
 impl Usable {
+    pub fn slug(&self) -> &str {
+        &self.spec.slug
+    }
+
     pub fn has(&self, tool: &str) -> bool {
         self.tools.iter().any(|name| name == tool)
     }
@@ -189,8 +193,21 @@ impl Upstream {
         tool: &str,
         arguments: JsValue,
     ) -> Result<CallResult, UpstreamError> {
-        let who = agent.map_or_else(|| format!("{PERSON}:{}", self.owner), str::to_owned);
         let trace = CallTrace::default();
+        self.call_traced(agent, server, tool, arguments, trace)
+            .await
+    }
+
+    /// [`Self::call`] with what ties the call to the run and the intent that asked for it.
+    pub async fn call_traced(
+        &self,
+        agent: Option<&str>,
+        server: &Usable,
+        tool: &str,
+        arguments: JsValue,
+        trace: CallTrace,
+    ) -> Result<CallResult, UpstreamError> {
+        let who = agent.map_or_else(|| format!("{PERSON}:{}", self.owner), str::to_owned);
         let call = self
             .pool
             .call_tool(&who, &server.spec, tool, arguments, None, trace);
