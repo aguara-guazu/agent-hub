@@ -780,7 +780,7 @@ mod monitor {
             (None, Some(says("pipewire")), false),
             (Some("exit 0".to_owned()), None, false),
             (
-                Some(format!("{}; exec /bin/sleep 30", says("pulse"))),
+                Some("printf pulse; exec /bin/sleep 30".to_owned()),
                 Some(says("pipewire")),
                 true,
             ),
