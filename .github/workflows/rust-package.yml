@@ -6,9 +6,10 @@ on:
     branches: ["aguara-guazu/rust-*"]
     paths: ["packaging/**", ".github/workflows/rust-package.yml", "rust/crates/hub-models/**"]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: rust-package-${{ github.ref }}
+  group: rust-package-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -61,7 +62,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rust-${{ matrix.os }}
-          path: release/AgentHub-*
+          path: |
+            release/AgentHub-*
+            !release/*.blockmap
           retention-days: 3
           if-no-files-found: error
 
