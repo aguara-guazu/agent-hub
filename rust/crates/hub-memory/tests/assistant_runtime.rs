@@ -429,6 +429,14 @@ fn level(value: &Value) -> Value {
     match value {
         Value::Array(items) => items.iter().map(level).collect(),
         Value::Object(map) => {
+            let mut map = map.clone();
+            // What is cancelled together has the time of its row, that may be another or the same.
+            if let Some(tasks) = map.get_mut("tasks").and_then(Value::as_array_mut) {
+                let gone = |task: &Value| task["state"] == "cancelled";
+                for together in tasks.chunk_by_mut(|one, next| gone(one) && gone(next)) {
+                    together.sort_by_key(|task| task["objective"].to_string());
+                }
+            }
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             // `now()` of the memory is the clock of each process.
