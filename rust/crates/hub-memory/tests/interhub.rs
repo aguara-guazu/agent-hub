@@ -1231,6 +1231,11 @@ impl Pair {
             Ok(response) => {
                 assert_eq!(response.headers, [("Cache-Control", "no-store".to_owned())]);
                 match response.body {
+                    // A refusal of these routes is a response, which keeps its header.
+                    Body::Json(body) if response.status >= 400 => {
+                        let detail = body.to_serde()["detail"].clone();
+                        json!({ "refused": [response.status, detail] })
+                    }
                     Body::Json(body) => json!({ "ok": body.to_serde() }),
                     other => panic!("{other:?}"),
                 }

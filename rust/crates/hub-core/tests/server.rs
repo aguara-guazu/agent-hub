@@ -1830,6 +1830,191 @@ fn both_servers_keep_the_assistants() {
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
 
+/// The answer with the keys of its body in order.
+fn in_order(answer: &str) -> String {
+    fn ordered(value: Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let fields = fields.into_iter().map(|(key, value)| (key, ordered(value)));
+                let sorted: std::collections::BTreeMap<_, _> = fields.collect();
+                Value::Object(sorted.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(ordered).collect()),
+            other => other,
+        }
+    }
+    let (head, body) = answer.split_once("\n{").unwrap();
+    let body = serde_json::from_str(&format!("{{{body}")).unwrap();
+    format!("{head}\n{}", ordered(body))
+}
+
+/// What tells each module apart: entries of its routes, its operations and its tools.
+fn every_module() -> Vec<Value> {
+    let asks = |what: &str| person(what, Value::Null);
+    let operation = |name: &str, input: Value| {
+        let body = json!({ "operation": name, "input": input });
+        person("POST /api/memory/call", body)
+    };
+    let tools = json!([
+        "POST /api/memory/mcp",
+        { "jsonrpc": "2.0", "id": 1, "method": "tools/list" },
+        { "headers": { "Authorization": "{{memory}}", "Accept": "application/json, text/event-stream" } },
+    ]);
+    vec![
+        asks("GET /api/modules"),
+        asks("GET /api/memory/status"),
+        // connections
+        asks("GET /api/memory/jira-settings"),
+        operation("list_connectors", json!({})),
+        // agents
+        asks("GET /api/memory/teams/preferences"),
+        asks("GET /api/memory/chat/read-requests"),
+        asks("GET /api/machines"),
+        // memory
+        operation("list_entities", json!({ "kind": "project" })),
+        operation("list_rules", json!({})),
+        // mcp
+        asks("GET /api/catalog/servers"),
+        asks("GET /api/oauth/settings"),
+        tools,
+        // skills
+        asks("GET /api/catalog/skills"),
+        operation(
+            "skill_reference",
+            json!({ "section": "local-collaboration" }),
+        ),
+        // transcriptions
+        asks("GET /api/memory/media"),
+        asks("GET /api/memory/recordings"),
+        asks("GET /api/memory/recordings/settings"),
+        asks("GET /api/memory/recordings/upcoming"),
+        // schedules
+        asks("GET /api/memory/schedules"),
+        asks("GET /api/memory/schedules/feed"),
+        asks("GET /api/memory/schedule-constraints"),
+        asks("GET /api/memory/projects/{{faro}}/automation"),
+        operation("schedule_list", json!({})),
+        // sharing
+        asks("GET /api/memory/interhub/orphans"),
+        person(
+            "POST /api/memory/sharing/call",
+            json!({ "operation": "recovery_phrase", "project_id": "{{faro}}" }),
+        ),
+        // assistants
+        asks("GET /api/assistants/settings"),
+        asks("GET /api/assistants/projects"),
+        asks("GET /api/assistants/notices"),
+    ]
+}
+
+/// Each module off, on and off again while the hub runs, and then the hub starts with it off; last,
+/// all of them off at once.
+#[test]
+fn both_servers_switch_every_module() {
+    const MODULES: [&str; 9] = [
+        "connections",
+        "agents",
+        "memory",
+        "mcp",
+        "skills",
+        "transcriptions",
+        "schedules",
+        "sharing",
+        "assistants",
+    ];
+    let pages = Folder::new("modules-pages");
+    console(&pages.0);
+    let switch = |name: &str, on: bool| {
+        person(
+            &format!("PUT /api/modules/{name}"),
+            json!({ "enabled": on }),
+        )
+    };
+    let project =
+        json!({ "operation": "create_entity", "input": { "kind": "project", "title": "Faro" } });
+    let mut first = vec![json!([
+        "POST /api/memory/call",
+        project,
+        { "as": "owner", "save": { "faro": "/id" } },
+    ])];
+    // The first review of the project would come at a moment of each one.
+    first.push(person(
+        "POST /api/assistants/projects/{{faro}}/scan",
+        json!({}),
+    ));
+    first.push(json!([
+        "WAIT SELECT count(*)>0 AND count(*)=count(last_scan) FROM assistant_profiles",
+        null
+    ]));
+    first.extend(every_module());
+    // One process for each: what the previous one leaves off is how the next one starts.
+    let mut lives = Vec::new();
+    let mut life = first;
+    for name in MODULES {
+        life.push(switch(name, false));
+        life.extend(every_module());
+        life.push(switch(name, true));
+        life.extend(every_module());
+        life.push(switch(name, false));
+        lives.push(life);
+        life = every_module();
+        life.push(switch(name, true));
+        life.extend(every_module());
+    }
+    life.extend(MODULES.map(|name| switch(name, false)));
+    life.extend(every_module());
+    lives.push(life);
+    let mut life = every_module();
+    life.extend(MODULES.map(|name| switch(name, true)));
+    life.extend(every_module());
+    lives.push(life);
+    let asked: Vec<JsValue> = lives.iter().flatten().map(JsValue::from).collect();
+    let asked = JsValue::Array(asked);
+    let sizes: Vec<usize> = lives.iter().map(Vec::len).collect();
+    let run = |server: fn() -> Command, name: &str| {
+        let folder = Folder::new(name);
+        let mut steps = items(&asked).iter();
+        let (mut seen, mut project) = (Vec::new(), None);
+        for size in &sizes {
+            let port = free_port();
+            let program = Program::start(server(), &folder.0, &pages.0, port);
+            let mut side = Side::new(port, &folder.0);
+            side.enter();
+            side.saved.extend(project.take());
+            seen.extend(steps.by_ref().take(*size).map(|step| {
+                let answer = side.ask(step);
+                // The status is built in another order, which nobody reads.
+                match string(Some(item(step, 0))).as_deref() {
+                    Some("GET /api/memory/status") => in_order(&answer),
+                    _ => answer,
+                }
+            }));
+            project = side.saved.remove_entry("faro");
+            program.leave();
+        }
+        seen
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs, "modules-theirs"));
+        (run(ours, "modules-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("MODULES_TRACE") {
+        let steps = items(&asked).iter().map(stringify);
+        let lines = steps.zip(ours.iter().zip(&theirs));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        std::fs::write(kept, lines.collect::<String>()).unwrap();
+    }
+    for name in MODULES {
+        let refused = format!("\"module\":\"{name}\"");
+        let is_refused = |answer: &String| answer.starts_with("409") && answer.contains(&refused);
+        assert!(ours.iter().any(is_refused), "nothing of {name} is refused");
+    }
+    let different = compare(&asked, ours, theirs, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
 /// What the tests of the turns of an assistant have in common.
 fn node_says(script: &str) -> String {
     let asked = Command::new("node").args(["-p", script]).output().unwrap();

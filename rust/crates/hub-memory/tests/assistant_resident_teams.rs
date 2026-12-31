@@ -157,7 +157,10 @@ async fn answered(grants: &ResidentGrants, token: Option<&str>, body: Option<&Va
             let hub_memory::Body::Json(body) = response.body else {
                 panic!("a body that is not JSON")
             };
-            let cache = response.headers.iter().find(|(n, _)| *n == "cache-control");
+            let cache = response
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("cache-control"));
             json!([response.status, body.to_serde(), cache.map(|(_, v)| v)])
         }
         Err(error) => failed(error),

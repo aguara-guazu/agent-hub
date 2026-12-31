@@ -23,7 +23,7 @@ use super::{channels, consumption, watchdog};
 use crate::caller::{AgentContext, orca_workspace};
 use crate::data::{Data, js, object as value, string as text};
 use crate::error::Result;
-use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route};
+use crate::module::{Access, Call, Module, Operation, Reply, Request, Response, Route, uncached};
 
 const OPERATIONS: &[Operation] = &[
     Operation::write("chat_ack"),
@@ -309,7 +309,10 @@ impl Agents {
         if waits {
             let began = of("watch_started");
             let news = runtime.wait(&session, began.as_deref(), &request.cancel);
-            told.assign(&news.await?);
+            match news.await {
+                Ok(news) => told.assign(&news),
+                Err(error) => return uncached(Err(error)),
+            }
         }
         Ok(private(told.into_value()))
     }

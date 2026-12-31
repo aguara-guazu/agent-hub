@@ -99,10 +99,14 @@ impl World {
                     let cache = ("Cache-Control", "no-store".to_owned());
                     assert!(response.headers.contains(&cache), "{:?}", response.headers);
                 }
-                let body = match response.body {
+                let mut body = match response.body {
                     hub_memory::Body::Json(body) => body.to_serde(),
                     _ => Value::Null,
                 };
+                // A refusal of this route is a response, which keeps its header.
+                if response.status >= 400 {
+                    body = json!({ "error": body["detail"] });
+                }
                 json!({ "status": response.status, "body": body })
             }
             Err(error) => {

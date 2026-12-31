@@ -22,7 +22,7 @@ use super::sessions::{OpenTeams, TeamTurn};
 use crate::agents::teams::{Errand, Teams, Which};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
-use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route};
+use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route, uncached};
 use crate::store::Store;
 
 const PATH: &str = "/api/assistants/teams/call";
@@ -287,11 +287,10 @@ impl ResidentGrants {
         let body = request.body.as_ref().map(JsValue::to_serde);
         let body: Value = parse(&BODY, body.as_ref())?;
         let _running = Running::new(&self.inner.running);
-        let answer = Response::json(200, self.answered(&key, body).await?);
-        Ok(answer.header("cache-control", "no-store"))
+        self.answered(&key, body).await
     }
 
-    async fn answered(&self, key: &str, body: Value) -> Result<JsValue> {
+    async fn answered(&self, key: &str, body: Value) -> Result<Response> {
         let (project, folder) = self.inner.active(key)?;
         let (hub, held) = (Arc::downgrade(&self.inner), key.to_owned());
         let errand = Errand {
@@ -305,7 +304,8 @@ impl ResidentGrants {
         };
         let operation = body["operation"].as_str().unwrap_or_default();
         let backend = &self.inner.backend;
-        backend.call(errand, operation, body["input"].clone()).await
+        let answer = backend.call(errand, operation, body["input"].clone()).await;
+        uncached(answer.map(|answer| Response::json(200, answer)))
     }
 }
 
