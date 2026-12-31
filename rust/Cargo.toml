@@ -79,6 +79,7 @@ uuid = { version = "=1.18.1", features = ["v4"] }
 webpki-root-certs = "=1.0.12"
 webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false }
 windows-sys = "=0.61.2"
+x11rb = "=0.13.2"
 zeroize = "=1.9.2"
 zstd = "=0.13.3"
 
@@ -105,7 +106,9 @@ objc2-av-foundation = { version = "=0.3.2", default-features = false, features =
 objc2-core-audio = "=0.3.2"
 objc2-core-audio-types = "=0.3.2"
 objc2-core-foundation = "=0.3.2"
+objc2-core-graphics = "=0.3.2"
 objc2-core-media = "=0.3.2"
+objc2-core-video = "=0.3.2"
 objc2-screen-capture-kit = "=0.3.2"
 objc2-user-notifications = "=0.3.2"
 open = "=5.4.5"
