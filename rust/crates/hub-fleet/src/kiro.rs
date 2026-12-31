@@ -153,6 +153,7 @@ impl Live {
             }
             ("tool_call", Some(tool)) => {
                 self.own.segment += 1;
+                self.record.settle();
                 let title = update["title"].as_str().unwrap_or("tool");
                 let told = call(title, update.get("rawInput"));
                 let key = format!("kiro:{turn}:call:{tool}");

@@ -114,6 +114,9 @@ impl Live {
     }
 
     pub fn publish(&mut self, state: State, code: Option<Fault>, cause: Option<Cause>) {
+        if matches!(state, State::Idle | State::Failed | State::Stopped) {
+            self.record.settle();
+        }
         let known = &mut self.status.known;
         let code = code.map(|code| code.0);
         known.first_error = known.first_error.or(code);

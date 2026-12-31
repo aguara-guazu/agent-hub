@@ -21,6 +21,8 @@ const MOST_SECRET_BYTES: usize = 16_384;
 const LONGEST_KEY: usize = 1024;
 /// The longest name of a key, with its quotes and spaces.
 const NAME: usize = 64;
+/// Fewer letters than these of a known secret tell nothing about it.
+const HINT: usize = 4;
 
 /// A mark before the quotes is of a JSON inside another.
 static SECRETS: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -67,6 +69,7 @@ struct Batch {
 
 struct Stream {
     key: String,
+    kind: Kind,
     /// In UTF-16 units, as the final text is measured.
     length: usize,
     ended: bool,
@@ -299,31 +302,7 @@ impl Record {
         }
         seen.truncate(seen.len() - kept.len());
         self.learn(&seen);
-        // Another stream closes the batch, so what is interleaved stays in order.
-        let other = |batch: &Batch| batch.key != key || batch.kind != kind;
-        if self.batch.as_ref().is_some_and(other) {
-            self.flush();
-        }
-        if let Some(text) = self.redacted(&safe) {
-            let mut rest = text.as_str();
-            while !rest.is_empty() {
-                let (piece, after) = split(rest, at_unit(rest, PIECE));
-                rest = after;
-                let full = |batch: &Batch| batch.text.len() + piece.len() > BATCH;
-                if self.batch.as_ref().is_some_and(full) {
-                    self.flush();
-                }
-                let batch = self.batch.get_or_insert_with(|| Batch {
-                    key: key.to_owned(),
-                    kind,
-                    text: String::new(),
-                });
-                batch.text.push_str(piece);
-                if batch.text.len() >= BATCH {
-                    self.flush();
-                }
-            }
-        }
+        self.show(key, kind, &safe);
         if ended {
             self.flush();
         }
@@ -333,6 +312,7 @@ impl Record {
         };
         let stream = Stream {
             key: key.to_owned(),
+            kind,
             length,
             ended,
             tail: kept,
@@ -348,6 +328,53 @@ impl Record {
             };
             self.tail_bytes -= oldest.tail.len();
         }
+    }
+
+    fn show(&mut self, key: &str, kind: Kind, text: &str) {
+        // Another stream closes the batch, so what is interleaved stays in order.
+        let other = |batch: &Batch| batch.key != key || batch.kind != kind;
+        if self.batch.as_ref().is_some_and(other) {
+            self.flush();
+        }
+        let text = self.redacted(text).unwrap_or_default();
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let (piece, after) = split(rest, at_unit(rest, PIECE));
+            rest = after;
+            let full = |batch: &Batch| batch.text.len() + piece.len() > BATCH;
+            if self.batch.as_ref().is_some_and(full) {
+                self.flush();
+            }
+            let batch = self.batch.get_or_insert_with(|| Batch {
+                key: key.to_owned(),
+                kind,
+                text: String::new(),
+            });
+            batch.text.push_str(piece);
+            if batch.text.len() >= BATCH {
+                self.flush();
+            }
+        }
+    }
+
+    /// Shows what was kept of the texts that nobody will go on with: they did not `end`.
+    pub fn settle(&mut self) {
+        let mut streams = std::mem::take(&mut self.streams);
+        for stream in streams.iter_mut().filter(|stream| !stream.tail.is_empty()) {
+            let tail = std::mem::take(&mut stream.tail);
+            self.tail_bytes -= tail.len();
+            let seen = format!("{}{tail}", stream.before);
+            self.learn(&seen);
+            let unsure = self.unsure(&tail);
+            if unsure < HINT || self.secrets.contains(&tail) {
+                self.show(&stream.key, stream.kind, &tail);
+            } else {
+                let sure = split(&tail, tail.len() - unsure).0;
+                self.show(&stream.key, stream.kind, &format!("{sure}[redacted]"));
+            }
+            stream.before = last(&seen, NAME).to_owned();
+        }
+        self.streams = streams;
     }
 
     pub fn read(&mut self, after: u64) -> Activity {
@@ -417,6 +444,32 @@ mod tests {
                     assert_eq!(after, whole, "{first} {second}: {before}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn what_was_kept_is_shown_when_nothing_else_comes() {
+        let told = |pieces: &[&str]| {
+            let mut record = Record::new(&format!("session_key={KEY}"));
+            for piece in pieces {
+                record.stream("one", Kind::Assistant, piece, false);
+            }
+            record.settle();
+            let settled = shown(&mut record);
+            record.settle();
+            assert_eq!(shown(&mut record), settled);
+            settled
+        };
+        let new = "zyxwvutsrqponmlkjihgfedcba987";
+        for (pieces, whole) in [
+            (["The invitation: ", "accepted"], "The invitation: accepted"),
+            (["The invitation: acc", "ABC"], "The invitation: accABC"),
+            (["The invitation: ", new], "The invitation: [redacted]"),
+            (["The invitation: ", KEY], "The invitation: [redacted]"),
+            (["It is ", "x ABCDEFG"], "It is x [redacted]"),
+            (["It is ", KEY], "It is [redacted]"),
+        ] {
+            assert_eq!(told(&pieces), whole);
         }
     }
 
