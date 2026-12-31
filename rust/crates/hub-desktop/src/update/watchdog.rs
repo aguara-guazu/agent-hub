@@ -5,6 +5,7 @@
 //! remnants is ambiguous and nothing is removed; a process is its pid, start time and real
 //! executable, never its arguments.
 
+use std::cell::OnceCell;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -38,6 +39,9 @@ const IDLE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const STOP_GRACE: Duration = Duration::from_secs(25);
 /// Wait for a registered new app that stopped existing, before rolling back early.
 const NEW_APP_GONE_GRACE: Duration = Duration::from_secs(5);
+/// An app opened again before the exchange cancels it as it starts. What does not in this time is
+/// another program of the bundle.
+const OPENED_AGAIN_WAIT: Duration = Duration::from_secs(30);
 /// Between the start of the exchange and the first time it is seen, plus the second of `ps`.
 const SWAP_START_TOLERANCE_MS: i64 = 1_500;
 /// The restored app has this long to write its start marker.
@@ -409,6 +413,7 @@ struct Watch<'a> {
     me: Identity,
     started_ms: i64,
     swap_seen_ms: Option<i64>,
+    opened_again_at: OnceCell<Instant>,
 }
 
 fn since(milliseconds: i64) -> Duration {
@@ -515,6 +520,33 @@ impl Watch<'_> {
         acquire_swap_lock(&self.args.update_dir, &self.me).map_err(|error| error.to_string())
     }
 
+    /// Whether the person opened the installed app after the one that began the update: it cannot
+    /// lose its bundle while it runs.
+    fn opened_again(&self, transaction: &Transaction) -> bool {
+        let Some(seen) = self.swap_seen_ms else {
+            return false;
+        };
+        let app = Path::new(&transaction.paths.installed)
+            .join("Contents/MacOS")
+            .join(&self.args.executable_name);
+        let Ok(app) = app.canonicalize() else {
+            return false;
+        };
+        let is_app = |process: &Process| {
+            let is_old = process.pid == transaction.old_app.pid;
+            !is_old
+                && ps_time(&process.start).is_some_and(|at| at >= seen - SWAP_START_TOLERANCE_MS)
+                && Path::new(&process.executable)
+                    .canonicalize()
+                    .is_ok_and(|executable| executable == app)
+        };
+        if !list_processes().is_ok_and(|processes| processes.iter().any(is_app)) {
+            return false;
+        }
+        let since = self.opened_again_at.get_or_init(Instant::now);
+        since.elapsed() < OPENED_AGAIN_WAIT
+    }
+
     /// Only watches until there is an exchange. `Ok` is the transaction to exchange.
     fn observe(&mut self, installed: &str) -> Result<Result<Transaction, Outcome>, String> {
         loop {
@@ -559,6 +591,10 @@ impl Watch<'_> {
                 let seen = *self.swap_seen_ms.get_or_insert_with(journal::now_ms);
                 // The old app is closing or closed: the health deadline runs from its end.
                 if !old_alive {
+                    if found.phase == Phase::SwapIntent && self.opened_again(&found) {
+                        pause(200);
+                        continue;
+                    }
                     return Ok(Ok(found));
                 }
                 if since(seen) > self.args.old_exit {
@@ -582,8 +618,8 @@ impl Watch<'_> {
     }
 
     /// The one forward exchange, with every destructive precondition checked again under the lock,
-    /// and the first start of the new version.
-    fn forward(&self, transaction: &Transaction) -> Result<Transaction, String> {
+    /// and the first start of the new version. `None`: the app was opened again before it.
+    fn forward(&self, transaction: &Transaction) -> Result<Option<Transaction>, String> {
         if same_process(&transaction.old_app) {
             return Err("la app vieja sigue viva".to_owned());
         }
@@ -607,6 +643,9 @@ impl Watch<'_> {
         if !self.helper_verified(&helper) {
             return Err("el agenthub-swap ya no coincide con el verificado".to_owned());
         }
+        if self.opened_again(&current) {
+            return Ok(None);
+        }
         run_helper(
             &helper,
             &current.paths.installed,
@@ -621,7 +660,7 @@ impl Watch<'_> {
         let swapped = self.advance(Phase::Swapped, Patch::default())?;
         drop(lock);
         let identity = self.launch(&swapped)?;
-        self.launched(identity)
+        self.launched(identity).map(Some)
     }
 
     /// Stops the new app without touching other processes; `false` when something could not be
@@ -850,7 +889,8 @@ impl Watch<'_> {
                     transaction = self.advance(Phase::Swapped, Patch::default())?;
                 }
                 Sides::NotSwapped => match self.forward(&transaction) {
-                    Ok(launched) => transaction = launched,
+                    Ok(Some(launched)) => transaction = launched,
+                    Ok(None) => return self.watch(first),
                     Err(error) => {
                         let reason = format!("falló el intercambio hacia adelante ({error})");
                         let Some(latest) = self.read() else {
@@ -1017,6 +1057,7 @@ pub fn run(args: &Args) -> Result<Outcome, String> {
         me: Identity { pid, start },
         started_ms: journal::now_ms(),
         swap_seen_ms: None,
+        opened_again_at: OnceCell::new(),
     };
     watch.watch(&first)
 }
