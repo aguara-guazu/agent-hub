@@ -45,6 +45,13 @@ impl Switches for On {
     }
 }
 
+/// A step that never ends says which one it is.
+async fn within<T>(step: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(90), work)
+        .await
+        .unwrap_or_else(|_| panic!("{step} did not end"))
+}
+
 /// The reference program of 1.0.3, used here for its DHT alone.
 struct Dht {
     child: Child,
@@ -194,7 +201,12 @@ impl Hub {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_that_writes_what_nobody_asked_for_is_cut_off() {
-    let dht = Dht::start();
+    let dht = within(
+        "the start of the DHT",
+        tokio::task::spawn_blocking(Dht::start),
+    )
+    .await
+    .unwrap();
     let owner = Hub::start(2, None);
     let hostile = Arc::new(Hostile::default());
     let member = Hub::start(3, Some(hostile.clone()));
@@ -225,14 +237,20 @@ async fn a_peer_that_writes_what_nobody_asked_for_is_cut_off() {
     let settings = JsValue::from(&json!({
         "bootstrap": [format!("127.0.0.1:{}", dht.port)], "bind_host": "127.0.0.1",
     }));
-    owner.network.configure(Some(&settings)).await.unwrap();
-    member.network.configure(Some(&settings)).await.unwrap();
+    for (name, hub) in [("the owner", &owner), ("the member", &member)] {
+        within(
+            &format!("the start of {name}"),
+            hub.network.configure(Some(&settings)),
+        )
+        .await
+        .unwrap();
+    }
     let started = Instant::now();
     while owner.network.peers().is_empty() || member.network.peers().is_empty() {
         assert!(started.elapsed() < Duration::from_secs(30), "no connection");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        owner.network.tick().await;
-        member.network.tick().await;
+        within("a round of the owner", owner.network.tick()).await;
+        within("a round of the member", member.network.tick()).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     let before = owner.events().await;
@@ -267,7 +285,7 @@ async fn a_peer_that_writes_what_nobody_asked_for_is_cut_off() {
                 started.elapsed() < Duration::from_secs(60),
                 "{frame}: {seen}"
             );
-            member.network.tick().await;
+            within("a hostile round", member.network.tick()).await;
             for _ in 0..10 {
                 seen = owner.network.status().await.unwrap().to_serde()["error"].clone();
                 if seen == json!(expected) {
@@ -275,12 +293,12 @@ async fn a_peer_that_writes_what_nobody_asked_for_is_cut_off() {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            owner.network.tick().await;
+            within("a round after the refusal", owner.network.tick()).await;
         }
         eprintln!("{refusal}: {:?}", started.elapsed());
         assert_eq!(owner.events().await, before, "{frame}");
     }
 
-    member.stop().await;
-    owner.stop().await;
+    within("the end of the member", member.stop()).await;
+    within("the end of the owner", owner.stop()).await;
 }
