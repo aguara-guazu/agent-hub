@@ -119,6 +119,14 @@ function installers({ app }) {
   run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"], { env })
 }
 
+/** What the web view plays with, that each distribution has of its own version: audio and video of what the person keeps. */
+const PLAYERS = [
+  "alsa", "app", "audioconvert", "audiofx", "audiomixer", "audioparsers", "audioresample", "autodetect", "coreelements",
+  "deinterlace", "flac", "id3demux", "interleave", "isomp4", "libav", "matroska", "mpg123", "ogg", "opengl", "opus", "opusparse",
+  "playback", "pulseaudio", "typefindfunctions", "videoconvert", "videofilter", "videoparsersbad", "videoscale", "volume",
+  "vorbis", "vpx", "wavparse",
+]
+
 /**
  * A single file that takes the web view with it, since each distribution has its own. Tauri knows which parts
  * that needs; the folder inside is the usual one of Linux, with the programs in `bin` and the rest in `lib`.
@@ -131,10 +139,24 @@ function appImage({ app, resources }) {
     copyFileSync(join(app, name), join(beside, `${name}-${triple}`))
     return join(beside, name)
   })
-  const config = { bundle: { active: true, category: "DeveloperTool", externalBin: programs, resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" } } }
+  // Opened while running, so nothing says that the programs need them: the tray, and what the web view draws with.
+  const opened = ["libayatana-appindicator3.so.1", "libGLESv2.so.2"]
+  const libraries = execFileSync("pkg-config", ["--variable=libdir", "ayatana-appindicator3-0.1"], { encoding: "utf8" }).trim()
+  const players = join(beside, "players")
+  mkdirSync(players, { recursive: true })
+  for (const name of PLAYERS) copyFileSync(join(libraries, "gstreamer-1.0", `libgst${name}.so`), join(players, `libgst${name}.so`))
+  const config = {
+    bundle: {
+      active: true,
+      category: "DeveloperTool",
+      externalBin: programs,
+      resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" },
+      linux: { appimage: { bundleMediaFramework: true, files: Object.fromEntries(opened.map(name => [`/usr/lib/${name}`, join(libraries, name)])) } },
+    },
+  }
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")
   const common = ["bundle", "--ci", "--bundles", "appimage", "--config", JSON.stringify(config)]
-  run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here })
+  run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here, env: { ...process.env, GSTREAMER_PLUGINS_DIR: players } })
   const made = join(root, "rust", "target", ...target, "release", "bundle", "appimage")
   const [image] = readdirSync(made).filter(name => name.endsWith(".AppImage"))
   copyFileSync(join(made, image), join(root, "release", `AgentHub-${arch === "x64" ? "x86_64" : arch}.AppImage`))

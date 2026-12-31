@@ -447,6 +447,8 @@ impl Shell {
     // The tray.
 
     fn make_tray(self: &Arc<Self>) -> tauri::Result<()> {
+        #[cfg(target_os = "linux")]
+        crate::system::tray_library()?;
         let icon = if cfg!(windows) {
             self.app.default_window_icon().cloned()
         } else {

@@ -58,6 +58,7 @@ objc2-user-notifications.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk.workspace = true
+libloading.workspace = true
 notify-rust.workspace = true
 zbus.workspace = true
 

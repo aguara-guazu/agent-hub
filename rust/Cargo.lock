@@ -2553,6 +2553,7 @@ dependencies = [
  "hub-mcp",
  "keepawake",
  "libc",
+ "libloading",
  "notify-rust",
  "objc2",
  "objc2-app-kit",
@@ -2787,6 +2788,7 @@ dependencies = [
  "icu_casemap",
  "icu_collator",
  "icu_locale_core",
+ "libc",
  "ryu-js",
  "serde_json",
 ]

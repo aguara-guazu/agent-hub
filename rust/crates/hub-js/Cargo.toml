@@ -16,5 +16,8 @@ icu_locale_core.workspace = true
 ryu-js.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

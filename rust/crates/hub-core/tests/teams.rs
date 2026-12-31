@@ -921,12 +921,17 @@ fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     ));
     let named = Regex::new(r"(?<=hub(?:-repo|-virtual)?:)[\w-]{12,}").unwrap();
     let other = other.unwrap();
-    // On Windows 1.0.3 asks PowerShell when a process began, and does not wait long for it.
-    let began = Regex::new(r#""process_started":(?:null|"OTHER"),?"#).unwrap();
+    // On Windows 1.0.3 asks PowerShell when a process began, and does not wait long for it. There
+    // a program that has lost its input is either still leaving when the signal arrives, or gone.
+    let by_chance = Regex::new(concat!(
+        r#""process_started":(?:null|"OTHER"),?"#,
+        r#"|"(?:exit_signal|hub_signal|hub_signal_order)":"[^"]*",?|"hub_requested":(?:true|false),?"#,
+    ));
+    let by_chance = by_chance.unwrap();
     let one = |answer: &String| {
         let mut answer = other.replace_all(answer, "OTHER");
         if cfg!(windows) {
-            answer = began.replace_all(&answer, "");
+            answer = by_chance.replace_all(&answer, "");
         }
         named.replace_all_with(&answer, |found| {
             let path = URL_SAFE_NO_PAD.decode(&answer[found.range()]).ok();
