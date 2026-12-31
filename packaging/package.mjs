@@ -95,7 +95,7 @@ function seal({ app, resources }) {
   // Without a Developer ID the signature is ad hoc, from the inside out: the updater checks that it is consistent.
   const sign = (path, ...more) => run("/usr/bin/codesign", ["--force", "--sign", "-", ...more, path])
   for (const name of ["agenthub-swap", "agenthub-watchdog"]) sign(join(resources, "bin", name), "--identifier", `io.craftech.agenthub.${name}`)
-  for (const name of readdirSync(join(resources, "lib")).filter(name => name.endsWith(".dylib"))) sign(join(resources, "lib", name))
+  for (const name of readdirSync(join(resources, "lib"), { recursive: true }).filter(name => name.endsWith(".dylib"))) sign(join(resources, "lib", name))
   for (const name of ["agenthub-core", "agenthub-daemon", "agenthub-infer"]) sign(join(app, "Contents", "MacOS", name), "--identifier", `io.craftech.agenthub.${name}`)
   sign(app)
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app])

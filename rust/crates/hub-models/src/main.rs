@@ -1,5 +1,6 @@
 //! `agenthub-infer <role> <libraries> <model>`: runs one model and answers what the hub asks
 //! through its pipes. It ends when the hub closes its input, whatever it is doing.
+//! `agenthub-infer libraries <libraries>` only says whether they open.
 
 mod audio;
 mod library;
@@ -13,7 +14,7 @@ mod text;
 mod vision;
 mod voices;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hub_infer::wire::{Ask, Role, Told};
@@ -42,9 +43,27 @@ fn load(role: Role, libraries: PathBuf, model: PathBuf) -> Result<Box<dyn Model>
     }
 }
 
+/// Whether the system opens every library, without any model.
+fn libraries(folder: &Path) -> Result<(), Failure> {
+    library::onnx(folder)?;
+    picture::Pictures::load(folder)?;
+    pdf::Reader::load(folder)?;
+    voices::Voices::load(folder, Path::new(""))?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let role = arguments.next();
+    if role.as_deref() == Some("libraries".as_ref()) {
+        return match libraries(Path::new(&arguments.next().unwrap_or_default())) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let role = role.and_then(|role| Role::named(role.to_str()?));
     let (Some(role), Some(libraries), Some(model)) = (role, arguments.next(), arguments.next())
     else {

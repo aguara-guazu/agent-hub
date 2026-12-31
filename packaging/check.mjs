@@ -1,16 +1,25 @@
 #!/usr/bin/env node
 /**
- * Opens an installed app with data of its own and waits until its page listens.
+ * Opens the libraries of an installed app, and then the app with data of its own until its page listens.
  * Usage: node packaging/check.mjs <program>
  */
 import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
 
 const program = resolve(process.argv[2])
+const beside = dirname(program)
+const libraries = [["..", "Resources"], ["resources"], ["..", "lib", "Agent Hub"]].map(parts => join(beside, ...parts, "lib")).find(existsSync)
+const models = join(beside, `agenthub-infer${process.platform === "win32" ? ".exe" : ""}`)
+const opened = spawnSync(models, ["libraries", libraries], { encoding: "utf8" })
+if (opened.status !== 0) {
+  console.error(opened.error ?? "", opened.stdout, opened.stderr)
+  throw new Error(`The libraries of the models ended with ${opened.status}`)
+}
+
 const own = mkdtempSync(join(tmpdir(), "agenthub-check-"))
 const port = await new Promise(done => {
   const server = createServer().listen(0, "127.0.0.1", () => {
