@@ -862,6 +862,16 @@ fn the_models_of_kiro_for_a_team() {
             step("fleet", json!(["kiro"])),
         ]);
     }
+    // Installed, and without a model to choose.
+    steps.extend([
+        with(
+            "kiro-cli",
+            json!([acp(error(json!(-32000), "SECRET"), json!([]))]),
+        ),
+        step("ahead", json!([61_000])),
+        step("catalog", json!([])),
+        step("choose", json!(["kiro", "listed"])),
+    ]);
     check("kiro", steps);
 }
 

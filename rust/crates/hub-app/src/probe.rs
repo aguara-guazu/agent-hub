@@ -250,9 +250,20 @@ async fn reopen(shell: &Arc<Shell>) -> Value {
         };
         tokio::join!(choose(), third)
     };
+    // How many stay open once both have asked. A busy computer takes a while to show one.
+    let settles = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        let mut same = 0;
+        while same < 10 && began.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            same = if open() == 1 { same + 1 } else { 0 };
+        }
+        open()
+    };
     let seen = tokio::select! {
         _ = two => None,
-        () = tokio::time::sleep(Duration::from_secs(2)) => Some(open()),
+        open = settles => Some(open),
     };
     json!([left, seen])
 }

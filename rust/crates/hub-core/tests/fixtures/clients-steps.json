@@ -49,6 +49,7 @@
   ["together", [
     ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
     ["later", ["PUT /api/policy/rules", { "scope": "user", "resource_type": "skill", "resource_id": "{{resumen}}", "state": "off" }]]]],
+  ["rows", "SELECT COUNT(*) AS guardadas FROM exposure_snapshots"],
   ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
   ["together", [
     ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
@@ -199,12 +200,18 @@
     { "slug": "gsap", "display_name": "GSAP", "description": "Anima", "body": "x", "tree_hash": "h1", "source_path": "/lib/gsap", "source_ref": "a/b" },
     { "slug": "solo-hash", "tree_hash": "h2", "source_path": "/lib/solo" },
     { "slug": "gsap", "tree_hash": "h3", "source_path": "/lib/otra" },
-    { "slug": "Mal" }, "nada", { "slug": "sin-hash" }, { "slug": "resumen", "tree_hash": "h", "source_path": "/r" }, {}] }, { "as": "daemon" }],
+    { "slug": "Mal" }, "nada", { "slug": "sin-hash" }, { "slug": "sin-ruta", "tree_hash": "h" }, { "slug": "sin-suma", "source_path": "/x" }, { "slug": "resumen", "tree_hash": "h", "source_path": "/r" }, {}] }, { "as": "daemon" }],
   ["PUT /api/sync/external-skills", { "skills": [
     { "slug": "gsap", "display_name": "GSAP", "description": "Anima", "body": "x", "tree_hash": "h1", "source_path": "/lib/gsap", "source_ref": "a/b" },
     { "slug": "solo-hash", "tree_hash": "h2b", "source_path": "/lib/solo" }] }, { "as": "daemon" }],
-  ["PUT /api/sync/external-skills", { "skills": [
-    { "slug": "gsap", "display_name": "GSAP", "description": "Anima más", "body": "x", "tree_hash": "h1", "source_path": "/lib/gsap", "source_ref": "a/b" }] }, { "as": "daemon" }],
+  ["rows", "SELECT slug,version,content_hash,source FROM skills ORDER BY slug"],
+  ["GET /api/catalog/skills", null, { "save": { "gsap": "/0/id" } }],
+  ["PUT /api/policy/rules", { "scope": "client", "scope_id": "{{claude}}", "resource_type": "skill", "resource_id": "{{gsap}}", "state": "on" }],
+  ["GET /api/policy/snapshot/{{claude}}", null, { "save": { "vista": "/snapshot_hash" } }],
+  ["together", [
+    ["GET /api/sync/snapshot/{{claude}}?known_hash={{vista}}&wait=9", null, { "as": "daemon" }],
+    ["later", ["PUT /api/sync/external-skills", { "skills": [
+      { "slug": "gsap", "display_name": "GSAP", "description": "Anima más", "body": "x", "tree_hash": "h1", "source_path": "/lib/gsap", "source_ref": "a/b" }] }, { "as": "daemon" }]]]],
   ["PUT /api/sync/external-skills", {}, { "as": "owner" }],
   ["PUT /api/sync/external-skills", null, { "as": "daemon" }],
   ["PUT /api/sync/external-skills", { "skills": [{ "slug": "gsap", "display_name": 1 }] }, { "as": "daemon" }],
@@ -234,6 +241,8 @@
   ["GET /api/catalog/servers", null, { "as": "de_ana" }],
   ["PATCH /api/catalog/servers/{{notas}}", { "description": "x" }, { "as": "de_ana" }],
   ["DELETE /api/catalog/servers/{{notas}}", null, { "as": "de_ana" }],
+  ["POST /api/catalog/servers/{{notas}}/restore", null, { "as": "de_ana" }],
+  ["POST /api/catalog/skills/{{resumen}}/restore", null, { "as": "de_ana" }],
   ["PUT /api/policy/rules", { "scope": "user", "resource_type": "mcp_server", "resource_id": "{{notas}}", "state": "on" }, { "as": "de_ana" }],
   ["DELETE /api/machines/{{uno}}", null, { "as": "de_ana" }],
   ["GET /api/audit/tool-calls", null, { "as": "de_ana" }],

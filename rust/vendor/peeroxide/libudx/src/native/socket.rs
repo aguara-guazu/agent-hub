@@ -196,8 +196,9 @@ struct UdxSocketInner {
     recv_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams: StreamMap,
     fallback_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Datagram>>>>,
-    /// Held while a datagram goes out with a time-to-live of its own.
-    own_ttl: Mutex<()>,
+    /// The time-to-live of the socket, held while a datagram goes out with one
+    /// of its own.
+    usual_ttl: Mutex<Option<u32>>,
 }
 
 impl UdxSocketInner {
@@ -207,7 +208,7 @@ impl UdxSocketInner {
             recv_task: Mutex::new(None),
             streams: Arc::new(Mutex::new(HashMap::new())),
             fallback_tx: Arc::new(Mutex::new(None)),
-            own_ttl: Mutex::new(()),
+            usual_ttl: Mutex::new(None),
         }
     }
 
@@ -219,8 +220,11 @@ impl UdxSocketInner {
         addr: SocketAddr,
         ttl: u32,
     ) -> std::io::Result<usize> {
-        let _own = self.own_ttl.lock().unwrap_or_else(|e| e.into_inner());
-        let usual = udp.ttl()?;
+        let mut kept = self.usual_ttl.lock().unwrap_or_else(|e| e.into_inner());
+        let usual = match *kept {
+            Some(usual) => usual,
+            None => *kept.insert(udp.ttl()?),
+        };
         udp.set_ttl(ttl)?;
         let sent = udp.try_send_to(data, addr);
         udp.set_ttl(usual)?;
@@ -490,8 +494,9 @@ impl UdxSocket {
     }
 
     /// Send an unreliable datagram that goes no further than `ttl` hops, as C
-    /// libudx's `udx_socket_send_ttl` does. What the socket sends besides
-    /// keeps its own time-to-live.
+    /// libudx's `udx_socket_send_ttl` does. The time-to-live belongs to the
+    /// socket, so what another task sends by it at that very moment can go out
+    /// with this one: it is for the probes of a socket that nothing else uses.
     pub fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> Result<()> {
         let udp = self.inner.udp_arc()?;
         let inner = Arc::clone(&self.inner);
