@@ -535,6 +535,12 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
                 resident.tick(force).await?;
             } else if let Some(project) = step["scan"].as_str() {
                 resident.scan(project, step["force"] == true, false).await?;
+            } else if step["now"] == true {
+                resident.scan_now().await?;
+            } else if let Some(project) = step["pair"].as_str() {
+                let first = resident.scan(project, false, false);
+                let (first, second) = tokio::join!(first, resident.scan(project, true, false));
+                first.and(second)?;
             } else if let Some(project) = step["changed"].as_str() {
                 resident.tracking_changed(project);
             } else if let Some(asked) = step.get("chat") {
@@ -1272,10 +1278,93 @@ fn steps() -> Vec<Value> {
     steps.extend(talks(&profile, &board, &assessment, &done));
     steps.extend(interruptions(&board, &assessment, &done));
     steps.extend(progress(&assessment, &done));
+    steps.extend(edges());
     steps.push(json!({ "off": ["assistants"] }));
     steps.push(json!({ "scan": ALFA, "force": true }));
     steps.push(tick(true, script));
     steps.push(json!({ "stop": true }));
+    steps
+}
+
+/// The cases, imported threads and repeated requests at the edges of one scan.
+fn edges() -> Vec<Value> {
+    let at = |time: &str| json!({ "clock": format!("2026-09-09T{time}:00.000Z") });
+    let quiet = |key: &str, owner: &str| json!({ "key": key, "fields": { "summary": key, "status": { "name": "To Do", "statusCategory": { "key": "new" } }, "assignee": { "accountId": owner, "displayName": owner }, "updated": "2026-09-08T10:00:00.000Z" } });
+    let board = json!({ "pages": [{ "site": SITE, "issues": [quiet("ABC-7", "me"), quiet("ABC-10", "other"), quiet("ABC-11", "me")] }] });
+    let script = json!({ "jira": board });
+    let case = |n: u32, kind: &str, key: String, state: &str, source: Value| {
+        let id = format!("{n:08}-1111-4111-8111-111111111111");
+        sql(format!(
+            "INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,notify_after,updated_at) VALUES('{id}','{ALFA}','{key}','{kind}','{key}',4,'Motivo','{state}','{source}','[]','f','2000-01-01T00:00:00.000Z','2000-01-01T00:00:00.000Z')"
+        ))
+    };
+    let ticket = |n: u32, key: &str, state: &str, dismissed: bool| {
+        let mut source = json!({ "url": format!("{SITE}/browse/{key}") });
+        if dismissed {
+            source["owner_dismissed"] = json!(true);
+        }
+        case(n, "jira", format!("jira/{SITE}/{key}"), state, source)
+    };
+    let mut steps = vec![
+        sql("DELETE FROM assistant_portfolio_policy"),
+        sql(format!(
+            "UPDATE assistant_profiles SET config=json_set(config,'$.active',json('false')) WHERE project_id='{GAMMA}'"
+        )),
+        ticket(9, "ABC-9", "open", false),
+        at("10:00"),
+        tick(true, json!({ "jira": { "fail": "uno" } })),
+        tick(true, json!({ "jira": { "fail": "dos" } })),
+    ];
+    steps.extend(dumps());
+    steps.extend([
+        ticket(7, "ABC-7", "open", false),
+        ticket(8, "ABC-8", "closed", true),
+        case(12, "contract", "contract/ido".to_owned(), "open", json!({})),
+        case(
+            13,
+            "pr",
+            "pr/acme/web/7".to_owned(),
+            "open",
+            json!({ "repo": "acme/web" }),
+        ),
+        case(
+            14,
+            "pr",
+            "pr/acme/otro/7".to_owned(),
+            "open",
+            json!({ "repo": "acme/otro" }),
+        ),
+    ]);
+    // Only an active source of the watched connector brings its thread.
+    for (n, connector, status) in [
+        (1, format!("'{CONNECTOR}'"), "active"),
+        (2, format!("'{CONNECTOR}'"), "removed"),
+        (3, "NULL".to_owned(), "active"),
+    ] {
+        let id = format!("{n:08}-2222-4111-8111-111111111111");
+        steps.push(sql(format!("INSERT INTO entities(id,kind,title,updated_at,data) VALUES('{id}','message','m{n}','2026-09-09T09:00:00.000Z','{{\"channel\":\"C11\",\"thread_ts\":\"200{n}.1\"}}')")));
+        steps.push(sql(format!("INSERT INTO sources(id,entity_id,connector_id,provider,account,external_id,status) VALUES('{id}','{id}',{connector},'slack','a','t{n}','{status}')")));
+    }
+    steps.extend([at("10:10"), tick(true, script.clone())]);
+    steps.extend(dumps());
+    steps.push(sql(format!("UPDATE assistant_profiles SET config=json_set(config,'$.jira_assignee_scope','mine','$.jira_owner','me'),source_overrides=json_set(source_overrides,'$.jira_owner','me') WHERE project_id='{ALFA}'")));
+    steps.extend([
+        ticket(10, "ABC-10", "closed", true),
+        ticket(11, "ABC-11", "open", false),
+        at("10:20"),
+        tick(true, script.clone()),
+    ]);
+    steps.extend(dumps());
+    // Jira is due again at its interval, and at once when the scan is asked for.
+    steps.extend([
+        at("10:25"),
+        tick(false, script.clone()),
+        at("10:27"),
+        json!({ "now": true, "script": script }),
+        at("10:40"),
+        json!({ "pair": ALFA, "script": script }),
+    ]);
+    steps.extend(dumps());
     steps
 }
 

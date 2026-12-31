@@ -84,9 +84,11 @@ fn valid_model(model: &str) -> bool {
     let units = hub_js::utf16_len(model);
     (1..=200).contains(&units)
         && !model.starts_with('-')
-        && !model
-            .chars()
-            .any(|c| c.is_control() && c.is_ascii() || c.is_whitespace() || c == '\u{feff}')
+        && !model.chars().any(|c| {
+            c.is_control() && c.is_ascii()
+                || (c.is_whitespace() && c != '\u{85}')
+                || c == '\u{feff}'
+        })
 }
 
 fn valid_effort(effort: &str) -> bool {
