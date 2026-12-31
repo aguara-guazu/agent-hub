@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Scratch, repository};
 use hub_contracts::Secret;
@@ -1109,6 +1109,12 @@ fn installed_seed(side: &Side, me: &Identity) {
     transaction(side, "launched", VERSION, me, Some(me));
 }
 
+/// An installed version whose healthy mark cannot be written.
+fn unmarkable_seed(side: &Side, me: &Identity) {
+    installed_seed(side, me);
+    fs::create_dir_all(side.state_dir.join(format!("update/healthy-{TX}.json"))).unwrap();
+}
+
 /// The routes of the drain of a rollback: the core leaves at the commit.
 fn draining() -> Value {
     let mut routes = healthy();
@@ -1211,6 +1217,13 @@ async fn drops_what_1_0_x_left_only_once_this_version_stays() {
             true,
         ),
         (
+            "a healthy mark that cannot be written",
+            unmarkable_seed as _,
+            false,
+            true,
+            true,
+        ),
+        (
             "a version that can still go back",
             installed_seed as _,
             true,
@@ -1229,9 +1242,23 @@ async fn drops_what_1_0_x_left_only_once_this_version_stays() {
         let cache = side.state_dir.join("GPUCache");
         fs::create_dir_all(&cache).unwrap();
         fs::write(side.state_dir.join("Local State"), "{}").unwrap();
+        fs::write(side.state_dir.join("interface-preferences.json"), "{}").unwrap();
+        let cookies = side.state_dir.join("Cookies");
+        fs::write(&cookies, "x").unwrap();
         let runtime = electron_runtime(&side);
         port(&scenario, &side).await;
+        // The cleanup runs on its own: what is to go is waited for, not only slept for.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !kept
+            && Instant::now() < deadline
+            && (cache.exists() || cookies.exists() || runtime.exists())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(cache.exists(), kept, "{name}");
-        assert_eq!(runtime.exists(), kept, "{name}");
+        assert_eq!(cookies.exists(), kept, "{name}");
+        if name != "a healthy mark that cannot be written" {
+            assert_eq!(runtime.exists(), kept, "{name}");
+        }
     }
 }

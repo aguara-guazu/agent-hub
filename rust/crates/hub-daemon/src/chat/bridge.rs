@@ -46,7 +46,11 @@ fn digest(content: &str) -> String {
     hex::encode(Sha256::digest(content))
 }
 
-fn sync_path(path: &Path) -> io::Result<()> {
+/// Windows does not flush a folder: the rename is the point of durability there.
+fn sync_folder(path: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
     std::fs::File::open(path)?.sync_all()
 }
 
@@ -141,7 +145,7 @@ impl Bridge {
         file.write_all(hub_js::stringify(&record).as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temporary, &path)?;
-        sync_path(&self.pending)
+        sync_folder(&self.pending)
     }
 
     /// The session and folder of a claimed record that belongs to this agent and name.
@@ -193,7 +197,7 @@ impl Bridge {
             return restore();
         }
         let _ = std::fs::remove_file(&claim);
-        let _ = sync_path(&self.pending);
+        let _ = sync_folder(&self.pending);
     }
 
     fn names(&self) -> Vec<String> {

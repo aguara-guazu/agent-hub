@@ -44,9 +44,10 @@ pub fn is_own(console: &Url, target: &Url) -> bool {
     target.scheme() == "about" || target.origin() == console.origin()
 }
 
-fn script() -> String {
+fn script(seed: &str) -> String {
     let platform = hub_desktop::clients::Platform::current().name();
     let bridge = include_str!("bridge.js").replace("__PLATFORM__", platform);
+    let bridge = format!("{seed}{bridge}");
     if cfg!(target_os = "linux") {
         format!("{bridge}\n{}", include_str!("keys.js"))
     } else {
@@ -79,6 +80,10 @@ pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<Web
     )?;
     let console = address.clone();
     let loading = Arc::downgrade(shell);
+    let seed = shell
+        .desktop()
+        .map(|desktop| desktop.seed_script())
+        .unwrap_or_default();
     let waits = AtomicBool::new(!hidden);
     let page = WebviewUrl::External(address);
     let builder = apart(WebviewWindowBuilder::new(&shell.app, MAIN, page))
@@ -90,7 +95,7 @@ pub fn open(shell: &Arc<Shell>, address: Url, hidden: bool) -> tauri::Result<Web
         .disable_drag_drop_handler()
         .zoom_hotkeys_enabled(cfg!(windows))
         .background_throttling(BackgroundThrottlingPolicy::Throttle)
-        .initialization_script(script())
+        .initialization_script(script(&seed))
         .on_document_title_changed(|window, title| {
             let _ = window.set_title(&title);
         })
