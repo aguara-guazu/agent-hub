@@ -39,7 +39,9 @@ async function samples() {
   const scan = await page.clone().resize(2000).jpeg({ quality: 88 }).toBuffer()
   // The words of the last line are apart only because of where each piece begins.
   const said = "BT /F 18 Tf 60 740 Td (Summary of the meeting) Tj 0 -30 Td (The team moves the service on Friday.) Tj"
-    + " 0 -30 Td (They beha) Tj 78 0 Td (ve i) Tj 30 0 Td 5 Tc (na) Tj 28 0 Td 0 Tc ( fashion.) Tj ET"
+    + " 0 -30 Td (They beha) Tj 78 0 Td (ve i) Tj 30 0 Td 5 Tc (na) Tj 28 0 Td 0 Tc ( fashion.) Tj"
+    // A title with its letters far from each other.
+    + " -136 -30 Td 5 Tc (Costs of the service) Tj 0 Tc ET"
   const objects = [
     "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>",
     "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>", `<</Length ${said.length}>>stream\n${said}\nendstream`,

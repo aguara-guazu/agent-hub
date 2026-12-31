@@ -2,7 +2,11 @@
 //! `node` and `packages/daemon/dist`.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
@@ -40,7 +44,12 @@ fn tree(root: &Path) -> BTreeMap<String, String> {
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory).unwrap().flatten() {
             let path = entry.path();
-            let name = path.strip_prefix(root).unwrap().display().to_string();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .display()
+                .to_string()
+                .replace('\\', "/");
             let kind = entry.file_type().unwrap();
             if name == ".agenthub" {
                 continue;
@@ -153,15 +162,10 @@ impl Stage {
 
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let fixture = manifest.join("tests/fixtures/app-reference.mjs");
-        let repository = Path::new(env!("AGENTHUB_REFERENCE"))
-            .canonicalize()
-            .unwrap();
+        let repository = Path::new(env!("AGENTHUB_REFERENCE"));
+        let repository = hub_js::path::realpath_promises(repository).unwrap();
         // Found before a child gets a PATH without the clients of this machine.
-        let path = std::env::var_os("PATH").unwrap();
-        let node = std::env::split_paths(&path)
-            .map(|directory| directory.join("node"))
-            .find(|candidate| candidate.is_file())
-            .unwrap();
+        let node = stand_in::found("node");
         let mut server = Command::new(&node)
             .arg(&fixture)
             .arg("serve")
@@ -243,6 +247,7 @@ async fn the_pass_as_in_1_0_x() {
         .args([home, state, &stage.executable])
         .env("REPOSITORY", &stage.repository)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("PATH", "/nonexistent")
         .env("AGENTHUB_GATEWAY_RUNTIME", &stage.launcher)
         .env_remove("XDG_CONFIG_HOME")
@@ -413,14 +418,13 @@ async fn a_disconnected_client_gets_its_files_back() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_probes_the_account_quota() {
-    use std::os::unix::fs::PermissionsExt;
     let stage = Stage::new("quota");
     populate(&stage.root);
     // It comes first in PATH, so no client of this machine is run.
     let claude = stage.root.join("bin/claude");
     let answer = r#"read -r line; echo '{"type":"control_response","response":{"request_id":"init","subtype":"success"}}'; read -r line; echo '{"type":"control_response","response":{"request_id":"usage","subtype":"success","response":{}}}'"#;
     write(claude.clone(), &format!("#!/bin/sh\n{answer}\n"));
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    files::permit(&claude, 0o755);
     let app = stage.app_searching(&claude.parent().unwrap().to_string_lossy());
     app.enroll_local("bootstrap", "host").await.unwrap();
     hub(&stage.origin, "/__usage");

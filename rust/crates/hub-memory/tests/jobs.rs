@@ -478,8 +478,8 @@ async fn any_queue_is_claimed_in_the_order_of_1_0_3() {
     compare("random", Value::Array(steps)).await;
 }
 
-const INDEX_JOB: &str = "INSERT INTO jobs(id,kind,dedupe_key) \
-                         VALUES('i1','index_entities','entity-index:model')";
+const INDEX_JOB: &str = "INSERT INTO jobs(id,kind,dedupe_key,available_at) \
+                         VALUES('i1','index_entities','entity-index:model','2025-01-01T00:00:00.000Z')";
 const EXPIRE: &str = "UPDATE jobs SET lease_until='2025-01-01T00:00:00.000Z'";
 const JOBS: &str = "SELECT id,state,attempts,lease_owner,error,progress->>'stage' AS stage FROM \
                     jobs ORDER BY id";

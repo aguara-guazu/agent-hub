@@ -585,3 +585,27 @@ async fn work_in_course_counts_as_busy_and_holds_a_close() {
     db.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Turning the module off waits for the cycle in course, as 1.0.3, and closes the resident teams.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_turned_off_lets_the_cycle_in_course_end() {
+    let (world, assistants, db, folder) = following("switched").await;
+    let hold = Arc::new(Semaphore::new(0));
+    *world.hold.lock().unwrap() = Some(hold.clone());
+    assistants.start();
+    until(|| world.held.load(Ordering::SeqCst) == 1).await;
+
+    world.off.lock().unwrap().insert("assistants".to_owned());
+    let switching = assistants.clone();
+    let switching =
+        tokio::spawn(async move { switching.modules_changed(ModuleId::Assistants).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!switching.is_finished());
+    hold.add_permits(1);
+    switching.await.unwrap().unwrap();
+    assert_eq!(assistants.busy().await.unwrap().work, 0);
+    assert!(!world.closed.lock().unwrap().is_empty());
+    assistants.close().await.unwrap();
+    db.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}

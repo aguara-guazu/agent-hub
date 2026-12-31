@@ -89,7 +89,9 @@ pub fn plain(answers: impl IntoIterator<Item = String>, shared: bool) -> Vec<Str
         Regex::new(concat!(
             r"(?<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)",
             r"|(?<id>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})",
-            r"|(?<hash>\b[0-9a-f]{64}\b|(?<=guidance_version\W{1,5})[0-9a-f]{16}|(?<=delivery_id\W{1,5})[0-9a-f-]{36})|(?<token>ahd_[\w-]{43}|(?<=code_challenge=)[\w-]{43}|(?<=\bstate\W{1,3})[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
+            // A batch of notices is named after its members, and they have identifiers of chance.
+            r#"|(?<batch>(?<="(?:delivery_)?id":"|notice=)[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"#,
+            r"|(?<hash>\b[0-9a-f]{64}\b|(?<=guidance_version\W{1,5})[0-9a-f]{16})|(?<token>ahd_[\w-]{43}|(?<=code_challenge=)[\w-]{43}|(?<=\bstate\W{1,3})[\w-]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)",
         ))
         .unwrap()
     });
@@ -180,6 +182,9 @@ impl Engines for Nobody {
     }
     fn cancel(&self, _: LocalModel) -> Reply<'_, JsValue> {
         Box::pin(async { absent() })
+    }
+    fn unload(&self, _: LocalModel) -> Reply<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
     fn program<'a>(&'a self, _: Program, _: &'a Cancel) -> Reply<'a, JsValue> {
         Box::pin(async { absent() })

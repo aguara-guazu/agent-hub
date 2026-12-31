@@ -3,7 +3,7 @@
 const { readFileSync, writeFileSync } = require("node:fs")
 const { join } = require("node:path")
 
-const args = process.argv.slice(2)
+const args = process.argv.slice(3)
 let prompt = ""
 process.stdin.on("data", (piece) => { prompt += piece })
 process.stdin.on("end", () => {

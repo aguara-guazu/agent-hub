@@ -1,11 +1,12 @@
 //! The terminal of the assistants against 1.0.3, through the host of the programs: how each client
 //! is started, what it is told and what is made of its output. Needs `node` and the compiled
 //! packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
+
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -18,14 +19,6 @@ use serde_json::{Value, json};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-fn node_folder() -> String {
-    let found = Command::new("node")
-        .args(["-p", "require('node:path').dirname(process.execPath)"])
-        .output()
-        .unwrap();
-    String::from_utf8(found.stdout).unwrap().trim().to_owned()
 }
 
 fn schema() -> Value {
@@ -466,21 +459,21 @@ async fn turns_of_the_terminal_match() {
     let (programs, work) = (folder.join("programs"), folder.join("work"));
     std::fs::create_dir_all(&programs).unwrap();
     std::fs::create_dir_all(&work).unwrap();
-    let (programs, work) = (
-        programs.canonicalize().unwrap(),
-        work.canonicalize().unwrap(),
-    );
+    let [programs, work] = [programs, work].map(|it| hub_js::path::realpath_sync(&it).unwrap());
     // Every client is the stand-in: the ones of the person are never found first.
+    let client = programs.join("client.cjs");
+    std::fs::copy(fixtures().join("assistant-terminal-cli.cjs"), &client).unwrap();
     for name in ["claude", "codex", "kiro-cli", "opencode"] {
-        let program = programs.join(name);
-        std::fs::copy(fixtures().join("assistant-terminal-cli.cjs"), &program).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stand_in::stand_in(&programs, name, &client);
     }
-    let path = format!("{}:{}:/usr/bin:/bin", programs.display(), node_folder());
-    let environment = json!({
-        "PATH": path, "HOME": programs, "CLAUDECODE": "1", "CLAUDE_CODE_EFFORT_LEVEL": "low",
-        "ORCA_OWN": "x", "AGENTHUB_OWN": "x", "ELECTRON_RUN_AS_NODE": "1", "KEPT": "propio",
+    let mut environment = json!({
+        "PATH": stand_in::search_path(&programs).to_str(), "CLAUDECODE": "1",
+        "CLAUDE_CODE_EFFORT_LEVEL": "low", "ORCA_OWN": "x", "AGENTHUB_OWN": "x",
+        "ELECTRON_RUN_AS_NODE": "1", "KEPT": "propio",
     });
+    for (name, value) in stand_in::of_the_system(&programs, &std::env::temp_dir()) {
+        environment[name.to_str().unwrap()] = json!(value.to_str());
+    }
     let turns = turns(&work);
     let file = folder.join("steps.json");
     let steps = json!({ "environment": environment, "turns": turns });

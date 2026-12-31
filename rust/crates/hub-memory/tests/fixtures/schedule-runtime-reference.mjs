@@ -64,6 +64,7 @@ const runtime = new ScheduleRuntime({
     async engine() { return fake.engine === undefined ? null : fake.engine },
     async run(input) {
       seen.push(["synthesize", input.system, input.content, input.schema])
+      if (fake.synthesis?.hang) await new Promise((_, reject) => input.signal.addEventListener("abort", () => reject(input.signal.reason), { once: true }))
       if (fake.synthesis?.fail) throw failed(fake.synthesis.fail)
       // The engine of 1.0.3 refuses an answer that does not meet the schema before the clock sees it.
       if (typeof fake.synthesis?.value?.summary !== "string") throw failed("invalid_answer")
@@ -116,7 +117,17 @@ for (const step of JSON.parse(readFileSync(steps, "utf8"))) {
     if (step.run === "start") await runtime.start()
     else {
       if (step.run === "restart") await runtime.reconcileOrphans()
-      await runtime.tick()
+      const ticking = runtime.tick()
+      if (step.off) {
+        const limit = Real.now() + 20000
+        while (!seen.some((entry) => entry[0] === "synthesize")) {
+          if (Real.now() > limit) throw new Error("no synthesis started")
+          await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        off.add(step.off)
+        runtime.modulesChanged()
+      }
+      await ticking
     }
     await runtime.idle()
     await new Promise((resolve) => setTimeout(resolve, 20))
