@@ -15,7 +15,9 @@ mod probe;
 mod probe {
     pub fn run(_: &tauri::WebviewWindow) {}
 }
+mod question;
 mod shell;
+mod studio;
 mod surface;
 mod system;
 mod window;

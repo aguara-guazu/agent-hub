@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub enum Moment {
     Woke,
     /// macOS and Windows.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Unlocked,
     /// Windows. The process is ended when what is told returns.
     #[cfg_attr(not(windows), allow(dead_code))]

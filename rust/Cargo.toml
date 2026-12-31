@@ -11,6 +11,7 @@ publish = false
 
 # Exact versions, shared by every crate. Member manifests reference them with `workspace = true`.
 [workspace.dependencies]
+hub-capture = { path = "crates/hub-capture" }
 hub-fleet = { path = "crates/hub-fleet" }
 hub-gateway = { path = "crates/hub-gateway" }
 toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
@@ -82,21 +83,30 @@ zstd = "=0.13.3"
 # The app with windows. Tauri, its tools and its plugins move together.
 arboard = { version = "=3.7.0", default-features = false }
 block2 = "=0.6.2"
+cpal = "=0.18.2"
 gtk = "=0.19.0"
 keepawake = "=0.6.1"
 notify-rust = "=4.19.1"
 objc2 = "=0.6.5"
 objc2-app-kit = "=0.3.2"
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
+objc2-core-audio = "=0.3.2"
+objc2-core-audio-types = "=0.3.2"
+objc2-core-foundation = "=0.3.2"
+objc2-core-media = "=0.3.2"
+objc2-screen-capture-kit = "=0.3.2"
 objc2-user-notifications = "=0.3.2"
 open = "=5.4.5"
+opus = "=0.4.0"
 rfd = { version = "=0.18.0", default-features = false, features = ["common-controls-v6", "gtk3"] }
+rubato = "=5.1.1"
 sys-locale = "=0.3.2"
 tauri = { version = "=2.13.1", features = ["image-png", "tray-icon"] }
 tauri-build = "=2.8.1"
 tauri-plugin-global-shortcut = "=2.4.1"
 tauri-plugin-single-instance = "=2.5.5"
 tauri-winrt-notification = "=0.9.0"
-zbus = "=6.11.1"
+zbus = { version = "=5.19.2", default-features = false, features = ["async-io", "blocking-api"] }
 
 [workspace.lints.rust]
 # Native bindings opt out in their own module.

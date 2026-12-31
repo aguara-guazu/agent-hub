@@ -19,6 +19,8 @@
     const core = await hub.getCoreStatus()
     if (!before) {
       const heard = []
+      const recordings = []
+      hub.onRecordingChanged(status => recordings.push(status.enabled))
       hub.onCoreStateChanged(status => heard.push(status.state))
       const session = await hub.getSession()
       const language = await hub.getLanguage()
@@ -39,6 +41,17 @@
         unknown: await failure(invoke("bridge", { name: "other", args: [] })),
         refused: await failure(invoke("plugin:app|version")).then(({ value }) => value === undefined),
         outside: await failure(hub.syncNow()),
+        recording: [
+          await hub.setRecordingEnabled(true).then(hub.getRecordingStatus),
+          await hub.setRecordingEnabled(false).then(hub.getRecordingStatus).then(status => status.enabled),
+          await hub.startRecording("none").then(status => status.phase),
+          await hub.stopRecording().then(status => status.phase),
+          await hub.dismissRecordingOffer("none").then(status => status.offers),
+          await hub.chooseRecordingCalendar("none", null).then(status => status.calendar === undefined),
+          (await failure(hub.setRecordingEnabled("yes"))).message,
+          recordings.at(-1),
+        ],
+        question: await invoke("bridge", { name: "probe", args: ["question"] }),
         opens: window.open("file:///etc/hosts"),
         api: await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status),
       }

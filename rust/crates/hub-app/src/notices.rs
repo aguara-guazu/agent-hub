@@ -2,9 +2,18 @@
 
 pub type Click = Box<dyn Fn() + Send + Sync>;
 
+/// What was shown, and can be taken away.
+pub struct Shown(system::Id);
+
+impl Shown {
+    pub fn close(self) {
+        system::close(self.0);
+    }
+}
+
 /// An error means that it is not shown.
-pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<(), String> {
-    system::show(title, body, click)
+pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<Shown, String> {
+    system::show(title, body, click).map(Shown)
 }
 
 /// Before the first one.
@@ -23,7 +32,9 @@ mod system {
     use objc2::rc::Retained;
     use objc2::runtime::{Bool, ProtocolObject};
     use objc2::{AnyThread, define_class, msg_send};
-    use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString, NSUUID};
+    use objc2_foundation::{
+        NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSString, NSUUID,
+    };
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
         UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
@@ -101,7 +112,18 @@ mod system {
         std::mem::forget(listener);
     }
 
-    pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<(), String> {
+    pub type Id = String;
+
+    pub fn close(id: Id) {
+        let ids = NSArray::from_retained_slice(&[NSString::from_str(&id)]);
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        center.removePendingNotificationRequestsWithIdentifiers(&ids);
+        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+        let mut clicks = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
+        clicks.retain(|(known, _)| *known != id);
+    }
+
+    pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<Id, String> {
         if !has_center() {
             return Err("this process is not an app of the system".to_owned());
         }
@@ -130,7 +152,7 @@ mod system {
                 UNAuthorizationOptions::Alert,
                 &allowed,
             );
-        Ok(())
+        Ok(id.to_string())
     }
 }
 
@@ -143,7 +165,12 @@ mod system {
     /// `appId`: the shortcut of the installer carries it, and Windows asks for it.
     const APP: &str = "io.craftech.agenthub";
 
-    pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<(), String> {
+    /// The library does not name what it shows: it stays until the person or Windows removes it.
+    pub struct Id;
+
+    pub fn close(_: Id) {}
+
+    pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<Id, String> {
         let mut toast = Toast::new(APP).title(title).text1(body);
         if let Some(click) = click {
             toast = toast.on_activated(move |_| {
@@ -151,17 +178,38 @@ mod system {
                 Ok(())
             });
         }
-        toast.show().map_err(|error| error.to_string())
+        toast.show().map(|()| Id).map_err(|error| error.to_string())
     }
 }
 
 #[cfg(target_os = "linux")]
 mod system {
+    use std::sync::{Arc, OnceLock};
+
     use notify_rust::Notification;
 
     use super::Click;
 
-    pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<(), String> {
+    /// The one that the bus gave, once it did.
+    pub type Id = Arc<OnceLock<u32>>;
+
+    pub fn close(id: Id) {
+        let Some(id) = id.get().copied() else {
+            return;
+        };
+        // It waits for the answer of the bus.
+        let closing = std::thread::Builder::new().name("notification".to_owned());
+        let _ = closing.spawn(move || {
+            const NAME: &str = "org.freedesktop.Notifications";
+            let bus = zbus::blocking::Connection::session();
+            let _ = bus.and_then(|bus| {
+                let place = "/org/freedesktop/Notifications";
+                bus.call_method(Some(NAME), place, Some(NAME), "CloseNotification", &id)
+            });
+        });
+    }
+
+    pub fn show(title: &str, body: &str, click: Option<Click>) -> Result<Id, String> {
         let mut notification = Notification::new();
         notification
             .appname(crate::facts::APP_NAME)
@@ -171,12 +219,15 @@ mod system {
         if click.is_some() {
             notification.action("default", "default");
         }
+        let id = Id::default();
+        let given = id.clone();
         // It asks the bus and waits for its answer, and then for the click.
         let shown = std::thread::Builder::new().name("notification".to_owned());
         let shown = shown.spawn(move || {
             let Ok(shown) = notification.show() else {
                 return;
             };
+            let _ = given.set(shown.id());
             if let Some(click) = click {
                 shown.wait_for_action(|action| {
                     if action == "default" {
@@ -185,6 +236,6 @@ mod system {
                 });
             }
         });
-        shown.map(|_| ()).map_err(|error| error.to_string())
+        shown.map(|_| id).map_err(|error| error.to_string())
     }
 }

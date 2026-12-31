@@ -83,6 +83,11 @@ impl Facts {
         })
     }
 
+    /// The memory of the core.
+    pub fn memory_dir(&self) -> PathBuf {
+        folder("AGENTHUB_MEMORY_DIR").unwrap_or_else(|| self.state_dir.join("memory"))
+    }
+
     pub fn argument(&self, name: &str) -> bool {
         self.arguments.iter().any(|argument| argument == name)
     }

@@ -1,0 +1,31 @@
+[package]
+name = "hub-capture"
+description = "Records the two sides of a call: the microphone and what the computer plays."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hub-desktop.workspace = true
+opus.workspace = true
+rubato.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cpal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-av-foundation = { workspace = true, features = ["AVCaptureDevice", "AVMediaFormat", "block2"] }
+objc2-core-audio.workspace = true
+objc2-core-audio-types.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-media.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSDictionary", "NSProcessInfo", "NSUUID", "NSValue"] }
+objc2-screen-capture-kit.workspace = true
+
+[lints]
+workspace = true

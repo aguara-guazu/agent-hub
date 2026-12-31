@@ -18,6 +18,7 @@ use hub_desktop::modules::agents::ClaudeSession;
 use hub_desktop::modules::assistants::AssistantNotices;
 use hub_desktop::modules::schedules::awake::Blocker;
 use hub_desktop::modules::schedules::{Parts, Schedules};
+use hub_desktop::modules::transcriptions::{self, Recordings, Source};
 use hub_desktop::modules::{Host, Notice};
 use hub_desktop::navigation::Navigation;
 use hub_desktop::pending_restarts::{self, PendingRestarts, Question};
@@ -36,7 +37,7 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt as _;
 
 use crate::downloads::Places;
 use crate::facts::{self, APP_NAME, Facts};
-use crate::notices::{self, Click};
+use crate::notices::{self, Click, Shown};
 use crate::power::Moment;
 use crate::{dialogs, window};
 
@@ -55,6 +56,7 @@ struct Feeds {
     schedules: Schedules,
     assistants: Arc<AssistantNotices>,
     claude: ClaudeSession,
+    recordings: Recordings,
 }
 
 pub struct Shell {
@@ -79,6 +81,11 @@ pub struct Shell {
     zoom: AtomicI32,
     /// What the tray shows, so that an open menu is only replaced by another one.
     drawn: Mutex<Option<(Vec<Item>, String)>>,
+    /// What the tray shows of the recordings. They may be locked while they wait for the thread of
+    /// the tray, that does not ask them.
+    pub recording: Mutex<Option<tray::Recording>>,
+    /// The notifications of the recordings.
+    pub told: Mutex<Vec<Shown>>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -89,15 +96,7 @@ impl Shell {
     pub fn new(app: AppHandle, facts: Facts) -> Arc<Self> {
         let version = app.package_info().version.to_string();
         Arc::new_cyclic(|me: &Weak<Self>| {
-            let log = {
-                let me = me.clone();
-                let log: Log = Arc::new(move |line: &str| {
-                    if let Some(shell) = me.upgrade() {
-                        shell.log(line);
-                    }
-                });
-                log
-            };
+            let log = logger(me.clone());
             let locale = system_locale();
             let preference = Preference::read(facts.state_dir.join("language"), locale);
             let texts = Arc::new(Texts::new(preference.language()));
@@ -139,6 +138,8 @@ impl Shell {
                 #[cfg(target_os = "macos")]
                 zoom: AtomicI32::new(0),
                 drawn: Mutex::default(),
+                recording: Mutex::default(),
+                told: Mutex::default(),
             }
         })
     }
@@ -159,9 +160,19 @@ impl Shell {
         let schedules = Schedules::new(Parts {
             host: self.clone(),
             texts: self.texts.clone(),
-            blocker: blocker(),
+            blocker: blocker("Scheduled work"),
             offer,
             now: facts::clock(),
+        });
+        let recordings = Recordings::new(transcriptions::Parts {
+            host: self.clone(),
+            texts: self.texts.clone(),
+            blocker: blocker("Recording"),
+            now: facts::clock(),
+            log: self.logger(),
+            version: self.app.package_info().version.to_string(),
+            folder: self.facts.state_dir.join("recordings"),
+            memory: self.facts.memory_dir(),
         });
         let consumer = uuid::Uuid::new_v4().to_string();
         let _ = self.feeds.set(Feeds {
@@ -169,6 +180,7 @@ impl Shell {
             schedules,
             assistants: Arc::new(AssistantNotices::new(self.clone(), consumer)),
             claude: ClaudeSession::new(self.clone(), self.texts.clone()),
+            recordings,
         });
     }
 
@@ -178,6 +190,14 @@ impl Shell {
 
     pub fn restarts(&self) -> Option<Arc<PendingRestarts>> {
         self.feeds.get().map(|feeds| feeds.restarts.clone())
+    }
+
+    pub fn recordings(&self) -> Option<&Recordings> {
+        self.feeds.get().map(|feeds| &feeds.recordings)
+    }
+
+    pub fn logger(&self) -> Log {
+        logger(self.me.clone())
     }
 
     pub fn log(&self, line: &str) {
@@ -206,7 +226,7 @@ impl Shell {
             .is_none_or(|desktop| desktop.windows_may_close())
     }
 
-    fn is_leaving(&self) -> bool {
+    pub fn leaves(&self) -> bool {
         self.desktop().is_none_or(|desktop| desktop.quitting())
     }
 
@@ -249,7 +269,7 @@ impl Shell {
     }
 
     pub fn show_window(&self) {
-        let Some(window) = self.window().filter(|_| !self.is_leaving()) else {
+        let Some(window) = self.window().filter(|_| !self.leaves()) else {
             return;
         };
         if window.is_minimized().unwrap_or(false) {
@@ -310,7 +330,7 @@ impl Shell {
         self.navigation.detach();
     }
 
-    fn open_route(&self, route: &str) {
+    pub fn open_route(&self, route: &str) {
         let accepted = self.navigation.request(route);
         let how = if !accepted {
             "ruta no permitida"
@@ -387,6 +407,7 @@ impl Shell {
                     return;
                 };
                 feeds.schedules.wake();
+                feeds.recordings.woke(moment == Moment::Woke);
                 if moment == Moment::Woke {
                     let assistants = feeds.assistants.clone();
                     tauri::async_runtime::spawn(async move { assistants.poll().await });
@@ -517,9 +538,14 @@ impl Shell {
                 .restarts()
                 .is_some_and(|restarts| restarts.is_pending()),
             quit_status,
-            recording: None,
+            recording: lock(&self.recording).clone(),
         };
         let items = tray::menu(&view, &self.texts);
+        #[cfg(target_os = "macos")]
+        let mark = match view.recording {
+            Some(tray::Recording { title: Some(_), .. }) => "●",
+            _ => "",
+        };
         let mut drawn = lock(&self.drawn);
         let now = Some((items, tooltip));
         if *drawn == now {
@@ -528,6 +554,8 @@ impl Shell {
         *drawn = now;
         if let Some((items, tooltip)) = &*drawn {
             let shown = self.menu(items).and_then(|menu| tray.set_menu(Some(menu)));
+            #[cfg(target_os = "macos")]
+            let shown = shown.and_then(|()| tray.set_title(Some(mark)));
             if let Err(error) = shown.and_then(|()| tray.set_tooltip(Some(tooltip))) {
                 self.log(&format!("[desktop] bandeja: {error}"));
             }
@@ -564,7 +592,18 @@ impl Shell {
             Action::RecordingStart
             | Action::RecordingStop
             | Action::RecordingWindow
-            | Action::RecordingTab => {}
+            | Action::RecordingTab => {
+                if let Some(recordings) = self.recordings().cloned() {
+                    tauri::async_runtime::spawn(async move {
+                        match action {
+                            Action::RecordingStart => recordings.record().await,
+                            Action::RecordingWindow => recordings.read_names(Source::Window).await,
+                            Action::RecordingTab => recordings.read_names(Source::Tab).await,
+                            _ => drop(recordings.stop().await),
+                        }
+                    });
+                }
+            }
         }
         // The system already changed the mark of the choice, whatever came of it.
         *lock(&self.drawn) = None;
@@ -637,13 +676,13 @@ impl Shell {
         }
     }
 
-    /// `false` when it could not be shown.
-    fn notify(
+    /// `None` when it could not be shown.
+    pub fn notify(
         &self,
         title: &str,
         body: &str,
         clicked: impl Fn(&Self) + Send + Sync + 'static,
-    ) -> bool {
+    ) -> Option<Shown> {
         let shell = self.me.clone();
         let named = title.to_owned();
         let click: Click = Box::new(move || {
@@ -653,10 +692,10 @@ impl Shell {
             }
         });
         match notices::show(title, body, Some(click)) {
-            Ok(()) => true,
+            Ok(shown) => Some(shown),
             Err(error) => {
                 self.log(&format!("[notification] falló: {title}: {error}"));
-                false
+                None
             }
         }
     }
@@ -667,12 +706,20 @@ impl Shell {
     }
 }
 
-fn blocker() -> Blocker {
-    Arc::new(|| {
+fn logger(shell: Weak<Shell>) -> Log {
+    Arc::new(move |line: &str| {
+        if let Some(shell) = shell.upgrade() {
+            shell.log(line);
+        }
+    })
+}
+
+fn blocker(reason: &'static str) -> Blocker {
+    Arc::new(move || {
         let mut awake = keepawake::Builder::default();
         awake
             .idle(true)
-            .reason("Scheduled work")
+            .reason(reason)
             .app_name(APP_NAME)
             .app_reverse_domain("io.craftech.agenthub");
         // Without it the computer sleeps when it would, and the work waits.
@@ -713,6 +760,7 @@ impl Host for Shell {
     fn show(&self, notice: Notice) -> bool {
         let Notice { title, body, route } = notice;
         self.notify(&title, &body, move |shell| shell.open_route(&route))
+            .is_some()
     }
 }
 
@@ -790,14 +838,19 @@ impl Modules for Shell {
         feeds.schedules.start();
         feeds.assistants.start();
         feeds.claude.start();
+        feeds.recordings.start();
     }
 
     fn recording(&self) -> bool {
-        false
+        self.recordings().is_some_and(Recordings::is_active)
     }
 
     fn stop_recording(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            if let Some(recordings) = self.recordings() {
+                recordings.leave().await;
+            }
+        })
     }
 
     fn close(&self) {
