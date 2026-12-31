@@ -55,6 +55,8 @@ pub(crate) enum DiscoveryEvent {
         topic: [u8; 32],
         /// Which join of the topic found it.
         join: u64,
+        /// Whether the lookup was made because a connection was lost.
+        after_loss: bool,
     },
     RefreshComplete {
         topic: [u8; 32],
@@ -109,6 +111,8 @@ pub(crate) async fn run_discovery(
     let mut failures: u32 = 0;
     // Recovery lookups left to make, see [`RECOVERY_LOOKUPS`].
     let mut recovery_lookups = 0;
+    // Whether a lost connection asked for the refresh about to be made.
+    let mut after_loss = false;
 
     // Ends when the topic is left, or without word when the swarm is dropped.
     let left = loop {
@@ -118,7 +122,9 @@ pub(crate) async fn run_discovery(
         let (problems, empty_lookup) = tokio::select! {
             biased;
             left = &mut cancel_rx => break left.is_ok(),
-            result = do_refresh(&config, &dht, &key_pair, &relay_addresses, &event_tx) => result,
+            result = do_refresh(
+                &config, &dht, &key_pair, &relay_addresses, after_loss, &event_tx,
+            ) => result,
         };
 
         let (delay, table_empty) = if problems.is_empty() {
@@ -165,12 +171,12 @@ pub(crate) async fn run_discovery(
             }
         };
 
-        tokio::select! {
+        after_loss = tokio::select! {
             biased;
             left = &mut cancel_rx => break left.is_ok(),
-            _ = refresh_rx.recv() => {}
-            _ = wait_before_refresh(&dht, delay, table_empty) => {}
-        }
+            _ = refresh_rx.recv() => true,
+            _ = wait_before_refresh(&dht, delay, table_empty) => false,
+        };
     };
 
     if left && config.is_server {
@@ -215,6 +221,7 @@ async fn do_refresh(
     dht: &HyperDhtHandle,
     key_pair: &KeyPair,
     relay_addresses: &[Ipv4Peer],
+    after_loss: bool,
     event_tx: &mpsc::UnboundedSender<DiscoveryEvent>,
 ) -> (Vec<String>, bool) {
     let mut problems = Vec::new();
@@ -318,6 +325,7 @@ async fn do_refresh(
                             relay_addresses: peer.relay_addresses,
                             topic: config.topic,
                             join: config.join,
+                            after_loss,
                         });
                     }
                 }
