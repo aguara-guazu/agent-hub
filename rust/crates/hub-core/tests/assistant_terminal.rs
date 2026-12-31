@@ -150,6 +150,33 @@ fn turns(cwd: &Path) -> Vec<Value> {
     add("claude_code", json!({ "cwd": "relative" }), json!({}));
     add("claude_code", json!({ "session": "no valid" }), json!({}));
 
+    // Lines that only `JSON.parse` and the control sequences of Node read.
+    let raw = |prefix: &str, field: &str| {
+        format!(
+            "{prefix}{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"s1\",{field}}}"
+        )
+    };
+    let deep = format!("\"deep\":{}{}", "[".repeat(200), "]".repeat(200));
+    for line in [
+        raw("", r#""structured_output":{"reply":"corte \ud83d"}"#),
+        raw("", r#""result":"{\"reply\":\"corte \\ud83d\"}""#),
+        raw(
+            "\u{1b}]0;t\u{1b}\\",
+            r#""structured_output":{"reply":"st"}"#,
+        ),
+        raw("\u{1b}]0;t\u{9c}", r#""structured_output":{"reply":"c1"}"#),
+        raw(
+            "\u{1b}[s\u{1b}[u",
+            r#""structured_output":{"reply":"cursor"}"#,
+        ),
+        raw(
+            "",
+            &format!(r#"{deep},"structured_output":{{"reply":"hondo"}}"#),
+        ),
+    ] {
+        add("claude_code", json!({}), json!({ "lines": [line] }));
+    }
+
     let thread = json!({ "type": "thread.started", "thread_id": "t1" });
     let message = json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "{\"reply\":\"c\"}" } });
     let completed =
@@ -473,7 +500,7 @@ async fn turns_of_the_terminal_match() {
     let expected: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| hub_js::parse(line).unwrap().to_serde())
         .collect();
     let ours = ours(&programs, &environment, &turns).await;
     std::fs::remove_dir_all(&folder).unwrap();
