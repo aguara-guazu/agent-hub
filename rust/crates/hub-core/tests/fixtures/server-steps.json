@@ -31,6 +31,7 @@
   ["GET /api/auth/me", null, {"as": "owner", "headers": {"Origin": "http://elsewhere.test"}}],
   ["GET /api/auth/me", null],
   ["GET /api/auth/me/", null, {"as": "owner"}],
+  ["GET /api/auth/providers", null],
   ["GET /API/auth/me", null, {"as": "owner"}],
   ["POST /api/auth/desktop-session", null],
   ["POST /api/auth/desktop-session", null, {"as": "owner"}],
