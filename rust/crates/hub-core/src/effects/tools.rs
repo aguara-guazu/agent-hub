@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use hub_contracts::modules::ModuleId;
-use hub_contracts::run_profiles::{RUN_PROFILE_VERSION, RunProfileKind};
+use hub_contracts::run_profiles::{
+    ProfileEndpoint, ProfileToolRef, RUN_PROFILE_VERSION, RunProfileKind, profile_allows_tool,
+};
 use hub_gateway::policy::args_digest;
 use hub_gateway::runtime::{CallResult, CallTrace};
 use hub_js::JsValue;
@@ -37,6 +39,9 @@ pub trait EffectServers: Send + Sync {
     fn candidates(&self, tools: &[&str]) -> Vec<String>;
 
     fn for_server(&self, server: &str, trace: CallTrace) -> Arc<dyn EffectTools>;
+
+    /// Whether a server the identity admits publishes every one of `tools`, even turned off.
+    fn published(&self, tools: &[&str]) -> bool;
 }
 
 /// The servers of the catalog of the person.
@@ -52,6 +57,36 @@ impl EffectServers for Catalog {
 
     fn for_server(&self, server: &str, trace: CallTrace) -> Arc<dyn EffectTools> {
         Arc::new(ServerTools::new(self.0.clone(), server.to_owned(), trace))
+    }
+
+    fn published(&self, tools: &[&str]) -> bool {
+        let owner = self.0.owner();
+        let found = self.0.switches().work(|sql| {
+            for server in sql.servers_of_user(owner)? {
+                let endpoint = ProfileEndpoint {
+                    transport: server.transport.as_str(),
+                    url: &server.url,
+                };
+                let published = sql.tools_of_server(&server.id)?;
+                let admitted = |name: &str| {
+                    published.iter().any(|tool| {
+                        let reference = ProfileToolRef {
+                            memory: false,
+                            tool: &tool.name,
+                            endpoint: Some(endpoint),
+                        };
+                        !tool.quarantined
+                            && profile_allows_tool(IDENTITY, reference)
+                            && hub_js::lower(&tool.name) == hub_js::lower(name)
+                    })
+                };
+                if tools.iter().all(|name| admitted(name)) {
+                    return Ok(true);
+                }
+            }
+            Ok::<_, hub_memory::error::Error>(false)
+        });
+        found.unwrap_or(false)
     }
 }
 
