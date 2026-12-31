@@ -81,6 +81,7 @@ impl Scratch {
     fn new() -> Result<Self, JobFailure> {
         let path = std::env::temp_dir().join(format!("agenthub-media-{}", uuid::Uuid::new_v4()));
         let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&path).map_err(local)?;

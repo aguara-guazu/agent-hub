@@ -30,6 +30,8 @@ fn plain(value: &JsValue) -> Value {
 }
 
 fn mode(path: &Path, bits: u32) {
+    #[cfg(not(unix))]
+    let _ = (path, bits);
     #[cfg(unix)]
     fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(bits)).unwrap();
 }
