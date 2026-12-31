@@ -139,5 +139,6 @@ async fn reads_follow_the_catalog() {
     };
     assert!(reads.of("claude_code").is_empty());
     upstream.close().await;
-    std::fs::remove_dir_all(&folder).unwrap();
+    // Windows keeps the files of a database that is still closing.
+    let _ = std::fs::remove_dir_all(&folder);
 }

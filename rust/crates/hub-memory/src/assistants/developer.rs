@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hub_contracts::ContractError;
 use hub_contracts::schema::{Schema, array, boolean, object, string};
-use hub_js::path::is_absolute;
+use hub_js::path::{is_absolute, resolve};
 use hub_js::{JsValue, utf16_len};
 use hub_store::Database;
 use serde_json::{Map, Value, json};
@@ -118,10 +118,12 @@ async fn git(directory: &Path, args: &[&str], cancel: &Cancel) -> Result<String>
 
 fn resolved(path: &Path) -> Result<PathBuf> {
     real_path(path).map_err(|error| {
+        // Node gives Windows the whole path, with its separators.
+        let told = resolve(path).ok().filter(|_| cfg!(windows));
         let message = match error.kind() {
             std::io::ErrorKind::NotFound => format!(
                 "ENOENT: no such file or directory, realpath '{}'",
-                path.display()
+                told.as_deref().unwrap_or(path).display()
             ),
             _ => error.to_string(),
         };
