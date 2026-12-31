@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{Folder, item, items, plain, saved, steps};
 use hmac::{Hmac, Mac};
 use hub_core::store::Store;
@@ -2044,6 +2046,178 @@ fn both_servers_give_a_turn_its_teams_and_contracts() {
     let different = compare(&asked, ours.0, theirs.0, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// What each stand-in answers when it is asked for its models.
+#[cfg(unix)]
+fn known_programs() -> Value {
+    let claude = json!([{ "value": "opus", "displayName": "Opus", "supportedEffortLevels": ["low", "high"] }]);
+    let listed = json!({ "type": "control_response", "response": { "request_id": "models", "subtype": "success", "response": { "models": claude } } });
+    let codex = json!([{ "model": "gpt", "displayName": "GPT", "isDefault": true, "supportedReasoningEfforts": [{ "reasoningEffort": "low" }] }]);
+    let kiro = json!([{ "id": "model", "currentValue": "auto", "options": [{ "value": "auto", "name": "Auto" }] }]);
+    let answered =
+        |id: u8, result: Value| json!([{ "jsonrpc": "2.0", "id": id, "result": result }]);
+    json!({
+        "claude": [{ "when": "--input-format", "talk": [["initialize", [listed]]] }],
+        "codex": [{ "when": "app-server", "talk": [
+            ["\"initialize\"", [{ "id": 0, "result": {} }]],
+            ["model/list", [{ "id": 1, "result": { "data": codex, "nextCursor": null } }]],
+        ] }],
+        "kiro-cli": [
+            { "when": "acp", "talk": [
+                ["\"initialize\"", answered(0, json!({ "protocolVersion": 1 }))],
+                ["session/new", answered(1, json!({ "sessionId": "sess_1", "configOptions": kiro }))],
+            ] },
+            { "when": "--list-models", "out": [{ "models": [{ "model_id": "auto", "model_name": "Auto" }] }] },
+        ],
+    })
+}
+
+/// The program without the ones of the person: macOS refuses to start anything of Homebrew, of
+/// `/usr/local` or the keychain, but `node`. 1.0.3 looks at processes with `ps`, which has another
+/// owner and so only starts outside a sandbox. Elsewhere the stand-ins come first in the `PATH`.
+#[cfg(unix)]
+fn confined(server: Command) -> Command {
+    if !cfg!(target_os = "macos") {
+        return server;
+    }
+    let node = std::fs::canonicalize(node_says("process.execPath")).unwrap();
+    let profile = format!(
+        "(version 1)(allow default)(deny process-exec* (subpath \"/opt/homebrew\") (subpath \
+         \"/usr/local\") (literal \"/usr/bin/security\"))(allow process-exec* (literal \"{}\"))\
+         (allow process-exec (literal \"/bin/ps\") (with no-sandbox))",
+        node.display()
+    );
+    let mut confined = Command::new("/usr/bin/sandbox-exec");
+    let program = match server.get_program() == std::ffi::OsStr::new(&node_says("process.execPath"))
+    {
+        true => node.into_os_string(),
+        false => server.get_program().to_owned(),
+    };
+    confined.arg("-p").arg(profile).arg(program);
+    confined.args(server.get_args());
+    confined
+}
+
+/// A turn that asks the catalog, plans a team over a repository, launches it and closes it, with
+/// stand-ins of the programs of the agents.
+#[cfg(unix)]
+#[test]
+fn both_servers_form_a_team_from_a_turn() {
+    let pages = Folder::new("team-pages");
+    console(&pages.0);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let worker = fixtures.join("worker.mjs");
+    let run = |server: Command, name: &str| {
+        let folder = Folder::new(name);
+        let folder_path = std::fs::canonicalize(&folder.0).unwrap();
+        let temporary = folder_path.join("tmp");
+        let fake = folder_path.join("fake");
+        let repository = folder_path.join("repository");
+        for made in [&temporary, &fake, &repository] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        stand_in_claude(&temporary);
+        // Asked for its models, each program is `engine.mjs`; for what a member needs, `worker.mjs`.
+        let node = node_says("process.execPath");
+        let engine = fixtures.join("engine.mjs");
+        for program in ["codex", "kiro-cli"] {
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--version*|*--help*|*generate-json-schema*|*auth*) exec \
+                 '{node}' '{}' {program} \"$@\" ;;\nesac\nexec '{node}' '{}' {program} \"$@\"\n",
+                worker.display(),
+                engine.display()
+            );
+            std::fs::write(temporary.join(program), script).unwrap();
+        }
+        let script = serde_json::to_vec(&known_programs()).unwrap();
+        std::fs::write(fake.join("script.json"), script).unwrap();
+        let git = |asked: &[&str]| {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(&repository).env("GIT_CONFIG_GLOBAL", "");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+            let done = git.args(asked).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "uno"]);
+
+        let port = free_port();
+        let mut command = Program::command(confined(server), &folder_path, &pages.0, port);
+        let path = format!("{}:/usr/bin:/bin", temporary.display());
+        command
+            .env("PATH", path)
+            .env("FAKE_DIR", &fake)
+            .env("FAKE_WORKER", &worker)
+            .env("FAKE_ENGINE", &engine)
+            .env("STAND_IN", &fake)
+            .env(
+                "AGENTHUB_OAUTH_REDIRECT_URL",
+                format!("http://127.0.0.1:{port}/oauth/callback"),
+            );
+        let program = Program::attending(command, port);
+        let mut side = Side::new(port, &folder_path);
+        side.enter();
+        let made = json!({ "kind": "project", "title": "Faro", "data": {} });
+        let profile = json!({ "active": true, "roles": ["secretary"], "repository": repository });
+        let asked = [
+            json!(["POST /api/memory/call", { "operation": "create_entity", "input": made }, { "as": "owner", "save": { "faro": "/id" } }]),
+            person(
+                "PUT /api/assistants/projects/{{faro}}",
+                json!({ "version": 0, "config": profile }),
+            ),
+            json!([
+                "SQL INSERT INTO settings(key,value) VALUES('ai','{\"extraction\":\"claude_code\",\"extraction_model\":\"m1\",\"remote_processing_enabled\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                null
+            ]),
+            person(
+                "POST /api/assistants/projects/{{faro}}/chat",
+                json!({ "text": "PRUEBA EQUIPO" }),
+            ),
+        ];
+        let seen: Vec<String> = asked
+            .iter()
+            .map(|step| side.ask(&JsValue::from(step)))
+            .collect();
+        program.leave();
+        let told = std::fs::read_to_string(folder_path.join("told")).unwrap_or_default();
+        // The ids of the workspaces have the path inside.
+        let workspace = Regex::new(r"(?<=virtual:)[\w-]{20,}").unwrap();
+        let told = workspace.replace_all_with(&told, |found| {
+            let path = URL_SAFE_NO_PAD.decode(&told[found.range()]).unwrap();
+            String::from_utf8(path).unwrap()
+        });
+        let told = told.replace(folder_path.to_str().unwrap(), "FOLDER");
+        let logs: Vec<String> = std::fs::read_dir(&fake)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        (seen, told, logs)
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "team-theirs"));
+        (run(ours(), "team-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("TEAM_TRACE") {
+        let trace = format!(
+            "{}\n--\n{}\n== told\n{}--\n{}== files\n{:?}\n{:?}",
+            ours.0.join("\n"),
+            theirs.0.join("\n"),
+            ours.1,
+            theirs.1,
+            ours.2,
+            theirs.2
+        );
+        std::fs::write(kept, trace).unwrap();
+    }
+    let states = theirs.1.matches(r#"\"state\":\"launched\""#).count();
+    assert!(states > 0, "nothing was launched: {}", theirs.1);
+    // The member of the team was started on both sides.
+    for (_, _, files) in [&ours, &theirs] {
+        assert!(files.iter().any(|name| name == "claude.begun"), "{files:?}");
+    }
+    let lines = |text: &str| plain(text.lines().map(str::to_owned), false);
+    assert_eq!(lines(&ours.1), lines(&theirs.1));
 }
 
 /// What the programs of the computer tell of their quota and of what they used, who reads it, and
