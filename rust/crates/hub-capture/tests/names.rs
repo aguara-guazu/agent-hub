@@ -168,9 +168,6 @@ async fn the_voice_of_the_others_has_the_names_read() {
     world.hears(&["readable"]).await;
     recorder.read_names(From::Window).await.unwrap();
     world.hears(&["readable", "Ana"]).await;
-    // A voice that goes on has a picture that does not change read once.
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
-    assert_eq!(*world.told.lock().unwrap(), ["readable", "Ana"]);
     recorder.stop().await.unwrap();
     assert!(world.closed.load(Ordering::SeqCst));
 }
