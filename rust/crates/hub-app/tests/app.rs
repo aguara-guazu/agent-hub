@@ -15,8 +15,51 @@ struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // What a run that did not end left is read afterwards.
+        if !self.0.join(STALLED).exists() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
+}
+
+/// Where a run that did not end in time keeps what it was doing.
+const STALLED: &str = "stalled";
+
+/// The stacks of the programs of a run, their processes, the log of the app and the steps of the
+/// page, taken while they still run.
+fn keep_stalled(folder: &Path, app: u32) {
+    let kept = folder.join(STALLED);
+    std::fs::create_dir_all(&kept).unwrap();
+    let listed = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,stat=,etime=,%cpu=,command="])
+        .output();
+    let listed = listed.map(|it| String::from_utf8_lossy(&it.stdout).into_owned());
+    let listed = listed.unwrap_or_default();
+    let own = folder.to_string_lossy();
+    let ours: Vec<&str> = listed
+        .lines()
+        .filter(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<u32>);
+            let (pid, parent) = (ids.next(), ids.next());
+            line.contains(own.as_ref()) || pid == Some(Ok(app)) || parent == Some(Ok(app))
+        })
+        .collect();
+    std::fs::write(kept.join("ps.txt"), ours.join("\n")).unwrap();
+    #[cfg(target_os = "macos")]
+    for line in &ours {
+        let Some(pid) = line.split_whitespace().next() else {
+            continue;
+        };
+        let file = kept.join(format!("sample-{pid}.txt"));
+        let _ = Command::new("/usr/bin/sample")
+            .args([pid, "3", "-file"])
+            .arg(file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = std::fs::copy(folder.join("data/logs/core.log"), kept.join("app.log"));
+    let _ = std::fs::copy(folder.join("probe.stage"), kept.join("page.txt"));
 }
 
 /// On the computer of a person nothing of its home nor of its programs is reached. `ps` changes of
@@ -140,6 +183,7 @@ fn run(folder: &Path, probe: &Path, arguments: &[&str]) -> Option<i32> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    keep_stalled(folder, app.id());
     app.kill().unwrap();
     app.wait().unwrap();
     None
@@ -155,6 +199,12 @@ fn the_app_opens_its_page_and_ends_in_order() {
     std::fs::write(&probe, include_str!("fixtures/probe.js")).unwrap();
     std::fs::write(probe.with_extension("saved"), "lo que había").unwrap();
     let ended = run(&scratch.0, &probe, &["--updated", "--hidden"]);
+    let stalled = scratch.0.join(STALLED);
+    assert!(
+        !stalled.exists(),
+        "the app did not end in time: {}",
+        stalled.display()
+    );
     let log = std::fs::read_to_string(scratch.0.join("data/logs/core.log")).unwrap_or_default();
     let found = std::fs::read_to_string(probe.with_extension("json"));
     let found: Value = serde_json::from_str(&found.unwrap_or_else(|_| format!("{log:?}"))).unwrap();
@@ -184,6 +234,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
             "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
             "left": 0,
         },
+        "reopen": 0,
         "recording": [
             {
                 "supported": true,
@@ -222,4 +273,77 @@ fn the_app_opens_its_page_and_ends_in_order() {
     ] {
         assert!(!log.contains(failure), "{failure}\n{log}");
     }
+}
+
+#[test]
+#[ignore = "opens the app: it needs a screen, frontend/dist, and agenthub-core and agenthub-daemon built"]
+fn the_app_opens_its_settings_with_every_module_off() {
+    const MODULES: [&str; 9] = [
+        "connections",
+        "agents",
+        "memory",
+        "mcp",
+        "skills",
+        "transcriptions",
+        "schedules",
+        "sharing",
+        "assistants",
+    ];
+    let folder = std::env::temp_dir().join(format!("hub-app-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let scratch = Scratch(std::fs::canonicalize(&folder).unwrap());
+    let probe = scratch.0.join("probe.js");
+    std::fs::write(&probe, include_str!("fixtures/modules.js")).unwrap();
+    let result = probe.with_extension("json");
+    let life = || {
+        let ended = run(&scratch.0, &probe, &["--hidden"]);
+        let log = std::fs::read_to_string(scratch.0.join("data/logs/core.log")).unwrap_or_default();
+        let found = std::fs::read_to_string(&result);
+        let found = found.unwrap_or_else(|_| panic!("no answer, ended {ended:?}\n{log}"));
+        let found: Value = serde_json::from_str(&found).unwrap();
+        std::fs::remove_file(&result).unwrap();
+        assert_eq!(found["error"], Value::Null, "{found:#}\n{log}");
+        assert_eq!(ended, Some(0), "{log}");
+        assert_eq!(found["core"], "running", "{found:#}");
+        assert_eq!(found["session"], true, "{found:#}");
+        found
+    };
+    let every = |on: bool| {
+        let states = MODULES.map(|module| (module.to_owned(), Value::Bool(on)));
+        Value::Object(states.into_iter().collect())
+    };
+    let first = life();
+    assert_eq!(first["switched"], json!(MODULES.map(|_| 200)), "{first:#}");
+    assert_eq!(first["recording"], json!([true, false]), "{first:#}");
+    assert_eq!(first["modules"], every(false), "{first:#}");
+
+    // It starts with all of them off.
+    let second = life();
+    assert_eq!(second["modules"], every(false), "{second:#}");
+    for module in MODULES {
+        let section = json!({ "checked": "false", "switches": 1 });
+        assert_eq!(second["sections"][module], section, "{module}\n{second:#}");
+    }
+    assert_eq!(second["on"], every(true), "{second:#}");
+    assert_eq!(second["off"], every(false), "{second:#}");
+    assert_eq!(second["recording"], json!([false, true, false]));
+    let core = json!(["#/home", "#/activity", "#/settings"]);
+    assert_eq!(second["sidebar"][0], core, "{second:#}");
+    assert_eq!(second["sidebar"][2], core, "{second:#}");
+    let all = second["sidebar"][1].as_array().unwrap();
+    for destination in [
+        "#/projects",
+        "#/memory",
+        "#/assistants",
+        "#/automations",
+        "#/servers",
+        "#/skills",
+        "#/clients",
+    ] {
+        assert!(
+            all.iter().any(|link| link == destination),
+            "{destination}\n{all:?}"
+        );
+    }
+    assert_eq!(second["status"], 200);
 }

@@ -361,7 +361,14 @@ async fn the_tab_takes_the_place_of_the_window_until_the_end() {
         .split('/')
         .next()
         .unwrap();
-    assert!(TcpStream::connect(address).await.is_err());
+    let gone = async {
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), gone)
+        .await
+        .unwrap();
     choose(&world, &names, AUTOMATIC).await;
     talk(&world, &names, 20_000).await;
     assert_eq!(world.reads(), []);

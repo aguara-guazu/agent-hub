@@ -123,8 +123,7 @@ pub fn hold(
             fs::remove_file(link)?;
         }
     }
-    let host = hub_gateway::platform::host_name();
-    symlink(format!("{host}-{}", std::process::id()), lock)?;
+    symlink(holder(), lock)?;
 
     // In `/tmp`, as the address of a socket takes about a hundred bytes.
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -144,6 +143,23 @@ pub fn hold(
             }
         })?;
     Ok(())
+}
+
+/// This process, as the lock tells it.
+#[cfg(unix)]
+fn holder() -> String {
+    let host = hub_gateway::platform::host_name();
+    format!("{host}-{}", std::process::id())
+}
+
+/// Leaves what [`hold`] took before the app starts again: the new process looks at it while this
+/// one is still ending.
+#[cfg(unix)]
+pub fn release(state_dir: &Path) {
+    let lock = state_dir.join("SingletonLock");
+    if fs::read_link(&lock).is_ok_and(|held| held == Path::new(&holder())) {
+        let _ = fs::remove_file(lock);
+    }
 }
 
 /// Removes the folder of the socket of an earlier holder, when the link says it was one.

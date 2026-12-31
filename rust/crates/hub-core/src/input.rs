@@ -5,7 +5,7 @@ use hub_contracts::catalog::CATALOG_RESTORE_WINDOW_MS;
 use hub_contracts::memory::trimmed;
 use hub_js::{JsString, JsValue};
 use hub_memory::Request;
-use hub_memory::data::{Data, js, object, string};
+use hub_memory::data::{Data, js, string};
 use hub_memory::error::Result;
 use regress::Regex;
 use std::sync::LazyLock;
@@ -180,20 +180,4 @@ pub fn restorable(deleted_at: &str) -> bool {
         return false;
     };
     now - at <= CATALOG_RESTORE_WINDOW_MS as i64
-}
-
-/// What a refusal answers.
-pub fn refusal(error: &ContractError) -> JsValue {
-    let mut answer = Data::new(Some(&object([("detail", js(error.message.as_str()))])));
-    let details = [
-        ("code", &error.code),
-        ("field", &error.field),
-        ("reason", &error.reason),
-    ];
-    for (name, detail) in details {
-        if let Some(detail) = detail.as_deref().filter(|detail| !detail.is_empty()) {
-            answer.set(name, detail);
-        }
-    }
-    answer.into_value()
 }

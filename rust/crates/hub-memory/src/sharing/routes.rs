@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::data::{js, object as value, string as string_of};
 use crate::error::Result;
-use crate::module::{Access, Request, Response, Route};
+use crate::module::{Access, Request, Response, Route, uncached};
 use crate::projects::entities::FOLDER;
 use crate::sharing::network::SETTINGS;
 use crate::sharing::operations::accept;
@@ -140,8 +140,8 @@ pub(crate) async fn handle(
 ) -> Result<Response> {
     match route.path {
         CALL => {
-            let answer = call(store, services, request).await?;
-            Ok(Response::json(200, answer).header("Cache-Control", "no-store"))
+            let answer = call(store, services, request).await;
+            uncached(answer.map(|answer| Response::json(200, answer)))
         }
         HINT => {
             let query = checked(&WAITED, Some(&request.query))?;

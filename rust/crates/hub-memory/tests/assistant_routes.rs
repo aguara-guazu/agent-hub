@@ -25,6 +25,7 @@ use hub_memory::assistants::runtime::{ModelGaps, Wake};
 use hub_memory::assistants::signals::Gh;
 use hub_memory::projects::operations::Tracking;
 use hub_memory::schedules::git::{Git, Probe};
+use hub_memory::service::admission::Admission;
 use hub_memory::sql::write;
 use hub_memory::store::Store;
 use hub_memory::{Cancel, Clock, Error, Module, Reply, Request};
@@ -287,7 +288,8 @@ fn assembled(memory: &Path, world: &Arc<World>) -> (Assistants, Database) {
         teams: world.clone(),
         close,
     };
-    (Assistants::new(store, surroundings), db)
+    let admission = Arc::new(Admission::new(store.context.clone()));
+    (Assistants::new(store, admission, surroundings), db)
 }
 
 async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {

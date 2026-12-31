@@ -44,15 +44,31 @@ pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
                 let _ = std::fs::write(file.with_extension("json"), value.to_string());
             }
         }
+        [Value::String(what), Value::String(step)] if what == "stage" => mark(step),
         [Value::String(what)] if what == "saved" => {
             let saved = saved().and_then(|place| std::fs::read_to_string(place).ok());
             return saved.into();
         }
         [Value::String(what)] if what == "question" => return question(shell).await,
         [Value::String(what)] if what == "picker" => return picker(shell).await,
+        [Value::String(what)] if what == "reopen" => return reopen(shell).await,
         _ => {}
     }
     Value::Null
+}
+
+/// The steps of a run, for a test to say where one stopped.
+fn mark(step: &str) {
+    use std::io::Write as _;
+
+    let Some(file) = file() else {
+        return;
+    };
+    let mut open = std::fs::OpenOptions::new();
+    let opened = open.create(true).append(true);
+    if let Ok(mut steps) = opened.open(file.with_extension("stage")) {
+        let _ = writeln!(steps, "{} {step}", facts::now());
+    }
 }
 
 const SOON: Duration = Duration::from_secs(20);
@@ -202,4 +218,23 @@ async fn picker(shell: &Arc<Shell>) -> Value {
     }
     let left = open();
     json!({ "told": told, "left": left })
+}
+
+/// Opens a window right after the one before it is destroyed, many times, and tells how many of
+/// them are still listed.
+async fn reopen(shell: &Arc<Shell>) -> Value {
+    let open = || {
+        let labels = shell.app.webview_windows().into_keys();
+        labels.filter(|label| label.starts_with("picker-")).count()
+    };
+    for turn in 0..40_u64 {
+        let asked = picker::choose(&shell.app, &shell.texts, Vec::new());
+        // Long enough for the window to exist, and not the same each time.
+        let _ = tokio::time::timeout(Duration::from_millis(40 + turn % 7 * 20), asked).await;
+    }
+    let began = Instant::now();
+    while open() > 0 && began.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    open().into()
 }

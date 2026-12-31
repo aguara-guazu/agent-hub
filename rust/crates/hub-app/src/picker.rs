@@ -20,7 +20,7 @@ use tauri::{
 };
 use tokio::sync::oneshot;
 
-use crate::window::apart;
+use crate::window::{apart, destroy, settled};
 
 const LABEL: &str = "picker-";
 const SCRIPT: &str = include_str!("../pages/picker.js");
@@ -55,7 +55,7 @@ struct Closing(WebviewWindow);
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        let _ = self.0.destroy();
+        destroy(&self.0);
     }
 }
 
@@ -125,9 +125,10 @@ async fn ask<T: Send + 'static>(
 ) -> Option<T> {
     for (label, window) in app.webview_windows() {
         if label.starts_with(LABEL) {
-            let _ = window.destroy();
+            destroy(&window);
         }
     }
+    settled(app).await;
     shown["language"] = match texts.language() {
         Language::Es => "es".into(),
         Language::En => "en".into(),

@@ -3,6 +3,9 @@
 use std::fmt;
 
 use hub_contracts::ContractError;
+use hub_js::JsValue;
+
+use crate::data::{Data, js, object};
 
 /// A refusal reaches whoever asked; a failure of the database keeps its text for the job queue and
 /// the log, and turns into [`ContractError`] at the edge of the module.
@@ -83,4 +86,20 @@ impl From<Error> for ContractError {
             _ => Self::internal(),
         }
     }
+}
+
+/// What a refusal answers.
+pub fn refusal(error: &ContractError) -> JsValue {
+    let mut answer = Data::new(Some(&object([("detail", js(error.message.as_str()))])));
+    let details = [
+        ("code", &error.code),
+        ("field", &error.field),
+        ("reason", &error.reason),
+    ];
+    for (name, detail) in details {
+        if let Some(detail) = detail.as_deref().filter(|detail| !detail.is_empty()) {
+            answer.set(name, detail);
+        }
+    }
+    answer.into_value()
 }

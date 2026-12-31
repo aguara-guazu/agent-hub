@@ -28,6 +28,7 @@ use hub_memory::schedules::ports::{
 };
 use hub_memory::schedules::runtime::{Ports, Runtime};
 use hub_memory::schedules::templates::{CustomSynthesis, Reminder};
+use hub_memory::service::admission::Admission;
 use hub_memory::sql::{json as row_json, read, write};
 use hub_memory::store::Store;
 use hub_memory::{
@@ -320,6 +321,7 @@ fn fill(answers: &[Value], value: &Value) -> Value {
 async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String> {
     let world = Arc::new(World::default());
     let mut context = context(memory, world.clone(), world.clone());
+    let admission = Arc::new(Admission::new(context.clone()));
     context.clock = world.clone();
     let db = context.db.clone();
     let store = Store::new(context);
@@ -341,6 +343,7 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
             processes: world.clone(),
             teams: Some(world.clone()),
             events: Some(world.clone()),
+            admission: Some(admission.clone()),
             owner_id: "owner".into(),
         },
     );
@@ -363,7 +366,7 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
     let modules: Vec<Arc<dyn Module>> = vec![schedules];
     let registry = Registry::new(modules, Arc::new(store), Arc::new(Admitted), || {}).unwrap();
 
-    let (mut lines, mut answers) = (Vec::new(), Vec::new());
+    let (mut lines, mut answers, mut door) = (Vec::new(), Vec::new(), None);
     for step in steps {
         let mut answer = Value::Null;
         world.seen.lock().unwrap().clear();
@@ -374,6 +377,14 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
             write(&db, move |sql| Ok(sql.query(&query, &[]).map(drop)?))
                 .await
                 .unwrap();
+        } else if step["door"] == "closes" {
+            door = Some(admission.close().await.unwrap());
+        } else if step["door"] == "opens" {
+            admission.reopen(&door.take().unwrap()).await.unwrap();
+        } else if step["run"] == "actions" {
+            runtime.kick_actions();
+            runtime.idle().await;
+            answer = json!({ "seen": world.seen.lock().unwrap().clone() });
         } else if let Some(on) = step["automations"].as_bool() {
             let mut off = world.off.lock().unwrap();
             match on {
@@ -635,6 +646,20 @@ fn steps() -> Vec<Value> {
     step(tick());
     step(at("06T06:31:00"));
     step(tick());
+
+    // While the hub leaves for an update what is due waits, and so does what runs each while.
+    let held = step(reminder("n", every(60)));
+    step(
+        json!({ "fake": { "actions": { "attempted": 1, "succeeded": 1 }, "replies": { "gmail": { "expired": 1 } } } }),
+    );
+    step(json!({ "door": "closes" }));
+    step(at("06T07:20:00"));
+    step(tick());
+    step(json!({ "run": "actions" }));
+    step(json!({ "door": "opens" }));
+    step(tick());
+    step(json!({ "fake": { "actions": null, "replies": null } }));
+    step(cancel(&held, 1));
 
     // A module switched off skips the run.
     let guarded = step(reminder("g", every(60)));

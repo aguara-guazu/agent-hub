@@ -22,10 +22,10 @@ use hub_memory::registry::disabled;
 use hub_memory::{Body, Request, Response, Switches};
 
 use crate::hub::Hub;
-pub use crate::input::refusal;
 use crate::input::refuse;
 use crate::session;
 use crate::store::{Agent, Machine, Sql, User};
+pub use hub_memory::error::refusal;
 pub(crate) use oauth::Pending;
 
 pub type Answer = Pin<Box<dyn Future<Output = Result<Response>> + Send>>;

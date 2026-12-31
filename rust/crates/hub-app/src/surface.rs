@@ -109,6 +109,8 @@ impl Shell {
                 return;
             };
             tauri_plugin_single_instance::destroy(&shell.app);
+            #[cfg(unix)]
+            hub_desktop::legacy::release(&shell.facts.state_dir);
             let mut next = std::process::Command::new(shell.facts.opened());
             hub_desktop::appimage::clean(&mut next);
             next.args(arguments)

@@ -110,11 +110,25 @@ impl Source for Rate {
     }
 }
 
-/// Says the same sample in pieces of 20 ms until the recording ends.
+impl World {
+    /// Until it was told `what`, however slow the computer is.
+    async fn hears(&self, what: &[&str]) {
+        let told = || self.told.lock().unwrap().clone();
+        for _ in 0..1_000 {
+            if told().len() >= what.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(told(), what);
+    }
+}
+
+/// Says the same sample in pieces of 20 ms for longer than the recording.
 fn says(sample: f32) -> Input {
     let open = move |line: Line| {
         std::thread::spawn(move || {
-            for _ in 0..150 {
+            for _ in 0..1_000 {
                 std::thread::sleep(Duration::from_millis(20));
                 line.hear(vec![sample; 960]);
             }
@@ -151,11 +165,11 @@ async fn the_voice_of_the_others_has_the_names_read() {
     let world = Arc::new(World::default());
     let recorder = recorder(&world, 0.0, 0.5);
     recorder.start();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(*world.told.lock().unwrap(), ["readable"]);
+    world.hears(&["readable"]).await;
     recorder.read_names(From::Window).await.unwrap();
+    world.hears(&["readable", "Ana"]).await;
     // A voice that goes on has a picture that does not change read once.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
     assert_eq!(*world.told.lock().unwrap(), ["readable", "Ana"]);
     recorder.stop().await.unwrap();
     assert!(world.closed.load(Ordering::SeqCst));

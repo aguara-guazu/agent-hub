@@ -378,7 +378,15 @@ impl Assets {
             state.progress = None;
             tokio::spawn(async move {
                 let downloaded = cancel.or(own.download()).await;
-                let downloaded = downloaded.unwrap_or_else(|| Err(CANCELLED.to_owned()));
+                let downloaded = match downloaded {
+                    Some(downloaded) => downloaded,
+                    None => {
+                        for file in own.files() {
+                            let _ = tokio::fs::remove_file(own.fresh(file)).await;
+                        }
+                        Err(CANCELLED.to_owned())
+                    }
+                };
                 {
                     let mut state = own.state();
                     state.installing = None;
@@ -388,6 +396,11 @@ impl Assets {
             });
         }
         Ok(self.status())
+    }
+
+    /// Where a file is until it is known to be the published one.
+    fn fresh(&self, file: &Asset) -> PathBuf {
+        self.folder.join(format!("{}.download", file.name))
     }
 
     async fn download(&self) -> Result<(), String> {
@@ -402,7 +415,7 @@ impl Assets {
             if digest(&path).await.is_ok_and(|hash| hash == file.sha256) {
                 continue;
             }
-            let fresh = self.folder.join(format!("{}.download", file.name));
+            let fresh = self.fresh(file);
             let arrived = match self.bring(file, &fresh).await {
                 Ok(()) => place(fresh.clone(), path.clone()).await,
                 Err(error) => Err(error),

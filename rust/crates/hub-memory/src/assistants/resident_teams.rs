@@ -22,7 +22,8 @@ use super::sessions::{OpenTeams, TeamTurn};
 use crate::agents::teams::{Errand, Teams, Which};
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
-use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route};
+use crate::module::{Access, Busy, Call, Module, Reply, Request, Response, Route, uncached};
+use crate::service::admission::Admission;
 use crate::store::Store;
 
 const PATH: &str = "/api/assistants/teams/call";
@@ -115,6 +116,7 @@ struct Inner {
     reached: Reached,
     /// By the digest of the bearer.
     grants: Mutex<HashMap<String, Grant>>,
+    admission: Arc<Admission>,
     paused: AtomicBool,
     running: AtomicUsize,
 }
@@ -127,6 +129,7 @@ impl Inner {
     fn available(&self) -> bool {
         let switches = &self.store.context.switches;
         !self.paused.load(Ordering::SeqCst)
+            && !self.admission.is_closed()
             && switches.collaboration()
             && operation_modules("resident_team")
                 .into_iter()
@@ -223,13 +226,19 @@ pub struct ResidentGrants {
 }
 
 impl ResidentGrants {
-    pub fn new(store: Store, backend: Arc<dyn TeamBackend>, reached: Reached) -> Self {
+    pub fn new(
+        store: Store,
+        admission: Arc<Admission>,
+        backend: Arc<dyn TeamBackend>,
+        reached: Reached,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 store,
                 backend,
                 reached,
                 grants: Mutex::default(),
+                admission,
                 paused: AtomicBool::new(false),
                 running: AtomicUsize::new(0),
             }),
@@ -287,11 +296,10 @@ impl ResidentGrants {
         let body = request.body.as_ref().map(JsValue::to_serde);
         let body: Value = parse(&BODY, body.as_ref())?;
         let _running = Running::new(&self.inner.running);
-        let answer = Response::json(200, self.answered(&key, body).await?);
-        Ok(answer.header("cache-control", "no-store"))
+        self.answered(&key, body).await
     }
 
-    async fn answered(&self, key: &str, body: Value) -> Result<JsValue> {
+    async fn answered(&self, key: &str, body: Value) -> Result<Response> {
         let (project, folder) = self.inner.active(key)?;
         let (hub, held) = (Arc::downgrade(&self.inner), key.to_owned());
         let errand = Errand {
@@ -305,7 +313,8 @@ impl ResidentGrants {
         };
         let operation = body["operation"].as_str().unwrap_or_default();
         let backend = &self.inner.backend;
-        backend.call(errand, operation, body["input"].clone()).await
+        let answer = backend.call(errand, operation, body["input"].clone()).await;
+        uncached(answer.map(|answer| Response::json(200, answer)))
     }
 }
 

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::caller::{AgentContext, Caller};
 use crate::cancel::Cancel;
-use crate::error::Error;
+use crate::error::{Error, refusal};
 
 pub type Reply<'a, T, E = ContractError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
@@ -287,6 +287,17 @@ impl Response {
         self.headers.push((name, value.into()));
         self
     }
+}
+
+/// For the routes that forbid caching before their handler runs: a refusal becomes a response that
+/// keeps the header. A failure of the database stays an error.
+pub(crate) fn uncached(result: Result<Response, Error>) -> Result<Response, Error> {
+    let response = match result {
+        Ok(response) => response,
+        Err(Error::Refused(error)) => Response::json(error.status, refusal(&error)),
+        Err(failure) => return Err(failure),
+    };
+    Ok(response.header("Cache-Control", "no-store"))
 }
 
 #[derive(Clone, Debug)]

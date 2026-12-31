@@ -917,6 +917,7 @@ impl Desktop {
             desktop_pid: std::process::id(),
             desktop_started: self.launch.started,
             runtime: Mutex::default(),
+            image: (self.launch.variables)("APPIMAGE"),
             transaction: Arc::new(move || {
                 application
                     .upgrade()

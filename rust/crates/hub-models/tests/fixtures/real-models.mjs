@@ -37,7 +37,9 @@ async function samples() {
   await scene.clone().resize(800, 450, { fit: "cover" }).png().toFile(place("still.png"))
 
   const scan = await page.clone().resize(2000).jpeg({ quality: 88 }).toBuffer()
-  const said = "BT /F 18 Tf 60 740 Td (Summary of the meeting) Tj 0 -30 Td (The team moves the service on Friday.) Tj ET"
+  // The words of the last line are apart only because of where each piece begins.
+  const said = "BT /F 18 Tf 60 740 Td (Summary of the meeting) Tj 0 -30 Td (The team moves the service on Friday.) Tj"
+    + " 0 -30 Td (They beha) Tj 78 0 Td (ve i) Tj 30 0 Td 5 Tc (na) Tj 28 0 Td 0 Tc ( fashion.) Tj ET"
   const objects = [
     "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>",
     "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>", `<</Length ${said.length}>>stream\n${said}\nendstream`,

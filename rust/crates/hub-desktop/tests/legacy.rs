@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Scratch, repository};
-use hub_desktop::legacy::{hold, keep_choices, remove_leftovers, running, seed_script};
+use hub_desktop::legacy::{hold, keep_choices, release, remove_leftovers, running, seed_script};
 
 /// A process of the test, ended with it even when an assertion fails.
 struct Started(Child);
@@ -427,6 +427,14 @@ fn answers_the_second_starts_of_1_0_x_while_it_stays() {
     assert!(!folder.exists());
     assert_eq!(second_start(&state, b"START\x00/\x001\x00app"), "ACK");
     let last = fs::read_link(state.join("SingletonSocket")).unwrap();
+    // The app that starts again does not find itself, and it does not open the door of another one.
+    let program = std::env::current_exe().unwrap();
+    assert!(running(&state, &program));
+    release(&state);
+    assert!(!running(&state, &program));
+    link(&state, "SingletonLock", "elsewhere-1");
+    release(&state);
+    assert!(fs::read_link(state.join("SingletonLock")).is_ok());
     fs::remove_dir_all(last.parent().unwrap()).unwrap();
 }
 

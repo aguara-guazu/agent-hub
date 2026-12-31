@@ -9,7 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use hub_daemon::config::{
-    GATEWAY_RUNTIME_ENV, LoadOptions, System, api_base, gateway_launch, load_config,
+    GATEWAY_IMAGE_ENV, GATEWAY_RUNTIME_ENV, LoadOptions, System, api_base, gateway_launch,
+    load_config,
 };
 use hub_daemon::state::{Credentials, DaemonState, ManagedFiles};
 use hub_daemon::sync::{
@@ -455,6 +456,15 @@ fn the_launch_of_the_bridge_keeps_the_command_of_1_0_2() {
     let image = |name: &str| (name == "APPIMAGE").then(|| "/a/Hub.AppImage".to_owned());
     assert_eq!(
         shown(gateway_launch(&image, Path::new("/tmp/mount/hub"))),
+        json!({ "command": "/a/Hub.AppImage", "args": ["--agenthub-headless"], "env": {} })
+    );
+    let given = |name: &str| match name {
+        GATEWAY_IMAGE_ENV => Some("/a/Hub.AppImage".to_owned()),
+        "APPIMAGE" => Some("/a/Terminal.AppImage".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        shown(gateway_launch(&given, Path::new("/tmp/mount/hub"))),
         json!({ "command": "/a/Hub.AppImage", "args": ["--agenthub-headless"], "env": {} })
     );
 }

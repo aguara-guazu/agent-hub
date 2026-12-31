@@ -741,6 +741,7 @@ impl Side {
                     processes: Arc::new(Nearby::here(&self.place.at("home"))),
                     teams: None,
                     events: None,
+                    admission: None,
                     owner_id: "owner".to_owned(),
                 };
                 let (store, zone) = (self.talk.chat.store.clone(), || "UTC".to_owned());
