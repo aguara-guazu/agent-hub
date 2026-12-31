@@ -14,6 +14,7 @@ pub mod process_identity;
 pub mod session;
 pub mod stop_intent;
 pub mod supervisor;
+pub mod update;
 pub mod upgrade_text;
 
 use std::future::Future;
