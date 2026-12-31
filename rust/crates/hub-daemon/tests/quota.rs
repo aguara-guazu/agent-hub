@@ -486,6 +486,7 @@ async fn the_installed_probes_as_in_1_0_x() {
     let expected = stage.hub.log().await;
     let other = |name: &str| match name {
         "HOME" => Some(switched.to_string_lossy().into_owned()),
+        "USERPROFILE" if cfg!(windows) => Some(switched.to_string_lossy().into_owned()),
         name => env(name),
     };
     let state = DaemonState::new(stage.state("switched-state", "codex_cli"));
@@ -784,7 +785,16 @@ async fn an_oversized_claude_answer_is_invalid() {
     let env: Vec<_> = env.into_iter().map(|(k, v)| (text(k), text(v))).collect();
     let answer = hub_daemon::quota::claude::read_claude_usage(&claude, &root, &env, limit).await;
     assert_eq!(answer.unwrap_err().0, "native_usage_invalid");
-    std::fs::remove_dir_all(root).unwrap();
+    // The program that was ended keeps its folder until it is gone.
+    let mut removed = std::fs::remove_dir_all(&root);
+    for _ in 0..100 {
+        if removed.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        removed = std::fs::remove_dir_all(&root);
+    }
+    removed.unwrap();
 }
 
 #[tokio::test]

@@ -779,8 +779,9 @@ async fn bridges_match_the_reference() {
         // is open, and does not tell it to the hub.
         if cfg!(windows) && ours.len() == theirs.len() + 1 {
             assert_eq!(ours.pop().unwrap()["body"]["event"], "SessionEnd", "{name}");
-            let said = node["output"].as_array_mut().unwrap().pop().unwrap();
-            assert!(said["error"].is_string(), "{name} {said}");
+            let said = node["output"].as_array_mut().unwrap();
+            let failed = said.iter().rposition(|said| said["error"].is_string());
+            said.remove(failed.unwrap_or_else(|| panic!("{name} {said:?}")));
             let kept = node["left"].take();
             let more = kept.as_array().unwrap().len() - rust["left"].as_array().unwrap().len();
             assert_eq!(more, 1, "{name} {kept} {}", rust["left"]);
@@ -1108,13 +1109,12 @@ async fn native_interfaces_match_the_reference() {
                 .collect()
         };
         assert_eq!(received(&ported), wanted_input);
-        // In the runs on Windows 1.0.3 tells other events, without any UserPromptSubmit. The cause
-        // is not known: there only the names are compared, with those of the other systems.
-        let same = |found: &[Value]| match cfg!(windows) {
-            true => assert_eq!(names(found), VISITED),
-            false => assert_eq!((names(found), found), (names(&wanted), &wanted[..])),
-        };
-        same(&found);
+        // In a console of Windows no version tells that the person sent a prompt. The cause is not
+        // known. This one does not have a console: it is as on the other systems.
+        match cfg!(windows) {
+            true => assert_eq!(names(&found), VISITED),
+            false => assert_eq!((names(&found), &found), (names(&wanted), &wanted)),
+        }
         assert_eq!(code, wanted_code);
 
         let binary = base.join(format!("{scenario}-binary"));
@@ -1124,7 +1124,10 @@ async fn native_interfaces_match_the_reference() {
         let code = tokio::task::block_in_place(|| terminal_tui(&binary, &bin, keys, true));
         let found = reported(broker.log().await, &binary);
         assert_eq!(received(&binary), wanted_input);
-        same(&found);
+        // 1.0.3 begins there with a Stop, before the session starts.
+        let early = cfg!(windows) && names(&wanted).first().is_some_and(|name| name == "Stop");
+        let wanted = &wanted[usize::from(early)..];
+        assert_eq!((names(&found), &found[..]), (names(wanted), wanted));
         assert_eq!(code, wanted_code);
     }
     let _ = std::fs::remove_dir_all(base);

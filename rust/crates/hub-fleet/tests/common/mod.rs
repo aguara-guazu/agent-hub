@@ -108,6 +108,24 @@ pub fn heard(folder: &Path, side: &str) -> Value {
     json!([lines, notes])
 }
 
+/// Windows ends a program at once, and what it was told last may be missing in one of the two.
+/// Only the answers to what it asked, at the end, are left out.
+pub fn without_the_last(ours: &mut Value, theirs: &mut Value) {
+    let (Some(ours), Some(theirs)) = (ours[0].as_array_mut(), theirs[0].as_array_mut()) else {
+        return;
+    };
+    let least = ours.len().min(theirs.len());
+    let answers = |line: &Value| {
+        let told = &line["heard"];
+        told["error"].is_object() || told["result"].is_object() || told["response"].is_object()
+    };
+    for lines in [ours, theirs] {
+        if lines.iter().skip(least).all(answers) {
+            lines.truncate(least);
+        }
+    }
+}
+
 /// The first place in which they are not the same.
 pub fn difference(ours: &Value, theirs: &Value, at: &str) -> Option<String> {
     let both = match (ours, theirs) {

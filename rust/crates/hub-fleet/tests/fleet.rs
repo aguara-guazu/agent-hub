@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     difference, environment, fixtures, heard, in_json, is_there, joined, launcher, plain, prepare,
-    processes,
+    processes, without_the_last,
 };
 use hub_fleet::fleet::{Fleet, KiroInfo, Observer, Start, Timing, Unopened};
 use hub_fleet::launch::Environment;
@@ -268,7 +268,11 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     if theirs.to_string().contains("fleet_dispatch_failed") {
         return None;
     }
-    let different = difference(&plain(&ours), &plain(&theirs), "");
+    let (mut ours, mut theirs) = (plain(&ours), plain(&theirs));
+    if cfg!(windows) {
+        without_the_last(&mut ours["heard"], &mut theirs["heard"]);
+    }
+    let different = difference(&ours, &theirs, "");
     different.map(|different| format!("{}: {different}", case.name))
 }
 
