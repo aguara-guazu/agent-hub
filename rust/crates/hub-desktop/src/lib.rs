@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod autostart_offer;
 pub mod clients;
 pub mod command;
+pub mod entry;
 pub mod environment;
 mod error;
 #[cfg(unix)]
@@ -12,6 +13,7 @@ pub mod gateway_runtime;
 pub mod http;
 pub mod hub_stop;
 pub mod i18n;
+pub mod lifecycle;
 pub mod login_item;
 pub mod modules;
 pub mod monitor;

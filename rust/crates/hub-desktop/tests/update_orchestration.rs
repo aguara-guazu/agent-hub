@@ -132,8 +132,8 @@ impl Fake {
 impl Core for Fake {
     fn call(&self, call: Call) -> BoxFuture<'_, Result<Answered, String>> {
         Box::pin(async move {
-            let method = if call.post { "POST" } else { "GET" };
-            self.answer(method, &call.path, call.body).await
+            self.answer(call.method.as_str(), &call.path, call.body)
+                .await
         })
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::hub_stop::{self, Quitting};
-use crate::session::Call;
+use crate::session::{Call, Method};
 use crate::stop_intent::{self, StopIntent};
 use crate::update::apply::Application;
 #[cfg(unix)]
@@ -195,7 +195,7 @@ impl Application {
             .calls
             .call(Call {
                 path: "/api/internal/update-hint/announce".to_owned(),
-                post: true,
+                method: Method::POST,
                 headers: vec![
                     (DRAIN_SECRET_HEADER, setup.drain_secret.expose().to_owned()),
                     ("Content-Type", "application/json".to_owned()),
@@ -348,7 +348,7 @@ impl Application {
         }
         let asked = setup.calls.call(Call {
             path: "/api/modules".to_owned(),
-            post: false,
+            method: Method::GET,
             headers: Vec::new(),
             body: None,
         });
