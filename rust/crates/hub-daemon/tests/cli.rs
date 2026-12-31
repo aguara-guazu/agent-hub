@@ -104,8 +104,15 @@ impl Stage {
         let done = Command::new(&self.node)
             .arg("-e")
             .arg(
-                "fetch(process.argv[1]).then(r => r.json()).then(all => \
-                 all.forEach(one => console.log(one.method + ' ' + one.url)))",
+                // Each report has its own time: the same one again is a retry of a busy client.
+                "fetch(process.argv[1]).then(r => r.json()).then(all => {
+                   const told = new Set()
+                   for (const { method, url, body } of all) {
+                     const one = JSON.stringify([url, body])
+                     if (!body || !told.has(one)) console.log(method + ' ' + url)
+                     told.add(one)
+                   }
+                 })",
             )
             .arg(format!("{}/__log", self.origin))
             .output()
