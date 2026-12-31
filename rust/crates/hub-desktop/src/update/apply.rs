@@ -533,12 +533,15 @@ impl Application {
         let (state_dir, log_file) = (setup.state_dir.clone(), setup.log_file.clone());
         let (update_dir, transaction) = (setup.store.dir.clone(), transaction.clone());
         let executable_name = file_name(&setup.executable);
+        let own = updater::real_bundle_of(&setup.executable)
+            .map(|bundle| Path::new(&bundle).join("Contents/Resources/bin"));
         // It waits for the watchdog to say that it is ready.
         tokio::task::spawn_blocking(move || {
             watchdog::prepare(&Prepare {
                 state_dir: &state_dir,
                 update_dir: &update_dir,
                 transaction: &transaction,
+                own: own.as_deref(),
                 timeout: HEALTH_DEADLINE,
                 log: &log_file,
                 executable_name: &executable_name,

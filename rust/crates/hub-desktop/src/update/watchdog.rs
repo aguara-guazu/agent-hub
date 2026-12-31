@@ -1025,6 +1025,9 @@ pub struct Prepare<'a> {
     pub state_dir: &'a str,
     pub update_dir: &'a Path,
     pub transaction: &'a Transaction,
+    /// `Contents/Resources/bin` of the app that runs. After an update from 1.0.x its watchdog is the
+    /// only one: the copy of that runtime has none that runs by itself.
+    pub own: Option<&'a Path>,
     pub timeout: Duration,
     pub log: &'a Path,
     pub executable_name: &'a str,
@@ -1041,10 +1044,12 @@ pub fn prepare(options: &Prepare<'_>) -> Result<Identity, String> {
     let update_dir = options.update_dir;
     transaction.validate_layout(options.state_dir)?;
     let bin = Path::new(&transaction.paths.runtime_old).join("Contents/Resources/bin");
-    let source = bin.join(BINARY);
-    if !source.is_file() {
-        return Err(format!("el runtime anterior no trae {BINARY}"));
-    }
+    let source = [Some(bin.as_path()), options.own]
+        .into_iter()
+        .flatten()
+        .map(|folder| folder.join(BINARY))
+        .find(|source| source.is_file())
+        .ok_or_else(|| format!("el runtime anterior no trae {BINARY}"))?;
     let words = |error: io::Error| error.to_string();
     let private = |folder: &Path| {
         fs::DirBuilder::new()

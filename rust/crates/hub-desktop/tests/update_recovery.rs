@@ -308,6 +308,17 @@ fn replaced_while_stuck(case: &Case) -> bool {
         && case.extra.is_empty()
 }
 
+/// The exchange that was made and that 1.0.3 leaves without who takes it back: it does not look at
+/// the watchdog in `swap_intent`, and never leaves `ambiguous`.
+fn exchanged_unwatched(case: &Case) -> bool {
+    let unwatched = match case.phase {
+        Some(Phase::SwapIntent) => case.watchdog != "alive",
+        Some(Phase::Ambiguous) => case.watchdog == "dead",
+        _ => false,
+    };
+    unwatched && case.layout == "swapped" && case.running == TO && case.extra.is_empty()
+}
+
 /// A transaction left in `swap_intent` or `ambiguous`, and each condition that is missing to
 /// discard it.
 #[cfg(target_os = "macos")]
@@ -385,22 +396,34 @@ fn discards_an_exchange_that_never_happened() {
         ),
         (
             "the new app recorded",
-            with(|stuck| stuck.opened = "record"),
+            with(|stuck| {
+                stuck.case.phase = Some(Phase::SwapIntent);
+                stuck.opened = "record";
+            }),
             Some("llegó a abrirse"),
         ),
         (
             "a start marker of the new version",
-            with(|stuck| stuck.opened = "new-marker"),
+            with(|stuck| {
+                stuck.case.phase = Some(Phase::SwapIntent);
+                stuck.opened = "new-marker";
+            }),
             Some("llegó a abrirse"),
         ),
         (
             "an unreadable start marker",
-            with(|stuck| stuck.opened = "bad-marker"),
+            with(|stuck| {
+                stuck.case.phase = Some(Phase::SwapIntent);
+                stuck.opened = "bad-marker";
+            }),
             Some("llegó a abrirse"),
         ),
         (
             "a health marker",
-            with(|stuck| stuck.opened = "healthy"),
+            with(|stuck| {
+                stuck.case.phase = Some(Phase::SwapIntent);
+                stuck.opened = "healthy";
+            }),
             Some("llegó a abrirse"),
         ),
     ];
@@ -451,6 +474,7 @@ fn discards_an_exchange_that_never_happened() {
             alive: &|_| case.watchdog == "alive",
             gone: &|_| case.watchdog == "dead",
             no_swap: &|| !stuck.swapping,
+            patience: Duration::ZERO,
             log: &|line| logs.borrow_mut().push(line.to_owned()),
         })
         .unwrap();
@@ -472,6 +496,182 @@ fn discards_an_exchange_that_never_happened() {
                 );
             }
         }
+    }
+}
+
+/// A transaction left in `ambiguous` whose bundles tell how it ended, and each condition that is
+/// missing to go on from there.
+#[cfg(target_os = "macos")]
+#[test]
+fn resolves_what_was_left_without_an_outcome() {
+    #[derive(Clone, Copy)]
+    struct Left {
+        layout: &'static str,
+        running: &'static str,
+        watchdog: &'static str,
+        swapping: bool,
+        opened: bool,
+    }
+    let exchanged = Left {
+        layout: "swapped",
+        running: TO,
+        watchdog: "dead",
+        swapping: false,
+        opened: true,
+    };
+    let undone = Left {
+        layout: "not-swapped",
+        running: FROM,
+        ..exchanged
+    };
+    let mut cases = vec![
+        (
+            "the exchange was made",
+            exchanged,
+            "monitor_without_watchdog",
+        ),
+        (
+            "and the new version never opened",
+            Left {
+                opened: false,
+                ..exchanged
+            },
+            "monitor_without_watchdog",
+        ),
+        ("it was made and undone", undone, "rolled_back_cleaned"),
+        (
+            "the old version runs from the exchanged bundle",
+            Left {
+                running: FROM,
+                ..exchanged
+            },
+            "ambiguous",
+        ),
+        (
+            "the backup is gone",
+            Left {
+                layout: "gone-new",
+                watchdog: "alive",
+                ..exchanged
+            },
+            "ambiguous",
+        ),
+    ];
+    for base in [exchanged, undone] {
+        for watchdog in ["alive", "unknown", "none"] {
+            cases.push((watchdog, Left { watchdog, ..base }, "ambiguous"));
+        }
+        cases.push((
+            "an exchange running",
+            Left {
+                swapping: true,
+                ..base
+            },
+            "ambiguous",
+        ));
+    }
+    for (name, left, expected) in cases {
+        let install = build(&Case {
+            phase: Some(Phase::Ambiguous),
+            layout: left.layout,
+            running: left.running,
+            watchdog: left.watchdog,
+            state: "present",
+            extra: "",
+        });
+        let update = &install.update_dir;
+        let mut transaction = journal::read_transaction(update).found().unwrap();
+        transaction.new_app = left.opened.then(nobody);
+        install.write(&transaction);
+        let asked = [
+            journal::rollback_request_file(update, ID),
+            journal::rollback_ready_file(update, ID),
+        ];
+        for file in &asked {
+            fs::write(file, "{}").unwrap();
+        }
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let beside = install.incoming.exists();
+        let found = recover_transaction(&RecoveryDeps {
+            state_dir: &install.state_dir,
+            update_dir: update,
+            installed: &installed,
+            version: left.running,
+            remove_tree: &journal::remove,
+            pid: std::process::id(),
+            alive: &|_| left.watchdog == "alive",
+            gone: &|_| left.watchdog == "dead",
+            no_swap: &|| !left.swapping,
+            patience: Duration::ZERO,
+            log: &|_| {},
+        })
+        .unwrap();
+        assert_eq!(found.name(), expected, "{name}");
+        assert!(install.installed.exists(), "{name}");
+        let after = journal::read_transaction(update).found();
+        match expected {
+            "monitor_without_watchdog" => {
+                let after = after.unwrap();
+                assert_eq!(after.phase, Phase::Swapped, "{name}");
+                assert_eq!(after.new_app, None, "{name}");
+                assert!(asked.iter().all(|file| !file.exists()), "{name}");
+                assert!(install.incoming.exists(), "{name}");
+            }
+            "rolled_back_cleaned" => {
+                assert!(after.is_none() && !install.incoming.exists(), "{name}");
+                let state = fs::read_to_string(update.join("state.json")).unwrap();
+                assert!(state.contains(TO), "{name}: {state}");
+            }
+            _ => {
+                assert_eq!(after.unwrap().phase, Phase::Ambiguous, "{name}");
+                assert_eq!(install.incoming.exists(), beside, "{name}");
+                assert!(asked.iter().all(|file| file.exists()), "{name}");
+            }
+        }
+    }
+}
+
+/// The old version opened again before the exchange cancels the watchdog, and discards the
+/// download as soon as it ends.
+#[cfg(target_os = "macos")]
+#[test]
+fn waits_for_the_watchdog_that_it_cancels() {
+    for (patience, expected) in [(5_000, "cleaned"), (0, "ambiguous")] {
+        let install = build(&Case {
+            phase: Some(Phase::SwapIntent),
+            layout: "not-swapped",
+            running: FROM,
+            watchdog: "alive",
+            state: "present",
+            extra: "",
+        });
+        let update = &install.update_dir;
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let looks = std::cell::Cell::new(0);
+        let found = recover_transaction(&RecoveryDeps {
+            state_dir: &install.state_dir,
+            update_dir: update,
+            installed: &installed,
+            version: FROM,
+            remove_tree: &journal::remove,
+            pid: std::process::id(),
+            alive: &|_| true,
+            gone: &|_| {
+                let phase = journal::read_transaction(update).found().unwrap().phase;
+                assert_eq!(phase, Phase::Ambiguous);
+                looks.set(looks.get() + 1);
+                looks.get() > 3
+            },
+            no_swap: &|| true,
+            patience: Duration::from_millis(patience),
+            log: &|_| {},
+        })
+        .unwrap();
+        assert_eq!(found.name(), expected);
+        let kept = expected == "ambiguous";
+        assert_eq!(journal::journal_file(update).exists(), kept);
+        assert_eq!(install.incoming.exists(), kept);
+        assert!(install.installed.exists());
     }
 }
 
@@ -517,15 +717,6 @@ fn discards_the_download_that_an_installation_by_hand_left() {
             },
             false,
             None,
-        ),
-        (
-            "the exchange did happen: what is beside is the backup",
-            Case {
-                layout: "swapped",
-                ..base
-            },
-            false,
-            Some("no es la descarga"),
         ),
         (
             "an unreadable version beside the bundle",
@@ -616,6 +807,7 @@ fn discards_the_download_that_an_installation_by_hand_left() {
             alive: &|_| case.watchdog == "alive",
             gone: &|_| case.watchdog == "dead",
             no_swap: &|| !swapping,
+            patience: Duration::ZERO,
             log: &|line| logs.borrow_mut().push(line.to_owned()),
         })
         .unwrap();
@@ -671,7 +863,7 @@ fn closes_what_an_installation_by_hand_left_behind() {
                 phase: Some(Phase::SwapIntent),
                 ..base
             },
-            "monitor",
+            "monitor_without_watchdog",
         ),
         (
             "a living watchdog",
@@ -727,6 +919,7 @@ fn closes_what_an_installation_by_hand_left_behind() {
             alive: &|_| case.watchdog == "alive",
             gone: &|_| case.watchdog == "dead",
             no_swap: &|| true,
+            patience: Duration::ZERO,
             log: &|_| {},
         })
         .unwrap();
@@ -860,6 +1053,7 @@ fn recovers_as_the_reference() {
             alive: &|identity| case.watchdog == "alive" && identity.pid == WATCHDOG,
             gone: &|identity| case.watchdog == "dead" && identity.pid == WATCHDOG,
             no_swap: &|| true,
+            patience: Duration::ZERO,
             log: &log,
         });
         let root = install.root.0.to_str().unwrap();
@@ -888,6 +1082,17 @@ fn recovers_as_the_reference() {
                 "{case:?}"
             );
             assert!(install.installed.exists(), "{case:?}");
+            continue;
+        }
+        if cfg!(target_os = "macos") && exchanged_unwatched(case) {
+            assert_eq!(ours["result"], "monitor_without_watchdog", "{case:?}");
+            let theirs = &expected[index]["result"];
+            assert!(theirs == "monitor" || theirs == "ambiguous", "{case:?}");
+            let phase = journal::read_transaction(&install.update_dir)
+                .found()
+                .map(|found| found.phase);
+            assert_eq!(phase, Some(Phase::Swapped), "{case:?}");
+            assert!(install.incoming.exists(), "{case:?}");
             continue;
         }
         let other = theirs[index].root.0.to_str().unwrap();

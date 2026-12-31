@@ -43,6 +43,9 @@ use crate::{Error, lock};
 /// More than what a watchdog takes to identify the app that it opened.
 #[cfg(unix)]
 const RECORD_LIMIT: Duration = Duration::from_secs(10);
+/// A watchdog looks at its transaction every half second.
+#[cfg(unix)]
+const WATCHDOG_LEAVES: Duration = Duration::from_secs(5);
 
 /// The windows of the observations of health.
 #[derive(Clone, Copy, Debug)]
@@ -257,6 +260,7 @@ impl Application {
                 alive: &watchdog::same_process,
                 gone: &watchdog::proven_gone,
                 no_swap: &watchdog::no_swap_running,
+                patience: WATCHDOG_LEAVES,
                 log: &|line| log(line),
             })
         })

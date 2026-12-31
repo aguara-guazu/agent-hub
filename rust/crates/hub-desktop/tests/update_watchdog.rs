@@ -112,6 +112,7 @@ mod app {
                 alive: &same_process,
                 gone: &proven_gone,
                 no_swap: &no_swap_running,
+                patience: Duration::from_secs(5),
                 log: &|line| self.note(line),
             });
             self.note(&format!("recovery {}", found.unwrap().name()));
@@ -493,6 +494,7 @@ exit $code
                     state_dir: &self.install.state_dir,
                     update_dir: self.update(),
                     transaction: &transaction,
+                    own: None,
                     timeout: Duration::from_millis(self.scenario.health),
                     log: &self.log,
                     executable_name: "Hub",
@@ -865,6 +867,7 @@ exit $code
             alive: &same_process,
             gone: &proven_gone,
             no_swap: &no_swap_running,
+            patience: Duration::from_secs(5),
             log: &|_| {},
         })
         .unwrap()
@@ -1004,19 +1007,24 @@ exit $code
             .install
             .runtime
             .join("Contents/Resources/bin/agenthub-watchdog");
-        let prepare = || {
+        let own = world.install.root.0.join("own");
+        fs::create_dir_all(&own).unwrap();
+        fs::copy(&binary, own.join("agenthub-watchdog")).unwrap();
+        let prepare_with = |own: Option<&Path>| {
             watchdog::prepare(&Prepare {
                 state_dir: &world.install.state_dir,
                 update_dir: world.update(),
                 transaction: &transaction,
+                own,
                 timeout: Duration::from_secs(1),
                 log: &world.log,
                 executable_name: "Hub",
                 old_exit: None,
                 relaunch_confirm: None,
-                ready_wait: Some(Duration::from_secs(1)),
+                ready_wait: Some(Duration::from_secs(if own.is_some() { 10 } else { 1 })),
             })
         };
+        let prepare = || prepare_with(None);
         let script = |body: &str| {
             fs::remove_file(&binary).unwrap();
             fs::write(&binary, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -1037,6 +1045,11 @@ exit $code
             prepare().unwrap_err(),
             "el runtime anterior no trae agenthub-watchdog"
         );
+        // The runtime of 1.0.x has none: the one of the app that runs takes its place.
+        let ready = prepare_with(Some(&own)).unwrap();
+        assert!(same_process(&ready));
+        signal(-i32::try_from(ready.pid).unwrap());
+        wait_exit(&ready);
         let mut world = world;
         world.end();
         println!("test preparation_failures ... ok");

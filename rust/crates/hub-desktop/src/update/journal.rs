@@ -207,6 +207,23 @@ pub fn advance_phase(
     Ok(transaction)
 }
 
+/// Gives its place in the sequence back to a transaction left without an outcome, once both bundles
+/// prove that the exchange was made. What the watchdog of then asked for is dropped.
+pub fn reopen_exchanged(dir: &Path, id: &str) -> Result<(), String> {
+    let mut transaction = read_transaction(dir)
+        .found()
+        .filter(|found| found.id == id && found.phase == Phase::Ambiguous)
+        .ok_or_else(|| "el journal no corresponde a una transacción sin resolver".to_owned())?;
+    transaction.phase = Phase::Swapped;
+    transaction.new_app = None;
+    transaction.updated_at = now_iso();
+    [rollback_request_file(dir, id), rollback_ready_file(dir, id)]
+        .iter()
+        .try_for_each(|file| remove_durable(file))
+        .and_then(|()| write_json_durable(&journal_file(dir), &transaction.to_js()))
+        .map_err(|error| error.to_string())
+}
+
 /// Removes the journal, the markers, the copy of the watchdog and the sidecar of a transaction. The
 /// journal goes last.
 pub fn clear_transaction_files(dir: &Path, id: &str) -> io::Result<()> {
