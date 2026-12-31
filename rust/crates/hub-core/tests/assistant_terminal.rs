@@ -558,7 +558,18 @@ fn edges(cwd: &Path) -> Vec<Value> {
     add(
         "kiro",
         json!({ "env": team, "session": "sess_1", "effort": "" }),
-        json!({ "acp": { "initialize": initialize, "session/load": [reply(1, options.clone())], "session/set_config_option": [reply(2, options)] } }),
+        json!({ "acp": { "initialize": initialize, "session/load": [reply(1, options.clone())], "session/set_config_option": [reply(2, options.clone())] } }),
+    );
+    // What the conversation says while its model is being set belongs to no turn.
+    let mut stale = chunk("viejo");
+    stale["params"]["sessionId"] = json!("sess_1");
+    let mut said_v3 = chunk("{\"reply\":\"v3\"}");
+    said_v3["params"]["sessionId"] = json!("sess_1");
+    let chosen = json!({ "sessionId": "sess_1", "configOptions": [{ "id": "model", "currentValue": "m1", "options": [{ "value": "m1" }] }] });
+    add(
+        "kiro",
+        json!({ "env": team, "session": "sess_1", "effort": "" }),
+        json!({ "acp": { "initialize": initialize, "session/load": [reply(1, options.clone())], "session/set_config_option": [stale, reply(2, chosen)], "session/prompt": [said_v3, end] } }),
     );
     turns.push(json!({ "input": input("claude_code", cwd, json!({})), "script": { "hang": true }, "cancel": 1500 }));
     turns
