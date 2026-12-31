@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
 use hub_contracts::memory::id;
-use hub_contracts::schema::{Schema, array, object, one_of, record, string};
+use hub_contracts::schema::{Schema, array, literal, object, one_of, record, string, union};
 use hub_fleet::status::Fault;
 use hub_js::path::realpath_promises;
 use hub_js::{JsValue, parse_date, utf16_len};
@@ -45,18 +45,11 @@ fn has_changes(input: &Value) -> bool {
     CHANGES.iter().any(|key| !field(input, key).is_empty())
 }
 
-fn is_generation(value: &Value) -> Result<bool, &'static str> {
-    Ok(value == "none" || id().parse(Some(value)).is_ok())
-}
-
 pub static CONTROL: LazyLock<Schema> = LazyLock::new(|| {
     keyed(vec![
         ("plan_id", id()),
         ("member_id", id()),
-        (
-            "expected_generation",
-            string().refine_with(is_generation, "Invalid input"),
-        ),
+        ("expected_generation", union(vec![id(), literal("none")])),
         ("action", one_of(ACTIONS)),
         ("text", string().trim().min(1).max(16_000).optional()),
         ("role", role().optional()),

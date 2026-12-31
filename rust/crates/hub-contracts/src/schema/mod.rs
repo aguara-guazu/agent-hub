@@ -30,6 +30,7 @@ enum Kind {
     },
     Boolean,
     Enum(&'static [&'static str]),
+    Literal(Value),
     Array(Box<Schema>),
     Object {
         fields: Vec<(&'static str, Schema)>,
@@ -39,6 +40,7 @@ enum Kind {
         key: &'static str,
         options: Vec<Schema>,
     },
+    Union(Vec<Schema>),
     Record {
         keys: Option<&'static [&'static str]>,
         values: Box<Schema>,
@@ -118,6 +120,11 @@ pub fn one_of(values: &'static [&'static str]) -> Schema {
     schema(Kind::Enum(values))
 }
 
+/// `z.literal(value)` of a string or a boolean.
+pub fn literal(value: impl Into<Value>) -> Schema {
+    schema(Kind::Literal(value.into()))
+}
+
 pub fn array(item: Schema) -> Schema {
     schema(Kind::Array(Box::new(item)))
 }
@@ -133,6 +140,11 @@ pub fn object(fields: Vec<(&'static str, Schema)>) -> Schema {
 /// the values that choose it.
 pub fn variants(key: &'static str, options: Vec<Schema>) -> Schema {
     schema(Kind::Variants { key, options })
+}
+
+/// `z.union(options)`.
+pub fn union(options: Vec<Schema>) -> Schema {
+    schema(Kind::Union(options))
 }
 
 /// `z.record(z.string(), values)`.
@@ -379,6 +391,8 @@ impl Schema {
                 }
                 other => Outcome::failed(other, Issue::invalid_value(values)),
             },
+            Kind::Literal(wanted) if input.as_ref() == Some(wanted) => Outcome::ok(wanted.clone()),
+            Kind::Literal(wanted) => Outcome::failed(input, Issue::not_literal(wanted)),
             Kind::Array(item) => match input {
                 Some(Value::Array(items)) => {
                     let mut issues = Vec::new();
@@ -422,6 +436,22 @@ impl Schema {
                 }
                 other => Outcome::wrong_type("object", other),
             },
+            Kind::Union(options) => {
+                let mut told = Vec::new();
+                for option in options {
+                    let outcome = option.run(input.clone())?;
+                    if outcome.issues.is_empty() {
+                        return Ok(outcome);
+                    }
+                    told.push(outcome);
+                }
+                // The reasons of the only option that got as far as its checks, if there is one.
+                told.retain(|outcome| !outcome.issues.iter().any(Issue::aborts));
+                match told.pop() {
+                    Some(only) if told.is_empty() => only,
+                    _ => Outcome::failed(input, Issue::invalid_union()),
+                }
+            }
             Kind::Record { keys, values } => match input {
                 Some(Value::Object(map)) => {
                     let mut issues = Vec::new();

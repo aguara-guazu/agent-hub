@@ -3,13 +3,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use flate2::read::GzDecoder;
-use hub_contracts::schema::{Failure, Schema};
+use hub_contracts::schema::{Failure, Schema, array, boolean, literal, object, string, union};
 use hub_contracts::{
     assistants, core, memory, modules, order, run_profiles, skill_files, timezone, usage,
 };
 use hub_js::{JsValue, stringify};
 use serde_json::{Map, Value, json};
 use std::io::Read;
+use std::sync::LazyLock;
 
 const SCHEMAS: &[u8] = include_bytes!("fixtures/schemas.json.gz");
 const FUNCTIONS: &str = include_str!("fixtures/functions.json");
@@ -17,8 +18,43 @@ const MODULES: &str = include_str!("fixtures/modules.json");
 const ZONES: &str = include_str!("fixtures/zones.json");
 const OFFSETS: &[u8] = include_bytes!("fixtures/offsets.json.gz");
 
+static UNIONS: LazyLock<Schema> = LazyLock::new(|| {
+    let word = || string().regex("^[a-z_]{1,40}$");
+    let commit = string().regex_any_case("^[a-f0-9]{40,64}$");
+    let some = vec![
+        ("read", boolean()),
+        ("ids", array(memory::id()).min(1).max(2)),
+    ];
+    let all = vec![
+        ("read", literal(true)),
+        ("all", literal(true)),
+        ("id", memory::id().optional()),
+    ];
+    object(vec![
+        (
+            "generation",
+            union(vec![memory::id(), literal("none")]).optional(),
+        ),
+        (
+            "revision",
+            union(vec![commit, literal("virtual")]).optional(),
+        ),
+        ("kind", union(vec![word(), array(word()).max(2)]).optional()),
+        (
+            "since",
+            union(vec![memory::instant(), string().date()]).optional(),
+        ),
+        (
+            "runs",
+            union(vec![object(some).strict(), object(all).strict()]).optional(),
+        ),
+    ])
+    .strict()
+});
+
 fn schema(name: &str) -> &'static Schema {
     match name {
+        "unions" => &UNIONS,
         "id" => &memory::ID,
         "kind" => &memory::KIND,
         "instant" => &memory::INSTANT,

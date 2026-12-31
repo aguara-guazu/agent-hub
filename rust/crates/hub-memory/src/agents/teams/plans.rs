@@ -10,11 +10,10 @@ use hub_contracts::core::sha256;
 use hub_contracts::error::check;
 use hub_contracts::memory::id;
 use hub_contracts::order::priority_context;
-use hub_contracts::schema::{Schema, array, object, one_of, string};
+use hub_contracts::schema::{Schema, array, literal, object, one_of, string, union};
 use hub_js::JsValue;
 use hub_js::path::realpath_promises;
 use hub_store::{Param, Row};
-use regress::Regex;
 use serde_json::{Value, json};
 
 use super::super::access::iso;
@@ -37,14 +36,6 @@ pub(super) const STOP_UNCONFIRMED: &str = "stop_unconfirmed";
 const NAME: &str = r"^[a-z0-9][a-z0-9-]{0,79}$";
 const EFFORT: &str = r"^[a-z][a-z0-9_-]{0,39}$";
 const DIGEST: &str = "^[a-f0-9]+$";
-
-fn is_revision(value: &Value) -> Result<bool, &'static str> {
-    static REVISION: LazyLock<Option<Regex>> =
-        LazyLock::new(|| Regex::with_flags("^[a-f0-9]{40,64}$", "i").ok());
-    let text = value.as_str().unwrap_or_default();
-    let is_hash = REVISION.as_ref().is_some_and(|it| it.find(text).is_some());
-    Ok(is_hash || text == VIRTUAL)
-}
 
 fn has_no_twins(value: &Value) -> Result<bool, &'static str> {
     let members = value["members"].as_array().into_iter().flatten();
@@ -78,7 +69,8 @@ pub static PREPARE: LazyLock<Schema> = LazyLock::new(|| {
         ("task", task()),
         ("prompt", prompt()),
     ]);
-    let revision = string().refine_with(is_revision, "Invalid input");
+    let commit = string().regex_any_case("^[a-f0-9]{40,64}$");
+    let revision = union(vec![commit, literal(VIRTUAL)]);
     keyed(vec![
         ("objective", string().trim().min(1).max(2000)),
         ("task_key", string().trim().min(1).max(200).optional()),
