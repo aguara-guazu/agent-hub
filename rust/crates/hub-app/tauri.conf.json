@@ -1,0 +1,8 @@
+{
+  "productName": "Agent Hub",
+  "version": "1.0.3",
+  "identifier": "io.craftech.agenthub",
+  "build": { "frontendDist": "pages" },
+  "app": { "withGlobalTauri": false, "windows": [], "security": { "csp": null } },
+  "bundle": { "active": false, "icon": ["icons/icon.png", "../../../desktop/assets/icon.icns", "../../../desktop/assets/icon.ico"] }
+}

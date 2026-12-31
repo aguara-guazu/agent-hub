@@ -16,6 +16,7 @@ hub-gateway = { path = "crates/hub-gateway" }
 toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
 hub-contracts = { path = "crates/hub-contracts" }
 hub-daemon = { path = "crates/hub-daemon" }
+hub-desktop = { path = "crates/hub-desktop" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }
 hub-memory = { path = "crates/hub-memory" }
@@ -77,6 +78,25 @@ webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = 
 windows-sys = "=0.61.2"
 zeroize = "=1.9.2"
 zstd = "=0.13.3"
+
+# The app with windows. Tauri, its tools and its plugins move together.
+arboard = { version = "=3.7.0", default-features = false }
+block2 = "=0.6.2"
+gtk = "=0.19.0"
+keepawake = "=0.6.1"
+notify-rust = "=4.19.1"
+objc2 = "=0.6.5"
+objc2-app-kit = "=0.3.2"
+objc2-user-notifications = "=0.3.2"
+open = "=5.4.5"
+rfd = { version = "=0.18.0", default-features = false, features = ["common-controls-v6", "gtk3"] }
+sys-locale = "=0.3.2"
+tauri = { version = "=2.13.1", features = ["image-png", "tray-icon"] }
+tauri-build = "=2.8.1"
+tauri-plugin-global-shortcut = "=2.4.1"
+tauri-plugin-single-instance = "=2.5.5"
+tauri-winrt-notification = "=0.9.0"
+zbus = "=6.11.1"
 
 [workspace.lints.rust]
 # Native bindings opt out in their own module.

@@ -1,0 +1,74 @@
+[package]
+name = "hub-app"
+description = "The desktop app: its windows, tray, notifications and the bridge with the interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agent-hub"
+path = "src/main.rs"
+
+[dependencies]
+hub-contracts.workspace = true
+hub-daemon.workspace = true
+hub-desktop.workspace = true
+hub-gateway.workspace = true
+hub-js.workspace = true
+keepawake.workspace = true
+open.workspace = true
+reqwest.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-global-shortcut.workspace = true
+tauri-plugin-single-instance.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+uuid.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sys-locale.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "block2",
+    "NSArray",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSNotification",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSSet",
+] }
+objc2-user-notifications.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk.workspace = true
+notify-rust.workspace = true
+zbus.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[lints]
+workspace = true

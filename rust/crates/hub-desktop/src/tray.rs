@@ -19,6 +19,24 @@ pub enum Action {
 }
 
 impl Action {
+    const ALL: [Self; 11] = [
+        Self::Show,
+        Self::Hide,
+        Self::ToggleAutostart,
+        Self::RestartCore,
+        Self::RestartClient,
+        Self::RecordingStart,
+        Self::RecordingStop,
+        Self::RecordingWindow,
+        Self::RecordingTab,
+        Self::CancelQuit,
+        Self::Quit,
+    ];
+
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Show => "show",

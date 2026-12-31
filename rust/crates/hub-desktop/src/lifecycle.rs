@@ -22,6 +22,7 @@ use crate::hub_stop::{self, Limits, Quitting, StopRun, StopView, SupervisedCore}
 use crate::i18n::Texts;
 use crate::paths::Paths;
 use crate::session::{self, Answered, Call, Core, Method, SessionCore, Upgrading};
+use crate::stored_pdf::Files;
 use crate::supervisor::{self, Event, State, Supervisor};
 use crate::update::apply::{Application, Checks, Setup, Shell};
 use crate::update::bookkeeping::Timing;
@@ -497,6 +498,11 @@ impl Desktop {
 
     /// The calls to the core with the session.
     pub fn calls(&self) -> Arc<dyn Core> {
+        self.session.clone()
+    }
+
+    /// The files of the core with the session.
+    pub fn files(&self) -> Arc<dyn Files> {
         self.session.clone()
     }
 
