@@ -130,8 +130,10 @@ impl Runtime {
         };
         let proof_complete = match owned {
             Some(_) => !["unknown", "failed"].contains(&&*state) || self.fleet.is_gone(&id),
+            // One that was never launched has no process to wait for.
             None => {
                 launching
+                    || kept.is_none()
                     || ["failed", "stopped"].contains(&&*state)
                     || found.seen.contains(&generation)
             }

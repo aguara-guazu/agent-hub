@@ -46,16 +46,68 @@ pub fn run_command(executable: &str) -> String {
     format!("{} {HIDDEN}", quoted(executable))
 }
 
-/// Whether the command line of an entry starts this executable, whatever its arguments. It is what
-/// `migrateWindowsLoginItem` selects: Electron reports `--hidden` as a switch, never among the
-/// arguments that `main.ts` looks at.
-pub fn starts(command: &str, executable: &str) -> bool {
+/// The arguments of the command line of an entry, when it starts this executable.
+fn arguments<'a>(command: &'a str, executable: &str) -> Option<&'a str> {
     let command = command.trim_start();
-    let program = match command.strip_prefix('"') {
-        Some(inner) => inner.split('"').next(),
-        None => command.split([' ', '\t']).next(),
+    let (program, rest) = match command.strip_prefix('"') {
+        Some(inner) => inner.split_once('"').unwrap_or((inner, "")),
+        None => command.split_once([' ', '\t']).unwrap_or((command, "")),
     };
-    program.is_some_and(|program| program.to_lowercase() == executable.to_lowercase())
+    (program.to_lowercase() == executable.to_lowercase()).then_some(rest)
+}
+
+/// Whether the command line of an entry starts this executable, whatever its arguments.
+pub fn starts(command: &str, executable: &str) -> bool {
+    arguments(command, executable).is_some()
+}
+
+/// A value of a `Run` key.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub command: String,
+    /// Of the person's key, not of the machine's.
+    pub user: bool,
+    /// Whether the task manager lets it run.
+    pub enabled: bool,
+}
+
+/// A value of `StartupApproved\Run` as Electron reads it: none, or a first byte of 0 or 2, lets the
+/// entry of the same name run.
+pub fn approved(data: Option<&[u8]>) -> bool {
+    matches!(data.and_then(<[u8]>::first), None | Some(0 | 2))
+}
+
+/// The entries of the person to replace with the one of the app: the enabled ones that start this
+/// executable under another name or without `--hidden`. `None` when nothing is to be written: there
+/// is no such entry, or the person disabled the one of the app.
+///
+/// 1.0.3 rewrites on every start whatever starts the executable, its own entry included, which
+/// enables again one disabled in the task manager.
+pub fn migration<'a>(entries: &'a [Entry], executable: &str) -> Option<Vec<&'a str>> {
+    let ours = |entry: &Entry| entry.name.eq_ignore_ascii_case(RUN_VALUE);
+    if entries.iter().any(|e| e.user && ours(e) && !e.enabled) {
+        return None;
+    }
+    let outdated: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| entry.enabled)
+        .filter(|entry| {
+            arguments(&entry.command, executable).is_some_and(|rest| {
+                !ours(entry) || !rest.split([' ', '\t']).any(|argument| argument == HIDDEN)
+            })
+        })
+        .collect();
+    if outdated.is_empty() {
+        return None;
+    }
+    Some(
+        outdated
+            .into_iter()
+            .filter(|entry| entry.user && !ours(entry))
+            .map(|entry| entry.name.as_str())
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -112,7 +164,7 @@ mod windows {
         RegSetValueExW,
     };
 
-    use super::{RUN_VALUE, run_command, starts};
+    use super::{Entry, RUN_VALUE, approved, migration, run_command};
     use crate::Error;
     use crate::autostart::LoginItem;
 
@@ -163,6 +215,10 @@ mod windows {
         }
 
         fn read(&self, name: &str) -> Option<String> {
+            self.bytes(name).map(|data| text(&data))
+        }
+
+        fn bytes(&self, name: &str) -> Option<Vec<u8>> {
             let mut data = vec![0; DATA_BYTES];
             let mut size = u32::try_from(data.len()).ok()?;
             // SAFETY: `data` has `size` bytes and both outlive the call.
@@ -176,7 +232,10 @@ mod windows {
                     &raw mut size,
                 )
             };
-            (code == ERROR_SUCCESS).then(|| text(&data[..size as usize]))
+            (code == ERROR_SUCCESS).then(|| {
+                data.truncate(size as usize);
+                data
+            })
         }
 
         fn write(&self, name: &str, value: &str) -> Result<(), Error> {
@@ -252,25 +311,39 @@ mod windows {
         Key::open(HKEY_CURRENT_USER, RUN, KEY_SET_VALUE)?.delete(name)
     }
 
-    impl RunKey {
-        /// Every entry that starts this executable, under any name, leaves the one of the app.
-        /// Not for an isolated instance.
-        pub fn migrate(&self) -> Result<(), Error> {
-            let mut values = Key::open(HKEY_CURRENT_USER, RUN, KEY_QUERY_VALUE)?.values()?;
-            if let Ok(machine) = Key::open(HKEY_LOCAL_MACHINE, RUN, KEY_QUERY_VALUE) {
-                values.extend(machine.values()?);
-            }
-            let mut found = false;
-            for (name, command) in values {
-                if starts(&command, &self.executable) {
-                    forget(&name)?;
-                    found = true;
+    /// The values of the `Run` key of `root`, none when it cannot be opened.
+    fn entries(root: HKEY, user: bool) -> Result<Vec<Entry>, Error> {
+        let Ok(run) = Key::open(root, RUN, KEY_QUERY_VALUE) else {
+            return Ok(Vec::new());
+        };
+        let states = Key::open(root, APPROVED, KEY_QUERY_VALUE).ok();
+        let values = run.values()?.into_iter();
+        Ok(values
+            .map(|(name, command)| {
+                let data = states.as_ref().and_then(|key| key.bytes(&name));
+                Entry {
+                    enabled: approved(data.as_deref()),
+                    name,
+                    command,
+                    user,
                 }
+            })
+            .collect())
+    }
+
+    impl RunKey {
+        /// Leaves the entry of the app in place of the outdated ones that start this executable, as
+        /// [`migration`] picks them. Not for an isolated instance.
+        pub fn migrate(&self) -> Result<(), Error> {
+            let mut found = entries(HKEY_CURRENT_USER, true)?;
+            found.extend(entries(HKEY_LOCAL_MACHINE, false)?);
+            let Some(outdated) = migration(&found, &self.executable) else {
+                return Ok(());
+            };
+            for name in outdated {
+                forget(name)?;
             }
-            if found {
-                self.set_open_at_login(true)?;
-            }
-            Ok(())
+            self.set_open_at_login(true)
         }
     }
 

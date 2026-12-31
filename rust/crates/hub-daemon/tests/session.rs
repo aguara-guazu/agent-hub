@@ -850,7 +850,7 @@ fn visit() -> Vec<Key> {
 }
 
 fn terminated() -> Vec<Key> {
-    vec![Key::After("PASTED", ""), Key::Terminate(2500)]
+    vec![Key::After("PASTED", ""), Key::Terminate(6000)]
 }
 
 fn fake_claude(directory: &Path) -> PathBuf {

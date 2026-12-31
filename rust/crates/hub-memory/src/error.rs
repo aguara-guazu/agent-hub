@@ -14,6 +14,15 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    pub fn code(&self) -> Option<String> {
+        match self {
+            Self::Refused(error) => error.code.clone(),
+            Self::Store(error) => error.code(),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -9,6 +9,7 @@ use std::time::Duration;
 use http_body_util::{BodyExt, Limited};
 use hub_contracts::ContractError;
 use hub_js::JsValue;
+use hub_memory::stop::drain::InFlight;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, TRANSFER_ENCODING};
 use tokio::fs::File;
@@ -130,6 +131,11 @@ pub enum Out {
     },
     /// Open and silent until the client leaves.
     Held,
+    /// Counts as in course until its end, or until the client leaves.
+    Counted {
+        content: Box<Out>,
+        _call: InFlight,
+    },
 }
 
 impl Out {
@@ -182,6 +188,7 @@ impl Body for Out {
                 Poll::Ready(Some(Ok(Frame::data(chunk.into()))))
             }
             Self::Held => Poll::Pending,
+            Self::Counted { content, .. } => Pin::new(content.as_mut()).poll_frame(context),
         }
     }
 
@@ -190,6 +197,7 @@ impl Body for Out {
             Self::Whole(content) => content.is_empty(),
             Self::File { left, .. } => *left == 0,
             Self::Held => false,
+            Self::Counted { content, .. } => content.is_end_stream(),
         }
     }
 
@@ -198,6 +206,7 @@ impl Body for Out {
             Self::Whole(content) => SizeHint::with_exact(content.len() as u64),
             Self::File { left, .. } => SizeHint::with_exact(*left),
             Self::Held => SizeHint::default(),
+            Self::Counted { content, .. } => content.size_hint(),
         }
     }
 }

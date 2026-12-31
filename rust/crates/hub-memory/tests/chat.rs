@@ -224,6 +224,9 @@ fn opened(memory: &Path, agents: &Value) -> Side {
     }
 }
 
+/// Two steps are not of the same instant. SQLite has the clock of the ticks in Windows.
+const APART: u64 = if cfg!(windows) { 20 } else { 2 };
+
 async fn ours(memory: &Path, agents: &Value, steps: &[Value]) -> Vec<String> {
     let mut side = opened(memory, agents);
     let mut answers = Vec::new();
@@ -231,7 +234,7 @@ async fn ours(memory: &Path, agents: &Value, steps: &[Value]) -> Vec<String> {
         let step = step.as_array().unwrap();
         let (name, args) = (step[0].as_str().unwrap(), &step[1..]);
         let (args, keep) = args.split_at(args.len().min(arguments(name)));
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        tokio::time::sleep(Duration::from_millis(APART)).await;
         let args = side.fill(&json!(args)).await;
         let mut changes = side.chat.changes();
         changes.mark_unchanged();

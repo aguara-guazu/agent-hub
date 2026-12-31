@@ -105,18 +105,29 @@ const does = {
   },
 }[program]
 does.exits = code => process.exit(code)
+// From then on each turn ends as it begins.
+let obeys = false
+does.obeys = () => { obeys = true; does.ends() }
 
 process.on("SIGTERM", () => { note({ asked: "SIGTERM" }); process.exit(0) })
+// What it does before it is asked for something would be of no turn.
+let works = false
 createInterface({ input: process.stdin }).on("line", line => {
   const packet = JSON.parse(line)
   note({ heard: packet })
   hears(packet)
+  const begins = packet.type === "user" || ["turn/start", "session/prompt"].includes(packet.method)
+  works ||= begins
+  if (begins && obeys) does.ends()
 })
-let done = read(`${own}.orders`, "").split("\n").length - 1
+// An order can come before this one is ready to look for it.
+let done = Number(read(`${own}.done`, "0"))
 setInterval(() => {
   const orders = read(`${own}.orders`, "").split("\n").slice(0, -1)
   for (const [name, ...rest] of orders.slice(done).map(line => JSON.parse(line))) {
+    if (!works && name !== "exits") return
     done += 1
+    writeFileSync(join(folder, `${own}.done`), String(done))
     does[name](...rest)
   }
 }, 10)

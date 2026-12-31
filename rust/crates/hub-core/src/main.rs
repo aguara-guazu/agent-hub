@@ -29,10 +29,12 @@ fn launcher() -> Result<Launcher, String> {
 
 fn attend() -> Result<(), String> {
     let settings = Settings::read(|name| std::env::var(name).ok())?;
+    let nearby = Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default()));
     let outside = Outside {
         infer: Arc::new(Absent),
         web: Arc::new(Network::new()?),
-        programs: Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default())),
+        programs: nearby.clone(),
+        processes: nearby,
         catalog: Arc::new(Absent),
         launcher: launcher()?,
     };

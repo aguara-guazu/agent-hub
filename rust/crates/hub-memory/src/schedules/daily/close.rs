@@ -63,7 +63,7 @@ pub struct DailyClose {
     pub automation: Option<Arc<dyn Automation>>,
     pub jira: Option<Arc<dyn JiraGuard>>,
     /// Hours of the working day of the person; anything not positive means the default.
-    pub workday_hours: Option<f64>,
+    pub workday_hours: Arc<dyn Fn() -> Option<f64> + Send + Sync>,
 }
 
 /// The rows of one followed project.
@@ -335,7 +335,7 @@ impl DailyClose {
                 push
             })
             .collect();
-        let workday = self.workday_hours.filter(|hours| *hours > 0.0);
+        let workday = (self.workday_hours)().filter(|hours| *hours > 0.0);
         let workday = (workday.unwrap_or(DEFAULT_WORKDAY_HOURS) * 3600.0).round() as i64;
         Ok(json!({
             "scheduled_for": run.scheduled_for,

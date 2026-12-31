@@ -220,17 +220,10 @@ pub fn process_alive(pid: u32) -> bool {
 /// needs the root alive: call this before `Child::kill`. An error leaves the fallback to the caller.
 /// Elsewhere only `pid` receives the signal.
 pub fn kill_tree(pid: u32, signal: Signal) -> io::Result<()> {
-    let id = i32::try_from(pid)
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid inválido"))?;
+    let id = known(pid)?;
     #[cfg(unix)]
     {
-        let number = match signal {
-            Signal::Terminate => libc::SIGTERM,
-            Signal::Kill => libc::SIGKILL,
-        };
-        sys::kill(id, number)
+        sys::kill(id, number(signal))
     }
     #[cfg(not(unix))]
     {
@@ -244,6 +237,32 @@ pub fn kill_tree(pid: u32, signal: Signal) -> io::Result<()> {
         } else {
             Err(io::Error::other(format!("taskkill terminó con {status}")))
         }
+    }
+}
+
+/// [`kill_tree`] for every process of the group that `pid` leads. Windows has no groups: there it
+/// is the tree.
+pub fn kill_group(pid: u32, signal: Signal) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        sys::kill_group(known(pid)?, number(signal))
+    }
+    #[cfg(not(unix))]
+    {
+        kill_tree(pid, signal)
+    }
+}
+
+fn known(pid: u32) -> io::Result<i32> {
+    let id = i32::try_from(pid).ok().filter(|id| *id > 0);
+    id.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid inválido"))
+}
+
+#[cfg(unix)]
+fn number(signal: Signal) -> i32 {
+    match signal {
+        Signal::Terminate => libc::SIGTERM,
+        Signal::Kill => libc::SIGKILL,
     }
 }
 
@@ -347,6 +366,16 @@ mod sys {
         // SAFETY: `kill` reads two integers and touches no memory of this process. Callers pass a
         // positive `pid`, so it never addresses a process group.
         if unsafe { libc::kill(pid, signal) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn kill_group(leader: i32, signal: i32) -> io::Result<()> {
+        // SAFETY: `killpg` reads two integers and touches no memory of this process. Callers pass
+        // a positive `leader`, so it never addresses the group of this process.
+        if unsafe { libc::killpg(leader, signal) } == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())

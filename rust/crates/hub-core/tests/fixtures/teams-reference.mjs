@@ -17,9 +17,16 @@ const { UsageNotices } = await load("agents/usage-notices.js")
 const { createFleetRecovery } = await load("agents/fleet-recovery.js")
 const { LocalWatchdog } = await load("agents/local-watchdog.js")
 const { requireResidentProject } = await load("assistants/teams.js")
+const { AdmissionGate } = await load("admission-gate.js")
+const { HubStopCoordinator } = await load("hub-stop.js")
+const { UpdateDrain } = await load("update-drain.js")
+const { SnapshotStore } = await load("snapshot.js")
+const { Vault } = await load("config.js")
+const { ScheduleRuntime } = await load("schedules/schedule-runtime.js")
+const { ScheduleStore } = await load("schedules/schedule-store.js")
 
 const [, , directory, file] = process.argv
-const { agents, steps, catalog } = JSON.parse(readFileSync(file, "utf8"))
+const { agents, steps, catalog, forgets } = JSON.parse(readFileSync(file, "utf8"))
 const fakes = process.env.FAKE_DIR
 const db = new MemoryDatabase(join(directory, "memory-v1.sqlite"))
 await db.migrate()
@@ -33,16 +40,44 @@ const known = {
     return structuredClone(found)
   },
 }
-let chat, fleet, teams, usage, notices, watchdog
-const open = async () => {
+const snapshots = new SnapshotStore(directory, new Vault(directory), { store, appVersion: "1.0.3" })
+let chat, fleet, teams, usage, notices, watchdog, admission, drain, stop
+const publish = state => state
+  ? db.query("INSERT INTO settings(key,value) VALUES('update_admission',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [JSON.stringify(state)])
+  : db.query("DELETE FROM settings WHERE key='update_admission'")
+// What the service does around a copy, without the modules that are not here.
+const quiet = async () => {
+  const token = admission.close()
+  await admission.flush()
+  return () => admission.reopenConfirmed(token)
+}
+const open = async ({ transaction, previous_stop } = {}) => {
+  if (previous_stop) process.env.AGENTHUB_PREVIOUS_STOP_SOURCE = previous_stop
+  else delete process.env.AGENTHUB_PREVIOUS_STOP_SOURCE
+  admission = new AdmissionGate(publish)
   chat = new LocalChat(store, 60_000, () => true)
   usage = new UsageQuotas(db)
   notices = new UsageNotices(chat)
-  fleet = new HubTeamRuntime(chat, directory, () => on.agents)
+  fleet = new HubTeamRuntime(chat, directory, () => on.agents, { admission })
   fleet.session.enabled = () => on.agents
   fleet.session.notify = notice => notices.publishSession(notice)
   teams = new TeamOrchestration(chat, known, fleet, usage, () => on.agents, (sql, project, delegates) => requireResidentProject(sql, project, delegates), () => on.priority)
   watchdog = new LocalWatchdog(chat)
+  const blockers = async () => {
+    await admission.flush()
+    const [{ n }] = await db.query("SELECT count(*) AS n FROM jobs WHERE state='running'")
+    return { fleet_live: fleet.liveCount(), jobs_nonresumable: n + admission.active() }
+  }
+  drain = new UpdateDrain({ gate: () => admission, nonMcpBlockers: () => blockers })
+  drain.configureCommittedStop(() => {})
+  stop = new HubStopCoordinator({
+    db, chat, fleet, admission, log: { event: () => {} }, confirmUpdate: id => snapshots.confirmUpdate(id),
+    backup: reason => snapshots.create({ ...(reason ? { reason } : {}), barrier: quiet }),
+    ...(transaction ? { startupTransaction: transaction } : {}),
+  })
+  const starting = await stop.appliedTransaction() ?? transaction
+  if (starting) drain.beginStartup(starting)
+  await stop.initialize()
   await teams.initialize()
 }
 await open()
@@ -77,7 +112,35 @@ const fill = async value => {
   }
   return value
 }
+const stops = {
+  request: input => stop.request(input),
+  status: ({ stop_id }) => stop.status(stop_id),
+  retry: ({ stop_id }) => stop.retry(stop_id),
+  cancel: ({ stop_id, reason }) => stop.cancel(stop_id, reason),
+  drain: ({ stop_id }) => stop.acquireDrain(stop_id, drain),
+  commit: ({ stop_id, transaction_id }) => stop.commit(stop_id, drain, transaction_id),
+  doors: () => drain.shutdownStatus(),
+  admit: async ({ transaction_id, boot_id }) => {
+    await stop.assertStartupTransaction(transaction_id)
+    const result = await drain.admitStartup(transaction_id, boot_id)
+    const again = !result.ok && result.reason === "not_starting" && boot_id === drain.bootId && drain.status().admitted_transaction === transaction_id
+    if (result.ok || again) await stop.resumeApplied(transaction_id)
+    return result.ok || again ? { admitted: true } : { admitted: false, reason: result.reason }
+  },
+}
 const run = {
+  // The order of two plans is the one of their ids.
+  prepares: async (agent, input, first) => {
+    for (;;) {
+      const plan = await teams.call("team_prepare", input, agents[agent])
+      if ((plan.id < "8") === first) return plan
+      for (const query of forgets) await db.query(query.replace("PLAN", plan.id).replaceAll("ROOT", plan.root_thread_id))
+    }
+  },
+  copied: async id => within("copied", async () => !(await stop.status(id)).backup_pending),
+  stop: (operation, input) => stops[operation](input),
+  reaches: async (id, state) => within(state, async () => (await stop.status(id)).state === state),
+  confirm: (agent, input) => stop.confirm(agents[agent], input.session_key, input.stop_id),
   call: (agent, operation, input) => chat.call(operation, input, agents[agent]),
   hook: (agent, event) => chat.lifecycle(agents[agent], event).then(({ session, channel, team, pending }) => ({ session, channel, team, pending: pending?.map(({ message_id, thread_id, created_at }) => ({ message_id, thread_id, created_at })) })),
   team: (agent, operation, input) => teams.call(operation, input, agents[agent]),
@@ -149,7 +212,14 @@ const run = {
     return [await fleet.readiness(session_id), (await fleet.activityAt(session_id))?.turn_id ?? null, fleet.liveCount()]
   },
   wake: async (name, text) => fleet.wake((await member(name)).session_id, text).then(() => "told", error => error.retryLater ? "busy" : error.retryable === false ? "uncertain" : "failed"),
-  restart: async () => { await fleet.close(); await open(); return null },
+  orphans: () => new ScheduleRuntime({ store: new ScheduleStore(db), db, zone: () => "UTC" }).reconcileOrphans().then(() => null),
+  restart: async arrival => {
+    await fleet.close()
+    clearTimeout(stop.timer)
+    stop.arm = () => {}
+    await open(arrival)
+    return null
+  },
   sql: query => db.query(query).then(() => null),
   rows: query => db.query(query),
 }
@@ -173,5 +243,6 @@ for (const [name, ...args] of steps) {
   answers.push(answer?.private ? "private" : answer)
 }
 await fleet.close()
+clearTimeout(stop.timer)
 await db.close()
 process.stdout.write(JSON.stringify(answers), () => process.exit(0))
