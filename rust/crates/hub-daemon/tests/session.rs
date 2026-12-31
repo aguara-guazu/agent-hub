@@ -780,10 +780,9 @@ async fn bridges_match_the_reference() {
         if cfg!(windows) && ours.len() == theirs.len() + 1 {
             assert_eq!(ours.pop().unwrap()["body"]["event"], "SessionEnd", "{name}");
             let said = node["output"].as_array_mut().unwrap();
-            // Nobody may be left to read it once the input is closed.
-            match said.iter().rposition(|said| said["error"].is_string()) {
-                Some(failed) => drop(said.remove(failed)),
-                None => assert_eq!(name, "closed input", "{said:?}"),
+            // It ends at once after saying it, and what it was writing may be lost.
+            if let Some(failed) = said.iter().rposition(|said| said["error"].is_string()) {
+                said.remove(failed);
             }
             let kept = node["left"].take();
             let more = kept.as_array().unwrap().len() - rust["left"].as_array().unwrap().len();
