@@ -1,4 +1,4 @@
-//! The gateway over stdio, as `agenthub gateway --agent <id>` (`headless.ts`).
+//! The gateway over stdio, as `agenthub gateway --agent <id>`.
 //!
 //! The client starts it as a child and talks over stdin and stdout: it opens no port. It reads
 //! the snapshot the core writes, notices panel changes without restarting and, with a URL and a

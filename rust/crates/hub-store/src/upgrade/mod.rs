@@ -1,4 +1,4 @@
-//! The upgrade of the memory of 0.15 to the file of 1.0, as `upgrade.ts` does it.
+//! The upgrade of the memory of 0.15 to the file of 1.0.
 //!
 //! The old database is never written: a copy is migrated and compacted beside it, a backup of
 //! everything is verified, and only then the copy takes its name. The receipt tells the next start

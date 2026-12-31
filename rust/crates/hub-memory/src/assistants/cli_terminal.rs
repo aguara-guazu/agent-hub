@@ -84,9 +84,11 @@ fn valid_model(model: &str) -> bool {
     let units = hub_js::utf16_len(model);
     (1..=200).contains(&units)
         && !model.starts_with('-')
-        && !model
-            .chars()
-            .any(|c| c.is_control() && c.is_ascii() || c.is_whitespace() || c == '\u{feff}')
+        && !model.chars().any(|c| {
+            c.is_control() && c.is_ascii()
+                || (c.is_whitespace() && c != '\u{85}')
+                || c == '\u{feff}'
+        })
 }
 
 fn valid_effort(effort: &str) -> bool {
@@ -414,9 +416,12 @@ impl CliTerminal {
             tokio::select! {
                 read = stdout.read(&mut piece), if reads => match read {
                     Ok(read @ 1..) if problem.is_none() => {
+                        // What was pending has no line end: only the new piece is searched.
+                        let mut searched = pending.len();
                         pending.extend_from_slice(piece.get(..read).unwrap_or_default());
-                        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                            let line: Vec<u8> = pending.drain(..=end).collect();
+                        while let Some(end) = pending.iter().skip(searched).position(|b| *b == b'\n') {
+                            let line: Vec<u8> = pending.drain(..=searched + end).collect();
+                            searched = 0;
                             let line = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
                             if let Err(error) = reading.line(&line) {
                                 problem = Some(error);
@@ -493,7 +498,7 @@ impl CliTerminal {
         }
         let value = match reading.value.take() {
             Some(value) => value,
-            None => answer_from_text(&reading.text, &input.schema)?,
+            None => answer_from_text(reading.text(), &input.schema)?,
         };
         let value = hub_js::JsValue::from(&value);
         let message =

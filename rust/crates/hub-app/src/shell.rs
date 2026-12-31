@@ -378,6 +378,7 @@ impl Shell {
                 let token = desktop.session().await.map_err(|error| error.to_string())?;
                 let address = shell.address(token.expose());
                 let address = address.ok_or("the address of the interface is not valid")?;
+                window::settled(&shell.app).await;
                 window::open(&shell, address, hidden).map_err(|error| error.to_string())
             };
             match opened.await {
@@ -446,6 +447,8 @@ impl Shell {
     // The tray.
 
     fn make_tray(self: &Arc<Self>) -> tauri::Result<()> {
+        #[cfg(target_os = "linux")]
+        crate::system::tray_library()?;
         let icon = if cfg!(windows) {
             self.app.default_window_icon().cloned()
         } else {
@@ -580,6 +583,8 @@ impl Shell {
             let shown = shown.and_then(|()| tray.set_title(Some(mark)));
             if let Err(error) = shown.and_then(|()| tray.set_tooltip(Some(tooltip))) {
                 self.log(&format!("[desktop] bandeja: {error}"));
+                // Windows refuses it while the bar of tasks is not there: the next time it is drawn whole.
+                *drawn = None;
             }
         }
     }

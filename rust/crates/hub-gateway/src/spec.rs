@@ -1,4 +1,4 @@
-//! Connection data of an upstream MCP server (`UpstreamSpec` of `runtime.ts`).
+//! Connection data of an upstream MCP server.
 
 use hub_contracts::core::{canonical_json, sha256};
 use serde_json::{Map, Value, json};

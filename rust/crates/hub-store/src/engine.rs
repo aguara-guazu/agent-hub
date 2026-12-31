@@ -1,4 +1,4 @@
-//! One SQLite connection configured as `packages/memory/src/database-engine.ts` configures it.
+//! One configured SQLite connection.
 
 use crate::functions::{self, Vectors, locked, safe_integer};
 use crate::value::{Cell, Param, Row};

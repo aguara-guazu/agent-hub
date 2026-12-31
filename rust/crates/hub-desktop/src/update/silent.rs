@@ -1,4 +1,4 @@
-//! `silent-updates.ts`: background updates, which never ask for anything nor bring a window up.
+//! Background updates, which never ask for anything nor bring a window up.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

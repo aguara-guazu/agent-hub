@@ -1,17 +1,20 @@
-//! `update-recovery.ts`: the recovery, at the start of any version, of an update that was cut.
+//! The recovery, at the start of any version, of an update that was cut.
 //!
 //! It only removes what a valid journal points at, `<bundle>.incoming-<transaction>`, and only when
 //! the versions of both paths say on which side each one was left. Anything else is ambiguous:
 //! nothing is removed and no health is declared.
 //!
-//! Two cases differ from 1.0.3, which keeps them for ever and prepares no further update: a
-//! transaction whose exchange never began, found by another version than the one that staged it,
-//! and one left in `swap_intent` or `ambiguous` that holds nothing but a download: both bundles as
-//! they were before the exchange, or the app replaced by hand with the download still beside it.
+//! Some cases differ from 1.0.3, which keeps them for ever and prepares no further update: a
+//! transaction whose exchange never began, found by another version than the one that staged it;
+//! one left in `swap_intent` or `ambiguous` that holds nothing but a download, with both bundles as
+//! they were before the exchange or the app replaced by hand and the download still beside it; and
+//! one left in `ambiguous` whose bundles tell that the exchange was made, or made and undone.
 
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use super::contract::{Healthy, Identity, Phase, Started, Transaction};
 use super::journal::{
@@ -67,6 +70,8 @@ pub struct RecoveryDeps<'a> {
     pub gone: &'a dyn Fn(&Identity) -> bool,
     /// Proven that no `agenthub-swap` runs.
     pub no_swap: &'a dyn Fn() -> bool,
+    /// How long a watchdog that was just cancelled is given to end.
+    pub patience: Duration,
     pub log: &'a dyn Fn(&str),
 }
 
@@ -153,56 +158,77 @@ impl Pending<'_> {
             }
     }
 
-    /// What keeps a stuck transaction from being discarded: only one that left both bundles as they
-    /// were, with nothing of it still running and the new version never opened, is a download.
-    fn still_needed(&self) -> Option<&'static str> {
-        let transaction = self.transaction;
-        if inspect_sides(transaction) != Sides::NotSwapped {
-            return Some("las dos rutas no tienen las versiones de antes del intercambio");
+    fn watchdog_gone(&self) -> bool {
+        let watchdog = self.transaction.watchdog.as_ref();
+        watchdog.is_some_and(|watchdog| (self.deps.gone)(watchdog))
+    }
+
+    /// A watchdog that finds its transaction cancelled ends by itself.
+    fn watchdog_ends(&self) -> bool {
+        let limit = Instant::now() + self.deps.patience;
+        while !self.watchdog_gone() {
+            if Instant::now() >= limit {
+                return false;
+            }
+            sleep(Duration::from_millis(100));
         }
-        if !transaction
-            .watchdog
-            .as_ref()
-            .is_some_and(|watchdog| (self.deps.gone)(watchdog))
-        {
+        true
+    }
+
+    /// What may still move the bundles. The watchdog is asked for first, because it starts the
+    /// exchange; what the bundles hold is only true once neither is left.
+    fn moving(&self) -> Option<&'static str> {
+        if !self.watchdog_gone() {
             return Some("no se puede dar por terminado al vigía");
         }
-        if !(self.deps.no_swap)() {
-            return Some("no se puede descartar que haya un intercambio en curso");
-        }
-        // Only the new version migrates data.
-        let update = self.deps.update_dir;
+        (!(self.deps.no_swap)()).then_some("no se puede descartar que haya un intercambio en curso")
+    }
+
+    /// Whether `installed` is in its place and what is beside it is `beside`, or what a removal that
+    /// was cut left of it.
+    fn leaves(&self, installed: &str, beside: &str) -> bool {
+        let paths = &self.transaction.paths;
+        bundle_version(Path::new(&paths.installed)).as_deref() == Some(installed)
+            && bundle_version(Path::new(&paths.incoming)).is_none_or(|found| found == beside)
+    }
+
+    fn new_version_opened(&self) -> bool {
+        let (update, transaction) = (self.deps.update_dir, self.transaction);
         let started = started_file(update, &transaction.id);
         let started_old = read_json(&started)
             .ok()
             .and_then(|raw| Started::parse(&raw))
             .is_some_and(|marker| marker.version == transaction.from.version);
-        if transaction.new_app.is_some()
+        transaction.new_app.is_some()
             || healthy_file(update, &transaction.id).exists()
             || (started.exists() && !started_old)
-        {
-            return Some("la versión nueva llegó a abrirse y pudo empezar una migración de datos");
+    }
+
+    /// What keeps a stuck transaction from being discarded: only one that left both bundles as they
+    /// were, with nothing of it still running and the new version never opened, is a download.
+    fn still_needed(&self) -> Option<&'static str> {
+        if let Some(moving) = self.moving() {
+            return Some(moving);
         }
-        None
+        let (from, to) = (&self.transaction.from.version, &self.transaction.to.version);
+        if !self.leaves(from, to) {
+            return Some("las dos rutas no tienen las versiones de antes del intercambio");
+        }
+        // Only the new version migrates data.
+        self.new_version_opened()
+            .then_some("la versión nueva llegó a abrirse y pudo empezar una migración de datos")
     }
 
     /// The same for one found by another version, installed by hand: what is beside the bundle has
     /// to be the download and never the backup of an exchange.
     fn still_needed_after_replacement(&self) -> Option<&'static str> {
         let transaction = self.transaction;
+        if let Some(moving) = self.moving() {
+            return Some(moving);
+        }
         let installed = Path::new(&transaction.paths.installed);
         if bundle_version(installed).as_deref() != Some(self.deps.version) {
             return Some("la app instalada no es la que corre");
-        }
-        if !transaction
-            .watchdog
-            .as_ref()
-            .is_some_and(|watchdog| (self.deps.gone)(watchdog))
-        {
-            return Some("no se puede dar por terminado al vigía");
-        }
-        if !(self.deps.no_swap)() {
-            return Some("no se puede descartar que haya un intercambio en curso");
         }
         let incoming = Path::new(&transaction.paths.incoming);
         // Nothing beside the bundle leaves nothing to remove; any other failure to look keeps it.
@@ -244,6 +270,32 @@ impl Pending<'_> {
             "[updater] transacción {id}: {found}; se descarta la descarga"
         ));
         self.cleaned_or_ambiguous()
+    }
+
+    /// Left without an outcome by who could not tell it then. With nothing of it still running both
+    /// bundles do: the new version goes on with its confirmation, or the rollback is finished.
+    fn unresolved(&self) -> Result<Recovery, String> {
+        let transaction = self.transaction;
+        let (running, id) = (self.deps.version, &transaction.id);
+        if self.moving().is_some() {
+            return self.stuck("el rollback no se completó");
+        }
+        let sides = inspect_sides(transaction);
+        let exchanged = sides == Sides::Swapped && running == transaction.to.version;
+        let undone = sides == Sides::NotSwapped
+            && running == transaction.from.version
+            && self.new_version_opened();
+        if !(exchanged || undone) {
+            return self.stuck("el rollback no se completó");
+        }
+        journal::reopen_exchanged(self.deps.update_dir, id)?;
+        if undone {
+            return self.finish_rollback();
+        }
+        (self.deps.log)(&format!(
+            "[updater] transacción {id}: el intercambio llegó a hacerse; v{running} sigue su confirmación"
+        ));
+        Ok(Recovery::MonitorWithoutWatchdog)
     }
 
     fn cleaned_or_ambiguous(&self) -> Result<Recovery, String> {
@@ -338,6 +390,13 @@ impl Pending<'_> {
                 .as_ref()
                 .is_some_and(|watchdog| (deps.alive)(watchdog))
         };
+        let watched = |alive: bool| {
+            if alive {
+                Recovery::Monitor
+            } else {
+                Recovery::MonitorWithoutWatchdog
+            }
+        };
         Ok(match transaction.phase {
             // The exchange never began: what is beside the bundle is a prepared download.
             Phase::Staged | Phase::WatchdogReady => {
@@ -361,9 +420,12 @@ impl Pending<'_> {
                         self.cleaned_or_ambiguous()?
                     } else if watchdog_alive() {
                         self.advance(Phase::Ambiguous)?;
-                        self.ambiguous(
-                            "la versión anterior volvió a abrirse después de swap_intent; el vigía fue cancelado",
-                        )
+                        let cancelled = "la versión anterior volvió a abrirse después de swap_intent; el vigía fue cancelado";
+                        if self.watchdog_ends() {
+                            self.stuck(cancelled)?
+                        } else {
+                            self.ambiguous(cancelled)
+                        }
                     } else {
                         self.stuck("el vigía terminó después de swap_intent; se conserva el stage")?
                     }
@@ -371,7 +433,7 @@ impl Pending<'_> {
                 // Exchanged and cut before recording it: the phase catches up.
                 Sides::Swapped if running == to => {
                     self.advance(Phase::Swapped)?;
-                    Recovery::Monitor
+                    watched(watchdog_alive())
                 }
                 _ => self.stuck(
                     "las versiones de las dos rutas no permiten saber cómo quedó el intercambio",
@@ -379,11 +441,7 @@ impl Pending<'_> {
             },
             Phase::Swapped | Phase::Launched | Phase::Admitting | Phase::Admitted => {
                 if running == to && inspect_sides(transaction) == Sides::Swapped {
-                    if watchdog_alive() {
-                        Recovery::Monitor
-                    } else {
-                        Recovery::MonitorWithoutWatchdog
-                    }
+                    watched(watchdog_alive())
                 } else if running == from && inspect_sides(transaction) == Sides::NotSwapped {
                     // The watchdog gave the old version back and was cut before recording it.
                     self.finish_rollback()?
@@ -399,7 +457,14 @@ impl Pending<'_> {
                 if running != to || bundle_version(installed).as_ref() != Some(to) {
                     return Ok(self.ambiguous("la app que corre no es la confirmada"));
                 }
-                if inspect_sides(transaction) == Sides::Swapped {
+                let marker = read_json(&healthy_file(deps.update_dir, &transaction.id))
+                    .ok()
+                    .and_then(|raw| Healthy::parse(&raw));
+                let proven = marker
+                    .is_some_and(|marker| marker.id == transaction.id && marker.version == *to);
+                if inspect_sides(transaction) == Sides::Swapped
+                    || (proven && incoming.exists() && self.leaves(to, from))
+                {
                     let backup = &transaction.paths.incoming;
                     if let Err(error) = remove_tree_durable(deps, backup) {
                         (deps.log)(&format!(
@@ -407,17 +472,8 @@ impl Pending<'_> {
                         ));
                         return Ok(Recovery::Ambiguous);
                     }
-                } else {
-                    let marker = read_json(&healthy_file(deps.update_dir, &transaction.id))
-                        .ok()
-                        .and_then(|raw| Healthy::parse(&raw));
-                    let proven = marker
-                        .is_some_and(|marker| marker.id == transaction.id && marker.version == *to);
-                    if incoming.exists() || !proven {
-                        return Ok(
-                            self.ambiguous("falta el respaldo sin evidencia durable de salud")
-                        );
-                    }
+                } else if incoming.exists() || !proven {
+                    return Ok(self.ambiguous("falta el respaldo sin evidencia durable de salud"));
                 }
                 self.advance(Phase::Done)?;
                 self.complete_cleanup()
@@ -425,22 +481,22 @@ impl Pending<'_> {
             Phase::Done => {
                 if running != to || bundle_version(installed).as_ref() != Some(to) {
                     self.ambiguous("la app que corre no es la confirmada")
-                } else if inspect_sides(transaction) == Sides::Swapped {
-                    self.cleaned_or_ambiguous()?
-                } else if incoming.exists() {
+                } else if !self.leaves(to, from) {
                     self.ambiguous("la fase done conserva un respaldo inesperado")
+                } else if incoming.exists() {
+                    self.cleaned_or_ambiguous()?
                 } else {
                     self.complete_cleanup()
                 }
             }
             Phase::RolledBack => {
-                if running != from || inspect_sides(transaction) != Sides::NotSwapped {
+                if running != from || !self.leaves(from, to) {
                     self.ambiguous("la app que corre no es la versión restaurada")
                 } else {
                     self.finish_rollback()?
                 }
             }
-            Phase::Ambiguous => self.stuck("el rollback no se completó")?,
+            Phase::Ambiguous => self.unresolved()?,
         })
     }
 }

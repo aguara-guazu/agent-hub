@@ -1,5 +1,5 @@
-//! Which native session of a client a gateway call belongs to, from the receipts its hooks leave
-//! (`memory-lifecycle.ts`). A receipt holds a digest, never arguments, prompts or transcripts.
+//! Which native session of a client a gateway call belongs to, from the receipts its hooks leave.
+//! A receipt holds a digest, never arguments, prompts or transcripts.
 
 use std::io;
 use std::path::Path;

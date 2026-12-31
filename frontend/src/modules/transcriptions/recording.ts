@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import type { RecordingStatusView } from "../../electron"
+import type { RecordingStatusView } from "../../desktop-bridge"
 import { api } from "../../lib/api"
 
 /** Voz de una reunión grabada que todavía no tiene nombre, con la propuesta del modelo si la hay. */

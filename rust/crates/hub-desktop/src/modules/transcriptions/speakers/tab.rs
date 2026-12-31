@@ -1,4 +1,4 @@
-//! `speaker-tab-server.ts`: the page where the person shares the tab of the call, served on this
+//! The page where the person shares the tab of the call, served on this
 //! computer to one recording and one choice of source.
 
 use std::convert::Infallible;

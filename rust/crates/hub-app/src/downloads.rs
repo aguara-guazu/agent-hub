@@ -101,7 +101,8 @@ pub async fn choose(app: &tauri::AppHandle, name: &str) -> Option<PathBuf> {
 pub fn choose_now(name: &str) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     if let Some(place) = crate::probe::saved() {
-        return Some(place);
+        // The person of a test declines the file of this name.
+        return (name != "rechazado.txt").then_some(place);
     }
     rfd::FileDialog::new().set_file_name(name).save_file()
 }

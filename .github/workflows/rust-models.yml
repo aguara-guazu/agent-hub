@@ -35,9 +35,7 @@ jobs:
           node-version: 24
           cache: npm
       # The native libraries of the models come in packages of npm.
-      - run: npm ci
-        env:
-          ONNXRUNTIME_NODE_INSTALL: skip
+      - run: npm ci --ignore-scripts
       - uses: ./.github/actions/reference
       # The voice and the letters of the files that are read.
       - run: |

@@ -1,4 +1,4 @@
-// `preload.ts`: what the interface of 1.0.3 finds in `window.agentHub`, over the only command of the
+// What the interface finds in `window.agentHub`, over the only command of the
 // app, and the functions of Chromium that it uses and other engines lack or refuse outside a click.
 (() => {
   const { invoke } = window.__TAURI_INTERNALS__

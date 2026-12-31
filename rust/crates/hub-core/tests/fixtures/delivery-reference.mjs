@@ -100,7 +100,7 @@ for (const [index, one] of cases.entries()) {
       else if (step === "poll") answer = await pollSlackReplies({ store, service, tools })
       else if (step === "servers") { servers = argument; answer = null }
       else answer = await adapters.executeDelivery({ run_id: "r", artifact_id: "a", target: argument })
-    } catch (error) { answer = ["threw"] }
+    } catch { answer = ["threw"] }
     const bindings = request ? store.bindingsOf(request).map((binding) => [binding.integration, binding.account, binding.state, binding.delivery_state, binding.conversation ?? null, binding.delivery_ref ?? null, binding.native_ids]) : []
     delivery = bindings.map((binding) => binding[5]).find(Boolean) ?? delivery
     if (answer && answer.outbox_ref) answer.outbox_ref = "<outbox>"

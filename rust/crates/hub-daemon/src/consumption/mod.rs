@@ -1,5 +1,5 @@
 //! Token consumption of the sessions of the installed Claude Code and Codex agents, read from
-//! their files (`usage-consumption/collector.ts` and `client.ts`). No text leaves this process.
+//! their files. No text leaves this process.
 
 pub mod claude;
 pub mod codex;

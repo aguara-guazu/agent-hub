@@ -1,4 +1,4 @@
-//! Reporting of tool calls to the control plane (`audit.ts`). Records carry a digest of the
+//! Reporting of tool calls to the control plane. Records carry a digest of the
 //! arguments, never the arguments.
 
 use std::time::Duration;

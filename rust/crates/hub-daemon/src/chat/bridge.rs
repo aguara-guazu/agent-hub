@@ -1,5 +1,4 @@
-//! The child of the OpenCode plugin: its pipe lives as long as the listener of the session
-//! (`chat-bridge.ts`).
+//! The child of the OpenCode plugin: its pipe lives as long as the listener of the session.
 
 use std::future::Future;
 use std::io::{self, Write};

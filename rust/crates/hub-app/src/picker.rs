@@ -1,5 +1,5 @@
-//! The menu of windows and the selection over a picture of `recorder-window.ts` and
-//! `speaker-view.ts`, each one in a small window of its own.
+//! The menu of windows and the selection over a picture of the call, each
+//! one in a small window of its own.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,8 @@ const LIST: (f64, f64) = (460.0, 440.0);
 const PICTURE: (f64, f64) = (860.0, 580.0);
 
 static OPENED: AtomicU64 = AtomicU64::new(0);
+/// Held from closing the windows until the new one exists.
+static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct Person {
     pub app: AppHandle,
@@ -123,6 +125,7 @@ async fn ask<T: Send + 'static>(
     mut shown: Value,
     read: impl Fn(&Url) -> Option<T> + Send + 'static,
 ) -> Option<T> {
+    let opening = OPENING.lock().await;
     for (label, window) in app.webview_windows() {
         if label.starts_with(LABEL) {
             destroy(&window);
@@ -170,5 +173,6 @@ async fn ask<T: Send + 'static>(
         }
     });
     let _closing = Closing(window);
+    drop(opening);
     answered.await.ok()
 }

@@ -31,6 +31,8 @@ struct World {
     script: Mutex<HashMap<String, VecDeque<Value>>>,
     calls: Mutex<Vec<Value>>,
     abort: Mutex<Option<CancelHandle>>,
+    /// Where an answer of the model writes what happened while it was thinking.
+    db: Mutex<Option<hub_store::Database>>,
 }
 
 impl World {
@@ -100,9 +102,18 @@ impl AgentModel for World {
                     "input": turn.input.to_serde(), "citations": citations,
                     "remoteAllowed": turn.remote_allowed,
                     "worktree": turn.worktree.map(|w| w.to_string_lossy().into_owned()),
+                    "team": turn.team, "owner": turn.owner,
                 }),
             );
             let answer = self.next("model", json!({ "fail": "sin respuesta" }))?;
+            if let Some(query) = answer["meanwhile"].as_str() {
+                let db = self.db.lock().unwrap().clone().unwrap();
+                let query = query.to_owned();
+                write(&db, move |sql| Ok(sql.query(&query, &[]).map(drop)?)).await?;
+            }
+            if let Some(failure) = answer["then"].as_str() {
+                return Err(ContractError::new(500, failure.to_owned()).into());
+            }
             if answer["abort"] == true {
                 self.abort.lock().unwrap().as_ref().unwrap().cancel();
                 return Err(ContractError::new(500, "This operation was aborted").into());
@@ -377,10 +388,14 @@ fn line(value: &Value, side: &Path, base: &str) -> String {
         .replace(&twice, "$SIDE")
         .replace(&once, "$SIDE")
         .replace(&for_a_shell(side), "$SHELL");
-    stringify(&JsValue::from(&level(
+    let text = stringify(&JsValue::from(&level(
         &parse(&text).unwrap().to_serde(),
         base,
-    )))
+    )));
+    // On Linux what failed is told with its sandbox, where 1.0.3 lets the repository be written.
+    let sandbox = r#"(?<=--bind \$SIDE/assistant-work/\* \$SIDE/assistant-work/\*) [^"]*"#;
+    let sandbox = regress::Regex::new(sandbox).unwrap();
+    sandbox.replace_all(&text, "")
 }
 
 async fn ours(side: &Path, steps: &[Value], base: &str) -> Vec<String> {
@@ -388,6 +403,7 @@ async fn ours(side: &Path, steps: &[Value], base: &str) -> Vec<String> {
     let mut context = context(side, world.clone(), world.clone());
     context.clock = world.clone();
     let db = context.db.clone();
+    *world.db.lock().unwrap() = Some(db.clone());
     let store = Store::new(context);
     let work = WorkQueue::new(store.clone(), world.clone(), world.clone(), side.to_owned());
     let mut answers = Vec::new();
@@ -629,7 +645,48 @@ fn role_steps() -> Vec<Value> {
             steps.push(sql(format!("INSERT INTO assistant_usage(project_id,role,model,input,output,at,local_day,measured) VALUES('{PROJECT}','qa','b',{tokens},0,'x','x',1)")));
         }
     }
+    for (n, tokens) in [7000, 9000, 8000].iter().enumerate() {
+        steps.push(sql(format!("INSERT INTO assistant_usage(project_id,role,model,input,output,at,local_day,measured) VALUES('{PROJECT}','dev','c',{tokens},0,'x','x',1)")));
+        steps.push(sql(format!("INSERT INTO assistant_usage(project_id,role,model,input,output,at,local_day,measured) VALUES('{PROJECT}','dev','c',{n},999999,'x','x',0)")));
+    }
     steps.push(json!({ "estimates": PROJECT }));
+    // A case of another project does not come with a task of this one.
+    steps.push(sql("INSERT INTO entities(id,kind,title,data) VALUES('99999999-1111-4111-8111-111111111111','project','Ajeno','{}')".to_owned()));
+    steps.push(sql("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,revision,updated_at,notify_after) VALUES('ajeno','99999999-1111-4111-8111-111111111111','slack/ajeno','slack','Caso ajeno',5,'m','open','{}','[]','fp',1,'2026-09-06T15:00:00.000Z','2026-09-06T15:00:00.000Z')".to_owned()));
+    steps.push(sql(
+        "UPDATE assistant_work SET state='cancelled' WHERE state IN ('queued','running')"
+            .to_owned(),
+    ));
+    steps.push(enqueue(
+        &config,
+        "pm",
+        "foreign",
+        json!({ "caseId": "ajeno" }),
+    ));
+    steps.push(next(
+        &config,
+        json!({ "model": [answer(json!([]), json!([]))] }),
+    ));
+    // What the model answers, or how it fails, does not reach a task cancelled meanwhile.
+    let cancel = "UPDATE assistant_work SET state='cancelled' WHERE state='running'";
+    for (key, role, late) in [
+        ("late-pm", "pm", json!({ "meanwhile": cancel })),
+        (
+            "late-secretary",
+            "secretary",
+            json!({ "meanwhile": cancel }),
+        ),
+        (
+            "late-failure",
+            "qa",
+            json!({ "meanwhile": cancel, "then": "tarde" }),
+        ),
+    ] {
+        steps.push(enqueue(&config, role, key, json!({})));
+        let answered = with(answer(json!([]), json!([])), late);
+        steps.push(next(&config, json!({ "model": [answered] })));
+    }
+    steps.extend(dumps());
     steps
 }
 
@@ -774,6 +831,15 @@ fn developer_steps() -> Vec<Value> {
         steps.push(enqueue(&config, "developer", key, json!({})));
         steps.push(next(&config, json!({ "model": [proposed] })));
     }
+    steps.extend(dumps());
+    // A proposal that arrives for a task cancelled meanwhile is neither saved nor committed.
+    let late =
+        json!({ "meanwhile": "UPDATE assistant_work SET state='cancelled' WHERE state='running'" });
+    steps.push(enqueue(&good, "developer", "late", json!({})));
+    steps.push(next(
+        &good,
+        json!({ "model": [with(proposal(edit.clone()), late)] }),
+    ));
     steps.extend(dumps());
     // The scope is checked before queueing and again before running.
     for (key, config) in [

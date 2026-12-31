@@ -33,7 +33,7 @@ BUNDLE="$ROOT/release/mac-arm64/${APP_NAME}.app"
 signature="$(codesign -dv "$BUNDLE" 2>&1 || true)"
 if [[ "$signature" != *"Authority=Developer ID Application:"* ]]; then
   log "== Firmando la instalación local con una identidad persistente"
-  node "$ROOT/desktop/scripts/local-signing.cjs" "$BUNDLE"
+  node "$ROOT/scripts/local-signing.cjs" "$BUNDLE"
 fi
 
 # 1. Cerrar la app de escritorio (proceso principal, sin argumentos). Los gateways

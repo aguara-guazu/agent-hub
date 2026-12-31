@@ -1,4 +1,4 @@
-//! The library of skills of the person, `~/.agents/skills/<slug>/SKILL.md` (`external_skills.ts`).
+//! The library of skills of the person, `~/.agents/skills/<slug>/SKILL.md`.
 //! It is the folder `npx skills add -g` keeps the single copy in; nothing is copied from it.
 
 use std::collections::BTreeMap;

@@ -1,4 +1,4 @@
-//! `main.ts`, from a check of updates to the exit that lets a downloaded one be installed.
+//! From a check of updates to the exit that lets a downloaded one be installed.
 //!
 //! Every update waits for the coordinated stop. On macOS the app then records the intent of the
 //! exchange and leaves: the watchdog exchanges the bundles and launches the next one. Elsewhere
@@ -533,12 +533,15 @@ impl Application {
         let (state_dir, log_file) = (setup.state_dir.clone(), setup.log_file.clone());
         let (update_dir, transaction) = (setup.store.dir.clone(), transaction.clone());
         let executable_name = file_name(&setup.executable);
+        let own = updater::real_bundle_of(&setup.executable)
+            .map(|bundle| Path::new(&bundle).join("Contents/Resources/bin"));
         // It waits for the watchdog to say that it is ready.
         tokio::task::spawn_blocking(move || {
             watchdog::prepare(&Prepare {
                 state_dir: &state_dir,
                 update_dir: &update_dir,
                 transaction: &transaction,
+                own: own.as_deref(),
                 timeout: HEALTH_DEADLINE,
                 log: &log_file,
                 executable_name: &executable_name,
@@ -560,32 +563,42 @@ impl Application {
         ))
     }
 
+    /// Leaves this process as the app that the watchdog looks at: one of an earlier start counts as
+    /// a version that ended.
+    pub(crate) async fn record_this_app(
+        &self,
+        transaction: &Transaction,
+    ) -> Result<Transaction, Error> {
+        let pid = std::process::id();
+        let start = self
+            .start_time(pid)
+            .await
+            .ok_or_else(|| update_error("no se pudo registrar la app en la actualización"))?;
+        let phase = match transaction.phase {
+            Phase::Swapped => Phase::Launched,
+            phase => phase,
+        };
+        advance_phase(
+            &self.setup.store.dir,
+            &transaction.id,
+            phase,
+            Patch {
+                new_app: Some(Some(Identity { pid, start })),
+                ..Patch::default()
+            },
+        )
+        .map_err(Error::Update)
+    }
+
     /// Replaces a watchdog that died after the exchange, without going back a phase.
     pub(crate) async fn replace_watchdog(
         &self,
         transaction: &Transaction,
     ) -> Result<Transaction, Error> {
-        let dir = &self.setup.store.dir;
-        let mut current = transaction.clone();
-        if current.phase == Phase::Swapped {
-            let pid = std::process::id();
-            let start = self.start_time(pid).await.ok_or_else(|| {
-                update_error("no se pudo registrar la app antes de reemplazar el vigía")
-            })?;
-            current = advance_phase(
-                dir,
-                &current.id,
-                Phase::Launched,
-                Patch {
-                    new_app: Some(Some(Identity { pid, start })),
-                    ..Patch::default()
-                },
-            )
-            .map_err(Error::Update)?;
-        }
+        let current = self.record_this_app(transaction).await?;
         let identity = self.prepare_watchdog(&current).await?;
         advance_phase(
-            dir,
+            &self.setup.store.dir,
             &current.id,
             current.phase,
             Patch {

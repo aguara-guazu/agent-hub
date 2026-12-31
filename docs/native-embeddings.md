@@ -19,7 +19,7 @@ El cambio de modelo también detecta automáticamente el material pendiente. Los
 - Modelo: [EmbeddingGemma 2 de Google](https://ai.google.dev/gemma/docs/embeddinggemma/model_card_2), lanzado el 6 de octubre de 2026, licencia Apache 2.0.
 - Conversión: [onnx-community/embeddinggemma-2-ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX), revisión fija `daa72c51243991dfcaf9f9137d2c573d8f7790c0`.
 - Codificador de texto y encoders opcionales de imagen/video y audio, cuantización Q8, 768 dimensiones normalizadas. Consultas y documentos usan los prefijos de búsqueda indicados por el modelo. Se rechaza texto que supere los 8192 tokens; no se trunca evidencia silenciosamente.
-- Transformers.js 4.3.1 y ONNX Runtime incluidos en la app. CPU en un worker independiente, dos hilos de cálculo; en Mac Intel se usa el motor CPU WebAssembly incluido, sin descargar código al ejecutar.
+- ONNX Runtime incluido en la app. CPU en un proceso separado, dos hilos de cálculo, sin descargar código al ejecutar.
 - Carga bajo demanda y liberación tras un minuto sin actividad. RAM y latencia dependen del equipo y de la longitud del texto; la descarga en disco no representa el consumo total de memoria.
 
 Los [módulos multimedia](media-processing.md) amplían la búsqueda con los encoders visual y sonoro del mismo modelo, en un espacio compartido de 768 dimensiones. Se descargan y activan por separado. Los [adjuntos](memory-files.md), sus versiones y citas permanecen disponibles aunque se desactive un módulo. Los vectores de imagen, video y audio conservan su modalidad al regenerar el índice; nunca se sustituyen por el embedding del texto descriptivo.

@@ -1,4 +1,4 @@
-//! Sequence numbers of the two event logs, as `sharing/sequences.ts` keeps them. What was ever
+//! Sequence numbers of the two event logs. What was ever
 //! assigned is also written to `p2p-reservations.sqlite`, which a restore does not replace.
 
 use crate::database::Transaction;

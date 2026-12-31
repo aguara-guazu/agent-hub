@@ -1,5 +1,4 @@
-//! Telemetry authenticated by the machine, independent of any conversation
-//! (`usage-quota-installed.ts`).
+//! Telemetry authenticated by the machine, independent of any conversation.
 
 use std::path::Path;
 use std::time::Duration;

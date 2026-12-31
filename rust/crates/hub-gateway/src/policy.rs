@@ -1,4 +1,4 @@
-//! `policy.ts`: the indexed view of a policy snapshot and the exposure decision at call time.
+//! The indexed view of a policy snapshot and the exposure decision at call time.
 //!
 //! Listing is cache, calling is policy: `tools/list` answers from the cached snapshot and
 //! `tools/call` consults the current one again. A denial is a tool result with `isError`, never a

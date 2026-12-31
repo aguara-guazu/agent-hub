@@ -308,7 +308,8 @@ fn an_earlier_backup_is_reused_only_while_the_data_match() {
         let receipt = profile.store().create(CreateOptions::default()).unwrap();
         assert!(receipt.retention.removed.is_empty(), "{receipt:?}");
         for hub in profile.hubs() {
-            assert_eq!(profile.run(hub, "names", &[]), format!("backups/{id}.ahb"));
+            let names = profile.run(hub, "names", &[]).replace('\\', "/");
+            assert_eq!(names, format!("backups/{id}.ahb"));
         }
     }
 }

@@ -1,7 +1,7 @@
 import { usePreviousData, type PreviousBackup } from "../modules/memory/previousData"
 import { useModules } from '../modules/state'
 import { useClaudeSession, type ClaudeSessionView } from '../modules/agents/claude-session'
-import type { RecordingStatusView } from "../electron"
+import type { RecordingStatusView } from "../desktop-bridge"
 import { usePendingVoices, useRecordingStatus, type PendingVoice } from "../modules/transcriptions/recording"
 import { useRuns, useSchedules, type RunListItem } from "../modules/schedules/automations"
 import { useOverview, type LocalClient } from "./local"

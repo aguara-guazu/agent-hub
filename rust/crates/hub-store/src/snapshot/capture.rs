@@ -1,6 +1,6 @@
 //! The coherent cut of the databases and file trees, and the work on the copies.
 //!
-//! Port of `snapshot-worker.ts` and of the database passes of `snapshot.ts`. The cut runs on the
+//! The cut runs on the
 //! calling thread: writers are blocked only until the readers hold their transactions and the
 //! trees are copied.
 

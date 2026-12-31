@@ -1,4 +1,4 @@
-//! Claude Code sessions and their subagents (`usage-consumption/claude.ts`).
+//! Claude Code sessions and their subagents.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

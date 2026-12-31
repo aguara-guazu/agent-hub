@@ -279,6 +279,9 @@ async fn a_grant_answers_as_1_0_3_and_ends_with_its_turn() {
     let token = value(&turn, "AGENTHUB_RESIDENT_TEAM_TOKEN");
     let body = json!({ "operation": "list" });
     assert_eq!(answered(&grants, Some(&token), Some(&body)).await[0], 409);
+    // A paused grant is refused before its body is read.
+    let wrong = json!({ "operation": "no" });
+    assert_eq!(answered(&grants, Some(&token), Some(&wrong)).await[0], 409);
     grants.resume().await.unwrap();
     assert_eq!(answered(&grants, Some(&token), Some(&body)).await[0], 200);
     world.hold.store(true, Ordering::SeqCst);

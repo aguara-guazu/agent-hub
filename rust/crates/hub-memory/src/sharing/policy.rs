@@ -1,4 +1,4 @@
-//! Chain of administration policies of a shared project, as `sharing/projects.ts` accepts it.
+//! Chain of administration policies of a shared project.
 //! Documents are handled as they were signed: their digests and signatures cover every property.
 
 use hub_contracts::interhub::InterhubPeerIdentity;

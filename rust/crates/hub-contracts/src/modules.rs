@@ -1,5 +1,4 @@
 //! Module declarations and the single answer to which modules an operation, route or job needs.
-//! Mirrors `packages/shared/src/modules`.
 
 use serde::{Deserialize, Serialize};
 

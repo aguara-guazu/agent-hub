@@ -1,4 +1,4 @@
-//! What `recorder-window.ts` does with the names of one recording: the source that was chosen, when
+//! The names of one recording: the source that was chosen, when
 //! a picture of it is taken and read, and what is told of it.
 
 use std::sync::{Arc, Mutex, MutexGuard, Weak};

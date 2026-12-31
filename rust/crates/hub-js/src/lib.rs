@@ -7,6 +7,7 @@ mod date;
 mod error;
 mod parse;
 pub mod path;
+pub mod process;
 mod stringify;
 mod text;
 mod value;

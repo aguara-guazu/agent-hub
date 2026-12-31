@@ -1,4 +1,4 @@
-//! The clients of the machine: `detectClis` of `app.ts`. A client is found by its files or, for
+//! The clients of the machine. A client is found by its files or, for
 //! those that have not written any yet, by its executable.
 
 use std::path::{Path, PathBuf};

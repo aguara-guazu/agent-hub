@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { dependencies, type ModuleId } from '@agenthub/shared/modules'
+import { dependencies, type ModuleId } from './definitions'
 import { ErrorState, List, SkeletonRows, Switch, useToast } from '../components/ui'
 import { api } from '../lib/api'
 import { useT } from '../i18n'

@@ -1,5 +1,5 @@
 // Runs the steps of argv[3] with the media job of 1.0.3 over the memory of argv[2], with models and a decoder that answer what the files say.
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
+import { mkdirSync, readFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"

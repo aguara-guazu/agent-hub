@@ -1,4 +1,4 @@
-//! One pass of the daemon (`app.ts`): enrolls the machine, brings the snapshots, writes the files
+//! One pass of the daemon: enrolls the machine, brings the snapshots, writes the files
 //! of each client and reports back. A hub that does not answer leaves the pass on the disk
 //! copies, which never open what was closed.
 

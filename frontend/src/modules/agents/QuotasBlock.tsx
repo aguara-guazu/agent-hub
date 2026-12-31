@@ -1,4 +1,4 @@
-import type { UsageQuotaAvailability, UsageQuotaSnapshot, UsageQuotaState, UsageQuotaWindow } from "@agenthub/shared"
+import type { UsageQuotaAvailability, UsageQuotaSnapshot, UsageQuotaState, UsageQuotaWindow } from "../../generated/contracts/types"
 import { Avatar, Button, Chip, Empty, ErrorState, List, Row, SkeletonRows } from "../../components/ui"
 import type { ChipTone } from "../../components/ui"
 import { useFormat, useT } from "../../i18n"

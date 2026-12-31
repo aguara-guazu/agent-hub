@@ -50,6 +50,22 @@ pub fn copy(text: &str) {
     clipboard.store();
 }
 
+/// What draws the tray is opened the first time that it is used, and without it the app would end there.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn tray_library() -> std::io::Result<()> {
+    let open = |name| {
+        // SAFETY: they are the libraries that the tray opens next, on the thread of the windows too.
+        unsafe { libloading::Library::new(name) }
+    };
+    let library = open("libayatana-appindicator3.so.1")
+        .or_else(|_| open("libappindicator3.so.1"))
+        .map_err(std::io::Error::other)?;
+    // Its types stay registered in GTK.
+    std::mem::forget(library);
+    Ok(())
+}
+
 /// Opens an address or a file in its program.
 #[cfg(not(target_os = "linux"))]
 pub fn open(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {

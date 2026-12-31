@@ -1,4 +1,4 @@
-//! `interhub/project-association.ts`: which project of this hub a channel between hubs belongs to.
+//! Which project of this hub a channel between hubs belongs to.
 //!
 //! The only evidence is the current policy of the shared projects: a project is a candidate when
 //! every active hub of the channel is an active member of it. A project already set is never read

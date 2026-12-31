@@ -12,10 +12,10 @@ Agent Hub Desktop es la autoridad sobre lo que se ejecuta en la computadora de l
 
 ## Producto local
 
-Electron supervisa dos procesos internos:
+La app supervisa dos procesos internos:
 
-1. `packages/core/dist/server.js`: Fastify, SQLite y renderer en loopback.
-2. `packages/daemon/dist/cli.js run --local`: detección, sync, adaptadores y materialización.
+1. `agenthub-core`: servidor HTTP, SQLite e interfaz en loopback.
+2. `agenthub-daemon run --local`: detección, sync, adaptadores y materialización.
 
 Los clientes lanzan un tercer proceso por demanda:
 
@@ -23,17 +23,17 @@ Los clientes lanzan un tercer proceso por demanda:
 Agent Hub --agenthub-headless gateway --agent <id> --state-dir <estado>
 ```
 
-Ese proceso sólo habla MCP por stdin/stdout. No abre puertos y no toma el lock de la aplicación Electron.
+Ese proceso sólo habla MCP por stdin/stdout. No abre puertos y no toma el lock de la aplicación.
 
 ## Sesión local
 
-Loopback no autentica. Al arrancar, Electron crea un bootstrap aleatorio en memoria y lo hereda al core y al daemon. El core sólo acepta ese valor en `/api/auth/desktop-session`, emite el JWT del dueño local y Electron abre la consola con `sso_token` una vez. La consola lo mueve a su almacenamiento y limpia la URL.
+Loopback no autentica. Al arrancar, la app crea un bootstrap aleatorio en memoria y lo hereda al core y al daemon. El core sólo acepta ese valor en `/api/auth/desktop-session`, emite el JWT del dueño local y la app abre la consola con `sso_token` una vez. La consola lo mueve a su almacenamiento y limpia la URL.
 
 El bootstrap no se persiste. La clave JWT sí se conserva con permisos restrictivos para que la sesión sobreviva reinicios. El daemon intercambia la sesión por un token opaco de máquina y guarda únicamente ese token en su archivo `0600`.
 
 ## Persistencia
 
-El directorio `userData` contiene:
+La carpeta de datos de la app contiene:
 
 ```text
 hub.db                 catálogo, políticas y auditoría
@@ -50,7 +50,7 @@ Antes de modificar un esquema reconocido, las migraciones crean una copia de seg
 
 Cerrar la ventana la oculta; core y daemon siguen activos. Salir desde el tray detiene primero daemon y luego core. El autostart usa:
 
-- macOS/Windows: login item de Electron.
+- macOS/Windows: el inicio de sesión del sistema.
 - Linux: entrada XDG en `~/.config/autostart`.
 
 ## Servicio remoto opcional
@@ -70,4 +70,4 @@ Sin internet, los servidores y skills locales siguen funcionando. La llamada al 
 
 ## Plataformas
 
-El mismo código se compila para macOS, Windows y Linux. Las diferencias quedan detrás de adaptadores de rutas, keychain, autostart y symlinks. El empaquetado conserva core y daemon fuera de ASAR para ejecutarlos con `ELECTRON_RUN_AS_NODE` en las tres plataformas.
+El mismo código se compila para macOS, Windows y Linux. Las diferencias quedan detrás de adaptadores de rutas, keychain, autostart y symlinks. El instalador lleva `agenthub-core` y `agenthub-daemon` como programas junto a la app en las tres plataformas.

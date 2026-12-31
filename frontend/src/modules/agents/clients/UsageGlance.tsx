@@ -1,4 +1,4 @@
-import type { UsageQuotaWindow } from "@agenthub/shared"
+import type { UsageQuotaWindow } from "../../../generated/contracts/types"
 import { useFormat, useT } from "../../../i18n"
 import type { LocalClient } from "../../../lib/local"
 import { isWeekly, percentOf, usageOf } from "./UsageSection"

@@ -1,4 +1,4 @@
-//! The bridge between the gateway and the local memory (`memory-bridge.ts`): which upstream is
+//! The bridge between the gateway and the local memory: which upstream is
 //! the memory, which operations are known to read, and what a Jira result says about its issues.
 
 use hub_js::JsValue;

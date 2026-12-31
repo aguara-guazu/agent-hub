@@ -1,11 +1,4 @@
-import { rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { rmSync } from "node:fs"
 
-const roots = ['packages/shared', 'packages/core', 'packages/daemon', 'packages/gateway', 'desktop', 'frontend', 'testdata']
-for (const root of roots) {
-  rmSync(join(root, 'dist'), { recursive: true, force: true })
-  rmSync(join(root, 'out'), { recursive: true, force: true })
-  rmSync(join(root, 'tsconfig.tsbuildinfo'), { force: true })
-}
-// Salida de electron-builder (bundles e instaladores).
-rmSync('release', { recursive: true, force: true })
+// `rust/target` is of cargo, and `cargo clean` empties it.
+for (const folder of ["frontend/dist", "frontend/tsconfig.tsbuildinfo", "release"]) rmSync(folder, { recursive: true, force: true })

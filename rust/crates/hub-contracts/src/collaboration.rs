@@ -1,4 +1,4 @@
-//! `packages/shared/src/collaboration.ts`: collaboration fields the UI reads and the archive timings.
+//! Collaboration fields the UI reads and the archive timings.
 
 use serde::{Deserialize, Serialize};
 

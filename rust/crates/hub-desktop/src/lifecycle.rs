@@ -1,4 +1,4 @@
-//! `main.ts`, the order of the start and of the close of the app, and what joins the pieces of
+//! The order of the start and of the close of the app, and what joins the pieces of
 //! this crate. The windows, the tray, the dialogs, the lock of the single instance and the
 //! relaunch belong to the shell, which is asked through [`Surface`].
 
@@ -803,6 +803,8 @@ impl Desktop {
         if !self.ensure_core_port().await? {
             return Ok(());
         }
+        #[cfg(unix)]
+        self.application.watch_again().await;
         self.prepare_environment(inherited_stop.as_ref())?;
         let runtime = self.prepare_gateway_runtime().await;
         if legacy_upgrade && !(runtime && self.application.runtime_current_matches()) {

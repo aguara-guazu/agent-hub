@@ -2,6 +2,7 @@
 //! app, which find in a file what it answered.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,9 +93,18 @@ async fn question(shell: &Arc<Shell>) -> Value {
     while began.elapsed() < SOON && stopped.is_none() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Some((_, window)) = find() else { continue };
+        // GTK always says that a window can be minimized and maximized, and only a window manager,
+        // which the machine of the tests lacks, keeps one above the others.
+        let linux = cfg!(target_os = "linux");
         seen = json!({
             "focused": window.is_focused().ok(),
             "visible": window.is_visible().ok(),
+            "decorated": window.is_decorated().ok(),
+            "onTop": linux || window.is_always_on_top().unwrap_or(false),
+            "resizable": window.is_resizable().ok(),
+            "minimizable": !linux && window.is_minimizable().unwrap_or(true),
+            "maximizable": !linux && window.is_maximizable().unwrap_or(true),
+            "closable": window.is_closable().ok(),
         });
         // The answer to what it shows would not come once it is answered.
         if lock(&text).pointer("/3").is_some_and(|last| *last != "") {
@@ -110,8 +120,26 @@ async fn question(shell: &Arc<Shell>) -> Value {
     }
     let before = asked.is_closed();
     drop(asked);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    json!({ "seen": seen, "text": *lock(&text), "stopped": stopped, "closed": [before, find().is_none()] })
+    // The window leaves once the thread of the windows gets to it.
+    let dropped = Instant::now();
+    while find().is_some() && dropped.elapsed() < SOON {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let closed = [before, find().is_none()];
+    // One that is left before its window opens does not leave it behind.
+    let texted = Texted {
+        title: "¿Seguimos?".to_owned(),
+        body: String::new(),
+    };
+    drop(question::ask(
+        &shell.app,
+        &shell.texts,
+        texted,
+        Box::new(|_| {}),
+    ));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let dropped = find().is_none();
+    json!({ "seen": seen, "text": *lock(&text), "stopped": stopped, "closed": closed, "dropped": dropped })
 }
 
 /// A click on an element, a press of Esc or a drag over the picture, once the page has it.
@@ -141,6 +169,7 @@ async fn answered<T>(
     shell: &Arc<Shell>,
     asked: impl Future<Output = T>,
     script: &str,
+    under: &AtomicBool,
 ) -> Option<T> {
     let mut asked = std::pin::pin!(asked);
     let began = Instant::now();
@@ -151,6 +180,10 @@ async fn answered<T>(
         }
         for (label, window) in shell.app.webview_windows() {
             if label.starts_with("picker-") {
+                if !cfg!(target_os = "linux") && window.is_always_on_top().is_ok_and(|above| !above)
+                {
+                    under.store(true, Ordering::SeqCst);
+                }
                 let _ = window.eval(script);
             }
         }
@@ -199,13 +232,14 @@ async fn picker(shell: &Arc<Shell>) -> Value {
     let name = drag(0.5, 0.4, 0.25, 0.2);
     let both =
         format!("window.drags = (window.drags || 0) + 1; window.drags > 1 ? {name} : {too_tall}");
+    let under = AtomicBool::new(false);
     let told = json!([
-        chosen(answered(shell, choose(), &click("marked-1")).await),
-        chosen(answered(shell, choose(), &click("automatic-0")).await),
-        chosen(answered(shell, choose(), &click("without")).await),
-        chosen(answered(shell, choose(), &escape).await),
-        marked(answered(shell, mark(), &both).await),
-        marked(answered(shell, mark(), &escape).await),
+        chosen(answered(shell, choose(), &click("marked-1"), &under).await),
+        chosen(answered(shell, choose(), &click("automatic-0"), &under).await),
+        chosen(answered(shell, choose(), &click("without"), &under).await),
+        chosen(answered(shell, choose(), &escape, &under).await),
+        marked(answered(shell, mark(), &both, &under).await),
+        marked(answered(shell, mark(), &escape, &under).await),
     ]);
     let open = || {
         let labels = shell.app.webview_windows().into_keys();
@@ -217,7 +251,8 @@ async fn picker(shell: &Arc<Shell>) -> Value {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let left = open();
-    json!({ "told": told, "left": left })
+    let under = under.load(Ordering::SeqCst);
+    json!({ "told": told, "left": left, "under": under })
 }
 
 /// Opens a window right after the one before it is destroyed, many times, and tells how many of
@@ -236,5 +271,39 @@ async fn reopen(shell: &Arc<Shell>) -> Value {
     while open() > 0 && began.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    open().into()
+    let left = open();
+    // Two that ask at once, with a window to leave first, open one between them.
+    let choose = || picker::choose(&shell.app, &shell.texts, Vec::new());
+    let two = async {
+        let third = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::join!(choose(), choose())
+        };
+        tokio::join!(choose(), third)
+    };
+    // How many stay open once both have asked. A busy computer takes a while to show one.
+    let settles = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        let mut same = 0;
+        while same < 10 && began.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            same = if open() == 1 { same + 1 } else { 0 };
+        }
+        open()
+    };
+    let seen = tokio::select! {
+        _ = two => None,
+        open = settles => Some(open),
+    };
+    let began = Instant::now();
+    while open() > 0 && began.elapsed() < SOON {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // With the windows gone there is nothing to wait for.
+    crate::window::settled(&shell.app).await;
+    let began = Instant::now();
+    crate::window::settled(&shell.app).await;
+    let at_once = began.elapsed() < Duration::from_secs(1);
+    json!([left, seen, at_once])
 }

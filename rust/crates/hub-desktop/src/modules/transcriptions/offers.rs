@@ -1,4 +1,4 @@
-//! `recording-offers.ts`: the next meetings that will have no transcription, when each is offered
+//! The next meetings that will have no transcription, when each is offered
 //! and which one a recording belongs to. Nothing here starts a recording.
 
 use std::collections::HashSet;

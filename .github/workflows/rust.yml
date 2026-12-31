@@ -4,7 +4,7 @@ on:
   push:
     branches: ["aguara-guazu/rust-*"]
   pull_request:
-    paths: ["rust/**", "packages/**", ".github/workflows/rust.yml"]
+    paths: ["rust/**", "frontend/**", ".github/actions/**", ".github/workflows/rust.yml"]
   workflow_dispatch:
   workflow_call:
 
@@ -15,14 +15,57 @@ concurrency:
 permissions:
   contents: read
 
+# GitHub cancels what waits too long for one of its few macOS machines: there are fewer jobs there.
 jobs:
+  lint:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: ./.github/actions/reference
+      # rust-toolchain.toml selects the version and its components.
+      - run: rustup toolchain install
+        working-directory: rust
+      - run: cargo fmt --check
+        working-directory: rust
+      - run: cargo clippy --workspace --exclude hub-app --exclude hub-capture --all-targets --all-features --locked -- -D warnings
+        if: ${{ !cancelled() }}
+        working-directory: rust
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
+        part: [core, memory, rest]
+        include:
+          - os: macos-latest
+            part: core and memory
+            crates: -p hub-core -p hub-memory
+          - os: macos-latest
+            part: rest
+            crates: --workspace --exclude hub-app --exclude hub-capture --exclude hub-core --exclude hub-memory
+          - part: core
+            crates: -p hub-core
+          - part: memory
+            crates: -p hub-memory
+          - part: rest
+            crates: --workspace --exclude hub-app --exclude hub-capture --exclude hub-core --exclude hub-memory
+    name: test ${{ matrix.part }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
       # The recorded cases read dates without offset in this zone.
@@ -41,15 +84,9 @@ jobs:
       - run: Set-Culture es-AR
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh
-      # rust-toolchain.toml selects the version and its components.
       - run: rustup toolchain install
         working-directory: rust
-      - run: cargo fmt --check
-        working-directory: rust
-      - run: cargo clippy --workspace --exclude hub-app --exclude hub-capture --all-targets --all-features --locked -- -D warnings
-        working-directory: rust
-      - run: cargo test --workspace --exclude hub-app --exclude hub-capture --all-features --locked --no-fail-fast
-        if: ${{ !cancelled() }}
+      - run: cargo test ${{ matrix.crates }} --all-features --locked --no-fail-fast
         working-directory: rust
 
   # What the rest does not share: the peer-to-peer stack, and the cuts and copies of an upgrade.
@@ -107,13 +144,14 @@ jobs:
       TZ: America/Argentina/Buenos_Aires
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
-        env:
-          ONNXRUNTIME_NODE_INSTALL: skip
+      - uses: ./.github/actions/reference
+      - run: npm ci --ignore-scripts
       - run: npm run build
       - run: |
           sudo apt-get update
@@ -122,6 +160,9 @@ jobs:
       - run: rustup toolchain install
         working-directory: rust
       - run: cargo clippy -p hub-app -p hub-capture --all-targets --locked -- -D warnings
+        working-directory: rust
+      - run: cargo clippy --workspace --exclude hub-app --exclude hub-capture --all-targets --all-features --locked -- -D warnings
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         working-directory: rust
       - run: cargo build -p hub-app -p hub-core -p hub-daemon --bins --locked
         if: ${{ !cancelled() }}

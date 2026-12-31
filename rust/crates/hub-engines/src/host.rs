@@ -126,11 +126,18 @@ impl Heard<'_> {
         let Some(listener) = &mut self.listener else {
             return Ok(answers);
         };
+        // What was pending has no line end: only the new piece is searched.
+        let mut searched = self.pending.len();
         self.pending.extend_from_slice(piece);
         while !self.over
-            && let Some(end) = self.pending.iter().position(|byte| *byte == b'\n')
+            && let Some(end) = self
+                .pending
+                .iter()
+                .skip(searched)
+                .position(|byte| *byte == b'\n')
         {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let line: Vec<u8> = self.pending.drain(..=searched + end).collect();
+            searched = 0;
             let line = String::from_utf8_lossy(&line);
             if line.trim().is_empty() {
                 continue;

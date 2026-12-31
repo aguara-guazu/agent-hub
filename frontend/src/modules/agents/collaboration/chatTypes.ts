@@ -1,4 +1,4 @@
-/** Formas que devuelven las operaciones chat_* de /memory/call y GET /memory/teams/:id (packages/memory). */
+/** Formas que devuelven las operaciones chat_* de /memory/call y GET /memory/teams/:id. */
 
 export interface Channel {
   id: string

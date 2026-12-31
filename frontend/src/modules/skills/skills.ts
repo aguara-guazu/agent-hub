@@ -1,7 +1,7 @@
 import { api } from "../../lib/api"
 import type { Skill } from "../../lib/types"
 
-/** Reglas del SKILL.md que el daemon materializa (`packages/daemon/src/adapters/skills.ts`).
+/** Reglas del SKILL.md que el daemon materializa (`rust/crates/hub-daemon/src/adapters/skills.rs`).
  *  El frontmatter lo genera el daemon con `name` igual al slug: los CLIs no cargan una skill
  *  cuya carpeta y cuyo `name` no coinciden. */
 

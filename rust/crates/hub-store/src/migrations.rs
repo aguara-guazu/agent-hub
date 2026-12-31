@@ -1,7 +1,7 @@
 //! Schema versions and migrations of the memory database.
 //!
-//! The statements and the fresh schema are exported from the TypeScript sources by
-//! `scripts/export-schema.mjs`.
+//! The statements and the fresh schema up to 1.0.3 came from its TypeScript sources; a new
+//! migration goes at the end of `assets/migrations.json`, and into `assets/fresh-schema.json`.
 
 use crate::engine::{DEFAULT_BUSY_TIMEOUT, Engine, Role};
 use crate::locks::{LockOptions, acquire_file_locks};

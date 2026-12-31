@@ -71,6 +71,7 @@ async function run([what, ...given]) {
   if (what === "open silent") return await slowOpenCode.status()
   if (what === "open test") return await openCode.test(given[0], undefined, given[1])
   if (what === "open extract") return await openCode.extract(given[0], "Read.", { text: "ñandú" }, given[2] ?? EVIDENCE, undefined, given[1])
+  if (what === "open rest") return void (await new Promise((resolve) => setTimeout(resolve, given[0])))
   if (what === "open close") return void (await openCode.close())
   if (what === "cut" || what === "open cut") {
     const controller = new AbortController()

@@ -40,8 +40,10 @@ const next = (name, fallback) => {
 const model = {
   async run(role, project, config, prompt, input, schema, remoteAllowed, signal, turn) {
     const citations = schema.shape.citations?.element?.options ?? []
-    calls.push(["model", { role, project, prompt, input, citations: [...citations], remoteAllowed, worktree: turn?.worktree ?? null }])
+    calls.push(["model", { role, project, prompt, input, citations: [...citations], remoteAllowed, worktree: turn?.worktree ?? null, team: turn?.team ?? true, owner: turn?.owner ?? false }])
     const answer = next("model", { fail: "sin respuesta" })
+    if (answer.meanwhile) await db.query(answer.meanwhile)
+    if (answer.then) throw new Error(answer.then)
     if (answer.abort) {
       abort.abort()
       throw new Error("This operation was aborted")

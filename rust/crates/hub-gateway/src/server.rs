@@ -1,4 +1,4 @@
-//! The only MCP entry a client sees (`server.ts`).
+//! The only MCP entry a client sees.
 //!
 //! `tools/list` answers from the cached snapshot: it connects to no upstream and waits for no
 //! network. `tools/call` resolves the policy against the snapshot of that instant, so turning a

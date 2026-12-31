@@ -1,4 +1,4 @@
-//! Command line of the daemon (`cli.ts`): arguments and terminal output. Behavior lives in the
+//! Command line of the daemon: arguments and terminal output. Behavior lives in the
 //! modules of the crate.
 
 mod clients;
@@ -17,6 +17,8 @@ use crate::sync::DEFAULT_MAX_ATTEMPTS;
 
 const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
+
+const BOOTSTRAP: &str = "AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN";
 
 /// Written by the clients ahead of the command.
 const HEADLESS: &str = "--agenthub-headless";
@@ -38,6 +40,8 @@ struct Arguments {
     extra: Vec<String>,
     max_cycles: i64,
     retries: Option<i64>,
+    /// Of the environment, not of the command line.
+    bootstrap: Option<String>,
 }
 
 /// The arguments of the command. Whatever a launcher or an AppImage bootstrap put ahead of
@@ -245,10 +249,22 @@ fn dispatch(arguments: &Arguments) -> Result<i32, Error> {
     }
 }
 
+/// The secret that the desktop leaves in the environment, where it does not stay.
+#[allow(unsafe_code)]
+fn take_bootstrap() -> Option<String> {
+    // SAFETY: `run` asks its callers for a process whose other threads wait for it.
+    unsafe { hub_js::process::take_variable(BOOTSTRAP) }
+}
+
 /// Runs one command with the environment and the standard streams of this process, and returns
-/// its exit code. Must be called outside an async runtime.
+/// its exit code. Must be called outside an async runtime, while the other threads only wait for
+/// it.
 pub fn run(argv: &[String]) -> i32 {
-    dispatch(&parse(after_marker(argv))).unwrap_or_else(|error| {
+    let arguments = Arguments {
+        bootstrap: take_bootstrap(),
+        ..parse(after_marker(argv))
+    };
+    dispatch(&arguments).unwrap_or_else(|error| {
         warn(&error.0);
         EXIT_ERROR
     })

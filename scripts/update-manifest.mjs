@@ -12,7 +12,7 @@
  *                                    It and the signing key go together: a signed manifest with no embedded trust is
  *                                    accepted only as integrity_only, and an embedded trust with an unsigned manifest
  *                                    is rejected by every client. The signing key must be an active key of that trust.
- * The canonical form must match desktop/src/update-trust.ts canonicalJson and parseManifest byte for byte.
+ * The canonical form must match rust/crates/hub-desktop/src/update/trust.rs byte for byte.
  */
 import { Buffer } from "node:buffer"
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto"
@@ -74,8 +74,8 @@ const [artifactsDir, tag, outDir] = process.argv.slice(2)
 if (!artifactsDir || !tag || !outDir) fail("uso: update-manifest.mjs <artifacts> <tag> <out>")
 const version = tag.replace(/^v/, "")
 if (!/^v/.test(tag) || !isSemver(version)) fail(`tag no canónico: ${tag}`)
-const packaged = JSON.parse(readFileSync("desktop/package.json", "utf8")).version
-if (packaged !== version) fail(`la versión del tag (${version}) no coincide con desktop/package.json (${packaged})`)
+const packaged = JSON.parse(readFileSync("package.json", "utf8")).version
+if (packaged !== version) fail(`la versión del tag (${version}) no coincide con package.json (${packaged})`)
 
 const paths = files(artifactsDir).filter(path => basename(path) !== MANIFEST && basename(path) !== `${MANIFEST}.sig`)
 const names = new Set()

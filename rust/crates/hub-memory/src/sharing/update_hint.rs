@@ -1,4 +1,4 @@
-//! `sharing/update-hint.ts`: peer update hints ride the shared event log as `receipt` payloads whose
+//! Peer update hints ride the shared event log as `receipt` payloads whose
 //! `message` is outside the id space of real messages, so hubs that predate them store them without
 //! effect. A hint carries no version, URL or digest: who receives it only checks the official feed.
 

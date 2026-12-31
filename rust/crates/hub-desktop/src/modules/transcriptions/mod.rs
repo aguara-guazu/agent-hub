@@ -1,4 +1,4 @@
-//! `modules/transcriptions/desktop.ts`: records a meeting when the person asks for it, reminds them
+//! Records a meeting when the person asks for it, reminds them
 //! that it goes on and gives it to the core.
 
 mod delivery;
@@ -494,14 +494,19 @@ impl Recordings {
             json!({ "recordingId": current.id, "linked": linked, "choices": choices })
         });
         let offers = state.offers.open(self.now()).map(|event| {
-            json!({
+            let mut offer = json!({
                 "key": event.key(),
                 "title": event.title(),
                 "start": event.start(),
-                "end": event.optional("end"),
-                "platform": event.optional("platform"),
                 "attendees": event.others(),
-            })
+            });
+            // What the calendar does not tell is not in the offer.
+            for name in ["end", "platform"] {
+                if let Some(value) = event.optional(name) {
+                    offer[name] = value.into();
+                }
+            }
+            offer
         });
         let enabled = state.offers.is_enabled();
         View {

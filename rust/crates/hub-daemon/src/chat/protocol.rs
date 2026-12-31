@@ -1,4 +1,4 @@
-//! One persistent CLI process and one native session speaking JSON lines (`chat-protocol.ts`).
+//! One persistent CLI process and one native session speaking JSON lines.
 //! Requests are never replayed after a broken pipe.
 
 use std::collections::HashMap;

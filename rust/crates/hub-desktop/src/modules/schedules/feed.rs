@@ -1,4 +1,4 @@
-//! `schedule-feed.ts`: what the clock of the core did, and how it is told.
+//! What the clock of the core did, and how it is told.
 
 use serde::Deserialize;
 

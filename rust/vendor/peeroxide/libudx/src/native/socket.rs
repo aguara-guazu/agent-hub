@@ -196,6 +196,9 @@ struct UdxSocketInner {
     recv_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams: StreamMap,
     fallback_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Datagram>>>>,
+    /// The time-to-live of the socket, held while a datagram goes out with one
+    /// of its own.
+    usual_ttl: Mutex<Option<u32>>,
 }
 
 impl UdxSocketInner {
@@ -205,7 +208,27 @@ impl UdxSocketInner {
             recv_task: Mutex::new(None),
             streams: Arc::new(Mutex::new(HashMap::new())),
             fallback_tx: Arc::new(Mutex::new(None)),
+            usual_ttl: Mutex::new(None),
         }
+    }
+
+    /// Send `data` with `ttl`, and leave the socket with the one it had.
+    fn try_send_with_ttl(
+        &self,
+        udp: &tokio::net::UdpSocket,
+        data: &[u8],
+        addr: SocketAddr,
+        ttl: u32,
+    ) -> std::io::Result<usize> {
+        let mut kept = self.usual_ttl.lock().unwrap_or_else(|e| e.into_inner());
+        let usual = match *kept {
+            Some(usual) => usual,
+            None => *kept.insert(udp.ttl()?),
+        };
+        udp.set_ttl(ttl)?;
+        let sent = udp.try_send_to(data, addr);
+        udp.set_ttl(usual)?;
+        sent
     }
 
     fn udp_arc(&self) -> Result<Arc<tokio::net::UdpSocket>> {
@@ -298,7 +321,11 @@ impl UdxSocketInner {
                             if let Some(data) = taken.for_its_task {
                                 let _ = stream
                                     .incoming
-                                    .send(super::stream::IncomingPacket { data, addr });
+                                    .send(super::stream::IncomingPacket {
+                                        data,
+                                        addr,
+                                        by: Some(Arc::clone(&udp)),
+                                    });
                             }
                             ack_now |= taken.ack_now;
                             if taken.ack_owed {
@@ -464,6 +491,30 @@ impl UdxSocket {
             let _ = udp.send_to(&data, addr).await;
         });
         Ok(())
+    }
+
+    /// Send an unreliable datagram that goes no further than `ttl` hops, as C
+    /// libudx's `udx_socket_send_ttl` does. The time-to-live belongs to the
+    /// socket, so what another task sends by it at that very moment can go out
+    /// with this one: it is for the probes of a socket that nothing else uses.
+    pub fn send_to_with_ttl(&self, data: &[u8], addr: SocketAddr, ttl: u32) -> Result<()> {
+        let udp = self.inner.udp_arc()?;
+        let inner = Arc::clone(&self.inner);
+        let data = data.to_vec();
+        tokio::spawn(async move {
+            while udp.writable().await.is_ok() {
+                match inner.try_send_with_ttl(&udp, &data, addr, ttl) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    _ => break,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Whether this is the socket of `udp`.
+    pub(crate) fn is_of(&self, udp: &Arc<tokio::net::UdpSocket>) -> bool {
+        self.inner.udp.get().is_some_and(|own| Arc::ptr_eq(own, udp))
     }
 
     /// Begin receiving non-stream datagrams on this socket.

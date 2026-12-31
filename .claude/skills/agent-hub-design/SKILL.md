@@ -1,11 +1,11 @@
 ---
 name: agent-hub-design
-description: Sistema de diseño, arquitectura de información y reglas de UX de Agent Hub. Usala SIEMPRE antes de crear, modificar, migrar o revisar cualquier vista, componente, texto o flujo del front de Agent Hub (React/Electron), y cuando haya que decidir dónde va una función nueva, si algo merece un modal, una pestaña o un destino, o cómo escribir un texto de la interfaz.
+description: Sistema de diseño, arquitectura de información y reglas de UX de Agent Hub. Usala SIEMPRE antes de crear, modificar, migrar o revisar cualquier vista, componente, texto o flujo del front de Agent Hub (React), y cuando haya que decidir dónde va una función nueva, si algo merece un modal, una pestaña o un destino, o cómo escribir un texto de la interfaz.
 ---
 
 # Agent Hub · diseño y UX
 
-Agent Hub es una app de escritorio (Electron + React) que centraliza servidores MCP, skills y una memoria local de proyectos para agentes de código. Esta skill define **dónde va cada cosa, cómo se ve y cómo se comporta**. Su objetivo es que ningún agente agregue interfaz que no tenga sentido: ni visualmente, ni de usabilidad, ni de lógica de producto.
+Agent Hub es una app de escritorio (Rust + React) que centraliza servidores MCP, skills y una memoria local de proyectos para agentes de código. Esta skill define **dónde va cada cosa, cómo se ve y cómo se comporta**. Su objetivo es que ningún agente agregue interfaz que no tenga sentido: ni visualmente, ni de usabilidad, ni de lógica de producto.
 
 La interfaz anterior (0.11.7) tenía tres niveles de navegación, 33 modales, diez pestañas por proyecto y avisos repetidos en cada tarjeta. Todo eso está prohibido ahora. Si al trabajar sentís la tentación de «agregar un botón más arriba», «un modal rápido» o «una pestaña para esto», casi seguro estás repitiendo ese error.
 

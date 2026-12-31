@@ -1,4 +1,4 @@
-//! `recorder-window.ts` and `recorder-page.ts` without a window: records the microphone and what the
+//! Records the microphone and what the
 //! computer plays, each one in its own track.
 
 mod source;

@@ -1,4 +1,4 @@
-//! `catalog-restore.ts`, `entity-summary.ts`, `unmanaged.ts` and the skill archive limits of `skill-files.ts`.
+//! What the catalog tells: windows to restore, summaries, entries outside the hub and the limits of a skill archive.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -52,7 +52,7 @@ pub struct TitledRef {
 pub struct ProjectSummary {
     pub company: Option<TitledRef>,
     /// Linked content by kind, archived excluded.
-    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, number>"))]
     pub content_by_kind: Map<String, Value>,
     pub content_total: i64,
     /// People linked to the project or participating in its content.

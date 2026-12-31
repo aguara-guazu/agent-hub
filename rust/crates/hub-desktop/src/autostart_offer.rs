@@ -1,4 +1,4 @@
-//! `autostart-offer.ts`: offers once to open the app when the person enters, when the first thing is
+//! Offers once to open the app when the person enters, when the first thing is
 //! scheduled. The clock only runs with the app open.
 
 use std::sync::Arc;

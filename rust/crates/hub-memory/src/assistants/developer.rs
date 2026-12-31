@@ -16,7 +16,7 @@ use tokio::process::Command;
 
 use super::model::{AgentModel, Expected, Turn};
 use super::trimmed;
-use super::verify::{completed, real_path, verify_worktree};
+use super::verify::{Tree, completed, real_path, verify_worktree};
 use crate::cancel::Cancel;
 use crate::data::{js, truthy};
 use crate::error::{Error, Result};
@@ -27,6 +27,8 @@ use crate::sql::{text, write};
 const GIT_LIMIT: Duration = Duration::from_secs(45);
 const GIT_OUTPUT: usize = 1_000_000;
 const SHOW_OUTPUT: usize = 160_000;
+/// Of every file of the repository.
+const LIST_OUTPUT: usize = 256 * 1024 * 1024;
 const MOST_FILE_UNITS: usize = 55_000;
 const MOST_SCOPE_UNITS: usize = 160_000;
 /// The proposal of the developer for one task.
@@ -97,12 +99,16 @@ fn hooks_off<'a>(args: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Turns off the conversion of line ends, so the worktree holds the bytes that `git show` gives the
-/// proposal. It goes in the environment, after what is already there: the errors of git name their
-/// arguments.
-fn keep_line_ends(command: &mut Command) {
+/// proposal, and the program that a repository can name to watch its files. It goes in the
+/// environment, after what is already there: the errors of git name their arguments.
+fn settle(command: &mut Command) {
     let count = std::env::var("GIT_CONFIG_COUNT").ok();
     let count: usize = count.and_then(|count| count.parse().ok()).unwrap_or(0);
-    let settings = [("core.autocrlf", "false"), ("core.eol", "lf")];
+    let settings = [
+        ("core.autocrlf", "false"),
+        ("core.eol", "lf"),
+        ("core.fsmonitor", "false"),
+    ];
     command.env("GIT_CONFIG_COUNT", (count + settings.len()).to_string());
     for (at, (key, value)) in (count..).zip(settings) {
         command.env(format!("GIT_CONFIG_KEY_{at}"), key);
@@ -121,7 +127,7 @@ async fn run_git(
         .args(args)
         .current_dir(directory)
         .env("GIT_TERMINAL_PROMPT", "0");
-    keep_line_ends(&mut command);
+    settle(&mut command);
     let told = completed(command, GIT_LIMIT, output_limit, cancel).await?;
     Ok(String::from_utf8_lossy(&told).into_owned())
 }
@@ -129,6 +135,16 @@ async fn run_git(
 async fn git(directory: &Path, args: &[&str], cancel: &Cancel) -> Result<String> {
     let told = run_git(directory, &hooks_off(args), GIT_OUTPUT, cancel).await?;
     Ok(trimmed(&told).to_owned())
+}
+
+async fn submodules(directory: &Path, cancel: &Cancel) -> Result<Vec<String>> {
+    let list = hooks_off(&["ls-files", "--stage", "-z"]);
+    let listed = run_git(directory, &list, LIST_OUTPUT, cancel).await?;
+    let entries = listed
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'));
+    let linked = entries.filter(|(about, _)| about.starts_with("160000 "));
+    Ok(linked.map(|(_, path)| path.to_owned()).collect())
 }
 
 fn resolved(path: &Path) -> Result<PathBuf> {
@@ -494,9 +510,20 @@ pub fn develop<'a>(
         if checkpoint.get("verified") != Some(&Value::Bool(true)) {
             git(&directory, &["diff", "--check", &scope.base, &sha], cancel).await?;
             if !scope.verify.is_empty() {
-                verify_worktree(&scope.verify, &directory, input.home, cancel).await?;
+                let tree = Tree {
+                    directory: &directory,
+                    submodules: &submodules(&directory, cancel).await?,
+                };
+                verify_worktree(&scope.verify, &tree, input.home, cancel).await?;
             }
-            let status = ["status", "--porcelain", "--untracked-files=no"];
+            // The commit of a submodule counts and its files do not: looking at them runs git with
+            // the configuration that the verification left there.
+            let status = [
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=dirty",
+            ];
             let untouched = git(&directory, &["rev-parse", "HEAD"], cancel).await? == sha
                 && git(&directory, &status, cancel).await?.is_empty();
             require(untouched, 409, "La verificación modificó la revisión")?;

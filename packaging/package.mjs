@@ -22,7 +22,7 @@ const { platform } = process
 const { arch } = options
 const windows = platform === "win32"
 const mac = platform === "darwin"
-const { version } = JSON.parse(readFileSync(join(root, "desktop", "package.json"), "utf8"))
+const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
 
 const triples = {
   darwin: { arm64: "aarch64-apple-darwin" },
@@ -34,13 +34,13 @@ if (!triple) throw new Error(`Unsupported target: ${platform} ${arch}`)
 
 // Only another architecture has a folder of its own.
 const target = arch === process.arch ? [] : [triple]
+const compiled = resolve(root, "rust", process.env.CARGO_TARGET_DIR ?? "target", ...target)
 const run = (command, args, more = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...more })
 // The tools of npm are scripts, which Windows only runs through its shell.
 const npm = (args) => run(windows ? "npm.cmd" : "npm", args, { shell: windows })
 
 function build() {
-  npm(["run", "build", "-w", "@agenthub/shared"])
-  npm(["run", "build", "-w", "@agenthub/frontend"])
+  npm(["run", "build"])
   const packages = ["hub-app", "hub-core", "hub-daemon", "hub-desktop", "hub-models"].flatMap(name => ["-p", name])
   run("cargo", ["build", "--release", "--locked", "--bins", ...target.flatMap(name => ["--target", name]), "--features", "tauri/custom-protocol", ...packages], {
     cwd: join(root, "rust"),
@@ -56,7 +56,7 @@ async function assemble() {
   const programs = mac ? join(app, "Contents", "MacOS") : app
   const resources = mac ? join(app, "Contents", "Resources") : join(app, "resources")
   const content = join(resources, "app")
-  const built = join(root, "rust", "target", ...target, "release")
+  const built = join(compiled, "release")
   const suffix = windows ? ".exe" : ""
   const program = (name, folder, as = name) => {
     mkdirSync(folder, { recursive: true })
@@ -75,8 +75,7 @@ async function assemble() {
   cpSync(join(root, "frontend", "dist"), join(content, "frontend", "dist"), { recursive: true })
   const assets = join(content, "desktop", "assets")
   mkdirSync(assets, { recursive: true })
-  for (const name of ["icon.icns", "icon.ico", "icon.png"]) copyFileSync(join(root, "desktop", "assets", name), join(assets, name))
-  cpSync(join(root, "desktop", "assets", "licenses"), join(assets, "licenses"), { recursive: true })
+  for (const name of ["icon.icns", "icon.ico", "icon.png"]) copyFileSync(join(root, "packaging", "assets", name), join(assets, name))
   // The launchers that 1.0.x left in the configurations of the clients look for this file, and nobody runs it.
   const entry = join(content, "desktop", "dist", "entry.js")
   mkdirSync(dirname(entry), { recursive: true })
@@ -87,7 +86,7 @@ async function assemble() {
 }
 
 function seal({ app, resources }) {
-  copyFileSync(join(root, "desktop", "assets", "icon.icns"), join(resources, "icon.icns"))
+  copyFileSync(join(root, "packaging", "assets", "icon.icns"), join(resources, "icon.icns"))
   const plist = join(app, "Contents", "Info.plist")
   copyFileSync(join(root, "packaging", "macos", "Info.plist"), plist)
   for (const key of ["CFBundleShortVersionString", "CFBundleVersion"]) run("/usr/bin/plutil", ["-replace", key, "-string", version, plist])
@@ -121,6 +120,14 @@ function installers({ app }) {
   run(process.execPath, [builder, system, `--${arch}`, "--prepackaged", app, "--config", "packaging/electron-builder.yml", "--publish", "never"], { env })
 }
 
+/** What the web view plays with, that each distribution has of its own version: audio and video of what the person keeps. */
+const PLAYERS = [
+  "alsa", "app", "audioconvert", "audiofx", "audiomixer", "audioparsers", "audioresample", "autodetect", "coreelements",
+  "deinterlace", "flac", "id3demux", "interleave", "isomp4", "libav", "matroska", "mpg123", "ogg", "opengl", "opus", "opusparse",
+  "playback", "pulseaudio", "typefindfunctions", "videoconvert", "videofilter", "videoparsersbad", "videoscale", "volume",
+  "vorbis", "vpx", "wavparse",
+]
+
 /**
  * A single file that takes the web view with it, since each distribution has its own. Tauri knows which parts
  * that needs; the folder inside is the usual one of Linux, with the programs in `bin` and the rest in `lib`.
@@ -133,11 +140,28 @@ function appImage({ app, resources }) {
     copyFileSync(join(app, name), join(beside, `${name}-${triple}`))
     return join(beside, name)
   })
-  const config = { bundle: { active: true, category: "DeveloperTool", externalBin: programs, resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" } } }
+  // Opened while running, so nothing says that the programs need them: the tray, and what the web view draws with.
+  const opened = ["libayatana-appindicator3.so.1", "libGLESv2.so.2"]
+  const libraries = execFileSync("pkg-config", ["--variable=libdir", "ayatana-appindicator3-0.1"], { encoding: "utf8" }).trim()
+  const files = Object.fromEntries(opened.map(name => [`/usr/lib/${name}`, join(libraries, name)]))
+  // GTK ends the app when it cannot tell the type of its own pictures, and only a desktop is sure to have this.
+  files["/usr/share/mime/mime.cache"] = "/usr/share/mime/mime.cache"
+  const players = join(beside, "players")
+  mkdirSync(players, { recursive: true })
+  for (const name of PLAYERS) copyFileSync(join(libraries, "gstreamer-1.0", `libgst${name}.so`), join(players, `libgst${name}.so`))
+  const config = {
+    bundle: {
+      active: true,
+      category: "DeveloperTool",
+      externalBin: programs,
+      resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" },
+      linux: { appimage: { bundleMediaFramework: true, files } },
+    },
+  }
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")
   const common = ["bundle", "--ci", "--bundles", "appimage", "--config", JSON.stringify(config)]
-  run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here })
-  const made = join(root, "rust", "target", ...target, "release", "bundle", "appimage")
+  run(process.execPath, [cli, ...common, ...target.flatMap(name => ["--target", name])], { cwd: here, env: { ...process.env, GSTREAMER_PLUGINS_DIR: players } })
+  const made = join(compiled, "release", "bundle", "appimage")
   const [image] = readdirSync(made).filter(name => name.endsWith(".AppImage"))
   copyFileSync(join(made, image), join(root, "release", `AgentHub-${arch === "x64" ? "x86_64" : arch}.AppImage`))
   rmSync(beside, { recursive: true })

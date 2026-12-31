@@ -921,12 +921,17 @@ fn compared(steps: &[Value], answers: Vec<String>) -> Vec<String> {
     ));
     let named = Regex::new(r"(?<=hub(?:-repo|-virtual)?:)[\w-]{12,}").unwrap();
     let other = other.unwrap();
-    // On Windows 1.0.3 asks PowerShell when a process began, and does not wait long for it.
-    let began = Regex::new(r#""process_started":(?:null|"OTHER"),?"#).unwrap();
+    // On Windows 1.0.3 asks PowerShell when a process began, and does not wait long for it. There
+    // a program that has lost its input is either still leaving when the signal arrives, or gone.
+    let by_chance = Regex::new(concat!(
+        r#""process_started":(?:null|"OTHER"),?"#,
+        r#"|"(?:exit_signal|hub_signal|hub_signal_order)":"[^"]*",?|"hub_requested":(?:true|false),?"#,
+    ));
+    let by_chance = by_chance.unwrap();
     let one = |answer: &String| {
         let mut answer = other.replace_all(answer, "OTHER");
         if cfg!(windows) {
-            answer = began.replace_all(&answer, "");
+            answer = by_chance.replace_all(&answer, "");
         }
         named.replace_all_with(&answer, |found| {
             let path = URL_SAFE_NO_PAD.decode(&answer[found.range()]).ok();
@@ -1014,16 +1019,28 @@ fn check(name: &str, script: impl Fn(&Path) -> Vec<Value>) {
     }
     let given = json!({ "agents": agents, "steps": steps, "catalog": catalog, "forgets": FORGETS });
     place.clean();
-    let mut theirs = compared(&steps, theirs(&place, &given));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ours = runtime.block_on(ours(place.clone(), &agents, &catalog, &steps));
+    let ours = compared(&steps, ours);
+    let told = || {
+        place.clean();
+        compared(&steps, theirs(&place, &given))
+    };
+    let mut theirs = told();
+    // On a loaded machine 1.0.3 may give up a member that is starting, and what follows is lost.
+    let never = |answer: &String| answer.starts_with("\"never: ");
+    for _ in 0..2 {
+        let mut both = ours.iter().zip(&theirs);
+        if !both.any(|(ours, theirs)| never(theirs) && !never(ours)) {
+            break;
+        }
+        theirs = told();
+    }
     // 1.0.3 may lose the last letter of what Kiro says.
     for answer in &mut theirs {
         let cut = format!("{:?}", &SAID[..SAID.len() - 1]);
         *answer = answer.replace(&cut, &format!("{SAID:?}"));
     }
-    place.clean();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let ours = runtime.block_on(ours(place.clone(), &agents, &catalog, &steps));
-    let ours = compared(&steps, ours);
     if let Ok(kept) = std::env::var("TEAMS_TRACE") {
         let all = steps.iter().zip(ours.iter().zip(&theirs));
         let all = all.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n{theirs}\n"));

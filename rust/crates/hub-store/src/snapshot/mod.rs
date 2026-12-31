@@ -1,4 +1,4 @@
-//! Local backups in the `.ahb` format of `snapshot.ts`.
+//! Local backups in the `.ahb` format.
 //!
 //! Layout: magic, manifest length (u32 little endian), JSON manifest and the concatenated
 //! compressed entries. The manifest is signed with HMAC-SHA256 over its canonical form.

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { dependencies, destinationModule, type ModuleStates } from '@agenthub/shared/modules'
+import { dependencies, destinationModule, type ModuleStates } from './definitions'
 import { api } from '../lib/api'
 
 export type ModuleSettingsResponse = ModuleStates & { can_manage?: boolean }

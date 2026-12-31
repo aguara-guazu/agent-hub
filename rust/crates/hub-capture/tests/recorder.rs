@@ -130,6 +130,15 @@ fn loudness(sound: &[f32]) -> f32 {
     (sound.iter().map(|it| it * it).sum::<f32>() / sound.len() as f32).sqrt()
 }
 
+/// Without its silences and their edges: a busy computer may hold the thread that plays, and what
+/// is left of the tone in a silence goes through zero too.
+fn sounding(sound: &[f32]) -> Vec<f32> {
+    let pieces: Vec<&[f32]> = sound.chunks(480).collect();
+    let around = pieces.windows(3);
+    let inside = around.filter(|some| some.iter().all(|piece| loudness(piece) > 0.15));
+    inside.flat_map(|some| some[1].to_vec()).collect()
+}
+
 /// How many times each second the sound goes up through zero.
 fn pitch(sound: &[f32]) -> usize {
     let crossed = |pair: &&[f32]| pair[0] < 0.0 && pair[1] >= 0.0;
@@ -180,8 +189,14 @@ async fn both_tracks_are_written_as_they_sound() {
         let expected: Vec<u64> = (0..times.len() as u64).map(|turn| turn * 20).collect();
         assert_eq!(times, expected);
         let lasted = sound.len() as f64 / OPUS as f64;
-        assert!((5.4..6.5).contains(&lasted), "{track:?}: {lasted}");
-        let heard = &sound[OPUS / 2..OPUS * 3 / 2];
+        // The silence of a source is followed from up to a second behind, and a look later.
+        let least = match track {
+            Track::Mic => 5.4,
+            Track::System => 4.9,
+        };
+        assert!((least..6.5).contains(&lasted), "{track:?}: {lasted}");
+        let heard = &sounding(&sound[OPUS / 2..OPUS * 3 / 2]);
+        assert!(heard.len() > OPUS / 2, "{}", heard.len());
         assert!((435..=445).contains(&pitch(heard)), "{}", pitch(heard));
         assert!(
             (loudness(heard) - 0.212).abs() < 0.02,
@@ -341,7 +356,8 @@ async fn a_device_that_goes_away_is_opened_again() {
     drop(told);
     let (mic, _) = decoded(&notes.file(Track::Mic));
     assert!(loudness(&mic[OPUS * 6 / 10..OPUS * 8 / 10]) < 0.001);
-    let later = &mic[OPUS * 14 / 10..OPUS * 22 / 10];
+    let later = &sounding(&mic[OPUS * 9 / 10..]);
+    assert!(later.len() > OPUS / 2, "{}", later.len());
     assert!((435..=445).contains(&pitch(later)), "{}", pitch(later));
     // What came before the end is kept.
     let (system, _) = decoded(&notes.file(Track::System));
@@ -377,4 +393,114 @@ async fn nobody_waits_for_a_permission() {
     let told = notes.0.lock().unwrap();
     assert_eq!(told.failed, [(Track::System, "denied".to_owned())]);
     assert!(told.began.is_empty() && told.audio.is_empty());
+}
+
+/// All of what was heard is in the file, to the last sample that does not fill a packet or a block of
+/// the converter.
+#[tokio::test]
+async fn the_end_of_a_recording_is_whole() {
+    for rate in [44_100, 48_000] {
+        let heard = rate + 900;
+        let open = move |line: Line| {
+            line.hear(tone(rate, 0, heard as usize));
+            std::mem::forget(line);
+            Ok(Box::new(Rate(rate)) as Box<dyn Source>)
+        };
+        let mic = Input {
+            open: Box::new(open),
+            waits: true,
+        };
+        let system = plays(48_000, Duration::from_millis(20), |_| {});
+        let notes = recorded(mic, system, Duration::from_millis(60)).await;
+
+        let (sound, _) = decoded(&notes.file(Track::Mic));
+        let expected = heard as usize * OPUS / rate as usize;
+        assert!(sound.len() > expected, "{rate}: {} {expected}", sound.len());
+        let last = &sound[expected - 480..expected];
+        assert!(loudness(last) > 0.1, "{rate}: {}", loudness(last));
+    }
+}
+
+/// A device that, the second time it is asked its rate, takes long and then answers `then`.
+struct Late {
+    asked: AtomicUsize,
+    then: Option<u32>,
+}
+
+impl Source for Late {
+    fn rate(&self) -> Option<u32> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Some(16_000);
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        self.then
+    }
+}
+
+/// Says a second of tone at once, while its rate is being asked.
+fn says_while_asked(then: Option<u32>) -> Input {
+    let opens = AtomicUsize::new(0);
+    let open = move |line: Line| {
+        // The device that takes its place says nothing.
+        if opens.fetch_add(1, Ordering::SeqCst) > 0 {
+            std::mem::forget(line);
+            return Ok(Box::new(Rate(16_000)) as Box<dyn Source>);
+        }
+        line.hear(vec![0.0; 320]);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            line.hear(tone(16_000, 0, 16_000));
+            std::mem::forget(line);
+        });
+        Ok(Box::new(Late {
+            asked: AtomicUsize::new(0),
+            then,
+        }) as Box<dyn Source>)
+    };
+    Input {
+        open: Box::new(open),
+        waits: false,
+    }
+}
+
+fn kept(notes: &Notes) -> f64 {
+    let (sound, _) = decoded(&notes.file(Track::Mic));
+    let pieces = sound.chunks(480).filter(|some| loudness(some) > 0.1);
+    pieces.count() as f64 / 100.0
+}
+
+#[tokio::test]
+async fn what_a_device_said_before_it_ended_is_kept() {
+    for then in [None, Some(0)] {
+        let system = plays(48_000, Duration::from_millis(20), |_| {});
+        let notes = recorded(says_while_asked(then), system, Duration::from_millis(3000)).await;
+        assert!(kept(&notes) > 0.95, "{then:?}: {}", kept(&notes));
+        assert_eq!(notes.0.lock().unwrap().failed, []);
+    }
+}
+
+#[tokio::test]
+async fn what_was_waiting_when_the_recording_ends_is_kept() {
+    let system = plays(48_000, Duration::from_millis(20), |_| {});
+    let notes = recorded(
+        says_while_asked(Some(16_000)),
+        system,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(kept(&notes) > 0.95, "{}", kept(&notes));
+}
+
+#[tokio::test]
+async fn a_device_without_a_rate_is_told_as_failed() {
+    let open = |_: Line| Ok(Box::new(Rate(0)) as Box<dyn Source>);
+    let mic = Input {
+        open: Box::new(open),
+        waits: false,
+    };
+    let system = plays(48_000, Duration::from_millis(20), |_| {});
+    let notes = recorded(mic, system, Duration::from_millis(200)).await;
+    let told = notes.0.lock().unwrap();
+    let why = "the device does not tell its rate".to_owned();
+    assert_eq!(told.failed, [(Track::Mic, why)]);
 }

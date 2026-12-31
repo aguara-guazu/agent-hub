@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
-import type { PortfolioPolicy, Profile, Watch } from '@agenthub/shared/assistants'
+import type { PortfolioPolicy, Profile, Watch } from '../../generated/contracts/types'
 import { Button, ErrorState, Field, Input, Select, Switch, Textarea } from '../../components/ui'
 import { api } from '../../lib/api'
 import { useT } from '../../i18n'

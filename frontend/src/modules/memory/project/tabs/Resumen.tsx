@@ -2,7 +2,7 @@ import { Button, Chip, Empty, ErrorState, List, Row, RowLink, SkeletonRows, Tag,
 import { useT } from "../../../../i18n"
 import { entityPath, useMemory, type Page } from "../../../../lib/memory"
 import type { Entity } from "../../../../lib/types"
-import { projectContracts } from "@agenthub/shared/assistants"
+import { projectContracts } from "../contracts"
 import { ListDate, entityDate, entityDetail, useKindLabel, useProjectNavigation } from "../shared"
 
 interface TaskRow { id: string; title: string; status: string; source_title?: string | null; external_key?: string | null }

@@ -77,6 +77,13 @@ fn end_after(limit: Duration, code: i32) {
     });
 }
 
+/// What the environment brings that no other program has to know.
+pub const SECRETS: [&str; 3] = [
+    "AGENTHUB_JWT_SECRET",
+    "AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN",
+    "AGENTHUB_UPDATE_DRAIN_SECRET",
+];
+
 impl Settings {
     /// From the variables of the environment. One that is empty or only spaces is absent.
     pub fn read(variable: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -361,9 +368,15 @@ pub async fn run(
         note("[core] ", "el proceso padre terminó; apagado ordenado");
         end_after(ORPHAN_LIMIT, 1);
     }
+    // Whoever asks twice does not wait. The parent that is gone may have asked too.
+    let again = async {
+        if is_orphan {
+            asked_to_leave().await;
+        }
+        asked_to_leave().await;
+    };
     tokio::select! {
         stopped = running.stop() => stopped.map_err(|error| error.to_string()),
-        // Whoever asks twice does not wait.
-        () = asked_to_leave() => Err("se pidió salir otra vez antes del cierre".to_owned()),
+        () = again => Err("se pidió salir otra vez antes del cierre".to_owned()),
     }
 }

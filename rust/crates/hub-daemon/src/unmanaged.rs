@@ -1,4 +1,4 @@
-//! Inventory of what each client loads from outside the hub (`unmanaged.ts`). Read only, and only
+//! Inventory of what each client loads from outside the hub. Read only, and only
 //! names and paths: never commands, addresses, headers or variables.
 
 use std::fs;

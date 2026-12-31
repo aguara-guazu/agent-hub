@@ -42,6 +42,7 @@ const model = {
     if (talking) {
       asked.conversation = rest[1]?.conversation ?? null
       asked.team = rest[1]?.team ?? true
+      asked.owner = rest[1]?.owner ?? false
     }
     call("model", asked)
     const name = talking ? "chat" : input.objective === undefined ? "assessment" : "work"
@@ -119,11 +120,40 @@ async function run(step) {
   }
   if (step.tick !== undefined) return void (await resident.tick(step.tick))
   if (step.scan) return void (await resident.scan(step.scan, step.force))
+  if (step.now) return void (await resident.scanNow())
+  if (step.pair) return void (await Promise.all([resident.scan(step.pair, false), resident.scan(step.pair, true)]))
+  if (step.joined) {
+    const waiting = new Promise((resume) => (holding = resume))
+    const running = step.force.map((force) => resident.scan(step.joined, force).then(() => null, (error) => error.message))
+    if (step.script?.hold) {
+      await waiting
+      await resident.stop()
+    }
+    return await Promise.all(running)
+  }
   if (step.changed) return void resident.trackingChanged(step.changed)
   if (step.chat) {
     const asked = step.chat
     const row = await found("assistant_cases", "source_key", asked.source)
     return await resident.chat(asked.project, row?.id ?? null, asked.text, asked.mode ?? "chat", revision(asked, row), asked.request)
+  }
+  if (step.cut) {
+    const waiting = new Promise((resume) => (holding = resume))
+    const row = await found("assistant_cases", "source_key", step.cut.source)
+    const { project, text, overview } = step.cut
+    const running = overview
+      ? overviewChat(resident, { text, caseId: row?.id ?? null, workId: null, mode: "chat", revision: undefined })
+      : resident.chat(project, row?.id ?? null, text, "chat", undefined, undefined)
+    const turn = running.then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    )
+    const asked = await Promise.race([waiting.then(() => true), turn.then(() => false)])
+    if (!asked) throw new Error("the model is never asked")
+    await resident.stop()
+    const { value, error } = await turn
+    if (error) throw error
+    return value
   }
   if (step.overview) {
     const asked = step.overview

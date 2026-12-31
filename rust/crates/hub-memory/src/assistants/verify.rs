@@ -1,5 +1,6 @@
 //! Runs a verification command of a project in a sandbox. It executes project code, so only the
-//! worktree and a fresh temporary directory are writable.
+//! worktree and a fresh temporary directory are writable. Not its `.git`: git runs in the worktree
+//! afterwards, outside, and the configuration of a repository names programs to run.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -182,15 +183,48 @@ fn search_path(executable: &Path, node: Option<&Path>) -> OsString {
     folders.join(OsStr::new(if cfg!(windows) { ";" } else { ":" }))
 }
 
+/// The worktree where the command runs. Git runs in it afterwards, outside the sandbox, also by hand
+/// of the person, and the configuration of a repository names programs to run: neither its own
+/// repository nor its submodules, which could bring one, are for the command to write.
+pub struct Tree<'a> {
+    pub directory: &'a Path,
+    /// From the directory.
+    pub submodules: &'a [String],
+}
+
+#[cfg(unix)]
+impl Tree<'_> {
+    /// What the command only reads, and the folders that hold it, the outermost first. Moved away,
+    /// another folder could take the place of one of these.
+    fn kept(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut kept = vec![self.directory.join(".git")];
+        let mut above = Vec::new();
+        for submodule in self.submodules {
+            let submodule = self.directory.join(submodule);
+            let folders = submodule.ancestors().skip(1);
+            above.extend(
+                folders
+                    .take_while(|folder| *folder != self.directory)
+                    .map(Path::to_owned),
+            );
+            kept.push(submodule);
+        }
+        above.sort();
+        above.dedup();
+        (kept, above)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn sandboxed(
     executable: &Path,
     args: &[String],
     node: Option<&Path>,
-    directory: &Path,
+    tree: &Tree<'_>,
     temp: &Path,
     _: &Environment,
 ) -> Result<Command> {
+    let directory = tree.directory;
     let paths = |entries: &[&Path]| {
         entries
             .iter()
@@ -211,10 +245,18 @@ fn sandboxed(
     let mut read: Vec<&Path> = system.iter().map(Path::new).collect();
     read.extend(node);
     read.extend([folder(executable), directory, temp]);
+    let (kept, above) = tree.kept();
+    let kept: Vec<&Path> = kept.iter().map(PathBuf::as_path).collect();
+    let still: String = std::iter::once(directory)
+        .chain(above.iter().map(PathBuf::as_path))
+        .map(|path| format!("(literal {})", serde_json::json!(path.to_string_lossy())))
+        .collect();
+    // The last rule that names a path decides.
     let policy = format!(
-        "(version 1) (deny default) (import \"system.sb\") (deny network*) (allow process*) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {}) (allow file-write* {} (literal \"/dev/null\"))",
+        "(version 1) (deny default) (import \"system.sb\") (deny network*) (allow process*) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {}) (allow file-write* {} (literal \"/dev/null\")) (deny file-write* {still} {})",
         paths(&read),
-        paths(&[directory, temp])
+        paths(&[directory, temp]),
+        paths(&kept)
     );
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(policy).arg(executable).args(args);
@@ -226,10 +268,11 @@ fn sandboxed(
     executable: &Path,
     args: &[String],
     node: Option<&Path>,
-    directory: &Path,
+    tree: &Tree<'_>,
     temp: &Path,
     environment: &Environment,
 ) -> Result<Command> {
+    let directory = tree.directory;
     let system = ["/usr", "/bin", "/sbin", "/lib", "/lib64"];
     let mut roots: Vec<&Path> = system.iter().map(Path::new).collect();
     roots.extend(node);
@@ -245,6 +288,13 @@ fn sandboxed(
     }
     command.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
     command.arg("--bind").arg(directory).arg(directory);
+    let (kept, above) = tree.kept();
+    // What is mounted cannot be moved.
+    let above = above.iter().map(|folder| ("--bind", folder));
+    let kept = kept.iter().map(|path| ("--ro-bind", path));
+    for (how, path) in above.chain(kept).filter(|(_, path)| path.exists()) {
+        command.arg(how).arg(path).arg(path);
+    }
     command.arg("--bind").arg(temp).arg(temp);
     command.arg("--chdir").arg(directory).arg("--");
     command.arg(executable).args(args);
@@ -256,7 +306,7 @@ fn sandboxed(
     _: &Path,
     _: &[String],
     _: Option<&Path>,
-    _: &Path,
+    _: &Tree<'_>,
     _: &Path,
     _: &Environment,
 ) -> Result<Command> {
@@ -270,7 +320,7 @@ fn sandboxed(
 /// `home` is the home of the person, where some programs are installed.
 pub async fn verify_worktree(
     argv: &[String],
-    directory: &Path,
+    tree: &Tree<'_>,
     home: &Path,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -294,12 +344,12 @@ pub async fn verify_worktree(
             &executable,
             args,
             node.as_deref(),
-            directory,
+            tree,
             &temp,
             &environment,
         )?;
         command
-            .current_dir(directory)
+            .current_dir(tree.directory)
             .env_clear()
             .env("PATH", search_path(&executable, node.as_deref()))
             .env("HOME", &temp)
@@ -351,6 +401,44 @@ mod tests {
             let ran = tokio::time::timeout(Duration::from_secs(10), ran).await;
             let error = ran.unwrap().unwrap_err().to_string();
             assert_eq!(error, format!("{stream} maxBuffer length exceeded"));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_command_does_not_reach_the_repository() {
+        let folder = real_path(&scratch()).unwrap();
+        let (home, cancel) = (std::env::home_dir().unwrap(), Cancel::never());
+        let attempts = [
+            "echo other > .git",
+            "echo other > new; mv -f new .git",
+            "mv .git old; echo other > .git",
+            "ln .git \"$HOME/link\" && echo other > \"$HOME/link\"",
+            "mkdir \"$HOME/w\"; echo other > \"$HOME/w/.git\"; mv \"$W\" \"$HOME/old\" && mv \"$HOME/w\" \"$W\"",
+            "echo other > libs/sub/.git",
+            "echo other > LIBS/SUB/.git",
+            "mkdir new; echo other > new/.git; rmdir libs/sub; mv new libs/sub",
+            "mkdir -p new/sub; echo other > new/sub/.git; mv libs old; mv new libs",
+        ];
+        let submodules = ["libs/sub".to_owned()];
+        for (at, attempt) in attempts.iter().enumerate() {
+            let work = folder.join(at.to_string());
+            std::fs::create_dir_all(work.join("libs/sub")).unwrap();
+            std::fs::write(work.join(".git"), "gitdir: own").unwrap();
+            let script = format!("W='{}'\n{attempt}\necho told > \"$W/told\"", work.display());
+            let argv = ["sh".to_owned(), "-c".to_owned(), script];
+            let tree = Tree {
+                directory: &work,
+                submodules: &submodules,
+            };
+            verify_worktree(&argv, &tree, &home, &cancel).await.unwrap();
+            let read = |name: &str| std::fs::read_to_string(work.join(name)).unwrap();
+            assert_eq!(
+                (read(".git"), read("told")),
+                ("gitdir: own".into(), "told\n".into()),
+                "{attempt}"
+            );
+            assert!(!work.join("libs/sub/.git").exists(), "{attempt}");
         }
         std::fs::remove_dir_all(folder).unwrap();
     }

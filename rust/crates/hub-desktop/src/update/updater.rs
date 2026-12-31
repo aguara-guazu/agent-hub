@@ -1,4 +1,4 @@
-//! `updater.ts`: the check of the releases, the verified download and the installation of each
+//! The check of the releases, the verified download and the installation of each
 //! platform. On macOS it only prepares a verified bundle beside the installed one; the watchdog
 //! swaps them.
 

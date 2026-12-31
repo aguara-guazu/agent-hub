@@ -1,4 +1,4 @@
-//! The texts of `upgrade-window.ts`, the window shown while the data of an earlier version is
+//! The texts of the window shown while the data of an earlier version is
 //! converted.
 
 use hub_contracts::core::UpgradeStatus;

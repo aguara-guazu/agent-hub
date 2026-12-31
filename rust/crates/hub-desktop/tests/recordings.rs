@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::Scratch;
 use hub_desktop::i18n::{Language, Texts};
@@ -411,6 +411,8 @@ impl Stage {
             }
             "began" => ear().began(track(1), at(2)),
             "failed" => ear().failed(track(1), text(2)),
+            // Only of this side: 1.0.3 reads the names inside its own window.
+            "named" => ear().name(at(1), text(2)),
             "audio" => ear().audio(track(1), text(2).into_bytes()),
             "levels" => {
                 let level = |name: &str| step[1].get(name).and_then(Value::as_f64);
@@ -568,10 +570,37 @@ async fn run(scenario: &Value, folder: &Path) -> Vec<Value> {
     std::mem::take(&mut *stage.world.trace.lock().unwrap())
 }
 
+/// Only macOS moves the creation of a file back with its last change. Elsewhere what a recording
+/// takes from it is the time of the test and not the one of the scenario.
+fn without_creation(value: &mut Value, since: &str) {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| without_creation(item, since)),
+        Value::Object(fields) => {
+            let began = fields.get("started_at").and_then(Value::as_str);
+            if began.is_some_and(|began| began > since) {
+                fields["started_at"] = json!("CREATED");
+                let title = fields.get("title").and_then(Value::as_str);
+                if title.is_some_and(|title| title.starts_with("Reunión del ")) {
+                    fields["title"] = json!("CREATED");
+                }
+            }
+            fields
+                .values_mut()
+                .for_each(|field| without_creation(field, since));
+        }
+        _ => {}
+    }
+}
+
 /// What happens at the same moment has no order; the names of the folder and of the recordings are
 /// others each time.
 fn in_order(trace: &[Value], folder: &Path, scenario: &str) -> Vec<String> {
-    let text = Value::Array(trace.to_vec());
+    let mut text = Value::Array(trace.to_vec());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let since = i64::try_from(now.as_millis()).unwrap() - 30 * 60_000;
+    without_creation(&mut text, &hub_js::iso_string(since).unwrap());
     let mut text = common::canonical(&text);
     let folder = json!(folder).to_string();
     text = text.replace(folder.trim_matches('"'), "FOLDER");
@@ -645,6 +674,23 @@ fn scenarios() -> Vec<(&'static str, Value)> {
     let soon = meeting("e1", "Semanal", "12:05", "12:30");
     let long = meeting("e1", "Semanal <&> larga", "11:55", "12:20");
     let other = meeting("e2", "Otra", "11:50", "12:40");
+    let mut invited = soon.clone();
+    invited["attendees"] =
+        json!([{ "self": true }, { "name": "Ana" }, { "self": false }, { "self": false }]);
+    let mut endless = meeting("e3", "Sin fin", "12:05", "12:30");
+    endless.as_object_mut().unwrap().remove("end");
+    endless.as_object_mut().unwrap().remove("platform");
+    let moved = meeting("e1", "Semanal <&> larga", "11:55", "12:30");
+    let beside = meeting("e5", "Al lado", "12:05", "12:40");
+    let over = meeting("e4", "Terminada", "11:30", "11:55");
+    let mut listed = long.clone();
+    listed["connector_id"] = json!("c1");
+    listed["calendar"] = json!("propio");
+    // The calendar that was read well, without the meeting.
+    let read_from = |calendar: &str| {
+        let read = json!([{ "connector_id": "c1", "calendar": calendar }]);
+        json!([{ "body": { "settings": { "enabled": true }, "events": [], "verifiedCalendars": read } }])
+    };
     let old = "11111111-1111-4111-8111-111111111111";
     let cut = "22222222-2222-4222-8222-222222222222";
     let empty = "33333333-3333-4333-8333-333333333333";
@@ -738,6 +784,34 @@ fn scenarios() -> Vec<(&'static str, Value)> {
         ])) }),
         ),
         (
+            "the meeting that was chosen stays when the calendar is read again",
+            json!({ "answers": answers(&json!([long, other])), "steps": with(opened(), json!([
+            ["ipc", "recordingCalendar", "@id", "e2:11:50"], ["advance", 120000, 15000],
+            ["ipc", "recordingStatus"], ["files"],
+        ])) }),
+        ),
+        (
+            "the meeting of the offer that was taken stays beside another",
+            json!({ "answers": answers(&json!([soon, beside])), "steps": [
+            ["start"], ["advance", 315000, 15000], ["ipc", "recordingStart", "e1:12:05"],
+            ["began", "mic", 315100], ["audio", "mic", "uno"], ["advance", 120000, 15000],
+            ["ipc", "recordingStatus"], ["files"],
+        ] }),
+        ),
+        (
+            "where the names are read is not asked with the module off",
+            json!({ "answers": { "/api/memory/recordings/settings": settings(false) }, "steps": [
+            ["start"], ["tray", "recording-window"], ["tray", "recording-tab"], ["advance", 5000, 5000],
+        ] }),
+        ),
+        (
+            "a recording with nothing in it",
+            json!({ "answers": answers(&none), "steps": [
+            ["start"], ["tray", "recording-start"], ["advance", 5000, 5000], ["tray", "recording-stop"],
+            ["advance", 5000, 5000], ["files"],
+        ] }),
+        ),
+        (
             "it goes on after the end",
             json!({ "answers": answers(&json!([long])), "steps": with(opened(), json!([
             ["levels", { "mic": 0.2, "system": 0.2 }], ["advance", 1185000, 15000],
@@ -789,6 +863,14 @@ fn scenarios() -> Vec<(&'static str, Value)> {
             ["failed", "system", "cortada 🎧".repeat(60)], ["failed", "system", "otra vez"], ["audio", "system", "tres"],
             ["advance", 5000, 5000], ["files"], ["failed", "mic", "cortada"], ["advance", 5000, 5000], ["files"],
         ])) }),
+        ),
+        (
+            "the disk does not take a track",
+            json!({ "answers": answers(&none), "steps": [
+            ["start"], ["tray", "recording-start"], ["write", "recordings/@id/mic.webm/x", "no"],
+            ["began", "mic", 100], ["began", "system", 200], ["audio", "mic", "uno"], ["audio", "mic", "dos"],
+            ["advance", 5000, 5000], ["files"], ["tray", "recording-stop"], ["advance", 5000, 5000], ["files"],
+        ] }),
         ),
         (
             "no track opens",
@@ -865,6 +947,26 @@ fn scenarios() -> Vec<(&'static str, Value)> {
         ] }),
         ),
         (
+            "what was left and the core does not take yet",
+            json!({ "answers": {
+            "/api/memory/recordings/settings": settings(true),
+            "/api/memory/recordings/upcoming": upcoming(&json!([long])),
+            "/api/memory/recordings": [{ "status": 503, "body": {} }],
+        }, "steps": [
+            ["write", format!("recordings/{cut}/meta.json"),
+                meta(cut, &json!({ "ended_at": null, "calendar_event": null, "match_calendar_on_save": true }))],
+            ["write", format!("recordings/{cut}/mic.webm"), "uno"],
+            ["touch", format!("recordings/{cut}/mic.webm"), -60000],
+            ["write", format!("recordings/{old}/meta.json"), meta(old, &json!({ "tracks": null }))],
+            ["write", format!("recordings/{old}/mic.webm"), "uno"],
+            ["touch", format!("recordings/{old}/mic.webm"), -60000],
+            ["write", format!("recordings/{empty}/meta.json"), meta(empty, &json!({ "started_at": null }))],
+            ["write", format!("recordings/{empty}/mic.webm"), "uno"],
+            ["touch", format!("recordings/{empty}/mic.webm"), -60000],
+            ["start"], ["advance", 10000, 5000], ["files"],
+        ] }),
+        ),
+        (
             "the core refuses",
             json!({ "answers": {
             "/api/memory/recordings/settings": settings(true), "/api/memory/recordings/upcoming": upcoming(&none),
@@ -882,6 +984,14 @@ fn scenarios() -> Vec<(&'static str, Value)> {
             ["write", format!("recordings/{old}/meta.json"), meta(old, &json!({}))],
             ["write", format!("recordings/{old}/mic.webm"), "uno"],
             ["pause", "g1"], ["start"], ["advance", 6000, 100], ["files"], ["unpause", "g1"], ["advance", 2000, 100], ["files"],
+        ] }),
+        ),
+        (
+            "a copy of the data with a recording that the core did not take",
+            json!({ "answers": {}, "steps": [
+            ["write", format!("recordings/{old}/meta.json"), meta(old, &json!({}))],
+            ["write", format!("recordings/{old}/mic.webm"), "uno"],
+            ["start"], ["advance", 6000, 100], ["pause", "g1"], ["advance", 2000, 100], ["files"],
         ] }),
         ),
         (
@@ -904,6 +1014,44 @@ fn scenarios() -> Vec<(&'static str, Value)> {
             json!({ "answers": answers(&json!([soon])), "steps": [
             ["start"], ["wake", true], ["wake", false], ["advance", 5000, 5000], ["leave"], ["advance", 60000, 15000],
         ] }),
+        ),
+        (
+            "who is invited and a meeting without an end nor a platform",
+            json!({ "answers": answers(&json!([invited, endless])), "steps": [
+            ["start"], ["advance", 330000, 15000], ["ipc", "recordingStatus"],
+        ] }),
+        ),
+        (
+            "a meeting that is over and one dismissed are of no recording",
+            json!({ "answers": answers(&json!([over, long, other])), "steps": [
+            ["start"], ["advance", 30000, 5000], ["ipc", "recordingDismiss", "e1:11:55"],
+            ["tray", "recording-start"], ["began", "mic", 30100], ["audio", "mic", "uno"],
+            ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
+        ] }),
+        ),
+        (
+            "a meeting that leaves its calendar",
+            json!({ "answers": answers(&json!([listed])), "steps": with(opened(), json!([
+            ["files"], ["answer", "/api/memory/recordings/upcoming", read_from("otro")],
+            ["advance", 60000, 15000], ["ipc", "recordingStatus"], ["files"],
+            ["answer", "/api/memory/recordings/upcoming", read_from("propio")],
+            ["advance", 60000, 15000], ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
+        ])) }),
+        ),
+        (
+            "an answer to a reminder that already left",
+            json!({ "answers": answers(&none), "steps": with(opened(), json!([
+            ["levels", { "mic": 0.2, "system": 0.2 }], ["advance", 360000, 15000],
+            ["levels", { "mic": 0.2, "system": 0.2 }], ["advance", 15000, 15000], ["question", "stop"],
+            ["advance", 15000, 15000], ["ipc", "recordingStatus"], ["files"], ["ipc", "recordingStop"],
+        ])) }),
+        ),
+        (
+            "the end of the meeting moves",
+            json!({ "answers": answers(&json!([long])), "steps": with(opened(), json!([
+            ["advance", 30000, 15000], ["answer", "/api/memory/recordings/upcoming", upcoming(&json!([moved]))],
+            ["advance", 1200000, 15000], ["files"], ["advance", 600000, 15000], ["question", "stop"], ["files"],
+        ])) }),
         ),
         (
             "the app leaves",
@@ -978,4 +1126,44 @@ fn the_recordings_do_what_the_reference_does() {
         }
     }
     assert!(differ.is_empty(), "{differ}");
+}
+
+#[test]
+fn the_names_of_who_talks_are_kept_with_the_recording() {
+    let folder = Scratch::new();
+    let mut answers = answers(&json!([]));
+    // What the core does not take stays in its folder.
+    answers["/api/memory/recordings"] = json!([{ "status": 503, "body": {} }]);
+    let scenario = json!({ "answers": answers, "steps": with(opened(), json!([
+        ["named", 1000, "Ana"], ["named", 2000, "Ana"], ["named", 12000, "Ana"], ["named", 13000, "Bruno"],
+        ["tray", "recording-stop"], ["advance", 5000, 5000], ["files"],
+    ])) });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let trace = runtime.block_on(run(&scenario, &folder.0));
+    let files = trace
+        .iter()
+        .rev()
+        .find(|entry| entry[1] == "files")
+        .unwrap();
+    let files = files[2].as_object().unwrap();
+    let (_, meta) = files
+        .iter()
+        .find(|(name, _)| name.ends_with("meta.json"))
+        .unwrap();
+    let began = start_of_time();
+    let hint = |at: i64, name: &str| json!({ "at": began + at, "name": name });
+    // The same name is kept again after ten seconds.
+    assert_eq!(
+        meta["speaker_hints"],
+        json!([
+            hint(1_000, "Ana"),
+            hint(12_000, "Ana"),
+            hint(13_000, "Bruno")
+        ])
+    );
 }

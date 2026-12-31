@@ -1,4 +1,4 @@
-//! `update-contract.ts`: the types of `update/transaction.json`, of the blacklist and of the
+//! The types of `update/transaction.json`, of the blacklist and of the
 //! markers, with their strict validation. A value that 1.0.3 refuses is refused here with the same
 //! text, and what is written keeps the order of the properties.
 

@@ -1,4 +1,4 @@
-//! Gateways of an older layout (`legacy-gateways.ts`): live `--agenthub-headless` processes whose
+//! Gateways of an older layout: live `--agenthub-headless` processes whose
 //! executable is not under `<runtime>/versions/`. They stay tied to the app bundle an update
 //! replaces, so the update gate counts them as a blocker. In doubt, an error is returned and the
 //! caller must block.

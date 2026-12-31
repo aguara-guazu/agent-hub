@@ -23,14 +23,18 @@ impl std::error::Error for BufferOverflow {}
 pub struct ReadBuffer {
     bytes: Vec<u8>,
     start: usize,
+    /// Up to where there is no line end after `start`.
+    searched: usize,
 }
 
 impl ReadBuffer {
     pub fn append(&mut self, chunk: &[u8]) -> Result<(), BufferOverflow> {
         self.bytes.drain(..self.start);
+        self.searched = self.searched.saturating_sub(self.start);
         self.start = 0;
         if self.bytes.len() + chunk.len() > MAX_BUFFER_BYTES {
             self.bytes = Vec::new();
+            self.searched = 0;
             return Err(BufferOverflow);
         }
         self.bytes.extend_from_slice(chunk);
@@ -39,12 +43,17 @@ impl ReadBuffer {
 
     /// The next complete line. An invalid line is consumed and reported; reading can go on.
     pub fn next_message(&mut self) -> Option<Result<Message, InvalidMessage>> {
-        let pending = self.bytes.get(self.start..)?;
-        let end = pending.iter().position(|byte| *byte == b'\n')?;
-        let line = pending.get(..end)?;
+        let from = self.searched.max(self.start);
+        let unread = self.bytes.get(from..)?;
+        let Some(offset) = unread.iter().position(|byte| *byte == b'\n') else {
+            self.searched = self.bytes.len();
+            return None;
+        };
+        let end = from + offset;
+        let line = self.bytes.get(self.start..end)?;
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let message = Message::parse(&String::from_utf8_lossy(line));
-        self.start += end + 1;
+        self.start = end + 1;
         Some(message)
     }
 }

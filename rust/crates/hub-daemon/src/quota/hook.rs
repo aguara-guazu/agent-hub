@@ -1,4 +1,4 @@
-//! The quota probe a Codex hook leaves running (`usage-quota-hook.ts`).
+//! The quota probe a Codex hook leaves running.
 
 use std::path::Path;
 use std::process::Stdio;

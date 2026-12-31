@@ -1,6 +1,5 @@
 node_modules/
 **/dist/
-desktop/out/
 release/
 *.tsbuildinfo
 
@@ -30,3 +29,6 @@ coverage/
 .vscode/
 
 rust/target/
+
+# The version in TypeScript that the tests compare with
+/.reference/

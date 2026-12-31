@@ -19,8 +19,8 @@ use peeroxide_dht::hyperdht::{
 use peeroxide_dht::hyperdht_messages::{
     encode_handshake_to_bytes, encode_holepunch_msg_to_bytes, HandshakeMessage, HolepunchInfo,
     HolepunchMessage, HolepunchPayload, NoisePayload, RelayThroughInfo, SecretStreamInfo, UdxInfo,
-    ERROR_NONE, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN,
-    MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
+    ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM,
+    FIREWALL_UNKNOWN, MODE_FROM_RELAY, MODE_FROM_SECOND_RELAY, MODE_FROM_SERVER, MODE_REPLY,
 };
 use peeroxide_dht::messages::Ipv4Peer;
 use peeroxide_dht::noise::Keypair as NoiseKeypair;
@@ -69,6 +69,10 @@ const HANDSHAKE_REPLY_CACHE_CAPACITY: usize = 1024;
 /// handshake the same.
 const SERVER_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a client has to start punching, as Node's
+/// `HANDSHAKE_INITIAL_TIMEOUT`.
+const PUNCH_WAIT: Duration = Duration::from_secs(10);
+
 /// The same for a connection through a blind relay: the 15 s the connection
 /// to the relay has, the 15 s Node gives the pairing (`relayTimeout`), and
 /// the stream's setup.
@@ -82,7 +86,7 @@ const MAX_SERVER_SETUPS: usize = 4_096;
 
 /// How long a dial has, all of it, before it counts as failed and is tried
 /// again later. Each step of one has its own limit (a handshake 4 s, the
-/// holepunch 30 s, a relay 15 s from its connection to its pairing, the
+/// holepunch 10 s past its probes, that take 35 s at most, a relay 15 s from its connection to its pairing, the
 /// stream's setup 20 s), but a dial goes through as many candidates as it
 /// finds, two at a time, so this is a policy rather than a bound on a
 /// dial that would succeed: it keeps a dial from holding one of the
@@ -835,11 +839,6 @@ struct InFlightHolepunch {
     /// Listening-mode UDX stream whose `set_firewall_hook` will commit the
     /// 4-tuple when the first probe lands.
     udx_stream: UdxStream,
-    /// Clone of the puncher's primary `UdxSocket`. Held independently so
-    /// the live UDP socket survives even after `puncher` is moved into a
-    /// spawned `punch()` task, and so we have something to hand to
-    /// `PeerConnection::new` when finalizing.
-    udx_socket: UdxSocket,
     /// Kept verbatim from the original handshake; consumed by `SecretStream::from_session`
     /// when the punch lands.
     noise_result: NoiseWrapResult,
@@ -849,8 +848,9 @@ struct InFlightHolepunch {
     /// reordered PEER_HOLEPUNCH duplicates; replies always echo
     /// `remote_hp.round` to stay in lockstep with the client loop.
     round: u64,
-    /// 10s deadline. Cancelled when the firewall hook fires or when a new
-    /// handshake from the same remote_pk preempts this entry.
+    /// 10s deadline to start punching. Cancelled when that starts, when the
+    /// firewall hook fires or when a new handshake from the same remote_pk
+    /// preempts this entry.
     abort_task: Option<JoinHandle<()>>,
     /// Pre-computed addresses advertised in PEER_HOLEPUNCH reply
     /// `addresses`. MUST point at OUR puncher socket, not echo back the
@@ -862,9 +862,10 @@ struct InFlightHolepunch {
 /// Decoupled from `SwarmCommand` because the firewall-hook closure must be
 /// `FnOnce + Send + 'static` and cannot await the public command channel.
 enum PassiveHolepunchEvent {
-    /// Firewall hook fired — the puncher's primary socket has bound a
-    /// remote 4-tuple at `addr`. Time to finalize the SecretStream.
-    Punched { id: u64, addr: SocketAddr },
+    /// Firewall hook fired — the stream has bound a remote 4-tuple at `addr`
+    /// on `socket`, one of those it was listening on. Time to finalize the
+    /// SecretStream.
+    Punched { id: u64, addr: SocketAddr, socket: UdxSocket },
     /// 10s deadline elapsed without the hook firing.
     Abort { id: u64 },
 }
@@ -1658,16 +1659,19 @@ impl SwarmActor {
                 );
                 let slot = self.connections.add(pk);
 
-                let topics = if let Some(info) = self.peers.get_mut(&pk) {
-                    info.connected();
-                    // As Node's `_connected`, which only dials call.
-                    if outgoing_attempt {
-                        info.proven = true;
-                    }
-                    info.live_topics.clone()
-                } else {
-                    PeerTopics::default()
-                };
+                // The dial back of a tie-break may have failed, and the peer been
+                // forgotten, while its connection was coming up. Node's
+                // `_handleServerConnection` adds it again.
+                let info = self
+                    .peers
+                    .entry(pk)
+                    .or_insert_with(|| PeerInfo::new(pk, Vec::new()));
+                info.connected();
+                // As Node's `_connected`, which only dials call.
+                if outgoing_attempt {
+                    info.proven = true;
+                }
+                let topics = info.live_topics.clone();
 
                 if let Some(swarm_conn) = SwarmConnection::new(conn, is_initiator, topics, runtime, slot) {
                     match self.conn_tx.try_send(swarm_conn) {
@@ -1922,10 +1926,10 @@ impl SwarmActor {
 
         // Decide how this handshake will connect (see `select_server_path`).
         let firewall_state = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
-        let bound_address = if let Ok(Some(socket)) = self.dht.server_socket().await {
-            socket.local_addr().await.ok()
-        } else {
-            None
+        let server_socket = self.dht.server_socket().await.ok().flatten();
+        let bound_address = match &server_socket {
+            Some(socket) => socket.local_addr().await.ok(),
+            None => None,
         };
         let bound_host = bound_address.map(|address| address.ip().to_string());
         let local_addresses = match bound_address {
@@ -1975,6 +1979,7 @@ impl SwarmActor {
                     remote_payload.firewall,
                     local_stream_id,
                     remote_payload.udx.as_ref(),
+                    server_socket.filter(|_| local_peer.is_some()),
                 )
                 .await
             {
@@ -1993,9 +1998,11 @@ impl SwarmActor {
         // pair with each address is the puncher socket's bound port when
         // a passive holepunch is staged — that's where the firewall hook
         // is registered, so same-host receivers dialling it land on a
-        // real punch. Otherwise advertise the DHT primary socket port.
+        // real punch. Otherwise advertise the DHT primary socket port, and so
+        // for a client of our network, which reaches us there.
         let advertise_port = holepunch_setup
             .as_ref()
+            .filter(|_| local_peer.is_none())
             .map_or(self.local_port, |s| s.puncher_port);
         let addresses4 = self.dht.noise_addresses4(advertise_port).await;
 
@@ -2220,12 +2227,14 @@ impl SwarmActor {
     /// Stage a passive Holepuncher, create its listening UdxStream, wire
     /// the firewall hook, and arm the 10s abort timer — all the work that
     /// must happen *before* the handshake reply goes out (the reply has
-    /// to advertise the puncher's bound port and the session id).
+    /// to advertise the puncher's bound port and the session id). The stream
+    /// waits on `near` too, for a client that comes by the shared network.
     async fn try_setup_passive_holepunch(
         &mut self,
         remote_firewall: u64,
         local_stream_id: u32,
         remote_udx: Option<&UdxInfo>,
+        near: Option<UdxSocket>,
     ) -> Result<HolepunchSetup, SwarmError> {
         use peeroxide_dht::hyperdht::HyperDhtError;
 
@@ -2292,18 +2301,23 @@ impl SwarmActor {
         // be FnOnce + Send + 'static, so we send the result to the actor
         // through an mpsc channel rather than awaiting anything inline.
         let event_tx = self.passive_hp_event_tx.clone();
-        udx_stream.set_firewall_hook(&socket, remote_id, move |_sock, port, ip| {
+        udx_stream.set_firewall_hook(&socket, remote_id, move |socket, port, ip| {
             let addr = SocketAddr::new(ip, port);
             let _ = event_tx.send(PassiveHolepunchEvent::Punched {
                 id: holepunch_id,
                 addr,
+                socket: socket.clone(),
             });
             true
         })?;
+        if let Some(near) = near {
+            udx_stream.handle().listen_on(&near)?;
+        }
+        puncher.waits_for(udx_stream.handle());
 
         let abort_tx = self.passive_hp_event_tx.clone();
         let abort_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(PUNCH_WAIT).await;
             let _ = abort_tx.send(PassiveHolepunchEvent::Abort { id: holepunch_id });
         });
 
@@ -2312,7 +2326,6 @@ impl SwarmActor {
             puncher_port,
             puncher,
             udx_stream,
-            udx_socket: socket,
             abort_task,
         })
     }
@@ -2358,7 +2371,6 @@ impl SwarmActor {
                 puncher: Some(setup.puncher),
                 puncher_done: None,
                 udx_stream: setup.udx_stream,
-                udx_socket: setup.udx_socket,
                 noise_result,
                 setup: tracked,
                 round: 0,
@@ -2428,37 +2440,67 @@ impl SwarmActor {
         // initiator asks us to punch. `puncher.punch()` takes &mut self and
         // runs a long-lived probe loop, so the puncher is moved out and
         // owned by the task — subsequent rounds just keep building replies.
-        if remote_hp.punching && entry.puncher.is_some() {
-            if let Some(mut puncher) = entry.puncher.take() {
-                let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server_firewall = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
+        let mut error = ERROR_NONE;
+        if let Some(mut puncher) = entry.puncher.take_if(|_| remote_hp.punching) {
+            let random = |firewall: u64| firewall >= FIREWALL_RANDOM;
+            let ours = random(server_firewall) || random(puncher.firewall());
+            let theirs = random(remote_hp.firewall);
+            let turn = (ours != theirs).then(|| self.dht.random_punch());
+            if ours && theirs {
+                error = ERROR_ABORTED;
+                puncher.destroy();
+            } else if matches!(turn, Some(None)) {
+                error = ERROR_TRY_LATER;
+                puncher.destroy();
+            } else {
+                // From here on it is up to its probes, which go on for longer.
+                if let Some(task) = entry.abort_task.take() {
+                    task.abort();
+                }
+                let (done_tx, mut done_rx) = oneshot::channel::<()>();
                 entry.puncher_done = Some(done_tx);
+                let over_tx = self.passive_hp_event_tx.clone();
+                let id = msg.id;
                 tokio::spawn(async move {
-                    let mut done_rx = done_rx;
+                    let turn = turn.flatten();
+                    if let Some(turn) = &turn {
+                        turn.punches(true);
+                    }
                     let pool = SocketPool::new("0.0.0.0".into());
-                    if let Ok(rt) = UdxRuntime::new() {
-                        tokio::select! {
-                            // Its probes sent, the puncher goes on answering
-                            // the client's until the punch lands or is given
-                            // up.
-                            _ = puncher.punch(&pool, &rt) => {
-                                let _ = (&mut done_rx).await;
+                    let probes = async {
+                        let probed = match UdxRuntime::new() {
+                            Ok(rt) => puncher.punch(&pool, &rt).await,
+                            Err(_) => false,
+                        };
+                        // Without a way to probe, the client's may still land.
+                        if !probed {
+                            if let Some(turn) = &turn {
+                                turn.punches(false);
                             }
-                            // Landed or given up first: the probes stop.
-                            _ = &mut done_rx => {}
+                            tokio::time::sleep(PUNCH_WAIT).await;
                         }
+                    };
+                    tokio::select! {
+                        () = probes => {
+                            let _ = over_tx.send(PassiveHolepunchEvent::Abort { id });
+                        }
+                        // Landed or given up first: the probes stop.
+                        _ = &mut done_rx => {}
                     }
                     puncher.destroy();
                 });
             }
         }
 
-        let server_firewall = self.dht.firewalled().await.unwrap_or(FIREWALL_UNKNOWN);
         let reply_hp = HolepunchPayload {
-            error: ERROR_NONE,
+            // Node aborts it so between two NATs that change the port, and
+            // while another one punches one; then the client comes back.
+            error,
             firewall: server_firewall,
             round: remote_hp.round,
             connected: false,
-            punching: remote_hp.punching,
+            punching: remote_hp.punching && error == ERROR_NONE,
             addresses: Some(entry.local_punch_addrs.clone()),
             remote_address: Some(peer_address.clone()),
             token: Some(entry.payload.token(&peer_address.host)),
@@ -2493,6 +2535,11 @@ impl SwarmActor {
         };
 
         let _ = reply_tx.send(encode_holepunch_msg_to_bytes(&reply_msg).ok());
+        if error != ERROR_NONE {
+            let _ = self
+                .passive_hp_event_tx
+                .send(PassiveHolepunchEvent::Abort { id: msg.id });
+        }
     }
 
     async fn handle_passive_holepunch_event(
@@ -2501,7 +2548,7 @@ impl SwarmActor {
         connect_result_tx: &mpsc::UnboundedSender<ConnectAttemptResult>,
     ) {
         match event {
-            PassiveHolepunchEvent::Punched { id, addr } => {
+            PassiveHolepunchEvent::Punched { id, addr, socket } => {
                 let Some(mut entry) = self.connects.remove(&id) else {
                     return;
                 };
@@ -2547,7 +2594,7 @@ impl SwarmActor {
                     let result = within(SERVER_SETUP_TIMEOUT, session).await.map(|stream| {
                         unfinished.0 = None;
                         (
-                            PeerConnection::new(stream, remote_pk, entry.udx_socket, None),
+                            PeerConnection::new(stream, remote_pk, socket, None),
                             runtime,
                         )
                     });
@@ -2643,6 +2690,9 @@ enum ServerPath {
 ///
 /// - The client is *dialable* when it says it is `FIREWALL_OPEN`, or when its
 ///   handshake reached us directly rather than through a relay.
+/// - A client that shares our public host is dialled at its LAN address only
+///   when we cannot offer a holepunch: the network may keep the two apart, so
+///   otherwise it tries both ways at once, and we wait for it on both.
 /// - We count as firewalled only once the DHT has settled on CONSISTENT or
 ///   RANDOM. UNKNOWN means NAT analysis hasn't gathered enough samples, and
 ///   the non-holepunch path is the safer choice there, as in Node.
@@ -2656,13 +2706,7 @@ fn select_server_path(
     let server_firewalled = matches!(server_firewall, FIREWALL_CONSISTENT | FIREWALL_RANDOM);
     if relay_through {
         ServerPath::Relay
-    } else if local_peer {
-        // Node's local-connection shortcut uses the announced LAN address,
-        // avoiding a holepunch when both peers share their public host.
-        ServerPath::Dial {
-            advertise_holepunch: server_firewalled,
-        }
-    } else if client_firewall == FIREWALL_OPEN || !forwarded {
+    } else if client_firewall == FIREWALL_OPEN || !forwarded || (local_peer && !server_firewalled) {
         ServerPath::Dial {
             advertise_holepunch: server_firewalled,
         }
@@ -2682,7 +2726,6 @@ struct HolepunchSetup {
     puncher_port: u16,
     puncher: Holepuncher,
     udx_stream: UdxStream,
-    udx_socket: UdxSocket,
     abort_task: JoinHandle<()>,
 }
 
@@ -3222,8 +3265,8 @@ mod tests {
             ((true, CONSISTENT, OPEN, false, false), Relay),
             ((true, UNKNOWN, UNKNOWN, true, true), Relay),
             // A peer on the same public host with a matching announced LAN
-            // address takes Node's local-connection shortcut.
-            ((false, CONSISTENT, UNKNOWN, true, true), Dial { advertise_holepunch: true }),
+            // address picks its way, if a holepunch is one.
+            ((false, CONSISTENT, UNKNOWN, true, true), Holepunch),
             ((false, UNKNOWN, UNKNOWN, true, true), Dial { advertise_holepunch: false }),
             // Open or direct clients are dialled; a firewalled server still
             // advertises a holepunch to them.

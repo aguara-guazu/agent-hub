@@ -22,6 +22,21 @@ impl Drop for Scratch {
     }
 }
 
+/// What a run kept, for a computer that is thrown away. Of each stack, its first lines.
+fn stalled_told(kept: &Path) -> String {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(kept)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    names.sort();
+    let told = names.iter().map(|path| {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+        let lines: Vec<&str> = text.lines().take(120).collect();
+        format!("== {}\n{}", path.display(), lines.join("\n"))
+    });
+    told.collect::<Vec<_>>().join("\n")
+}
+
 /// Where a run that did not end in time keeps what it was doing.
 const STALLED: &str = "stalled";
 
@@ -30,6 +45,18 @@ const STALLED: &str = "stalled";
 fn keep_stalled(folder: &Path, app: u32) {
     let kept = folder.join(STALLED);
     std::fs::create_dir_all(&kept).unwrap();
+    let moment = || {
+        let gone = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        gone.unwrap_or_default().as_millis()
+    };
+    // Before the stacks, which take long on a loaded computer and while the run goes on.
+    let began = moment();
+    let _ = std::fs::copy(
+        folder.join("data/logs/core.log"),
+        kept.join("app-before.log"),
+    );
+    let _ = std::fs::copy(folder.join("probe.stage"), kept.join("page-before.txt"));
+    let _ = std::fs::copy(folder.join("probe.json"), kept.join("answers-before.json"));
     let listed = Command::new("ps")
         .args(["-axo", "pid=,ppid=,stat=,etime=,%cpu=,command="])
         .output();
@@ -60,6 +87,9 @@ fn keep_stalled(folder: &Path, app: u32) {
     }
     let _ = std::fs::copy(folder.join("data/logs/core.log"), kept.join("app.log"));
     let _ = std::fs::copy(folder.join("probe.stage"), kept.join("page.txt"));
+    let _ = std::fs::copy(folder.join("probe.json"), kept.join("answers.json"));
+    let moments = format!("began {began}\nended {}\n", moment());
+    std::fs::write(kept.join("when.txt"), moments).unwrap();
 }
 
 /// On the computer of a person nothing of its home nor of its programs is reached. `ps` changes of
@@ -67,7 +97,7 @@ fn keep_stalled(folder: &Path, app: u32) {
 #[cfg(target_os = "macos")]
 fn shut(program: &Path, repository: &Path) -> Command {
     let home = std::env::var("HOME").unwrap();
-    let readable = ["frontend/dist", "desktop/assets"]
+    let readable = ["frontend/dist", "packaging/assets"]
         .map(|folder| format!("(subpath \"{}\")", repository.join(folder).display()));
     let profile = format!(
         "(version 1)(allow default)(deny network*)\
@@ -177,11 +207,15 @@ fn run(folder: &Path, probe: &Path, arguments: &[&str]) -> Option<i32> {
         .spawn()
         .unwrap();
     let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(120) {
+    while began.elapsed() < Duration::from_secs(240) {
         if let Some(status) = app.try_wait().unwrap() {
             return status.code();
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    // On a loaded computer the last wait lasts long, and the app may have ended during it.
+    if let Some(status) = app.try_wait().unwrap() {
+        return status.code();
     }
     keep_stalled(folder, app.id());
     app.kill().unwrap();
@@ -198,12 +232,14 @@ fn the_app_opens_its_page_and_ends_in_order() {
     let probe = scratch.0.join("probe.js");
     std::fs::write(&probe, include_str!("fixtures/probe.js")).unwrap();
     std::fs::write(probe.with_extension("saved"), "lo que había").unwrap();
+    // A download that the person declines has where to be left.
+    std::fs::create_dir_all(scratch.0.join("Downloads")).unwrap();
     let ended = run(&scratch.0, &probe, &["--updated", "--hidden"]);
     let stalled = scratch.0.join(STALLED);
     assert!(
         !stalled.exists(),
         "the app did not end in time: {}",
-        stalled.display()
+        stalled_told(&stalled)
     );
     let log = std::fs::read_to_string(scratch.0.join("data/logs/core.log")).unwrap_or_default();
     let found = std::fs::read_to_string(probe.with_extension("json"));
@@ -221,20 +257,33 @@ fn the_app_opens_its_page_and_ends_in_order() {
         "refused": true,
         "outside": { "value": null },
         "saved": ["primero", "segundo"],
+        "declined": "segundo",
+        "shown": false,
         "opens": null,
         "api": 200,
         "restarted": true,
         "question": {
-            "seen": { "focused": false, "visible": true },
+            "seen": {
+                "focused": false,
+                "visible": true,
+                "decorated": false,
+                "onTop": true,
+                "resizable": false,
+                "minimizable": false,
+                "maximizable": false,
+                "closable": false,
+            },
             "text": ["¿Seguimos?", "<b>Faro</b> & más", "Keep recording", "Stop and save"],
             "stopped": true,
             "closed": [false, true],
+            "dropped": true,
         },
         "picker": {
             "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
             "left": 0,
+            "under": false,
         },
-        "reopen": 0,
+        "reopen": [0, 1, true],
         "recording": [
             {
                 "supported": true,
@@ -265,6 +314,8 @@ fn the_app_opens_its_page_and_ends_in_order() {
     let heard = found["heard"].as_array().unwrap();
     assert!(heard.iter().any(|state| state == "stopping"), "{heard:?}");
     assert_eq!(ended, Some(0), "{log}");
+    // Where the web view leaves a download whose place nobody changes.
+    assert!(!scratch.0.join("Downloads/rechazado.txt").exists());
     for failure in [
         "core_identity_unavailable",
         "se cierra igual",

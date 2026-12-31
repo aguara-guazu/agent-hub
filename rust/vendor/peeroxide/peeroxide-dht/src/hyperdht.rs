@@ -23,7 +23,7 @@ use crate::crypto::{
 use crate::holepuncher::{HolepunchEvent, Holepuncher};
 use crate::hyperdht_messages::{
     ANNOUNCE, AnnounceMessage, ERROR_ABORTED, ERROR_NONE, ERROR_TRY_LATER, FIND_PEER,
-    FIREWALL_OPEN, FIREWALL_UNKNOWN, HandshakeMessage, HolepunchMessage, HolepunchPayload,
+    FIREWALL_OPEN, FIREWALL_RANDOM, FIREWALL_UNKNOWN, HandshakeMessage, HolepunchMessage, HolepunchPayload,
     HyperPeer, IMMUTABLE_GET, IMMUTABLE_PUT, LOOKUP, MUTABLE_GET, MUTABLE_PUT, MutablePutRequest,
     NoisePayload, PEER_HANDSHAKE, PEER_HOLEPUNCH, RelayInfo, RelayThroughInfo, SecretStreamInfo,
     UNANNOUNCE, UdxInfo, decode_hyper_peer_from_bytes, decode_lookup_raw_reply_from_bytes,
@@ -39,6 +39,7 @@ use crate::persistent::{
 };
 use crate::protomux::Mux;
 use crate::query::QueryReply;
+use crate::random_punch::{RandomPunch, RandomPunches};
 use crate::router::{ForwardEntry, HandshakeAction, HandshakeResult, HolepunchAction, Router};
 use crate::rpc::{
     DhtConfig, DhtError, DhtHandle, ResponseData, UserQueryParams, UserRequestParams,
@@ -135,6 +136,25 @@ fn is_addr_private(host: &str) -> bool {
         || ip.is_unspecified()
         || ip.is_documentation()
         || ip.octets()[0] == 100 && ip.octets()[1] >= 64 && ip.octets()[1] <= 127 // CGN
+}
+
+/// The one of `addresses` that is nearest to ours, or the first private one:
+/// Node's `Holepuncher.matchAddress`, with ours being that of a socket bound
+/// to one address, or those of the machine.
+fn near_address(bound: Option<SocketAddr>, addresses: &[Ipv4Peer]) -> Option<Ipv4Peer> {
+    let private: Vec<Ipv4Peer> = addresses
+        .iter()
+        .filter(|address| is_addr_private(&address.host))
+        .cloned()
+        .collect();
+    let ours = match bound {
+        Some(bound) if !bound.ip().is_unspecified() => vec![Ipv4Peer {
+            host: bound.ip().to_string(),
+            port: bound.port(),
+        }],
+        _ => Holepuncher::local_addresses(0),
+    };
+    crate::holepuncher::match_address(&ours, &private).or_else(|| private.first().cloned())
 }
 
 /// Determines whether a direct connection should be attempted instead of holepunching.
@@ -538,6 +558,8 @@ struct Answered {
     payload: NoisePayload,
     noise: NoiseWrapResult,
     local_stream_id: u32,
+    /// The socket whose port was given to the peer, for it to dial.
+    socket: Option<UdxSocket>,
 }
 
 /// Configuration used by the server-side handshake and holepunch handler.
@@ -816,9 +838,17 @@ pub struct HyperDhtHandle {
     admin_tx: mpsc::UnboundedSender<AdminRequest>,
     current_relays: Arc<Mutex<Vec<RelayInfo>>>,
     announced: Arc<Mutex<Announced>>,
+    random_punches: RandomPunches,
 }
 
 impl HyperDhtHandle {
+    /// The turn to punch between a NAT that changes the port and one that
+    /// does not, from either side. `None` when it is not free: Node aborts
+    /// such a connection, which is tried again later.
+    pub fn random_punch(&self) -> Option<RandomPunch> {
+        self.random_punches.begin()
+    }
+
     // ── WIRE STATS ────────────────────────────────────────────────────────────
 
     /// Snapshot of cumulative wire bytes (sent, received) since this DHT
@@ -1658,6 +1688,7 @@ impl HyperDhtHandle {
         let mut last_err = HyperDhtError::NoRelayNodes;
         let mut relays = VecDeque::from(relays);
         while !relays.is_empty() {
+            let left = relays.len();
             let answered = self
                 .handshake_through(key_pair, remote_public_key, &mut relays)
                 .await;
@@ -1670,6 +1701,8 @@ impl HyperDhtHandle {
             };
             match connected {
                 Ok(conn) => return Ok(conn),
+                // No relay was asked, and none will be: this node has left.
+                Err(e) if relays.len() == left => return Err(e),
                 Err(e) => last_err = e,
             }
         }
@@ -1697,9 +1730,16 @@ impl HyperDhtHandle {
         // interface addresses. Mirrors Node `lib/connect.js:420-437`. The
         // receiver sequentially probes this list and applies its own
         // LAN-special-case filtering — see `hyperdht/lib/server.js:426`.
-        let client_addresses4 = match self.dht.local_port().await {
-            Ok(p) => self.noise_addresses4(p).await,
-            Err(_) => vec![],
+        // The port is that of the socket the stream goes by: a peer of the
+        // same network may dial it.
+        let socket = self.server_socket().await?;
+        let port = match &socket {
+            Some(socket) => socket.local_addr().await.ok().map(|bound| bound.port()),
+            None => None,
+        };
+        let client_addresses4 = match port {
+            Some(port) => self.noise_addresses4(port).await,
+            None => vec![],
         };
 
         let local_payload = NoisePayload {
@@ -1771,6 +1811,7 @@ impl HyperDhtHandle {
                         payload,
                         noise: nw.finalize()?,
                         local_stream_id,
+                        socket,
                     });
                 }
                 Err(e) => {
@@ -1819,6 +1860,7 @@ impl HyperDhtHandle {
             payload: remote_payload,
             noise: nw_result,
             local_stream_id,
+            socket,
         } = answered;
 
         if remote_payload.error != 0 {
@@ -1882,11 +1924,35 @@ impl HyperDhtHandle {
             "handshake complete, deciding connection path"
         );
 
+        let direct = |server_address: Ipv4Peer| ConnectResult {
+            remote_public_key: nw_result.remote_public_key,
+            server_address,
+            client_address: hs_result.client_address.clone(),
+            is_relayed: false,
+            noise: nw_result.clone(),
+            local_stream_id,
+            remote_udx: remote_payload.udx.clone(),
+            udx_socket: None,
+        };
+
+        // The address of the peer in the network that both seem to share.
+        let near = if same_host {
+            let bound = match &socket {
+                Some(socket) => socket.local_addr().await.ok(),
+                None => None,
+            };
+            near_address(bound, &remote_payload.addresses4)
+        } else {
+            None
+        };
+
+        // A shared network is only taken for granted where there is no other
+        // way: see below for a peer that can be punched to.
         if should_direct_connect(
             hs_result.relayed,
             remote_payload.firewall,
             remote_holepunchable,
-            same_host,
+            false,
         ) {
             // Pick the dial target. When same-host is true (both peers
             // share a NAT), prefer a private/loopback address from the
@@ -1896,11 +1962,7 @@ impl HyperDhtHandle {
             // FE-holder's-tagged server address. Mirrors Node
             // `lib/connect.js::holepunch` LAN-shortcut.
             let connect_addr = if same_host {
-                remote_payload
-                    .addresses4
-                    .iter()
-                    .find(|a| is_addr_private(&a.host))
-                    .cloned()
+                near
                     .or_else(|| {
                         remote_payload
                             .addresses4
@@ -1925,33 +1987,54 @@ impl HyperDhtHandle {
                 "direct-connect dial target chosen"
             );
 
-            let direct = ConnectResult {
-                remote_public_key: nw_result.remote_public_key,
-                server_address: connect_addr,
-                client_address: hs_result.client_address,
-                is_relayed: false,
-                noise: nw_result,
-                local_stream_id,
-                remote_udx: remote_payload.udx.clone(),
-                udx_socket: None,
-            };
-            let shared = self.server_socket().await?;
-            return establish_stream_limited(&direct, runtime, shared, opts.limits()).await;
+            return establish_stream_limited(&direct(connect_addr), runtime, socket, opts.limits())
+                .await;
+        }
+
+        // The shared network is raced with the punch, as Node does: two peers
+        // behind the same public address may not reach each other there.
+        let mut nearby = JoinSet::new();
+        if let Some(address) = near {
+            let dht = self.dht.clone();
+            nearby.spawn(async move {
+                let answered = dht.ping_nearby(&address.host, address.port).await;
+                answered.is_ok().then_some(address)
+            });
         }
 
         // Phase 2: Holepunch rounds via PEER_HOLEPUNCH relay
         let server_address = hs_result.server_address.clone();
-        let hp_result = self
-            .run_holepunch_rounds(
-                &nw_result,
-                &remote_payload,
-                &relay,
-                &hash(remote_public_key),
-                &server_address,
-                runtime,
-                local_stream_id,
-            )
-            .await?;
+        let target = hash(remote_public_key);
+        let punch = self.run_holepunch_rounds(
+            &nw_result,
+            &remote_payload,
+            &relay,
+            &target,
+            &server_address,
+            runtime,
+            local_stream_id,
+        );
+        let punched = tokio::select! {
+            Some(Ok(Some(address))) = nearby.join_next() => Err(address),
+            punched = punch => match punched {
+                Ok(punched) => Ok(punched),
+                Err(e) => match nearby.join_next().await {
+                    Some(Ok(Some(address))) => Err(address),
+                    _ => return Err(e),
+                },
+            },
+        };
+        let hp_result = match punched {
+            Ok(punched) => punched,
+            Err(address) => {
+                tracing::debug!(
+                    address = %format!("{}:{}", address.host, address.port),
+                    "the peer answers in the shared network"
+                );
+                return establish_stream_limited(&direct(address), runtime, socket, opts.limits())
+                    .await;
+            }
+        };
         let shared = match hp_result.udx_socket.clone() {
             Some(s) => Some(s),
             None => self.server_socket().await?,
@@ -1992,15 +2075,15 @@ impl HyperDhtHandle {
         //      `analyze(false)` is true we send a single final
         //      `punching=true` round, then race the local `puncher.punch()`
         //      against incoming `HolepunchEvent::Connected`/`Aborted` events,
-        //      bounded by `HOLEPUNCH_TOTAL_DEADLINE`.
+        //      until `LAST_PROBES` after our own probes end.
         //   4. `reply.error` is decoded each round: `ERROR_NONE` continues,
         //      `ERROR_TRY_LATER` is retried in the next probe round,
         //      `ERROR_ABORTED` returns `HolepunchAborted`, anything else
         //      returns `HolepunchFailed`.
 
-        /// Maximum wall-clock time spent in the full holepunch flow (probes +
-        /// final punch + waiting for Connected).
-        const HOLEPUNCH_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+        /// How long the probes of the other side have once ours end: both take
+        /// the same, and a busy computer takes longer.
+        const LAST_PROBES: std::time::Duration = std::time::Duration::from_secs(10);
         /// Maximum number of `punching=false` probe rounds before we either
         /// transition to the final punch round or give up.
         const HOLEPUNCH_MAX_PROBE_ROUNDS: u32 = 3;
@@ -2047,8 +2130,6 @@ impl HyperDhtHandle {
             },
             None => Vec::new(),
         };
-
-        let deadline = tokio::time::Instant::now() + HOLEPUNCH_TOTAL_DEADLINE;
 
         // State carried between probe rounds.
         let mut cached_reply_token: Option<[u8; 32]> = None;
@@ -2217,6 +2298,25 @@ impl HyperDhtHandle {
             return Err(HyperDhtError::HolepunchFailed);
         };
 
+        // Node `connect.js` `probeRound` and `roundPunch`: two NATs that change
+        // the port cannot be punched, and one of them takes its turn.
+        let random = |firewall: u64| firewall >= FIREWALL_RANDOM;
+        let (ours, theirs) = (random(puncher.nat.firewall), random(puncher.remote_firewall));
+        if ours && theirs {
+            tracing::debug!("both NATs change the port");
+            puncher.destroy();
+            return Err(HyperDhtError::HolepunchFailed);
+        }
+        let turn = if ours || theirs {
+            let Some(turn) = self.random_punch() else {
+                puncher.destroy();
+                return Err(HyperDhtError::HolepunchAborted);
+            };
+            Some(turn)
+        } else {
+            None
+        };
+
         // ── Final punch round (single round with punching=true) ─────────────
         let final_round = last_round.saturating_add(1);
         let final_outbound_token: [u8; 32] = rand::random();
@@ -2268,6 +2368,11 @@ impl HyperDhtHandle {
             };
 
             if let Ok(reply_hp) = sp.decrypt(&hp_result.payload) {
+                if reply_hp.error != ERROR_NONE || !reply_hp.punching {
+                    tracing::debug!(error = reply_hp.error, "the remote does not punch");
+                    puncher.destroy();
+                    return Err(HyperDhtError::HolepunchAborted);
+                }
                 let verified_host = if reply_hp.remote_token == Some(final_outbound_token) {
                     Some(hp_result.peer_address.host.as_str())
                 } else {
@@ -2284,41 +2389,28 @@ impl HyperDhtHandle {
             }
         }
 
-        // Spawn the local punch loop and race it against Connected / Aborted
-        // events and the global deadline. The pinned `punch_fut` mutably
-        // borrows `puncher` for the duration of the inner scope; on timeout
-        // we exit the scope so the borrow is released before we call
-        // `puncher.destroy()`.
+        // Race the local punch loop against Connected / Aborted events. The
+        // pinned `punch_fut` mutably borrows `puncher` for the duration of the
+        // inner scope; on timeout we exit the scope so the borrow is released
+        // before we call `puncher.destroy()`.
 
-        // Clone the puncher's primary UDX socket BEFORE punch_fut takes &mut
-        // puncher, so it is available inside the Connected arm below.
-        //
-        // Per D8 (Node connect.js): the initiator's rawStream attaches to the
-        // SAME socket the puncher used — that is where the NAT mapping was
-        // opened by the probe exchange. Using the DHT server socket would send
-        // the UDX SYN through an unrelated NAT path and never reach the peer.
-        //
-        // The Arc-clone keeps the socket alive after the Holepuncher is
-        // dropped on the early-return; SocketPool::acquire's route_messages
-        // task continues running as long as one clone exists.
-        let puncher_udx: Option<UdxSocket> = puncher.primary_socket().map(|sr| sr.socket.clone());
-        debug_assert!(
-            puncher_udx.is_some(),
-            "primary socket missing before punch loop — logic error"
-        );
-
-        let timed_out = {
+        if let Some(turn) = &turn {
+            turn.punches(true);
+        }
+        {
             let punch_fut = puncher.punch(&pool, runtime);
             tokio::pin!(punch_fut);
-            let mut punch_done = false;
-            let deadline_sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(deadline_sleep);
+            let mut last_probes = None;
 
             loop {
                 tokio::select! {
                     ev = event_rx.recv() => {
                         match ev {
-                            Some(HolepunchEvent::Connected { addr }) => {
+                            // Per D8 (Node connect.js): the initiator's
+                            // rawStream attaches to the SAME socket the probe
+                            // came by — that is where the NAT mapping is
+                            // open. The clone outlives the puncher.
+                            Some(HolepunchEvent::Connected { addr, socket }) => {
                                 tracing::info!(
                                     target: "peeroxide::_events::holepunch::connected",
                                     from = %addr,
@@ -2336,7 +2428,7 @@ impl HyperDhtHandle {
                                     noise: nw_result.clone(),
                                     local_stream_id,
                                     remote_udx: remote_payload.udx.clone(),
-                                    udx_socket: puncher_udx,
+                                    udx_socket: Some(socket),
                                 });
                             }
                             Some(HolepunchEvent::Aborted) | None => {
@@ -2348,24 +2440,33 @@ impl HyperDhtHandle {
                             }
                         }
                     }
-                    _ = punch_fut.as_mut(), if !punch_done => {
-                        punch_done = true;
-                        tracing::debug!("local punch loop completed, awaiting Connected event");
+                    probed = punch_fut.as_mut(), if last_probes.is_none() => {
+                        tracing::debug!(probed, "local punch loop completed");
+                        if let (false, Some(turn)) = (probed, &turn) {
+                            turn.punches(false);
+                        }
+                        // Node `connect.js`: without a way to probe there is
+                        // nothing to wait for, but one that landed already.
+                        if !probed && event_rx.is_empty() {
+                            break;
+                        }
+                        last_probes = Some(tokio::time::Instant::now() + LAST_PROBES);
                     }
-                    _ = deadline_sleep.as_mut() => {
-                        break true;
+                    () = async {
+                        match last_probes {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        break;
                     }
                 }
             }
-        };
-
-        if timed_out {
-            tracing::debug!("punch deadline elapsed");
-            puncher.destroy();
-            return Err(HyperDhtError::HolepunchFailed);
         }
 
-        unreachable!("holepunch select loop exited without return or timeout");
+        tracing::debug!("no probe landed");
+        puncher.destroy();
+        Err(HyperDhtError::HolepunchFailed)
     }
 
     /// Establish an encrypted connection to a peer via a relay node.
@@ -2979,6 +3080,7 @@ pub async fn spawn(
         admin_tx,
         current_relays: Arc::new(Mutex::new(Vec::new())),
         announced: Arc::default(),
+        random_punches: RandomPunches::default(),
     };
     Ok((join, handle, server_rx))
 }
@@ -3889,6 +3991,27 @@ mod tests {
         assert!(should_direct_connect(true, FIREWALL_OPEN, true, false));
         assert!(should_direct_connect(true, FIREWALL_RANDOM, false, false));
         assert!(should_direct_connect(true, FIREWALL_RANDOM, true, true));
+    }
+
+    #[test]
+    fn the_near_address_is_the_one_of_our_network() {
+        let at = |host: &str, port: u16| Ipv4Peer {
+            host: host.into(),
+            port,
+        };
+        let theirs = [
+            at("9.9.9.9", 1),
+            at("172.17.0.2", 2),
+            at("10.9.1.4", 3),
+            at("192.168.1.30", 4),
+        ];
+        let bound = |address: &str| address.parse::<SocketAddr>().ok();
+        let near = |ours: &str| near_address(bound(ours), &theirs).map(|near| near.port);
+        assert_eq!(near("192.168.1.9:7000"), Some(4));
+        assert_eq!(near("10.9.8.1:7000"), Some(3));
+        // None of ours, and still an address of theirs that is not public.
+        assert_eq!(near("198.51.100.2:7000"), Some(2));
+        assert!(near_address(bound("10.9.8.1:7000"), &theirs[..1]).is_none());
     }
 
     // ── Scenario-matrix topology tests ───────────────────────────────────

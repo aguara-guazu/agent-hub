@@ -280,6 +280,13 @@ impl Ours {
                     opencode.extract((text(1), text(2)), &asked, &never).await?,
                 ))
             }
+            "open rest" => {
+                // What closes it was put to sleep by the end of its last use.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                ahead(step[1].as_u64().unwrap()).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(Value::Null)
+            }
             "open close" => {
                 opencode.close().await;
                 Ok(Value::Null)
@@ -855,6 +862,16 @@ fn the_models_of_kiro_for_a_team() {
             step("fleet", json!(["kiro"])),
         ]);
     }
+    // Installed, and without a model to choose.
+    steps.extend([
+        with(
+            "kiro-cli",
+            json!([acp(error(json!(-32000), "SECRET"), json!([]))]),
+        ),
+        step("ahead", json!([61_000])),
+        step("catalog", json!([])),
+        step("choose", json!(["kiro", "listed"])),
+    ]);
     check("kiro", steps);
 }
 
@@ -1159,6 +1176,23 @@ fn opencode_as_a_server() {
         step("open silent", json!([])),
     ]);
     check("opencode", steps);
+}
+
+#[test]
+fn opencode_leaves_when_nobody_uses_it() {
+    let read = || step("open extract", json!(["own/alfa", ""]));
+    let steps = vec![
+        open_with(json!({})),
+        read(),
+        step("open rest", json!([16_000])),
+        read(),
+        step("open rest", json!([16_000])),
+        read(),
+        step("open rest", json!([31_000])),
+        read(),
+        step("open close", json!([])),
+    ];
+    check("opencode-idle", steps);
 }
 
 #[test]

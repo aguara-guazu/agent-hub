@@ -4,11 +4,18 @@ import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { expect, it, vi } from 'vitest'
-import { portfolioPolicy } from '@agenthub/shared/assistants'
+import type { PortfolioPolicy } from '../../generated/contracts/types'
 import Inbox from './Inbox'
 import Settings from './Settings'
 import { api } from '../../lib/api'
 import { ToastProvider } from '../../components/ui'
+
+const policy: PortfolioPolicy = {
+  delay_minutes: 10, threshold: 5, jira_assignee_scope: 'mine', timezone: 'UTC', start: '09:00', end: '18:00',
+  weekdays: [1, 2, 3, 4, 5], night_work: true, keep_awake: false, style: '',
+  notifications: { pause_in_meetings: true, adaptive_cooldown: true, interrupt_severity: 9, cooldown_minutes: 15, reminder_minutes: 30, daily_limit: 3 },
+  notion_contracts: { database: '', areas: [], area_property: '' },
+}
 
 it('abre la bandeja, el chat y los ajustes generales sin elegir el primer proyecto', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -62,7 +69,7 @@ it('abre la bandeja, el chat y los ajustes generales sin elegir el primer proyec
       }
     if (path === '/assistants/chat') return { item: null, messages: [] }
     if (path === '/assistants/work') return { items: [] }
-    if (path === '/assistants/settings') return { version: 0, config: portfolioPolicy.parse({}) }
+    if (path === '/assistants/settings') return { version: 0, config: policy }
     throw Error('Ruta inesperada ' + path)
   })
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } })

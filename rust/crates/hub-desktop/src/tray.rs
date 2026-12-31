@@ -1,4 +1,4 @@
-//! `tray.ts`: what the menu of the tray shows, before it becomes a menu of the system.
+//! What the menu of the tray shows, before it becomes a menu of the system.
 
 use crate::i18n::Texts;
 use crate::supervisor::State;

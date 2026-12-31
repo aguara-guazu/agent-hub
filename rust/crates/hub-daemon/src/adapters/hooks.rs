@@ -1,5 +1,4 @@
-//! Session hooks, chat launchers and the OpenCode plugin (`memory-hooks.ts`, `opencode-chat.ts`,
-//! `usage-statusline.ts`). Commands receive the event as JSON on stdin.
+//! Session hooks, chat launchers and the OpenCode plugin. Commands receive the event as JSON on stdin.
 
 use crate::paths::Under;
 use std::path::{Path, PathBuf};

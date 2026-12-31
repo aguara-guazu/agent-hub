@@ -1,4 +1,4 @@
-//! The memory service (`packages/memory`): one folder per product module, joined by [`Registry`].
+//! The memory service: one folder per product module, joined by [`Registry`].
 
 pub mod agents;
 pub mod ai;

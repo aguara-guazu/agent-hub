@@ -1,4 +1,4 @@
-//! The desktop app: `main.ts` of 1.0.3 on Tauri. What it does without windows is in `hub-desktop`.
+//! The desktop app, on Tauri. What it does without windows is in `hub-desktop`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -41,6 +41,7 @@ fn headless(arguments: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    hub_js::process::raise_open_files();
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())

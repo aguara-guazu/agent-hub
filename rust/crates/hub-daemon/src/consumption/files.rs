@@ -1,4 +1,4 @@
-//! What the session readers share (`usage-consumption/files.ts`).
+//! What the session readers share.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};

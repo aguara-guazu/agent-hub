@@ -283,15 +283,43 @@ fn removes_the_state_of_chromium_once_the_choices_are_copied() {
     fs::create_dir(state.join("Network Persistent State")).unwrap();
     symlink(&outside, state.join("Shared Dictionary")).unwrap();
 
+    // What an import that did not finish left, next to what the person has.
+    let memory = state.join("memory");
+    fs::create_dir_all(memory.join(".legacy-import-Ab3dEf/rollback")).unwrap();
+    fs::create_dir(memory.join(".legacy-import-a.b")).unwrap();
+    fs::create_dir(memory.join(".legacy-import-")).unwrap();
+    symlink(&outside, memory.join(".legacy-import-Link01")).unwrap();
+    for file in [
+        "memory-v1.sqlite",
+        ".legacy-import-Ab3dEf/rollback/x",
+        ".legacy-import-file",
+        ".legacy-import-journal.json",
+    ] {
+        fs::write(memory.join(file), "x").unwrap();
+    }
+
     keep_choices(&state).unwrap();
     remove_leftovers(&state).unwrap();
-    let mut left: Vec<String> = fs::read_dir(&state)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
+    let names = |folder: &Path| {
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
     assert_eq!(
-        left,
+        names(&memory),
+        [
+            ".legacy-import-",
+            ".legacy-import-Link01",
+            ".legacy-import-a.b",
+            ".legacy-import-file",
+            "memory-v1.sqlite"
+        ]
+    );
+    assert_eq!(
+        names(&state),
         [
             "Network",
             "Network Persistent State",

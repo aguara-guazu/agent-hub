@@ -1,4 +1,4 @@
-//! What a visible native screen says (`chat-tui.ts`). The expressions keep their ECMAScript
+//! What a visible native screen says. The expressions keep their ECMAScript
 //! syntax and flags.
 
 use std::sync::LazyLock;

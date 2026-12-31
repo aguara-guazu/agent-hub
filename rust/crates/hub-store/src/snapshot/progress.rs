@@ -1,5 +1,4 @@
-//! Progress of a snapshot operation, one variant for each callback of `SnapshotOptions` in
-//! `snapshot.ts`.
+//! Progress of a snapshot operation.
 
 use std::cell::Cell;
 use std::fmt;

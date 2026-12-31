@@ -1,4 +1,4 @@
-//! Cross-process data locks of `file-lock.ts`.
+//! Cross-process data locks.
 //!
 //! A lock is a rollback-journal SQLite database next to the protected path: shared holders keep a
 //! read transaction and the exclusive holder runs `BEGIN EXCLUSIVE`. The system releases both when

@@ -1,4 +1,4 @@
-//! `interhub/services.ts`: what the tools and the routes ask of the channels between hubs. Every
+//! What the tools and the routes ask of the channels between hubs. Every
 //! decision of authority is taken with rows of the Hub, never from what was typed.
 
 use std::collections::BTreeSet;

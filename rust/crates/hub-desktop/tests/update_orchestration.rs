@@ -34,8 +34,9 @@ use hub_desktop::update::silent::Applied;
 use hub_desktop::update::store::Store;
 use hub_desktop::update::text::Language;
 use hub_desktop::update::updater::{AutoUpdater, Downloaded, Options, Platform, Stage, Strategy};
-use hub_desktop::update::watchdog::record_launch;
+use hub_desktop::update::watchdog::{record_launch, same_process};
 use hub_desktop::{BoxFuture, Log, process_identity};
+use hub_gateway::platform::{Signal, kill_tree};
 use serde_json::{Value, json};
 
 const VERSION: &str = "2.0.0";
@@ -697,6 +698,7 @@ async fn port(scenario: &Scenario, side: &Side) -> Value {
                 Err(found) => error = failed(found),
             }
         }
+        "watch" => application.watch_again().await,
         "check" => match application.check().await {
             Ok(status) => {
                 assert_eq!(status, hub_desktop::update::updater::Status::Disabled);
@@ -1104,6 +1106,58 @@ async fn starts_as_the_reference() {
     compare(scenarios).await;
 }
 
+type Seed = fn(&Side, &Identity);
+
+/// The core keeps applied the stop of a version that is not the one that runs, which 1.0.3 leaves
+/// so: closed at every start, and without another update.
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_the_stop_of_an_update_that_went_back() {
+    fn told(side: &Side, _: &Identity) {
+        stored_intent(side, json!({ "strategy": "dmg" }));
+    }
+    fn untold(_: &Side, _: &Identity) {}
+    fn prepared(side: &Side, me: &Identity) {
+        told(side, me);
+        transaction(side, "watchdog_ready", NEXT, me, Some(me));
+    }
+    fn unreadable(side: &Side, me: &Identity) {
+        told(side, me);
+        unreadable_seed(side, me);
+    }
+    let waiting =
+        json!({ "body": { "boot_id": "boot-1", "draining": true, "startup_transaction": TX } });
+    let open =
+        json!({ "body": { "boot_id": "boot-1", "draining": false, "startup_transaction": null } });
+    let mut applied = view("applied");
+    applied["target_version"] = json!(NEXT);
+    applied["transaction_id"] = json!(TX);
+    let me = own_identity().await;
+    let seeds: [(&str, Seed, bool, bool); 5] = [
+        ("its intent is kept", told, true, true),
+        ("only the core knows it", untold, true, true),
+        ("the exchange never began", prepared, true, true),
+        ("nobody knows about the exchange", unreadable, true, false),
+        ("the core is open", told, false, false),
+    ];
+    for (name, seed, waits, ends) in seeds {
+        let mut scenario = Scenario::new(name, "bookkeeping");
+        scenario.routes = healthy();
+        scenario.routes[STATUS] = match waits {
+            true => json!([waiting, waiting, open]),
+            false => json!([open]),
+        };
+        scenario.routes[ACTIVE] = json!([{ "body": applied }]);
+        let side = Side::new();
+        seed(&side, &me);
+        let intent = side.state_dir.join("update/stop-intent.json");
+        let kept = intent.exists() && !ends;
+        let found = port(&scenario, &side).await;
+        let admitted = found["calls"].to_string().matches(ADMIT).count();
+        assert_eq!(admitted, usize::from(ends), "{name}: {}", found["calls"]);
+        assert_eq!(intent.exists(), kept, "{name}: {}", found["logs"]);
+    }
+}
+
 fn installed_seed(side: &Side, me: &Identity) {
     side.runtime_copy();
     bundle(&side.incoming, PREVIOUS);
@@ -1296,6 +1350,80 @@ async fn waits_for_the_watchdog_to_record_it() {
         let (found, ()) = tokio::join!(port(&scenario, &side), recorded);
         // Without a watchdog another one is prepared, which this side has no program for.
         assert_eq!(phase().is_none(), waits, "{name}: {}", found["logs"]);
+    }
+}
+
+/// With what watched the exchange gone, a core that does not open would leave this version in place
+/// for good. 1.0.3 looks for it only once the core answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn is_watched_before_the_core_starts() {
+    let me = own_identity().await;
+    let gone = Identity {
+        start: "Thu Jan  1 00:00:00 2026".to_owned(),
+        ..me.clone()
+    };
+    for (phase, to, watchdog, is_replaced, is_recorded) in [
+        ("swapped", VERSION, &gone, true, true),
+        ("launched", VERSION, &gone, true, true),
+        ("admitted", VERSION, &gone, true, true),
+        ("ambiguous", VERSION, &gone, true, true),
+        // It opened itself again with another port.
+        ("launched", VERSION, &me, false, true),
+        ("swapped", VERSION, &me, false, false),
+        ("healthy", VERSION, &gone, false, false),
+        ("swap_intent", NEXT, &gone, false, false),
+    ] {
+        let side = Side::new();
+        bundle(&side.incoming, if to == VERSION { PREVIOUS } else { to });
+        transaction(&side, phase, to, &gone, Some(watchdog));
+        let runtime = side.state_dir.join("runtime/versions").join(PREVIOUS);
+        for (folder, name, program) in [
+            (
+                side.installed.clone(),
+                "agenthub-watchdog",
+                env!("CARGO_BIN_EXE_agenthub-watchdog"),
+            ),
+            (
+                runtime.join("Hub.app"),
+                "agenthub-swap",
+                env!("CARGO_BIN_EXE_agenthub-swap"),
+            ),
+        ] {
+            let folder = folder.join("Contents/Resources/bin");
+            fs::create_dir_all(&folder).unwrap();
+            fs::copy(program, folder.join(name)).unwrap();
+        }
+        let journal = || {
+            journal::read_transaction(&side.state_dir.join("update"))
+                .found()
+                .unwrap()
+        };
+        let before = journal();
+        let found = port(&Scenario::new(phase, "watch"), &side).await;
+        let after = journal();
+        let name = format!("{phase}, to {to}: {}", found["logs"]);
+        let new_app = if is_recorded {
+            Some(&me)
+        } else {
+            before.new_app.as_ref()
+        };
+        assert_eq!(after.new_app.as_ref(), new_app, "{name}");
+        if !is_replaced {
+            assert_eq!(after.phase, before.phase, "{name}");
+            assert_eq!(after.watchdog, before.watchdog, "{name}");
+            continue;
+        }
+        let watchdog = after.watchdog.unwrap();
+        let is_alive = same_process(&watchdog);
+        if is_alive {
+            kill_tree(watchdog.pid, Signal::Kill).unwrap();
+        }
+        assert!(is_alive, "{name}");
+        assert_ne!(Some(&watchdog), before.watchdog.as_ref(), "{name}");
+        assert!(
+            matches!(after.phase, Phase::Launched | Phase::Admitted),
+            "{name}"
+        );
     }
 }
 

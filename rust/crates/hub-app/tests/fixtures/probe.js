@@ -25,6 +25,16 @@
     }
     return found
   }
+  // A download whose place the person does not choose.
+  const declined = async () => {
+    if (navigator.userAgent.includes("Windows")) return "segundo"
+    const link = document.createElement("a")
+    link.href = URL.createObjectURL(new Blob(["rechazado"]))
+    link.download = "rechazado.txt"
+    link.click()
+    await new Promise(resolve => setTimeout(resolve, 1000))
+    return invoke("bridge", { name: "probe", args: ["saved"] })
+  }
   const at = step => invoke("bridge", { name: "probe", args: ["stage", step] })
   const failure = asked => asked.then(value => ({ value }), error => ({ name: error.name, message: error.message }))
   try {
@@ -71,6 +81,7 @@
         picker: (await at("picker"), await invoke("bridge", { name: "probe", args: ["picker"] })),
         reopen: (await at("reopen"), await invoke("bridge", { name: "probe", args: ["reopen"] })),
         saved: (await at("saved"), [await saved("primero"), await saved("segundo")]),
+        declined: (await at("declined"), await declined()),
         opens: (await at("opens"), window.open("file:///etc/hosts")),
         api: (await at("api"), await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status)),
       }
@@ -84,7 +95,8 @@
     }
     const { answers, pid, heard } = JSON.parse(before)
     await at("keep")
-    await keep({ ...answers, heard, restarted: core.state === "running" && core.pid !== pid })
+    // A window that started hidden stays so when its page loads again.
+    await keep({ ...answers, shown: await hub.getWindowVisibility(), heard, restarted: core.state === "running" && core.pid !== pid })
     await invoke("bridge", { name: "probe", args: ["choose", "quit"] })
   } catch (error) {
     await keep({ error: `${error?.message ?? error}\n${error?.stack ?? ""}` })

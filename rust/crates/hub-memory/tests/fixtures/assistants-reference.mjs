@@ -57,6 +57,7 @@ async function run(step) {
   }
   if (step.discover) {
     const found = await discoverBindings(db, identities, step.discover.connections)
+    if (step.discover.moved) await db.query("UPDATE assistant_profiles SET version=version+1")
     const stored = []
     for (const row of found) {
       const next = profile.parse({ ...row.previous, ...row.bindings })

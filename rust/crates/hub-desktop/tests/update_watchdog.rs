@@ -112,6 +112,7 @@ mod app {
                 alive: &same_process,
                 gone: &proven_gone,
                 no_swap: &no_swap_running,
+                patience: Duration::from_secs(5),
                 log: &|line| self.note(line),
             });
             self.note(&format!("recovery {}", found.unwrap().name()));
@@ -493,6 +494,7 @@ exit $code
                     state_dir: &self.install.state_dir,
                     update_dir: self.update(),
                     transaction: &transaction,
+                    own: None,
                     timeout: Duration::from_millis(self.scenario.health),
                     log: &self.log,
                     executable_name: "Hub",
@@ -865,6 +867,7 @@ exit $code
             alive: &same_process,
             gone: &proven_gone,
             no_swap: &no_swap_running,
+            patience: Duration::from_secs(5),
             log: &|_| {},
         })
         .unwrap()
@@ -993,6 +996,41 @@ exit $code
         summary
     }
 
+    /// The person opens the app from its icon between its end and the exchange. 1.0.3 only looks for
+    /// the app that began the update, and exchanges the bundle of the one that runs.
+    fn opened_again() {
+        let scenario = Scenario {
+            old: "restored-late",
+            health: 6_000,
+            ..scenario("opened again", "healthy")
+        };
+        let mut world = World::new(scenario, Side::Port, false);
+        let watchdog = world.start(Side::Port);
+        world.advance(Phase::SwapIntent, None);
+        std::thread::sleep(Duration::from_millis(1_200));
+        world.quit_old_app();
+        let mut opened = Command::new(world.install.installed.join("Contents/MacOS/Hub"))
+            .spawn()
+            .unwrap();
+        wait_exit(&watchdog);
+        wait_for("the recovery of the app opened again", || {
+            world.notes().contains("1.0.0 recovery")
+        });
+        let notes = world.notes();
+        assert!(notes.contains("1.0.0 recovery cleaned"), "{notes}");
+        assert!(!notes.contains("1.1.0"), "{notes}");
+        assert!(opened.try_wait().unwrap().is_none(), "{notes}");
+        let installed = World::version_of(&world.install.installed);
+        assert_eq!(installed.as_deref(), Some("1.0.0"), "{notes}");
+        assert!(!world.install.incoming.exists(), "{notes}");
+        let state = fs::read_to_string(world.update().join("state.json")).unwrap();
+        assert_eq!(state, r#"{"blacklist":[]}"#, "{notes}");
+        let _ = opened.kill();
+        let _ = opened.wait();
+        world.end();
+        println!("test opened_again ... ok");
+    }
+
     /// Why the watchdog is not left running, with the texts of the port.
     fn preparation_failures() {
         let world = World::new(scenario("preparation", "healthy"), Side::Port, false);
@@ -1004,17 +1042,21 @@ exit $code
             .install
             .runtime
             .join("Contents/Resources/bin/agenthub-watchdog");
-        let prepare = || {
+        let own = world.install.root.0.join("own");
+        fs::create_dir_all(&own).unwrap();
+        fs::copy(&binary, own.join("agenthub-watchdog")).unwrap();
+        let prepare_with = |own: Option<&Path>, seconds: u64| {
             watchdog::prepare(&Prepare {
                 state_dir: &world.install.state_dir,
                 update_dir: world.update(),
                 transaction: &transaction,
+                own,
                 timeout: Duration::from_secs(1),
                 log: &world.log,
                 executable_name: "Hub",
                 old_exit: None,
                 relaunch_confirm: None,
-                ready_wait: Some(Duration::from_secs(1)),
+                ready_wait: Some(Duration::from_secs(seconds)),
             })
         };
         let script = |body: &str| {
@@ -1024,19 +1066,24 @@ exit $code
         };
         script("exit 1");
         assert_eq!(
-            prepare().unwrap_err(),
+            prepare_with(None, 10).unwrap_err(),
             "el vigía terminó antes de quedar listo"
         );
         script("sleep 30");
         assert_eq!(
-            prepare().unwrap_err(),
+            prepare_with(None, 1).unwrap_err(),
             "el vigía no confirmó que está listo"
         );
         fs::remove_file(&binary).unwrap();
         assert_eq!(
-            prepare().unwrap_err(),
+            prepare_with(None, 1).unwrap_err(),
             "el runtime anterior no trae agenthub-watchdog"
         );
+        // The runtime of 1.0.x has none: the one of the app that runs takes its place.
+        let ready = prepare_with(Some(&own), 10).unwrap();
+        assert!(same_process(&ready));
+        signal(-i32::try_from(ready.pid).unwrap());
+        wait_exit(&ready);
         let mut world = world;
         world.end();
         println!("test preparation_failures ... ok");
@@ -1096,7 +1143,10 @@ exit $code
 
     pub fn run() {
         reference_helper();
-        preparation_failures();
+        std::thread::scope(|scope| {
+            scope.spawn(preparation_failures);
+            scope.spawn(opened_again);
+        });
         let mut failed = Vec::new();
         let mut ported = Vec::new();
         std::thread::scope(|scope| {

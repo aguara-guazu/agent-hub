@@ -1,4 +1,4 @@
-//! `entry.ts`: the executable of the app also runs the CLI of the daemon, for the bridges that the
+//! The executable of the app also runs the CLI of the daemon, for the bridges that the
 //! configurations of the clients start with it.
 
 /// What marks that the arguments after it are of the CLI of the daemon.

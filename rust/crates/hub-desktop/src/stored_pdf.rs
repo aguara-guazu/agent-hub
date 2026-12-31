@@ -1,4 +1,4 @@
-//! `main.ts`, `openStoredPdf`: a PDF of the memory in the program that the system opens them with.
+//! A PDF of the memory in the program that the system opens them with.
 //! Only what starts as a PDF is opened, and always as one, so that nothing stored is ever run.
 
 use std::path::{Path, PathBuf};

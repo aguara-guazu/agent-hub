@@ -256,7 +256,8 @@ fn configuration(extra: &Extra) -> Result<ClientConfig, rustls::Error> {
     Ok(tls)
 }
 
-fn base() -> ClientBuilder {
+/// What every client has. The certificates never come from the system, which may have none.
+pub fn builder() -> ClientBuilder {
     static TLS: LazyLock<Result<ClientConfig, rustls::Error>> =
         LazyLock::new(|| configuration(&EXTRA));
     let mut headers = HeaderMap::new();
@@ -277,12 +278,12 @@ fn base() -> ClientBuilder {
 
 /// The client of remote servers and authorization servers.
 pub fn remote_client() -> Result<Client, reqwest::Error> {
-    proxied(base().redirect(redirect::Policy::none()))
+    proxied(builder().redirect(redirect::Policy::none()))
 }
 
 /// The client of what is published as a file: its servers send it from another one.
 pub fn download_client() -> Result<Client, reqwest::Error> {
-    proxied(base().redirect(redirect::Policy::limited(MAX_REDIRECTS)))
+    proxied(builder().redirect(redirect::Policy::limited(MAX_REDIRECTS)))
 }
 
 fn proxied(builder: ClientBuilder) -> Result<Client, reqwest::Error> {
@@ -296,7 +297,10 @@ fn proxied(builder: ClientBuilder) -> Result<Client, reqwest::Error> {
 
 /// The client of the local core: never proxied.
 pub fn loopback_client() -> Result<Client, reqwest::Error> {
-    base().redirect(redirect::Policy::none()).no_proxy().build()
+    builder()
+        .redirect(redirect::Policy::none())
+        .no_proxy()
+        .build()
 }
 
 /// A request before any redirect.

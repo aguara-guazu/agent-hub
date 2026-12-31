@@ -1,4 +1,4 @@
-//! `SharedNetwork` of `sharing/network.ts`: the swarm, the topics of the shared projects and the
+//! The swarm, the topics of the shared projects and the
 //! connections with the hubs that hold them.
 //!
 //! One update runs at a time, holding [`Inner::state`]; who asks for a tick during one waits for

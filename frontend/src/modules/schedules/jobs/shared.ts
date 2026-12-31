@@ -1,4 +1,4 @@
-import { isModuleId } from '@agenthub/shared/modules'
+import { isModuleId } from '../../definitions'
 import { useCallback, useMemo } from "react"
 import type { ChipTone } from "../../../components/ui"
 import { useFormat, useT } from "../../../i18n"

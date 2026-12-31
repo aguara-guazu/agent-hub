@@ -2,15 +2,14 @@ import { useModules } from "../../state"
 import { useQuery } from "@tanstack/react-query"
 import { api } from "../../../lib/api"
 import { MEMORY_REFRESH_MS } from "../../../lib/memory"
-import type { InterhubAgentRole, InterhubMessageOrigin, InterhubOrphanChannel, InterhubRoster, InterhubRosterAgent, InterhubRosterHub } from "@agenthub/shared"
+import type { InterhubAgentRole, InterhubMessageOrigin, InterhubOrphanChannel, InterhubRoster, InterhubRosterAgent, InterhubRosterHub } from "../../../generated/contracts/types"
 import type { Channel } from "../../agents/collaboration/chatTypes"
 
 /**
  * Lectura del canal compartido entre hubs. Todo es solo para ver: la unión, el código y la escalada
  * viajan por la terminal del agente. Los campos son opcionales para tolerar un backend sin canales inter-hub.
  */
-// Solo tipos de @agenthub/shared: su índice trae módulos de Node que no deben entrar al bundle del navegador.
-const INTERHUB_CHANNEL_KIND = "inter-hub" satisfies typeof import("@agenthub/shared").INTERHUB_CHANNEL_KIND
+const INTERHUB_CHANNEL_KIND = "inter-hub"
 
 export function isInterhub(channel: Pick<Channel, "kind"> | undefined): boolean {
   return channel?.kind === INTERHUB_CHANNEL_KIND

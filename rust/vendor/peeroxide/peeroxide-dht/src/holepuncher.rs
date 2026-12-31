@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use libudx::UdxSocket;
+use libudx::{UdxSocket, UdxStreamHandle};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
@@ -29,13 +29,19 @@ use crate::messages::Ipv4Peer;
 use crate::nat::Nat;
 use crate::socket_pool::{
     HolepunchEvent as ProbeEvent, SocketPool, SocketRef, coerce_firewall, random_port,
+    send_holepunch,
 };
 
-const BIRTHDAY_SOCKETS: usize = 256;
+const BIRTHDAY_SOCKETS: usize = if cfg!(test) { 8 } else { 256 };
 
 #[non_exhaustive]
 pub enum HolepunchEvent {
-    Connected { addr: SocketAddr },
+    /// The remote's probe came from `addr` through `socket`, the only way
+    /// that is known to be open: the stream goes by it.
+    Connected {
+        addr: SocketAddr,
+        socket: UdxSocket,
+    },
     Aborted,
 }
 
@@ -70,6 +76,10 @@ pub struct Holepuncher {
     /// socket opened by `open_birthday_sockets`). `destroy()` aborts all
     /// of them so cleanup is bounded and no task outlives the Holepuncher.
     recv_tasks: RecvTasks,
+
+    /// On the passive side, the stream that waits for the remote, on every
+    /// socket that it may answer.
+    stream: Option<UdxStreamHandle>,
 }
 
 impl Holepuncher {
@@ -104,7 +114,19 @@ impl Holepuncher {
             event_tx,
             connected_flag,
             recv_tasks: RecvTasks(recv_task.into_iter().collect()),
+            stream: None,
         })
+    }
+
+    /// Have `stream`, which already waits on the primary socket, wait on each
+    /// one that is opened from now on.
+    pub fn waits_for(&mut self, stream: UdxStreamHandle) {
+        self.stream = Some(stream);
+    }
+
+    /// What is known of our own NAT, one of the `FIREWALL_*` constants.
+    pub fn firewall(&self) -> u64 {
+        self.nat.firewall
     }
 
     pub fn update_remote(
@@ -368,6 +390,9 @@ impl Holepuncher {
         while self.punching && self.sockets.len() < BIRTHDAY_SOCKETS {
             match pool.acquire(runtime).await {
                 Ok(mut socket) => {
+                    if let Some(stream) = &self.stream {
+                        let _ = stream.listen_on(&socket.socket);
+                    }
                     let _ = socket.send_holepunch(target, true);
                     // Cover this birthday socket's probe stream with its own
                     // recv-adapter task so a probe landing on it (rather than
@@ -438,10 +463,15 @@ impl Holepuncher {
             return;
         }
 
+        let Some(socket) = self.sockets.get(socket_idx) else {
+            return;
+        };
+        let socket = socket.socket.clone();
+
         self.connected = true;
         self.punching = false;
 
-        let _ = self.event_tx.send(HolepunchEvent::Connected { addr });
+        let _ = self.event_tx.send(HolepunchEvent::Connected { addr, socket });
     }
 
     fn done(&self) -> bool {
@@ -541,7 +571,10 @@ async fn run_recv_adapter(
                     addr = %probe.addr,
                     "holepuncher(initiator): probe received, firing Connected"
                 );
-                let _ = event_tx.send(HolepunchEvent::Connected { addr: probe.addr });
+                let _ = event_tx.send(HolepunchEvent::Connected {
+                    addr: probe.addr,
+                    socket,
+                });
                 return;
             }
         } else {
@@ -550,7 +583,7 @@ async fn run_recv_adapter(
                 addr = %probe.addr,
                 "holepuncher(passive): probe received, reflecting"
             );
-            let _ = socket.send_to(&[0u8], probe.addr);
+            let _ = send_holepunch(&socket, probe.addr, false);
         }
     }
 }
@@ -695,7 +728,7 @@ mod recv_adapter_tests {
             .expect("Connected within 2s")
             .expect("event_rx open");
         match evt {
-            HolepunchEvent::Connected { addr } => {
+            HolepunchEvent::Connected { addr, .. } => {
                 assert_eq!(addr, probe_local, "Connected.addr matches probe source");
             }
             _ => panic!("expected Connected, got something else"),
@@ -758,13 +791,62 @@ mod recv_adapter_tests {
             .expect("Connected within 2s")
             .expect("event_rx open");
         match evt {
-            HolepunchEvent::Connected { addr } => {
+            HolepunchEvent::Connected { addr, socket } => {
                 assert_eq!(
                     addr, probe_local,
                     "Connected fires from a probe landing on the birthday socket"
                 );
+                let came_by = socket.local_addr().await.expect("local_addr");
+                assert_eq!(came_by, extra_addr, "and tells which one it is");
             }
             _ => panic!("expected Connected, got something else"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stream_of_the_passive_side_waits_on_every_birthday_socket() {
+        let runtime = UdxRuntime::new().expect("runtime");
+        let pool = SocketPool::new("127.0.0.1".to_string());
+        for last in [false, true] {
+            let (event_tx, _event_rx) = mpsc::unbounded_channel();
+            let mut puncher =
+                Holepuncher::new(&pool, &runtime, true, false, FIREWALL_CONSISTENT, event_tx)
+                    .await
+                    .expect("puncher");
+            let primary = puncher.primary_socket().expect("primary").socket.clone();
+            let stream = runtime.create_stream(1).await.expect("stream");
+            let (came_by, mut remote) = mpsc::unbounded_channel();
+            stream
+                .set_firewall_hook(&primary, 2, move |socket, port, _| {
+                    let _ = came_by.send((socket.clone(), port));
+                    true
+                })
+                .expect("set_firewall_hook");
+            puncher.waits_for(stream.handle());
+            puncher.punching = true;
+            let nobody = Ipv4Peer {
+                host: "127.0.0.1".into(),
+                port: 9,
+            };
+            puncher
+                .open_birthday_sockets(&pool, &runtime, &nobody)
+                .await;
+            assert_eq!(puncher.sockets.len(), BIRTHDAY_SOCKETS);
+
+            let index = if last { BIRTHDAY_SOCKETS - 1 } else { 1 };
+            let chosen = puncher.sockets[index].socket.local_addr().await;
+            let chosen = chosen.expect("local_addr");
+            let own = pool.acquire(&runtime).await.expect("acquire").socket;
+            let dialer = runtime.create_stream(2).await.expect("dialer");
+            dialer.connect(&own, 1, chosen).await.expect("connect");
+            dialer.write(b"hello").await.expect("write");
+
+            let (socket, port) = timeout(Duration::from_secs(5), remote.recv())
+                .await
+                .expect("the hook is asked")
+                .expect("open");
+            assert_eq!(socket.local_addr().await.expect("local_addr"), chosen);
+            assert_eq!(port, own.local_addr().await.expect("local_addr").port());
         }
     }
 

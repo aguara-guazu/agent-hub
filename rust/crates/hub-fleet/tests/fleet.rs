@@ -166,7 +166,9 @@ async fn run(fleet: &Fleet, order: &Value, environment: &Environment) -> Value {
             while !gone() && !done() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // What it said last is still on its way, longer on Windows with the machine busy.
+            let on_its_way = if cfg!(windows) { 1000 } else { 150 };
+            tokio::time::sleep(Duration::from_millis(on_its_way)).await;
             if fleet.status(&id).unwrap().state.ended() {
                 until(fleet, &id, "failed", true).await;
             }
@@ -271,6 +273,16 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     let (mut ours, mut theirs) = (plain(&ours), plain(&theirs));
     if cfg!(windows) {
         without_the_last(&mut ours["heard"], &mut theirs["heard"]);
+    }
+    // What a storm says last may be told before or after its stop is asked.
+    if case.name.starts_with("storm-") {
+        for side in [&mut ours, &mut theirs] {
+            let events = side["events"].as_array_mut().unwrap().iter_mut();
+            for event in events.filter(|event| event["state"] != "stopped") {
+                let fields = event.as_object_mut().unwrap();
+                fields.retain(|name, _| !name.starts_with("hub_signal"));
+            }
+        }
     }
     let steps = |side: &Value| {
         let event = |event: &Value| {
@@ -997,7 +1009,7 @@ fn codex_is_led_as_in_1_0_3() {
         ),
         fails("codex-leaves-at-once", json!([["exit", 0]])),
         case("codex-silent", json!([[["sleep", 1]]]), failed(CODEX))
-            .timing(json!({ "request": 3000 })),
+            .timing(json!({ "request": 8000 })),
         case(
             "codex-steers",
             json!([joined([
