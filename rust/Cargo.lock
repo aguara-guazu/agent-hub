@@ -2578,6 +2578,7 @@ dependencies = [
  "block2",
  "cpal",
  "hub-desktop",
+ "hub-memory",
  "libc",
  "objc2",
  "objc2-av-foundation",
