@@ -13,7 +13,7 @@ const { StdioClientTransport } = await sdk("client/stdio.js")
 const { ToolListChangedNotificationSchema } = await sdk("types.js")
 
 const [command, ...args] = JSON.parse(process.argv[2])
-const upstream = join(repository, "rust/crates/hub-mcp/tests/fixtures/sdk-server.mjs")
+const upstream = join(import.meta.dirname, "../../../hub-mcp/tests/fixtures/sdk-server.mjs")
 const root = mkdtempSync(join(tmpdir(), "hub-gateway-"))
 const snapshotPath = join(root, "gateway", "agent-1.json")
 mkdirSync(join(root, "gateway"))

@@ -12,7 +12,8 @@ const repository = process.env.REPOSITORY
 const load = (path) => import(pathToFileURL(`${repository}/${path}`).href)
 const { Client } = await load("node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js")
 const { StdioClientTransport } = await load("node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js")
-const { Hub, DEFAULT_COMMANDS, prepareSandbox, freePort } = await load("tests/parity/hub.mjs")
+process.env.AGENTHUB_REFERENCE ??= repository
+const { Hub, DEFAULT_COMMANDS, prepareSandbox, freePort } = await import("../../../../../tests/parity/hub.mjs")
 
 const [command, ...args] = JSON.parse(process.argv[2])
 const directory = mkdtempSync(join(tmpdir(), "hub-memory-e2e-"))
@@ -42,7 +43,7 @@ const writeSnapshot = () => writeFileSync(snapshotPath, JSON.stringify({
   agent_instance_id: "agent-1", cli_kind: "claude_code", snapshot_hash: "one", generated_at: "2026-01-01T00:00:00.000Z", user_email: "synthetic@example.invalid",
   servers: [
     { id: "memory", slug: "memory", transport: "http", url: `http://127.0.0.1:${port}/api/memory/mcp`, headers: { Authorization: hub.mcpToken }, tools: ["write_note", "finish_notes", "sync_tasks"].map((name) => tool("memory", name)) },
-    { id: "jira", slug: "jira", transport: "stdio", command: process.execPath, args: [join(repository, "rust/crates/hub-gateway/tests/fixtures/jira-server.mjs")], env: { REPOSITORY: repository, JIRA_STATE: join(directory, "jira.json") }, tools: ["getJiraIssue", "searchJiraIssuesUsingJql", "editJiraIssue", "createJiraIssue"].map((name) => tool("jira", name)) },
+    { id: "jira", slug: "jira", transport: "stdio", command: process.execPath, args: [join(import.meta.dirname, "jira-server.mjs")], env: { REPOSITORY: repository, JIRA_STATE: join(directory, "jira.json") }, tools: ["getJiraIssue", "searchJiraIssuesUsingJql", "editJiraIssue", "createJiraIssue"].map((name) => tool("jira", name)) },
   ],
   skills: [], denied: [],
 }))

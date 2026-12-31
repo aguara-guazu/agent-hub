@@ -43,7 +43,10 @@ fn compare(fixture: &str) -> Value {
 
 #[test]
 fn answers_a_client_as_1_0_1_does() {
-    compare("gateway-client.mjs");
+    let seen = compare("gateway-client.mjs");
+    // The server behind both gateways did answer.
+    let echo = seen["echo"]["content"][0]["text"].as_str();
+    assert!(echo.is_some_and(|text| text.contains("\"b\":1")), "{seen}");
 }
 
 #[test]
