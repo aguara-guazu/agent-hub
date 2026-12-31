@@ -23,9 +23,10 @@ use hub_gateway::runtime::CallTrace;
 use hub_js::{JsValue, iso_string, stringify};
 use hub_memory::connectors::google_auth::GoogleAuth;
 use hub_memory::connectors::http::{Web, WebAnswer, WebBody, WebRequest};
+use hub_memory::decisions::routes::{DecisionEffects, DeliveryChange};
 use hub_memory::log::Log;
 use hub_memory::schedules::contract::{
-    AttentionLine, Availability, DecisionRequest, Effects, Refusal,
+    AttentionLine, Availability, DecisionRequest, DeliveryReceipt, Effects, Refusal,
 };
 use hub_memory::schedules::store::Ledger;
 use hub_memory::store::Store;
@@ -159,7 +160,7 @@ impl Adapter for Scripted {
         self.0.note(json!(["prepare", plain]));
         Box::pin(async move {
             match plain["result"] == "rejected" {
-                true => Err("no".to_owned()),
+                true => Err("prepare_failed".to_owned()),
                 false => Ok(effect),
             }
         })
@@ -180,7 +181,7 @@ impl Adapter for Scripted {
             };
             Ok(Outcome {
                 state,
-                remote_ref: None,
+                remote_ref: plain["result"].is_null().then(|| "R-1".to_owned()),
                 error_code: None,
                 result_digest: None,
             })
@@ -399,7 +400,9 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
                 let approve = step[2].as_bool().unwrap();
                 let ordinals = step[3].as_array().unwrap();
                 let ordinals = ordinals.iter().map(|one| one.as_i64().unwrap()).collect();
-                let done = review.decide(&text(1), approve, ordinals, digest).await;
+                let done = review
+                    .decide(&text(1), approve, ordinals, Some(digest))
+                    .await;
                 if outside.approved.swap(false, Ordering::SeqCst) {
                     effects.action_tick().await.unwrap();
                 }
@@ -438,10 +441,12 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
                 .revoke_all()
                 .await
                 .map_or(json!(["threw"]), |n| json!(n)),
-            "available" => effects.available().await.map_or(json!(["threw"]), |found| {
-                json!({ "gmail_self": availability(&found.gmail_self),
+            "available" => Effects::available(&effects)
+                .await
+                .map_or(json!(["threw"]), |found| {
+                    json!({ "gmail_self": availability(&found.gmail_self),
                     "slack_self": availability(&found.slack_self) })
-            }),
+                }),
             "deliver" => match effects
                 .deliver("d", &text(1), &text(2), &text(3), 1.0)
                 .await
@@ -488,6 +493,43 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
                     .unwrap();
                 let owners = statement.query_map([], |row| row.get::<_, String>(0));
                 json!(owners.unwrap().map(Result::unwrap).collect::<Vec<_>>())
+            }
+            "set" => {
+                let change = match text(2).as_str() {
+                    "sending" => DeliveryChange::Sending { attempts: 2 },
+                    "cut" => DeliveryChange::Cut,
+                    state => DeliveryChange::Done(DeliveryReceipt {
+                        state: state.to_owned(),
+                        outbox_ref: (state == "sent").then(|| "o".to_owned()),
+                        error_code: (state == "failed").then(|| "auth".to_owned()),
+                    }),
+                };
+                effects.set_delivery(&text(1), change).await.unwrap();
+                Value::Null
+            }
+            "row" => {
+                let statement = format!(
+                    "SELECT state,attempts,outbox_ref,error_code FROM schedule_deliveries \
+                     WHERE id='{}'",
+                    text(1)
+                );
+                query(&store, statement).await[0].clone()
+            }
+            "reconcile" => {
+                let intent = {
+                    let file = directory.join("decisions.sqlite");
+                    let decisions = rusqlite::Connection::open(file).unwrap();
+                    let found = decisions.query_row(
+                        "SELECT a.intent_id FROM action_intents a JOIN decision_items i ON \
+                         i.request_id = a.request_id AND i.item_id = a.item_id WHERE i.ordinal = ?",
+                        [whole(1)],
+                        |row| row.get::<_, String>(0),
+                    );
+                    found.unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".to_owned())
+                };
+                DecisionEffects::reconcile(&effects, &intent)
+                    .await
+                    .map_or(json!(["threw"]), |done| done.to_serde())
             }
             "key" => {
                 let saved = vault.read("decision-verifier").unwrap();

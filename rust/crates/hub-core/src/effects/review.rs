@@ -133,14 +133,14 @@ impl Review {
         run_id: &str,
         approve: bool,
         ordinals: Vec<i64>,
-        digest: String,
+        digest: Option<String>,
     ) -> Answer<JsValue> {
         let request = self.required(run_id)?;
         let input = OwnerInput {
             request_id: request.request_id.clone(),
             approve,
             ordinals,
-            digest: Some(digest),
+            digest,
         };
         let Gated::Value(result) = self.service.process_owner(&input).await? else {
             return refused(409, "authority_unavailable");
