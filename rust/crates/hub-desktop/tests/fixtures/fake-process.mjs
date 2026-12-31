@@ -33,7 +33,9 @@ function serve() {
   if (scenario.dies) {
     ended = true
     writeSync(2, "uno Error al abrir\ndos Exception sin atrapar\ntres falló la base\ncuatro fallo del puerto\ncinco sin problema\n")
-    process.exit(1)
+    // Both supervisors read the output beside telling the exit: the output goes first.
+    setTimeout(() => process.exit(1), 250)
+    return
   }
   const bootstrap = process.env.AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN
   const queues = scenario.routes ?? {}

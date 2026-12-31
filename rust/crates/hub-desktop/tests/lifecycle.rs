@@ -443,12 +443,7 @@ fn left(side: &Side, port: u16) -> Value {
             continue;
         }
         let ended = event[0] == "app" && event[1] == "exit";
-        // The reports carry the end of the log, where the end of a child falls among its output.
-        let event = normalized(&event.to_string(), side, port).replace(
-            r"<time> [supervisor] el proceso terminó (código 1, señal -)\n",
-            "",
-        );
-        events.push(event);
+        events.push(normalized(&event.to_string(), side, port));
         if ended {
             break;
         }
@@ -461,13 +456,11 @@ fn left(side: &Side, port: u16) -> Value {
         }
     }
     let log = fs::read_to_string(side.state.join("logs/core.log")).unwrap_or_default();
-    let mut log: Vec<String> = log
+    let log: Vec<String> = log
         .lines()
         .filter_map(|line| line.split_once(' ').map(|(_, rest)| rest))
         .map(|line| normalized(line, side, port))
         .collect();
-    // The end of a child is told while its last output is still being read, on both sides.
-    log.sort_by_key(|line| line.starts_with("[supervisor] el proceso terminó (código"));
     let intent = fs::read_to_string(side.state.join("update/stop-intent.json"))
         .ok()
         .map(|text| normalized(&text, side, port));
