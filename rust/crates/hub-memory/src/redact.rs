@@ -23,6 +23,9 @@ struct Patterns {
     json_value: Regex,
     /// A private key whose closing line is missing: its header and the lines of base64 after it.
     open_key: Regex,
+    /// The first and the last line of a private key.
+    key_begin: Regex,
+    key_end: Regex,
 }
 
 /// Without its patterns a text is replaced whole.
@@ -32,7 +35,6 @@ fn patterns() -> Result<Patterns, regress::Error> {
     let exact = Regex::new;
     let any_case = |pattern: &str| Regex::with_flags(pattern, "i");
     let tokens = [
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
         r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[0-9A-Z]{16}\b",
         r"\bgh[pousr]_[A-Za-z0-9]{36,255}\b",
         r"\bgithub_pat_[A-Za-z0-9_]{22,255}\b",
@@ -65,9 +67,13 @@ fn patterns() -> Result<Patterns, regress::Error> {
         json_value: any_case(
             r#"(["'](?:password|passwd|pwd|contraseña|contrasena|clave|passphrase|secret|client[_ -]?secret|aws_secret_access_key|secret_access_key|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|id[_ -]?token|token)["']\s*:\s*)(["'])((?:\\.|(?!\2)[^\\\n])+)\2"#,
         )?,
+        // A line shorter than 16 is the end of a key only when it follows at once, its length is a
+        // multiple of 4 and it has a digit or a sign of base64, which a word does not.
         open_key: exact(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s*(?:Proc-Type|DEK-Info|Version|Comment|Charset):[^\n]*)*(?:\s*[A-Za-z0-9+/=]{16,})(?:\s+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]+(?![^\S\n]*\S)))*",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s*(?:Proc-Type|DEK-Info|Version|Comment|Charset):[^\n]*)*(?:\s*[A-Za-z0-9+/=]{16,})(?:\s+[A-Za-z0-9+/=]{16,})*(?:[^\S\n]*\r?\n[^\S\n]*(?=[A-Za-z+/=]*[0-9+/=])(?:[A-Za-z0-9+/=]{4}){1,3}(?![^\S\n]*\S))?",
         )?,
+        key_begin: exact(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")?,
+        key_end: exact(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")?,
     })
 }
 
@@ -90,6 +96,28 @@ pub(crate) fn replace(
 
 fn group<'t>(text: &'t str, found: &Match, index: usize) -> &'t str {
     found.group(index).map_or("", |range| &text[range])
+}
+
+/// Replaces every private key from its first line to the first closing line after it, in one pass
+/// over each: a text that repeats a first line and never closes costs no more than any other.
+fn replace_keys(text: &str, patterns: &Patterns, count: &mut usize) -> String {
+    let mut ends = patterns.key_end.find_iter(text).peekable();
+    let mut replaced = String::with_capacity(text.len());
+    let mut from = 0;
+    for begin in patterns.key_begin.find_iter(text) {
+        if begin.start() < from {
+            continue;
+        }
+        while ends.next_if(|end| end.start() < begin.end()).is_some() {}
+        let Some(end) = ends.next() else {
+            break;
+        };
+        *count += 1;
+        replaced += &text[from..begin.start()];
+        replaced += REDACTED;
+        from = end.end();
+    }
+    replaced + &text[from..]
 }
 
 /// [`replace`] for a pattern with a bounded repetition, which JavaScript counts in UTF-16 units:
@@ -147,7 +175,7 @@ pub fn secrets(text: &str) -> (String, usize) {
         return (REDACTED.to_owned(), 1);
     };
     let mut count = 0;
-    let mut result = text.to_owned();
+    let mut result = replace_keys(text, patterns, &mut count);
     for token in &patterns.tokens {
         result = replace(&result, token, |_| {
             count += 1;
