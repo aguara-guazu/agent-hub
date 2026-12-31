@@ -461,7 +461,8 @@ impl UpdateHints {
         in_transaction(&self.inner.store, move |book| {
             let published = exists(
                 book.sql,
-                "SELECT id FROM shared_events WHERE project_id=$1 AND payload->>'kind'='receipt' \
+                "SELECT id FROM shared_events WHERE project_id=$1 AND payload->>'key' IS NULL \
+                 AND payload->>'kind'='receipt' \
                  AND payload->>'message'=$2 AND document->>'author'=$3 LIMIT 1",
                 &[
                     project.as_str().into(),
