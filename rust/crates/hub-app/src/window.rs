@@ -1,7 +1,8 @@
 //! `window.ts` and `upgrade-window.ts`: the window of the interface and the one of a migration.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hub_contracts::core::UpgradeStatus;
 use hub_desktop::BoxFuture;
@@ -17,11 +18,11 @@ use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{AppHandle, Manager as _, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 
 #[cfg(not(windows))]
+use crate::dialogs;
+#[cfg(not(windows))]
 use crate::downloads::{self, Part};
 use crate::facts::{self, APP_NAME};
-use crate::shell::Shell;
-#[cfg(not(windows))]
-use crate::{dialogs, shell::lock};
+use crate::shell::{Shell, lock};
 
 pub const MAIN: &str = "main";
 const UPGRADE: &str = "upgrade";
@@ -64,6 +65,31 @@ pub fn apart(builder: Builder<'_>) -> Builder<'_> {
         Some(_) if cfg!(target_os = "macos") => builder.incognito(true),
         Some(folder) => builder.data_directory(folder.join("webview")),
         None => builder,
+    }
+}
+
+/// The windows that were destroyed and are still listed.
+static LEAVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const LEFT_WITHIN: Duration = Duration::from_secs(2);
+
+/// Destroys a window that is not the one of the interface. Who opens another one waits for
+/// [`settled`].
+pub fn destroy(window: &WebviewWindow) {
+    lock(&LEAVING).push(window.label().to_owned());
+    let _ = window.destroy();
+}
+
+/// Until the destroyed windows are not listed. On macOS a new window may take the native identifier
+/// of a destroyed one, and while the event of its end is on the way the runtime applies it to the
+/// new one: that one goes without telling, and the old one stays listed.
+pub async fn settled(app: &AppHandle) {
+    let began = Instant::now();
+    loop {
+        lock(&LEAVING).retain(|label| app.get_webview_window(label).is_some());
+        if lock(&LEAVING).is_empty() || began.elapsed() >= LEFT_WITHIN {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 

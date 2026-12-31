@@ -234,6 +234,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
             "told": [[8, true], [7, false], "without", "nothing", [25, 20, 25, 20], "nothing"],
             "left": 0,
         },
+        "reopen": 0,
         "recording": [
             {
                 "supported": true,

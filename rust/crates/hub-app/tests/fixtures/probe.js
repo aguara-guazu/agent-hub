@@ -69,6 +69,7 @@
         ]),
         question: (await at("question"), await invoke("bridge", { name: "probe", args: ["question"] })),
         picker: (await at("picker"), await invoke("bridge", { name: "probe", args: ["picker"] })),
+        reopen: (await at("reopen"), await invoke("bridge", { name: "probe", args: ["reopen"] })),
         saved: (await at("saved"), [await saved("primero"), await saved("segundo")]),
         opens: (await at("opens"), window.open("file:///etc/hosts")),
         api: (await at("api"), await fetch("/api/local/pending-restarts", { headers: { Authorization: `Bearer ${session}` } }).then(answer => answer.status)),
