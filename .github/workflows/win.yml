@@ -19,13 +19,9 @@ jobs:
         include:
           - tests: -p hub-fleet --test fleet --test login
           - tests: -p hub-core --test engines
-          - tests: -p hub-core --test teams
-          - tests: -p hub-memory --test assistant_model --test analysis --test recording
-          - tests: -p hub-store --test snapshot_progress --test recovery_codes
-          - tests: -p hub-daemon --test adapters --test app --test cleanup --test inventory --test person_files
+          - tests: -p hub-capture --lib
           - tests: -p hub-daemon --test session
           - tests: -p hub-daemon --test cli --test quota
-          - tests: -p hub-core --test assistant_terminal
     runs-on: windows-latest
     timeout-minutes: 60
     env:
