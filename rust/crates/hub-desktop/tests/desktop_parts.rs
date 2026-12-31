@@ -657,6 +657,61 @@ fn picture(dice: &mut Dice) -> Canvas {
     canvas
 }
 
+/// Lines and tiles that are, by one point, on each side of what is taken for a tile.
+fn at_the_limits() -> Vec<Canvas> {
+    let green = [20, 200, 60];
+    let draw = |[width, height]: [usize; 2], lines: &[[usize; 4]], other: [usize; 3]| {
+        let mut canvas = Canvas {
+            points: vec![30; 4 * width * height],
+            width,
+            height,
+        };
+        // Each line from one point to another; the last one with the other color.
+        for (at, [x, y, end, bottom]) in lines.iter().enumerate() {
+            let color = if at + 1 == lines.len() { other } else { green };
+            for x in *x..=*end {
+                (*y..=*bottom).for_each(|y| canvas.paint(x, y, color));
+            }
+        }
+        canvas
+    };
+    // Above, below, left and right.
+    let tile = |[x, y, end, bottom]: [usize; 4], [left, right]: [usize; 2]| {
+        [
+            [x, y, end, y],
+            [x + left, bottom, end + right, bottom],
+            [x, y, x, bottom],
+            [end, y, end, bottom],
+        ]
+    };
+    let mut all = Vec::new();
+    for by in 0..3 {
+        let (wide, whole) = ([240, 200], [10, 10, 100, 70]);
+        all.push(draw(wide, &tile([10, 10, 89 + by, 70], [0, 0]), green));
+        all.push(draw(wide, &tile([10, 10, 100, 189 + by], [0, 0]), green));
+        all.push(draw(wide, &tile([10, 10, 100, 56 + by], [0, 0]), green));
+        all.push(draw(wide, &tile(whole, [7 + by, 0]), green));
+        all.push(draw(wide, &tile(whole, [0, 7 + by]), green));
+        for apart in [[9 + by, 0], [0, 9 + by]] {
+            let other = [10 + apart[0], 10 + apart[1], 100 + apart[0], 70 + apart[1]];
+            let both = [tile(whole, [0, 0]), tile(other, [0, 0])].concat();
+            all.push(draw(wide, &both, green));
+        }
+        let lower = [tile(whole, [0, 0]), tile([10, 10, 100, 79 + by], [0, 0])].concat();
+        all.push(draw(wide, &lower, green));
+        // The right side of another color.
+        all.push(draw(
+            wide,
+            &tile(whole, [0, 0]),
+            [20 + 34 + by, 200, 60 + 35],
+        ));
+        // Against the last column and the last row.
+        all.push(draw([100 + by, 200], &tile(whole, [0, 0]), green));
+        all.push(draw([240, 70 + by], &tile(whole, [0, 0]), green));
+    }
+    all
+}
+
 #[test]
 fn who_talks_is_found_in_the_same_pictures() {
     let mut dice = Dice(0x2545_f491_4f6c_dd1d);
@@ -668,6 +723,9 @@ fn who_talks_is_found_in_the_same_pictures() {
             height,
         });
     }
+    let limits = at_the_limits();
+    let first = canvases.len();
+    canvases.extend(limits);
     let pictures: Vec<Value> = canvases
         .iter()
         .map(|canvas| {
@@ -694,6 +752,8 @@ fn who_talks_is_found_in_the_same_pictures() {
     let ours: Vec<Option<Value>> = canvases.iter().map(found).collect();
     let many = ours.iter().flatten().count();
     assert!((20..140).contains(&many), "{many}");
+    let limits = ours[first..].iter().flatten().count();
+    assert!((10..25).contains(&limits), "{limits}");
     assert_same(&json!(ours), &theirs);
 }
 
