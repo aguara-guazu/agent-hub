@@ -688,6 +688,19 @@ fn scenarios() -> Vec<(&'static str, Value)> {
         ] }),
         ),
         (
+            "the module turned off while recording, and on again",
+            json!({ "answers": answers(&none), "steps": with(opened(), json!([
+            ["answer", "/api/memory/recordings/settings", settings(false)],
+            ["answer", "/api/memory/recordings/upcoming", [{ "body": { "settings": { "enabled": false }, "events": [] } }]],
+            ["advance", 60000, 15000], ["ipc", "recordingStatus"], ["files"], ["tray", "recording-start"],
+            ["answer", "/api/memory/recordings/settings", settings(true)],
+            ["answer", "/api/memory/recordings/upcoming", upcoming(&none)],
+            ["advance", 60000, 15000], ["ipc", "recordingStatus"], ["tray", "recording-start"],
+            ["began", "mic", 120100], ["began", "system", 120200], ["audio", "mic", "dos"],
+            ["tray", "recording-stop"], ["files"], ["advance", 60000, 15000], ["leave"],
+        ])) }),
+        ),
+        (
             "the core does not answer",
             json!({ "answers": {}, "steps": [
             ["start"], ["tray", "recording-start"], ["ipc", "recordingEnabled", true],

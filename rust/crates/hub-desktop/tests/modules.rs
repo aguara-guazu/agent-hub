@@ -475,7 +475,24 @@ fn notices() -> Vec<Value> {
             json!([{ "delay": 20_000, "status": 500, "body": {} }, { "body": {} }]),
             json!([begin, begin, ["advance", 50_000]]),
         ),
+        // The module is off when it claims and again before it takes the receipt, and then on.
+        scenario(
+            json!([
+                off("assistants"),
+                off("assistants"),
+                one,
+                off("assistants"),
+                nothing
+            ]),
+            json!([off("assistants"), off("assistants"), { "body": {} }]),
+            json!([begin, ["advance", 110_000]]),
+        ),
     ]
+}
+
+/// What the core answers on a route of a module that is off.
+fn off(module: &str) -> Value {
+    json!({ "status": 409, "body": { "code": "module_disabled", "module": module } })
 }
 
 fn sessions() -> Vec<Value> {
@@ -522,6 +539,12 @@ fn sessions() -> Vec<Value> {
             scenarios.push(scenario(json!([answer]), language));
         }
     }
+    // The module is off and then on again.
+    let back = ended(json!("e3"), &["Ana"], yes.clone(), no.clone());
+    scenarios.push(scenario(
+        json!([off("agents"), off("agents"), back, off("agents")]),
+        "es",
+    ));
     let shown = ended(json!("e1"), &["Ana"], no.clone(), no);
     scenarios.push(json!({ "mode": "app", "answers": { SESSION: [shown] },
         "steps": [["shows", false], ["available", false], ["start", "agents"], ["advance", 16_000],
