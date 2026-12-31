@@ -996,6 +996,41 @@ exit $code
         summary
     }
 
+    /// The person opens the app from its icon between its end and the exchange. 1.0.3 only looks for
+    /// the app that began the update, and exchanges the bundle of the one that runs.
+    fn opened_again() {
+        let scenario = Scenario {
+            old: "restored-late",
+            health: 6_000,
+            ..scenario("opened again", "healthy")
+        };
+        let mut world = World::new(scenario, Side::Port, false);
+        let watchdog = world.start(Side::Port);
+        world.advance(Phase::SwapIntent, None);
+        std::thread::sleep(Duration::from_millis(1_200));
+        world.quit_old_app();
+        let mut opened = Command::new(world.install.installed.join("Contents/MacOS/Hub"))
+            .spawn()
+            .unwrap();
+        wait_exit(&watchdog);
+        wait_for("the recovery of the app opened again", || {
+            world.notes().contains("1.0.0 recovery")
+        });
+        let notes = world.notes();
+        assert!(notes.contains("1.0.0 recovery cleaned"), "{notes}");
+        assert!(!notes.contains("1.1.0"), "{notes}");
+        assert!(opened.try_wait().unwrap().is_none(), "{notes}");
+        let installed = World::version_of(&world.install.installed);
+        assert_eq!(installed.as_deref(), Some("1.0.0"), "{notes}");
+        assert!(!world.install.incoming.exists(), "{notes}");
+        let state = fs::read_to_string(world.update().join("state.json")).unwrap();
+        assert_eq!(state, r#"{"blacklist":[]}"#, "{notes}");
+        let _ = opened.kill();
+        let _ = opened.wait();
+        world.end();
+        println!("test opened_again ... ok");
+    }
+
     /// Why the watchdog is not left running, with the texts of the port.
     fn preparation_failures() {
         let world = World::new(scenario("preparation", "healthy"), Side::Port, false);
@@ -1108,7 +1143,10 @@ exit $code
 
     pub fn run() {
         reference_helper();
-        preparation_failures();
+        std::thread::scope(|scope| {
+            scope.spawn(preparation_failures);
+            scope.spawn(opened_again);
+        });
         let mut failed = Vec::new();
         let mut ported = Vec::new();
         std::thread::scope(|scope| {

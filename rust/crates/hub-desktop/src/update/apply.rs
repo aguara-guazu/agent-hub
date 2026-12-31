@@ -563,23 +563,23 @@ impl Application {
         ))
     }
 
-    /// Replaces a watchdog that died after the exchange, without going back a phase. The new one
-    /// watches this process: one recorded by an earlier start would count as an app that ended.
-    pub(crate) async fn replace_watchdog(
+    /// Leaves this process as the app that the watchdog looks at: one of an earlier start counts as
+    /// a version that ended.
+    pub(crate) async fn record_this_app(
         &self,
         transaction: &Transaction,
     ) -> Result<Transaction, Error> {
-        let dir = &self.setup.store.dir;
         let pid = std::process::id();
-        let start = self.start_time(pid).await.ok_or_else(|| {
-            update_error("no se pudo registrar la app antes de reemplazar el vigía")
-        })?;
+        let start = self
+            .start_time(pid)
+            .await
+            .ok_or_else(|| update_error("no se pudo registrar la app en la actualización"))?;
         let phase = match transaction.phase {
             Phase::Swapped => Phase::Launched,
             phase => phase,
         };
-        let current = advance_phase(
-            dir,
+        advance_phase(
+            &self.setup.store.dir,
             &transaction.id,
             phase,
             Patch {
@@ -587,10 +587,18 @@ impl Application {
                 ..Patch::default()
             },
         )
-        .map_err(Error::Update)?;
+        .map_err(Error::Update)
+    }
+
+    /// Replaces a watchdog that died after the exchange, without going back a phase.
+    pub(crate) async fn replace_watchdog(
+        &self,
+        transaction: &Transaction,
+    ) -> Result<Transaction, Error> {
+        let current = self.record_this_app(transaction).await?;
         let identity = self.prepare_watchdog(&current).await?;
         advance_phase(
-            dir,
+            &self.setup.store.dir,
             &current.id,
             current.phase,
             Patch {

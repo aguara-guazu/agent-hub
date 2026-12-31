@@ -577,17 +577,31 @@ impl Application {
                 .found()
                 .filter(|found| unwatched(found))
         };
-        // Any other outcome, and why, is told by the bookkeeping of this start.
-        if pending().is_none() || self.recover().await != Ok(Recovery::MonitorWithoutWatchdog) {
+        if pending().is_none() {
             return;
         }
+        // Any other outcome, and why, is told by the bookkeeping of this start.
+        let is_watched = match self.recover().await {
+            Ok(Recovery::Monitor) => true,
+            Ok(Recovery::MonitorWithoutWatchdog) => false,
+            _ => return,
+        };
         let Some(found) = pending() else { return };
         if settled(&setup.store.dir, &found.id) == Settled::Healthy {
             return;
         }
-        if let Err(error) = self.replace_watchdog(&found).await {
+        let done = if !is_watched {
+            self.replace_watchdog(&found).await.map(drop)
+        } else if found.phase == Phase::Swapped {
+            // The watchdog is about to record the app that it opened.
+            Ok(())
+        } else {
+            // An app that opened itself again, with another port, is not the one that was recorded.
+            self.record_this_app(&found).await.map(drop)
+        };
+        if let Err(error) = done {
             self.log(&format!(
-                "[updater] no se pudo reemplazar el vigía antes de iniciar el core: {error}"
+                "[updater] no se pudo asegurar el vigía antes de iniciar el core: {error}"
             ));
         }
     }

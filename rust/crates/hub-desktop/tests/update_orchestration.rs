@@ -1362,14 +1362,16 @@ async fn is_watched_before_the_core_starts() {
         start: "Thu Jan  1 00:00:00 2026".to_owned(),
         ..me.clone()
     };
-    for (phase, to, watchdog, is_replaced) in [
-        ("swapped", VERSION, &gone, true),
-        ("launched", VERSION, &gone, true),
-        ("admitted", VERSION, &gone, true),
-        ("ambiguous", VERSION, &gone, true),
-        ("launched", VERSION, &me, false),
-        ("healthy", VERSION, &gone, false),
-        ("swap_intent", NEXT, &gone, false),
+    for (phase, to, watchdog, is_replaced, is_recorded) in [
+        ("swapped", VERSION, &gone, true, true),
+        ("launched", VERSION, &gone, true, true),
+        ("admitted", VERSION, &gone, true, true),
+        ("ambiguous", VERSION, &gone, true, true),
+        // It opened itself again with another port.
+        ("launched", VERSION, &me, false, true),
+        ("swapped", VERSION, &me, false, false),
+        ("healthy", VERSION, &gone, false, false),
+        ("swap_intent", NEXT, &gone, false, false),
     ] {
         let side = Side::new();
         bundle(&side.incoming, if to == VERSION { PREVIOUS } else { to });
@@ -1400,10 +1402,15 @@ async fn is_watched_before_the_core_starts() {
         let found = port(&Scenario::new(phase, "watch"), &side).await;
         let after = journal();
         let name = format!("{phase}, to {to}: {}", found["logs"]);
+        let new_app = if is_recorded {
+            Some(&me)
+        } else {
+            before.new_app.as_ref()
+        };
+        assert_eq!(after.new_app.as_ref(), new_app, "{name}");
         if !is_replaced {
             assert_eq!(after.phase, before.phase, "{name}");
             assert_eq!(after.watchdog, before.watchdog, "{name}");
-            assert_eq!(after.new_app, before.new_app, "{name}");
             continue;
         }
         let watchdog = after.watchdog.unwrap();
@@ -1413,7 +1420,6 @@ async fn is_watched_before_the_core_starts() {
         }
         assert!(is_alive, "{name}");
         assert_ne!(Some(&watchdog), before.watchdog.as_ref(), "{name}");
-        assert_eq!(after.new_app.as_ref(), Some(&me), "{name}");
         assert!(
             matches!(after.phase, Phase::Launched | Phase::Admitted),
             "{name}"

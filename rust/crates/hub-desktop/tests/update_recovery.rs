@@ -85,6 +85,8 @@ fn build(case: &Case) -> Install {
         // Replaced by hand, with the download still beside it.
         "replaced" => (TO, Some(TO)),
         "replaced-unreadable" => (TO, Some("")),
+        // Given back, with a part of the failed version still beside it.
+        "restored-unreadable" => (FROM, Some("")),
         "replaced-file" => (TO, None),
         _ => (FROM, Some(FROM)),
     };
@@ -211,6 +213,24 @@ fn cases() -> Vec<Case> {
             ..base(Phase::Healthy)
         });
     }
+    // A removal that was cut.
+    for (phase, layout, running, watchdog, extra) in [
+        (Phase::RolledBack, "restored-unreadable", FROM, "dead", ""),
+        (Phase::RolledBack, "restored-unreadable", FROM, "alive", ""),
+        (Phase::SwapIntent, "restored-unreadable", FROM, "dead", ""),
+        (Phase::Ambiguous, "restored-unreadable", FROM, "dead", ""),
+        (Phase::Healthy, "replaced-unreadable", TO, "none", "marker"),
+        (Phase::Healthy, "replaced-unreadable", TO, "none", ""),
+        (Phase::Done, "replaced-unreadable", TO, "none", ""),
+    ] {
+        cases.push(Case {
+            layout,
+            running,
+            watchdog,
+            extra,
+            ..base(phase)
+        });
+    }
     for extra in ["remove-nothing", "remove-throws"] {
         cases.push(Case {
             extra,
@@ -293,10 +313,35 @@ fn replaced_outside(case: &Case) -> bool {
 /// The stuck transactions that the port discards and 1.0.3 keeps.
 fn abandoned_exchange(case: &Case) -> bool {
     matches!(case.phase, Some(Phase::SwapIntent | Phase::Ambiguous))
-        && case.layout == "not-swapped"
+        && matches!(
+            case.layout,
+            "not-swapped" | "gone-old" | "restored-unreadable"
+        )
         && case.running == FROM
         && case.watchdog == "dead"
         && case.extra.is_empty()
+}
+
+/// The removal of what was not to stay that was cut before the journal was closed: 1.0.3 looks for
+/// both versions, and keeps the transaction for good. Gives how the port closes it.
+fn half_removed(case: &Case) -> Option<&'static str> {
+    match case.phase? {
+        Phase::RolledBack
+            if case.running == FROM
+                && matches!(case.layout, "gone-old" | "restored-unreadable") =>
+        {
+            Some(if case.watchdog == "alive" {
+                "rolled_back_pending_watchdog"
+            } else {
+                "rolled_back_cleaned"
+            })
+        }
+        Phase::Healthy if case.layout == "replaced-unreadable" && case.extra == "marker" => {
+            Some("cleaned")
+        }
+        Phase::Done if case.layout == "replaced-unreadable" => Some("cleaned"),
+        _ => None,
+    }
 }
 
 /// The same, found by a version installed by hand with no download left beside it.
@@ -387,6 +432,16 @@ fn discards_an_exchange_that_never_happened() {
         (
             "no download beside the bundle",
             with(|stuck| stuck.case.layout = "gone-old"),
+            None,
+        ),
+        (
+            "a part of the download beside the bundle",
+            with(|stuck| stuck.case.layout = "restored-unreadable"),
+            None,
+        ),
+        (
+            "another version beside the bundle",
+            with(|stuck| stuck.case.layout = "unknown"),
             Some("las dos rutas"),
         ),
         (
@@ -469,7 +524,7 @@ fn discards_an_exchange_that_never_happened() {
             update_dir: update,
             installed: &installed,
             version: case.running,
-            remove_tree: &|path| fs::remove_dir_all(path),
+            remove_tree: &journal::remove,
             pid: std::process::id(),
             alive: &|_| case.watchdog == "alive",
             gone: &|_| case.watchdog == "dead",
@@ -1178,6 +1233,19 @@ fn recovers_as_the_reference() {
             assert!(!install.incoming.exists(), "{case:?}");
             assert!(
                 !journal::journal_file(&install.update_dir).exists(),
+                "{case:?}"
+            );
+            assert!(install.installed.exists(), "{case:?}");
+            continue;
+        }
+        if let Some(outcome) = half_removed(case).filter(|_| cfg!(target_os = "macos")) {
+            assert_eq!(ours["result"], outcome, "{case:?}");
+            assert_eq!(expected[index]["result"], "ambiguous", "{case:?}");
+            assert!(!install.incoming.exists(), "{case:?}");
+            // The watchdog that is still there closes it.
+            assert_eq!(
+                journal::journal_file(&install.update_dir).exists(),
+                case.watchdog == "alive",
                 "{case:?}"
             );
             assert!(install.installed.exists(), "{case:?}");
