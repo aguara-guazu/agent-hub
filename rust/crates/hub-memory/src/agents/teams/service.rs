@@ -23,6 +23,7 @@ use super::commands::Commands;
 use super::runtime::{Parts, Residents, Runtime};
 use super::{Catalog, Priority, Teams};
 use crate::ai::CLAUDE_LOGIN_EXPIRED;
+use crate::cancel::Cancel;
 use crate::data::js;
 use crate::error::Result;
 use crate::module::{Access, Busy, Call, Module, Operation, Reply, Request, Response, Route};
@@ -140,6 +141,8 @@ pub struct Ground {
 
 pub struct Fleet {
     teams: Teams,
+    /// Whoever looks for the processes of a previous start says what became of each one.
+    settled: Cancel,
 }
 
 fn body(request: &Request) -> Option<Value> {
@@ -170,7 +173,14 @@ impl Fleet {
         });
         Self {
             teams: Teams::new(chat, runtime, ground.catalog, ground.priority),
+            settled: Cancel::never(),
         }
+    }
+
+    /// Its members go on only once `settled` resolves.
+    pub fn once(mut self, settled: Cancel) -> Self {
+        self.settled = settled;
+        self
     }
 
     pub fn teams(&self) -> Teams {
@@ -236,8 +246,9 @@ impl Fleet {
         Ok(private(Value::Object(activity)))
     }
 
-    /// Once the hub attends: the quota may have come back while it was not there.
-    async fn go_on(teams: Teams) {
+    /// The quota may have come back while the hub was not there.
+    async fn go_on(teams: Teams, settled: Cancel) {
+        settled.cancelled().await;
         if let Err(error) = teams.recover_all().await {
             teams.log(&format!("[fleet-recovery] {error}"));
         }
@@ -287,7 +298,7 @@ impl Module for Fleet {
     fn start(&self) {
         let switches = &self.teams.0.chat.store.context.switches;
         if switches.enabled(ModuleId::Agents) {
-            tokio::spawn(Self::go_on(self.teams.clone()));
+            tokio::spawn(Self::go_on(self.teams.clone(), self.settled.clone()));
         }
     }
 

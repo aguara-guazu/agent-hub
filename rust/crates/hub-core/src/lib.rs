@@ -16,6 +16,7 @@ mod migrations;
 mod naming;
 mod password;
 pub mod policy;
+mod processes;
 mod restart;
 pub mod routes;
 pub mod server;

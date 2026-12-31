@@ -16,6 +16,7 @@ use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage
 use hub_memory::connectors::http::{Web, WebAnswer, WebRequest};
 use hub_memory::data::{js, object, string};
 use hub_memory::engines::{Engines, LocalModel, OllamaModel, Program};
+use hub_memory::schedules::ports::Processes;
 use hub_memory::service::{Config, Memory};
 use hub_memory::stop::Arrival;
 use hub_memory::{Cancel, Host, JobFailure, Reply};
@@ -151,6 +152,16 @@ impl Web for Nobody {
     }
 }
 
+impl Processes for Nobody {
+    fn inspect(&self, _: u32) -> Reply<'_, Process, hub_memory::Error> {
+        Box::pin(async { Ok(Process::Unknown) })
+    }
+    fn signal(&self, _: u32, _: bool, _: bool) {}
+    fn holders<'a>(&'a self, _: &'a str) -> Reply<'a, Option<Vec<u32>>, hub_memory::Error> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
 impl Programs for Nobody {
     fn queue<'a>(&'a self, _: &'a str, _: &'a str) -> Reply<'a, (), Undelivered> {
         Box::pin(async { Err(Undelivered::Failed) })
@@ -208,6 +219,7 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
             infer: Arc::new(Nobody),
             web: Arc::new(Nobody),
             programs: Arc::new(Nobody),
+            processes: Arc::new(Nobody),
             catalog: Arc::new(Absent),
             launcher: Launcher {
                 host: vec![

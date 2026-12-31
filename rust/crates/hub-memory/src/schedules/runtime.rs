@@ -8,7 +8,7 @@ use std::time::Duration;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsString, JsValue, iso_string, parse_date, stringify};
 use hub_store::{Param, Row};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use super::admin::{Waker, Zone};
@@ -176,8 +176,22 @@ pub struct Runtime {
     state: Mutex<State>,
     ticking: tokio::sync::Mutex<()>,
     wake: Notify,
+    /// Moves when what is due may have changed.
+    changes: Mutex<Option<watch::Receiver<u64>>>,
+    /// Once what a previous process left is in order.
+    settled: (CancelHandle, Cancel),
     closing: AtomicBool,
     clock: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Resolves on a change that nobody saw; never without somebody to tell it.
+async fn moved(changes: &mut Option<watch::Receiver<u64>>) {
+    if let Some(changes) = changes
+        && changes.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -320,6 +334,8 @@ impl Runtime {
             state: Mutex::default(),
             ticking: tokio::sync::Mutex::default(),
             wake: Notify::new(),
+            changes: Mutex::default(),
+            settled: Cancel::pair(),
             closing: AtomicBool::new(false),
             clock: Mutex::default(),
         });
@@ -452,8 +468,19 @@ impl Runtime {
         locked(&self.state).open = true;
         // What could not be reconciled is offered again on the next start.
         let _ = self.reconcile_orphans().await;
+        self.settled.0.cancel();
         // A failed pass is retried by the next one.
         let _ = self.tick().await;
+    }
+
+    /// Makes a pass each time `changes` moves, besides those of the clock.
+    pub fn follow(&self, changes: watch::Receiver<u64>) {
+        *locked(&self.changes) = Some(changes);
+    }
+
+    /// Resolves once it is known what became of the processes of a previous start.
+    pub fn settled(&self) -> Cancel {
+        self.settled.1.clone()
     }
 
     /// Starts the clock. A second call does nothing.
@@ -463,16 +490,22 @@ impl Runtime {
             return;
         }
         let runtime = self.clone();
+        let mut changes = locked(&self.changes).take();
         *clock = Some(tokio::spawn(async move {
             runtime.begin().await;
             while !runtime.closing.load(Ordering::SeqCst) {
                 tokio::select! {
                     () = tokio::time::sleep(TICK) => {}
                     () = runtime.wake.notified() => {}
+                    () = moved(&mut changes) => {}
                 }
                 if !runtime.closing.load(Ordering::SeqCst) {
                     // A failed pass is retried by the next one.
                     let _ = runtime.tick().await;
+                }
+                // A pass does not follow from what the previous one changed.
+                if let Some(changes) = &mut changes {
+                    changes.mark_unchanged();
                 }
             }
         }));
@@ -727,9 +760,16 @@ impl Runtime {
             }
             if stored.is_some() {
                 for schedule in ledger.daily_schedules()? {
-                    let next = recurrence(&schedule.recurrence)?;
-                    let next = next_occurrence(&next, now, &zone, None).and_then(iso_string);
-                    ledger.touch_schedule(&schedule.id, &[("next_run_at", next.into())])?;
+                    let recurrence = recurrence(&schedule.recurrence)?;
+                    let next = next_occurrence(&recurrence, now, &zone, None);
+                    // A zone has more than one name. With another of them what is due stays due.
+                    let before = known
+                        .as_deref()
+                        .map(|zone| next_occurrence(&recurrence, now, zone, None));
+                    if before != Some(next) {
+                        let next = next.and_then(iso_string);
+                        ledger.touch_schedule(&schedule.id, &[("next_run_at", next.into())])?;
+                    }
                 }
             }
             ledger.sql.query(

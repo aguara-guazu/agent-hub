@@ -38,6 +38,8 @@ pub use rules::{AuditEvent, NewRule, NewToolCall, Rule, ToolCall};
 pub const COLLABORATION: &str = "collaboration_enabled";
 pub const PRIORITY: &str = "agent_hub_priority";
 pub const AUTOMATIONS: &str = "automations_enabled";
+pub const WORKDAY_HOURS: &str = "automations_workday_hours";
+const DEFAULT_WORKDAY_HOURS: f64 = 8.0;
 /// Id of the memory server the hub adds to the catalog.
 pub const MEMORY_SERVER: &str = "memory_catalog_server_id";
 
@@ -195,6 +197,14 @@ impl Store {
         let settings = self.0.settings.read();
         let settings = settings.unwrap_or_else(PoisonError::into_inner);
         settings.get(key).cloned()
+    }
+
+    /// Of the person, as the settings show it.
+    pub fn workday_hours(&self) -> f64 {
+        let hours = self.setting(WORKDAY_HOURS);
+        let hours = hours.and_then(|hours| hours.parse::<f64>().ok());
+        let hours = hours.filter(|hours| (1.0..=24.0).contains(hours));
+        hours.unwrap_or(DEFAULT_WORKDAY_HOURS)
     }
 
     /// A preference that is on until the person turns it off.

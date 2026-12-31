@@ -28,7 +28,7 @@ const NO_IDENTITY: &str =
 
 /// Operations that clean up, allowed on what no longer accepts writes.
 const CLEANUP: [&str; 2] = ["delete_entity", "unlink_entities"];
-/// They record the session with their own effects.
+/// They record the session with their own effects. Those of the schedules do not record it.
 const OWN_SESSION: [&str; 3] = ["context", "write_note", "finish_notes"];
 
 /// What the registry asks of the stored projects before a call.
@@ -193,6 +193,7 @@ impl Registry {
                     if let Some(agent) = &call.caller.agent
                         && self.on(ModuleId::Agents)
                         && !OWN_SESSION.contains(&name.as_str())
+                        && !name.starts_with("schedule_")
                     {
                         self.records.touch_session(agent).await?;
                     }

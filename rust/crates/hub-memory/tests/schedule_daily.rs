@@ -269,7 +269,10 @@ async fn ours(memory: &Path, steps: &[Value], zone: &'static str) -> Vec<String>
                 jira: asked
                     .get("account")
                     .map(|_| world.clone() as Arc<dyn JiraGuard>),
-                workday_hours: asked["workday_hours"].as_f64(),
+                workday_hours: {
+                    let hours = asked["workday_hours"].as_f64();
+                    Arc::new(move || hours)
+                },
             };
             answer = narrated(&template, asked, &db).await;
         } else {

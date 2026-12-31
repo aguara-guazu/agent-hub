@@ -5,12 +5,13 @@ use std::sync::Arc;
 use hub_contracts::ContractError;
 use hub_fleet::launch::Launcher;
 use hub_js::JsValue;
+use hub_js::zone::system_zone;
 use hub_memory::agents::archive::Timing;
 use hub_memory::agents::chat::Chat;
 use hub_memory::agents::operations::Agents;
 use hub_memory::agents::runtime::{Programs, Reach};
-use hub_memory::agents::teams::Catalog;
 use hub_memory::agents::teams::service::{Fleet, Ground};
+use hub_memory::agents::teams::{Catalog, Teams};
 use hub_memory::agents::usage::Usage;
 use hub_memory::ai::{AiConfig, Embeddings, Extracted, Extraction, Infer, PdfPage};
 use hub_memory::assistants::teams::AssistantResidents;
@@ -24,7 +25,19 @@ use hub_memory::interhub::Interhub;
 use hub_memory::projects::deletion::Farewell;
 use hub_memory::projects::operations::{Neighbors, Projects, Tracking};
 use hub_memory::projects::tasks::jira::Jira;
-use hub_memory::schedules::Agenda;
+use hub_memory::schedules::activation::{Activations, Delegated};
+use hub_memory::schedules::admin::{Admin, Zone};
+use hub_memory::schedules::contract::Templates;
+use hub_memory::schedules::daily::brief::DailyBrief;
+use hub_memory::schedules::daily::close::DailyClose;
+use hub_memory::schedules::daily::project::ProjectStatus;
+use hub_memory::schedules::git::InstalledGit;
+use hub_memory::schedules::operations::Schedules;
+use hub_memory::schedules::ports::Processes;
+use hub_memory::schedules::quota::ObservedQuota;
+use hub_memory::schedules::runtime::{Ports, Runtime as Clock};
+use hub_memory::schedules::synthesizer::EngineSynthesizer;
+use hub_memory::schedules::templates::{CustomSynthesis, Reminder};
 use hub_memory::service::{Config, Memory, Wiring};
 use hub_memory::sharing::operations::Sharing;
 use hub_memory::skills::Skills;
@@ -46,6 +59,8 @@ pub struct Outside {
     pub web: Arc<dyn Web>,
     /// The ones of the agents that the person opened.
     pub programs: Arc<dyn Programs>,
+    /// Those of a previous start of the hub.
+    pub processes: Arc<dyn Processes>,
     /// The programs and models with which a team can be made.
     pub catalog: Arc<dyn Catalog>,
     /// What starts the process that holds each worker.
@@ -109,11 +124,16 @@ impl Engines for Absent {
 /// What else knows of a project that is deleted.
 struct Others {
     channels: Arc<Interhub>,
+    schedules: Arc<Schedules>,
 }
 
 impl Farewell for Others {
-    fn before(&self, _: &str) -> Reply<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn before(&self, entity: &str) -> Reply<'_, ()> {
+        let schedules = self
+            .schedules
+            .admin
+            .before_project_delete(entity.to_owned());
+        Box::pin(async { Ok(schedules.await?) })
     }
     fn release(&self, sql: &Transaction<'_>, project: &str) -> Result<()> {
         self.channels.release_project(sql, project)
@@ -132,12 +152,6 @@ impl Catalog for Absent {
 impl Tracking for Absent {
     fn changed<'a>(&'a self, _: &'a str) -> Reply<'a, ()> {
         Box::pin(async { Ok(()) })
-    }
-}
-
-impl Agenda for Absent {
-    fn attention(&self, _: &Transaction<'_>, _: Option<&str>) -> Result<Option<JsValue>> {
-        Ok(None)
     }
 }
 
@@ -169,16 +183,29 @@ fn modules(
     // Without the local models every media file and recording stays queued.
     let transcriptions = Transcriptions::new(store.clone(), Arc::new(Absent));
     let transcriptions = Arc::new(transcriptions.reading_calendars(google.clone(), web.clone()));
+    let fleet = fleet(&chat, wiring, outside, &book);
+    let (schedules, clock) = schedules(&chat, &fleet.teams(), store, outside, &book);
+    // Whether a member goes on depends on what became of its process.
+    let fleet = Arc::new(fleet.once(clock.settled()));
+    let stops = Stops::new(chat.clone(), fleet.runtime().clone(), wiring);
+    let allowed = book.clone();
+    let reach = Reach {
+        programs: outside.programs.clone(),
+        workers: Some(fleet.teams().workers()),
+        neighbours: Some(channels.clone()),
+        allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
+    };
     let projects = Projects::new(
         store.clone(),
         Neighbors {
             farewell: Arc::new(Others {
                 channels: channels.clone(),
+                schedules: schedules.clone(),
             }),
             infer: outside.infer.clone(),
             media: transcriptions.clone(),
             tracking: Arc::new(Absent),
-            agenda: Arc::new(Absent),
+            agenda: schedules.clone(),
             forum: sharing.clone(),
             shift: sharing.clone(),
             jira: Jira {
@@ -187,17 +214,18 @@ fn modules(
             },
         },
     );
-    let (stops, agents) = agents(chat, channels.clone(), wiring, outside, book);
     let mut modules: Vec<Arc<dyn Module>> = vec![
         Arc::new(Skills),
         Arc::new(projects),
         transcriptions,
         Arc::new(Connections::new(store.clone(), google, web.clone())),
-        Arc::new(System::new(store.clone(), Some(stops))),
+        Arc::new(System::new(store.clone(), Some(stops.clone()))),
         sharing,
         channels,
     ];
-    modules.extend(agents);
+    modules.extend(agents(chat, &fleet, reach, book));
+    let rest: [Arc<dyn Module>; 3] = [stops, fleet, schedules];
+    modules.extend(rest);
     modules
 }
 
@@ -207,15 +235,9 @@ fn chat(store: &Store, book: &Book) -> Chat {
     Chat::new(store.clone(), Timing::default(), quotas)
 }
 
-fn agents(
-    chat: Chat,
-    channels: Arc<Interhub>,
-    wiring: &Wiring,
-    outside: &Outside,
-    book: Book,
-) -> (Arc<Stops>, [Arc<dyn Module>; 4]) {
-    let (allowed, switches) = (book.clone(), book.store.clone());
-    let fleet = Ground {
+fn fleet(chat: &Chat, wiring: &Wiring, outside: &Outside, book: &Book) -> Fleet {
+    let switches = book.store.clone();
+    let ground = Ground {
         launcher: outside.launcher.clone(),
         environment: std::env::vars_os().collect(),
         home: std::env::home_dir().unwrap_or_default(),
@@ -225,23 +247,87 @@ fn agents(
         priority: Arc::new(move || switches.on(PRIORITY)),
         residents: Some(Arc::new(AssistantResidents)),
     };
-    let fleet = Fleet::new(chat.clone(), wiring, fleet);
-    let teams = fleet.teams();
-    let reach = Reach {
-        programs: outside.programs.clone(),
-        workers: Some(teams.workers()),
-        neighbours: Some(channels),
-        allowed: Arc::new(move |agent: &str| allowed.offers(agent, &["chat_join", "chat_inbox"])),
+    Fleet::new(chat.clone(), wiring, ground)
+}
+
+/// What runs at its time and what the projects delegate, with its clock.
+fn schedules(
+    chat: &Chat,
+    teams: &Teams,
+    store: &Store,
+    outside: &Outside,
+    book: &Book,
+) -> (Arc<Schedules>, Arc<Clock>) {
+    let zone: Zone = Arc::new(|| system_zone().name().to_owned());
+    let (git, teams) = (Arc::new(InstalledGit), Arc::new(teams.clone()));
+    let settings = book.store.clone();
+    let delegated = Delegated {
+        store: store.clone(),
+        git: git.clone(),
     };
-    let book = Arc::new(book);
-    let stops = Stops::new(chat.clone(), fleet.runtime().clone(), wiring);
-    let modules: [Arc<dyn Module>; 4] = [
+    let templates: Arc<Templates> = Arc::new(vec![
+        Arc::new(Reminder),
+        Arc::new(CustomSynthesis {
+            store: store.clone(),
+        }),
+        Arc::new(DailyBrief {
+            store: store.clone(),
+            zone: zone.clone(),
+            effects: None,
+            jira: None,
+        }),
+        Arc::new(DailyClose {
+            store: store.clone(),
+            zone: zone.clone(),
+            automation: Some(Arc::new(delegated)),
+            jira: None,
+            workday_hours: Arc::new(move || Some(settings.workday_hours())),
+        }),
+        Arc::new(ProjectStatus {
+            store: store.clone(),
+            zone: zone.clone(),
+        }),
+    ]);
+    let ports = Ports {
+        effects: None,
+        synthesizer: Some(Arc::new(EngineSynthesizer {
+            store: store.clone(),
+            infer: outside.infer.clone(),
+        })),
+        quota: Some(Arc::new(ObservedQuota {
+            store: store.clone(),
+        })),
+        processes: outside.processes.clone(),
+        teams: Some(teams.clone()),
+        events: None,
+        owner_id: book.owner.clone(),
+    };
+    let clock = Clock::new(store.clone(), templates.clone(), zone.clone(), ports);
+    clock.follow(chat.changes());
+    let admin = Admin {
+        store: store.clone(),
+        templates,
+        effects: None,
+        zone,
+        waker: clock.clone(),
+    };
+    let activations = Activations {
+        store: store.clone(),
+        sessions: Arc::new(chat.clone()),
+        teams: Some(teams),
+        admin: admin.clone(),
+        git,
+    };
+    let schedules = Schedules::new(admin, activations).running(clock.clone());
+    (Arc::new(schedules), clock)
+}
+
+fn agents(chat: Chat, fleet: &Fleet, reach: Reach, book: Book) -> [Arc<dyn Module>; 2] {
+    let (book, teams) = (Arc::new(book), fleet.teams());
+    [
         Arc::new(Usage::new(chat.clone(), book.clone(), teams.clone())),
         Arc::new(Agents::new(chat, reach, book, teams)),
-        stops.clone(),
-        Arc::new(fleet),
-    ];
-    (stops, modules)
+    ]
 }
 
 pub fn memory(config: Config, outside: Outside, upstream: Arc<Upstream>) -> Memory {
