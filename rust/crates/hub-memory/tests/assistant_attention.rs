@@ -225,6 +225,14 @@ impl Desk for Sources {
         })
     }
 
+    fn contracts_enabled(&self) -> bool {
+        true
+    }
+
+    fn activities<'a>(&'a self, _: &'a str) -> Reply<'a, Vec<JsValue>, Error> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn jira_enabled(&self) -> bool {
         !self.0.jira_off.load(Ordering::SeqCst)
     }

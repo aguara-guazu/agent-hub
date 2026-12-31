@@ -5,6 +5,7 @@ pub mod attention;
 pub mod cases;
 pub mod clock;
 pub mod context;
+pub mod developer;
 pub mod inbox;
 pub mod jira;
 pub mod model;
@@ -16,6 +17,8 @@ pub mod signal;
 pub mod signals;
 pub mod slack;
 pub mod teams;
+pub mod verify;
+pub mod work;
 
 use std::sync::LazyLock;
 
