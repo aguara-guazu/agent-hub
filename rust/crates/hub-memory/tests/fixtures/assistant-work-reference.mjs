@@ -1,7 +1,22 @@
 // Runs the steps of argv[3] with the microtasks of the 1.0.3 assistants over the memory of argv[2]; prints what each one answers.
 import { readFileSync } from "node:fs"
+import { registerHooks } from "node:module"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+
+// Deliberate difference with 1.0.3: on Windows it compares the root that git writes with `/` to a path with `\\`, and refuses every repository.
+if (process.platform === "win32") {
+  registerHooks({
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context)
+      if (!url.endsWith("/assistants/developer.js")) return loaded
+      const source = String(loaded.source)
+      const root = "(await git(repo, ['rev-parse', '--show-toplevel'], signal)) === repo"
+      if (!source.includes(root)) throw new Error("The root of the repository is compared in another way")
+      return { ...loaded, source: source.replace(root, "(await realpath(await git(repo, ['rev-parse', '--show-toplevel'], signal))) === repo") }
+    },
+  })
+}
 
 const load = (path) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/memory/dist/${path}`).href)
 const { MemoryDatabase } = await load("database.js")
