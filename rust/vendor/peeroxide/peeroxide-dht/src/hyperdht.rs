@@ -2392,7 +2392,7 @@ impl HyperDhtHandle {
         // before we call `puncher.destroy()`.
 
         if let Some(turn) = &turn {
-            turn.punches();
+            turn.punches(true);
         }
         {
             let punch_fut = puncher.punch(&pool, runtime);
@@ -2439,6 +2439,9 @@ impl HyperDhtHandle {
                     }
                     probed = punch_fut.as_mut(), if last_probes.is_none() => {
                         tracing::debug!(probed, "local punch loop completed");
+                        if let (false, Some(turn)) = (probed, &turn) {
+                            turn.punches(false);
+                        }
                         // Node `connect.js`: without a way to probe there is
                         // nothing to wait for, but one that landed already.
                         if !probed && event_rx.is_empty() {

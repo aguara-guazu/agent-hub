@@ -2462,7 +2462,7 @@ impl SwarmActor {
                 tokio::spawn(async move {
                     let turn = turn.flatten();
                     if let Some(turn) = &turn {
-                        turn.punches();
+                        turn.punches(true);
                     }
                     let pool = SocketPool::new("0.0.0.0".into());
                     let probes = async {
@@ -2472,6 +2472,9 @@ impl SwarmActor {
                         };
                         // Without a way to probe, the client's may still land.
                         if !probed {
+                            if let Some(turn) = &turn {
+                                turn.punches(false);
+                            }
                             tokio::time::sleep(PUNCH_WAIT).await;
                         }
                     };
