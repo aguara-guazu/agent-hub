@@ -24,16 +24,28 @@ def observe(args):
     Path(args.out).write_text(json.dumps(records))
 
 
+def asked(sock, token, target, timeout):
+    # The observer may still be starting.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            sock.sendto(token.encode(), target)
+            answer = json.loads(sock.recvfrom(65535)[0])
+            if answer['token'] == token:
+                return answer
+        except (TimeoutError, ConnectionRefusedError):
+            if time.monotonic() > deadline:
+                raise
+
+
 def client(args):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(endpoint(args.bind))
-    sock.settimeout(args.timeout)
+    sock.settimeout(0.3)
     observed = []
     for index, target in enumerate(args.target):
         token = f'probe-{index}-{time.time_ns()}'
-        sock.sendto(token.encode(), endpoint(target))
-        payload, _ = sock.recvfrom(65535)
-        observed.append(json.loads(payload))
+        observed.append(asked(sock, token, endpoint(target), args.timeout))
     Path(args.map_out).write_text(json.dumps({'observed': observed}))
     deadline = time.monotonic() + args.unsolicited_wait
     unsolicited = False
