@@ -2,7 +2,7 @@
 //! `packages/gateway/dist`.
 
 #![cfg(windows)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -17,7 +17,10 @@ async fn a_process_is_told_as_1_0_3_tells_it() {
         waiting.args(["-e", "process.stdin.resume()", text]);
         waiting.stdin(Stdio::piped()).spawn().unwrap()
     };
-    let mut children = [waits("one"), waits("\u{f1}and\u{fa} \"quoted\" \u{1f916}")];
+    let mut children = [waits("one"), waits("two \"quoted\"")];
+    // The answer of PowerShell reaches 1.0.3 in the characters of the console, without these.
+    let accents = "\u{f1}and\u{fa} \u{1f916}";
+    let mut accented = waits(accents);
     let mut gone = Command::new("node").args(["-e", "0"]).spawn().unwrap();
     gone.wait().unwrap();
     let mut pids: Vec<u32> = children.iter().map(std::process::Child::id).collect();
@@ -51,7 +54,11 @@ async fn a_process_is_told_as_1_0_3_tells_it() {
         assert_eq!(found, told, "{pid}");
     }
     assert_eq!(inspect_native_process(gone.id()).await, Inspection::Exited);
-    for child in &mut children {
+    let Inspection::Running(found) = inspect_native_process(accented.id()).await else {
+        panic!("it waits");
+    };
+    assert!(found.command.contains(accents), "{}", found.command);
+    for child in children.iter_mut().chain([&mut accented]) {
         child.kill().unwrap();
         child.wait().unwrap();
     }

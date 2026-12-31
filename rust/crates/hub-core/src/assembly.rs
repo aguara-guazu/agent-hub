@@ -358,7 +358,7 @@ fn schedules(
     let zone: Zone = Arc::new(|| system_zone().name().to_owned());
     let (git, teams) = (Arc::new(InstalledGit), Arc::new(teams.clone()));
     let settings = book.store.clone();
-    let effects: Arc<dyn Effects> = effects.clone();
+    let sending: Arc<dyn Effects> = effects.clone();
     let delegated = Delegated {
         store: store.clone(),
         git: git.clone(),
@@ -371,7 +371,7 @@ fn schedules(
         Arc::new(DailyBrief {
             store: store.clone(),
             zone: zone.clone(),
-            effects: Some(effects.clone()),
+            effects: Some(sending.clone()),
             jira: Some(jira.clone()),
         }),
         Arc::new(DailyClose {
@@ -387,7 +387,7 @@ fn schedules(
         }),
     ]);
     let ports = Ports {
-        effects: Some(effects.clone()),
+        effects: Some(sending.clone()),
         synthesizer: Some(Arc::new(EngineSynthesizer {
             store: store.clone(),
             infer: outside.infer.clone(),
@@ -405,7 +405,7 @@ fn schedules(
     let admin = Admin {
         store: store.clone(),
         templates,
-        effects: Some(effects.clone()),
+        effects: Some(sending.clone()),
         zone,
         waker: clock.clone(),
     };
@@ -416,7 +416,9 @@ fn schedules(
         admin: admin.clone(),
         git,
     };
-    let schedules = Schedules::new(admin, activations).running(clock.clone());
+    let schedules = Schedules::new(admin, activations)
+        .running(clock.clone())
+        .deciding(effects.clone());
     (Arc::new(schedules), clock)
 }
 
