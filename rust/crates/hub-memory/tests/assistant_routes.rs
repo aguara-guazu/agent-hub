@@ -152,8 +152,31 @@ fn steps() -> Vec<Value> {
     steps.push(sql(format!("INSERT INTO assistant_messages(project_id,case_id,role,body,evidence,created_at) VALUES('{ONE}','{CASE}','owner','hola','[]','{AT}')")));
     steps.push(sql(format!("INSERT INTO connectors(id,provider,name,config,project_ids,enabled,updated_at) VALUES('{OTHER}','slack','Canales','{{\"channel_ids\":[\"C11\"]}}','[]',1,'{AT}')")));
 
+    // What a process left halfway, found by the first request.
+    for (row, holder) in [
+        ("r1", "NULL"),
+        ("r2", "999999999"),
+        ("r3", "1"),
+        ("r4", "0"),
+    ] {
+        steps.push(sql(format!("INSERT INTO assistant_work(id,project_id,request_key,role,objective,state,scope,lease_pid,updated_at) VALUES('{row}','{TWO}','{row}','pm','o','running','{{\"version\":0}}',{holder},'{AT}')")));
+        steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,sender_pid,source,evidence,fingerprint,draft,revision,updated_at,notify_after) VALUES('{row}','{TWO}','slack/{row}','slack','Envío {row}',3,'Motivo','sending',{holder},'{{}}','[]','f','',1,'{AT}','{AT}')")));
+    }
+
     let project = format!("/api/assistants/projects/{ONE}");
     let work = format!("/api/assistants/work/{ONE}");
+    steps.push(get("/api/assistants/settings"));
+    // The recovery dates its rows with the wall clock, which would decide their order.
+    for table in ["assistant_work", "assistant_cases"] {
+        steps.push(sql(format!(
+            "UPDATE {table} SET updated_at='{AT}' WHERE id LIKE 'r_'"
+        )));
+    }
+    steps.push(get(format!("/api/assistants/work/{TWO}")));
+    steps.push(get("/api/assistants/inbox?limit=100&state=all"));
+    for table in ["assistant_work", "assistant_cases"] {
+        steps.push(sql(format!("DELETE FROM {table} WHERE id LIKE 'r_'")));
+    }
     steps.extend([
         get("/api/assistants/settings"),
         put("/api/assistants/settings", json!({ "version": 9, "config": {} })),
@@ -213,6 +236,75 @@ fn steps() -> Vec<Value> {
         json!({ "tracking": ONE }),
         sql(format!("INSERT INTO project_archive_state(project_id,archived_at,version) VALUES('{TWO}','{AT}',1)")),
         json!({ "tracking": TWO }),
+    ]);
+    steps.extend(edges());
+    steps
+}
+
+/// What the lists leave out and in which order, and what a module turned off refuses.
+fn edges() -> Vec<Value> {
+    let project = format!("/api/assistants/projects/{ONE}");
+    let work = format!("/api/assistants/work/{ONE}");
+    let chat = format!("{project}/chat");
+    let early = "2026-09-07T09:00:00.000Z";
+    let late = "2026-09-07T11:00:00.000Z";
+    let mut steps = vec![json!({ "off": [], "changed": "connections" })];
+    for (row, at) in [
+        ("55555555-1111-4111-8111-111111111111", early),
+        ("66666666-1111-4111-8111-111111111111", late),
+        ("77777777-1111-4111-8111-111111111111", early),
+    ] {
+        steps.push(sql(format!("INSERT INTO assistant_work(id,project_id,request_key,role,objective,state,scope,updated_at) VALUES('{row}','{ONE}','{row}','pm','o','blocked','{{\"version\":0}}','{at}')")));
+        steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,draft,revision,updated_at,notify_after) VALUES('{row}','{ONE}','pr/{row}','pr','Orden {row}',8,'Motivo','open','{{}}','[]','f','',1,'{at}','{at}')")));
+    }
+    steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,draft,revision,updated_at,notify_after) VALUES('88888888-1111-4111-8111-111111111111','{ONE}','jira/j1','jira','Ticket',9,'Motivo','open','{{\"jira_verification\":\"verified\",\"assignee_account_id\":\"me\"}}','[]','f','',1,'{AT}','{AT}')")));
+    steps.push(sql(format!("UPDATE assistant_profiles SET config=json_set(config,'$.jira_owner','me') WHERE project_id='{ONE}'")));
+    steps.push(sql(format!("INSERT INTO assistant_source_cursors(project_id,source_key,scanned_at) VALUES('{ONE}','jira/verified','2026-09-07T12:55:00.000Z') ON CONFLICT DO UPDATE SET scanned_at=excluded.scanned_at")));
+    // A task of the archived project.
+    steps.push(sql(format!("INSERT INTO assistant_work(id,project_id,request_key,role,objective,state,scope,updated_at) VALUES('99999999-1111-4111-8111-111111111111','{TWO}','99999999-1111-4111-8111-111111111111','pm','o','blocked','{{\"version\":0}}','{late}')")));
+    for (name, provider, enabled, projects) in [
+        ("apagada", "slack", 0, "[]".to_owned()),
+        ("tickets", "jira", 1, "[]".to_owned()),
+        ("ajena", "slack", 1, format!("[\"{TWO}\"]")),
+        ("propia", "slack", 1, format!("[\"{ONE}\"]")),
+    ] {
+        steps.push(sql(format!("INSERT INTO connectors(id,provider,name,config,project_ids,enabled,updated_at) VALUES('{name}','{provider}','{name}','{{\"channel_ids\":[\"C22\"]}}','{projects}',{enabled},'{AT}')")));
+    }
+    steps.push(sql(format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<125) INSERT INTO assistant_messages(project_id,case_id,role,body,evidence,created_at) SELECT '{ONE}',NULL,'owner','mensaje '||i,'[]','{AT}' FROM n")));
+    // Rows dated by the wall clock would be ordered by it, and ties by identifiers drawn at random.
+    steps.push(sql("UPDATE assistant_work SET updated_at='2026-09-07T10:00:00.'||substr('000'||rowid,-3)||'Z' WHERE id NOT LIKE '%-1111-4111-%' OR request_key='k1'".to_owned()));
+    steps.extend([
+        get("/api/assistants/work"),
+        get(&work),
+        get(&project),
+        get(&chat),
+        get("/api/assistants/inbox?limit=100&state=attention"),
+        json!({ "off": ["mcp"], "changed": "mcp" }),
+        get("/api/assistants/inbox?limit=100&state=attention"),
+        json!({ "off": [], "changed": "mcp" }),
+        post("/api/assistants/cases/dismiss", json!({ "ids": ["55555555-1111-4111-8111-111111111111"] })),
+        get("/api/assistants/inbox?limit=100&state=history"),
+        post("/api/assistants/cases/restore", json!({ "ids": ["55555555-1111-4111-8111-111111111111"] })),
+        get("/api/assistants/inbox?limit=100&state=attention"),
+        post("/api/assistants/slack/66666666-1111-4111-8111-111111111111/approve", json!({ "revision": 1 })),
+        post("/api/assistants/chat", json!({ "text": "hola" })),
+        post(
+            format!("/api/assistants/automations/{CASE}/close/compare"),
+            json!({}),
+        ),
+        json!({ "off": ["connections"], "changed": "connections" }),
+        post(&chat, json!({ "text": "hola" })),
+        json!({ "off": ["memory"], "changed": "memory" }),
+        get("/api/assistants/work"),
+        get(&work),
+        get(&chat),
+        json!({ "off": [], "changed": "memory" }),
+        json!({ "off": [], "changed": "connections" }),
+        sql(format!("UPDATE assistant_profiles SET config=json_set(config,'$.active',json('true')) WHERE project_id='{ONE}'")),
+        post(format!("{project}/scan"), json!({})),
+        // A Sunday: only a scan that was asked for runs.
+        json!({ "clock": "2026-09-13T13:00:00.000Z" }),
+        post(format!("{project}/scan"), json!({})),
     ]);
     steps
 }
@@ -507,7 +599,12 @@ async fn the_clock_runs_a_cycle_every_45_seconds() {
     assistants.start();
     begun(&assistants).await;
     assert_eq!(cycles(), 1);
-    elapse(&assistants, 44).await;
+    elapse(&assistants, 20).await;
+    // A second start keeps the clock that is running.
+    assistants.start();
+    begun(&assistants).await;
+    assert_eq!(cycles(), 1);
+    elapse(&assistants, 24).await;
     assert_eq!(cycles(), 1);
     elapse(&assistants, 1).await;
     assert_eq!(cycles(), 2);
