@@ -784,6 +784,7 @@ fn what_changes_while_publishing_stops_a_first_migration() {
 /// and its receipt.
 #[test]
 fn what_changes_while_publishing_leaves_the_published_memory() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases = vec![
         "older_writes",
         "older_opens",

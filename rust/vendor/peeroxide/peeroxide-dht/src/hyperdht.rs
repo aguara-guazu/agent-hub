@@ -1688,6 +1688,7 @@ impl HyperDhtHandle {
         let mut last_err = HyperDhtError::NoRelayNodes;
         let mut relays = VecDeque::from(relays);
         while !relays.is_empty() {
+            let left = relays.len();
             let answered = self
                 .handshake_through(key_pair, remote_public_key, &mut relays)
                 .await;
@@ -1700,6 +1701,8 @@ impl HyperDhtHandle {
             };
             match connected {
                 Ok(conn) => return Ok(conn),
+                // No relay was asked, and none will be: this node has left.
+                Err(e) if relays.len() == left => return Err(e),
                 Err(e) => last_err = e,
             }
         }
