@@ -301,15 +301,20 @@ pub fn parent_id() -> io::Result<u32> {
     parent
 }
 
-/// Name, version and architecture of the system, as Node writes them: `darwin 25.6.0 (arm64)`.
-pub fn system() -> String {
+/// `os.release()`.
+pub fn release() -> String {
     #[cfg(unix)]
-    let release = rustix::system::uname()
+    return rustix::system::uname()
         .release()
         .to_string_lossy()
         .into_owned();
     #[cfg(windows)]
-    let release = win::release();
+    return win::release();
+}
+
+/// Name, version and architecture of the system, as Node writes them: `darwin 25.6.0 (arm64)`.
+pub fn system() -> String {
+    let release = release();
     let name = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",

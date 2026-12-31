@@ -108,6 +108,10 @@ fn run(folder: &Path, probe: &Path, arguments: &[&str]) -> Option<i32> {
     let mut path = vec![tools];
     if cfg!(unix) {
         path.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+    } else {
+        // The identity of a process is asked to PowerShell.
+        let system = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join("System32");
+        path.extend([system.join("WindowsPowerShell/v1.0"), system]);
     }
     command.env_clear().envs(kept).args(arguments);
     for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
@@ -168,6 +172,29 @@ fn the_app_opens_its_page_and_ends_in_order() {
         "opens": null,
         "api": 200,
         "restarted": true,
+        "question": {
+            "seen": { "focused": false, "visible": true },
+            "stopped": true,
+            "closed": [false, true],
+        },
+        "recording": [
+            {
+                "supported": true,
+                "enabled": true,
+                "phase": "idle",
+                "title": null,
+                "startedAt": null,
+                "error": null,
+                "offers": [],
+            },
+            false,
+            "idle",
+            "idle",
+            [],
+            true,
+            "Invalid recording setting",
+            false,
+        ],
     });
     for (name, value) in same.as_object().unwrap() {
         assert_eq!(&found[name], value, "{name}\n{found:#}\n{log}");

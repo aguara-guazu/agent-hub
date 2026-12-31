@@ -1,0 +1,36 @@
+# Installers of the Rust app. The folder comes already built (`--prepackaged`): this only wraps it, with the
+# identity, names and install folder of 1.0.x, so that the updater and the installers replace what is installed.
+appId: io.craftech.agenthub
+productName: Agent Hub
+artifactName: AgentHub-${arch}.${ext}
+copyright: Copyright © 2026 Craftech
+# Nothing of Electron is packed; without a version the packager looks for the module.
+electronVersion: 44.3.0
+npmRebuild: false
+directories:
+  output: release
+  buildResources: packaging
+mac:
+  icon: desktop/assets/icon.icns
+  identity: null
+  target: [dmg]
+win:
+  icon: desktop/assets/icon.ico
+  target: [nsis, zip]
+nsis:
+  oneClick: true
+  perMachine: false
+  allowToChangeInstallationDirectory: false
+  buildUniversalInstaller: false
+  artifactName: AgentHub-Setup-${arch}.${ext}
+  include: packaging/windows/installer.nsh
+linux:
+  syncDesktopName: true
+  icon: desktop/assets/icon.png
+  executableName: agent-hub
+  category: Development
+  synopsis: Un solo hub para los MCP servers y skills de tus agentes
+  target: [deb]
+deb:
+  depends: [libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libasound2 | libasound2t64, libxdo3]
+  recommends: [lsof, libsecret-tools]

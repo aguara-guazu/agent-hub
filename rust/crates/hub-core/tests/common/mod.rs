@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use hub_contracts::ContractError;
-use hub_core::assembly::{self, Absent, Outside};
+use hub_core::assembly::{self, Absent, Here, Outside};
 use hub_core::store::Store;
 use hub_core::upstream::Upstream;
 use hub_fleet::launch::Launcher;
@@ -231,7 +231,14 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
                 env!("CARGO_BIN_EXE_agenthub-core").into(),
                 "cli-host".into(),
             ],
+            readers: None,
         };
-        assembly::memory(config(store), outside, upstream)
+        let here = Here {
+            hostname: "equipo".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            origin: Arc::new(|| "http://127.0.0.1:1".to_owned()),
+            program: "/none/agenthub-core".into(),
+        };
+        assembly::memory(config(store), outside, upstream, here)
     }
 }

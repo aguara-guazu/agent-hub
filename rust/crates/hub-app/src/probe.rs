@@ -3,11 +3,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
-use tauri::WebviewWindow;
+use hub_desktop::modules::transcriptions::{Decision, Question as _};
+use serde_json::{Value, json};
+use tauri::{Manager as _, WebviewWindow};
 
 use crate::facts;
+use crate::question::{self, Texted};
 use crate::shell::Shell;
 
 fn file() -> Option<PathBuf> {
@@ -20,8 +23,9 @@ pub fn run(window: &WebviewWindow) {
     }
 }
 
-/// `keep` writes a value, and `choose` is a choice of the tray.
-pub fn answer(shell: &Arc<Shell>, args: &[Value]) {
+/// `keep` writes a value, `choose` is a choice of the tray, and `question` opens one, answers it
+/// and tells what came of it.
+pub async fn answer(shell: &Arc<Shell>, args: &[Value]) -> Value {
     match args {
         [Value::String(what), Value::String(choice)] if what == "choose" => shell.choose(choice),
         [Value::String(what), value] if what == "keep" => {
@@ -29,6 +33,47 @@ pub fn answer(shell: &Arc<Shell>, args: &[Value]) {
                 let _ = std::fs::write(file.with_extension("json"), value.to_string());
             }
         }
+        [Value::String(what)] if what == "question" => return question(shell).await,
         _ => {}
     }
+    Value::Null
+}
+
+const SOON: Duration = Duration::from_secs(20);
+
+async fn question(shell: &Arc<Shell>) -> Value {
+    let (tell, mut decided) = tokio::sync::mpsc::unbounded_channel();
+    let texted = Texted {
+        title: "¿Seguimos?".to_owned(),
+        body: "<b>Faro</b> & más".to_owned(),
+    };
+    let decide = Box::new(move |decision| {
+        let _ = tell.send(decision == Decision::Stop);
+    });
+    let asked = question::ask(&shell.app, &shell.texts, texted, decide);
+    let is_question = |(label, _): &(String, WebviewWindow)| label.starts_with("question-");
+    let find = || shell.app.webview_windows().into_iter().find(is_question);
+    let began = Instant::now();
+    let mut seen = Value::Null;
+    let mut stopped = None;
+    while began.elapsed() < SOON && stopped.is_none() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let Some((_, window)) = find() else { continue };
+        seen = json!({
+            "focused": window.is_focused().ok(),
+            "visible": window.is_visible().ok(),
+        });
+        // The page writes what it shows in its title, which is all that is read from here.
+        let _ = window.eval(
+            "if (document.getElementById('stop')?.textContent) {
+               document.title = [...document.querySelectorAll('h1, p, a')].map(it => it.textContent).join('|')
+               document.getElementById('stop').click()
+             }",
+        );
+        stopped = decided.try_recv().ok();
+    }
+    let before = asked.is_closed();
+    drop(asked);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    json!({ "seen": seen, "stopped": stopped, "closed": [before, find().is_none()] })
 }

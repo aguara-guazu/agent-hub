@@ -306,5 +306,6 @@ async fn the_writings_of_jira_are_made_as_1_0_3() {
         different.len(),
         shown.join("\n")
     );
-    std::fs::remove_dir_all(base).unwrap();
+    // Windows keeps the files of a database that is still closing.
+    let _ = std::fs::remove_dir_all(base);
 }

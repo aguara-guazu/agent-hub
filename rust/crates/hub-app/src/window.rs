@@ -40,7 +40,12 @@ pub fn is_own(console: &Url, target: &Url) -> bool {
 
 fn script() -> String {
     let platform = hub_desktop::clients::Platform::current().name();
-    include_str!("bridge.js").replace("__PLATFORM__", platform)
+    let bridge = include_str!("bridge.js").replace("__PLATFORM__", platform);
+    if cfg!(target_os = "linux") {
+        format!("{bridge}\n{}", include_str!("keys.js"))
+    } else {
+        bridge
+    }
 }
 
 /// The window of the interface, hidden until its first page is ready.

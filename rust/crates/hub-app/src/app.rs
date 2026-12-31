@@ -92,13 +92,7 @@ fn chosen(shell: &Arc<Shell>, id: &str) {
 
 #[cfg(target_os = "macos")]
 fn chosen(shell: &Arc<Shell>, id: &str) {
-    match (id, shell.window()) {
-        ("reload", Some(window)) => {
-            let _ = window.reload();
-        }
-        ("zoom-reset" | "zoom-in" | "zoom-out", Some(window)) => shell.zoom(&window, id),
-        _ => shell.choose(id),
-    }
+    shell.press(id);
 }
 
 fn open(app: &mut tauri::App, facts: Facts) -> Result<(), Box<dyn std::error::Error>> {
@@ -156,7 +150,8 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
         let mut hasher = DefaultHasher::new();
         facts.state_dir.hash(&mut hasher);
         let identifier = &mut context.config_mut().identifier;
-        *identifier = format!("{identifier}.{:016x}", hasher.finish());
+        // On Linux this names a D-Bus service, whose parts never start with a digit.
+        *identifier = format!("{identifier}.s{:016x}", hasher.finish());
     }
     let shortcut = tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, event| {
         if event.state() == ShortcutState::Pressed

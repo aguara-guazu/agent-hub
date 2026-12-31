@@ -50,9 +50,9 @@ jobs:
         working-directory: rust
       - run: cargo fmt --check
         working-directory: rust
-      - run: cargo clippy --workspace --exclude hub-app --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --workspace --exclude hub-app --exclude hub-capture --all-targets --all-features --locked -- -D warnings
         working-directory: rust
-      - run: cargo test --workspace --exclude hub-app --all-features --locked --no-fail-fast
+      - run: cargo test --workspace --exclude hub-app --exclude hub-capture --all-features --locked --no-fail-fast
         if: ${{ !cancelled() }}
         working-directory: rust
       # The vendored peer-to-peer stack is its own workspace.
@@ -73,7 +73,7 @@ jobs:
           HUB_REF_RUNNER: node
           REPO: ${{ github.workspace }}
 
-  # The app with its window, which needs the web view and the screen of each system.
+  # The app with its window, which needs the web view, the screen and the sound of each system.
   app:
     strategy:
       fail-fast: false
@@ -96,16 +96,16 @@ jobs:
       - run: npm run build
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev xvfb dbus-x11
+          sudo apt-get install -y --no-install-recommends libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev xvfb dbus-x11
         if: ${{ runner.os == 'Linux' }}
       - run: rustup toolchain install
         working-directory: rust
-      - run: cargo clippy -p hub-app --all-targets --locked -- -D warnings
+      - run: cargo clippy -p hub-app -p hub-capture --all-targets --locked -- -D warnings
         working-directory: rust
       - run: cargo build -p hub-app -p hub-core -p hub-daemon --bins --locked
         if: ${{ !cancelled() }}
         working-directory: rust
-      - run: cargo test -p hub-app --locked
+      - run: cargo test -p hub-app -p hub-capture --locked
         if: ${{ !cancelled() }}
         working-directory: rust
       - run: cargo test -p hub-app --locked --test app -- --ignored --nocapture

@@ -67,7 +67,14 @@ impl Facts {
         let resources = if cfg!(target_os = "macos") {
             binaries.with_file_name("Resources")
         } else {
-            binaries.join("resources")
+            // An AppImage has the usual folders of Linux inside.
+            let beside = binaries.join("resources");
+            let shared = binaries.join("../lib").join(APP_NAME);
+            if cfg!(target_os = "linux") && !beside.is_dir() {
+                shared
+            } else {
+                beside
+            }
         };
         Ok(Self {
             arguments,
@@ -81,6 +88,11 @@ impl Facts {
             started,
             resources,
         })
+    }
+
+    /// The memory of the core.
+    pub fn memory_dir(&self) -> PathBuf {
+        folder("AGENTHUB_MEMORY_DIR").unwrap_or_else(|| self.state_dir.join("memory"))
     }
 
     pub fn argument(&self, name: &str) -> bool {
@@ -138,7 +150,7 @@ impl Facts {
                 "x86_64" => "x64".to_owned(),
                 other => other.to_owned(),
             },
-            release: crate::system::release(),
+            release: hub_gateway::platform::release(),
             started: self.started,
         }
     }

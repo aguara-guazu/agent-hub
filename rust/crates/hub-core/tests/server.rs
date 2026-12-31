@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{Folder, item, items, plain, saved, steps};
 use hmac::{Hmac, Mac};
 use hub_core::store::Store;
@@ -1760,6 +1762,8 @@ fn both_servers_keep_the_assistants() {
     ]);
     asked.extend(everything());
     asked.push(kept);
+    let is_chosen = |step: &Value| step[0].as_str().unwrap().starts_with("SQL INSERT");
+    let chosen = asked.iter().position(is_chosen).unwrap();
     let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
     let asked = JsValue::Array(asked);
     let run = |server: Command, name: &str| {
@@ -1792,6 +1796,13 @@ fn both_servers_keep_the_assistants() {
             .iter()
             .map(|answer| moments.replace_all(answer, "MOMENT"));
         let mut seen: Vec<String> = seen.collect();
+        // Until there is a model, the projects without one are counted as their cycles go by.
+        let without =
+            Regex::new(r#""model":\{"gap":(null,"projects":0|"disabled","projects":[12])\}"#);
+        let without = without.unwrap();
+        for answer in &mut seen[..chosen] {
+            *answer = without.replace_all(answer, "\"model\":\"MOMENT\"");
+        }
         let told = std::fs::read_to_string(folder.0.join("told")).unwrap_or_default();
         seen.push(format!("{} turns", told.lines().count()));
         seen
@@ -1812,6 +1823,401 @@ fn both_servers_keep_the_assistants() {
     let different = compare(&asked, ours, theirs, false);
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// What the tests of the turns of an assistant have in common.
+fn node_says(script: &str) -> String {
+    let asked = Command::new("node").args(["-p", script]).output().unwrap();
+    String::from_utf8(asked.stdout).unwrap().trim().to_owned()
+}
+
+/// Puts `turn-cli.mjs` where the hub looks for Claude Code: a script of its own, and on Windows the
+/// one of its npm package.
+fn stand_in_claude(temporary: &Path) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let script = std::fs::read_to_string(fixtures.join("turn-cli.mjs")).unwrap();
+    let node = node_says("process.execPath");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let claude = temporary.join("claude");
+        std::fs::write(&claude, format!("#!{node}\n{script}")).unwrap();
+        std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(temporary.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        for program in ["codex", "kiro-cli"] {
+            stand_in(&temporary.join(program));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = node;
+        let package = temporary.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("cli.js"), script).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    }
+}
+
+/// The program, which on Windows finds `node` after the stand-ins to run their scripts.
+fn with_node(command: &mut Command, temporary: &Path) {
+    if !cfg!(windows) {
+        return;
+    }
+    let node = PathBuf::from(node_says("process.execPath"));
+    let root = std::env::var_os("SystemRoot").unwrap_or_default();
+    let shell = Path::new(&root).join("System32/WindowsPowerShell/v1.0");
+    let folders = [temporary, node.parent().unwrap(), &shell];
+    command.env("PATH", std::env::join_paths(folders).unwrap());
+}
+
+/// A turn of an assistant that reaches its teams and reads the catalog through the hub, and the
+/// contracts it verifies in a server of Notion.
+#[test]
+fn both_servers_give_a_turn_its_teams_and_contracts() {
+    let pages = Folder::new("turns-pages");
+    console(&pages.0);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let computer = node_says("require('node:os').hostname()");
+    let node = node_says("process.execPath");
+    let module = |name: &str, on: bool| {
+        person(
+            &format!("PUT /api/modules/{name}"),
+            json!({ "enabled": on }),
+        )
+    };
+    let says = || {
+        person(
+            "POST /api/assistants/projects/{{faro}}/chat",
+            json!({ "text": "PRUEBA" }),
+        )
+    };
+    // The key of the last turn, once it ended.
+    let again = || {
+        let body = json!({ "operation": "list" });
+        json!(["POST /api/assistants/teams/call", body, { "as": "turn" }])
+    };
+    let server = |slug: &str, address: &str| {
+        let body =
+            json!({ "slug": slug, "display_name": slug, "transport": "http", "url": address });
+        json!(["POST /api/catalog/servers", body, { "as": "owner", "save": { slug: "/id" } }])
+    };
+    let probe = |slug: &str| {
+        person(
+            &format!("POST /api/catalog/servers/{{{{{slug}}}}}/probe"),
+            Value::Null,
+        )
+    };
+    let made = json!({ "kind": "project", "title": "Faro", "data": {} });
+    let profile = json!({ "active": true, "roles": ["secretary"], "repository": "" });
+    let notion = json!({ "database": "collection://aaaaaaaa-1111-4111-8111-111111111111", "areas": ["DevOps"] });
+    let settings = json!({ "notion_contracts": notion });
+    let contracts = "SELECT data->'$.notion_contracts' FROM entities WHERE kind='project'";
+    let mut asked = vec![
+        json!(["POST /api/memory/call", { "operation": "create_entity", "input": made }, { "as": "owner", "save": { "faro": "/id" } }]),
+        person(
+            "PUT /api/assistants/projects/{{faro}}",
+            json!({ "version": 0, "config": profile }),
+        ),
+        person(
+            "PUT /api/assistants/settings",
+            json!({ "version": 0, "config": settings }),
+        ),
+        // The one of the starter catalog, moved to the synthetic server before it is used.
+        json!(["NOTION", null]),
+        person(
+            "PATCH /api/catalog/servers/{{notion}}",
+            json!({ "url": "{{notion_server}}", "auth": "none" }),
+        ),
+        probe("notion"),
+        person("POST /api/assistants/scan", json!({})),
+        json!([
+            "WAIT SELECT count(*) FROM entities WHERE data->>'$.notion_contracts.status'='verified'",
+            null
+        ]),
+        json!([format!("ROWS {contracts}"), null]),
+        json!([
+            "SQL INSERT INTO settings(key,value) VALUES('ai','{\"extraction\":\"claude_code\",\"extraction_model\":\"m1\",\"remote_processing_enabled\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            null
+        ]),
+        json!(["POST /api/machines/enroll", { "hostname": computer, "os": "darwin", "daemon_version": "1.0.3" }, { "as": "owner", "save": { "daemon": "/token", "machine": "/machine/id" } }]),
+        json!(["POST /api/machines/{{machine}}/agents", { "agents": [{ "cli_kind": "claude_code", "cli_version": "2.1", "config_path": "/h/.claude.json" }] }, { "as": "daemon" }]),
+        // Another server of this computer is no source of read tools.
+        server("other", "{{notion_server}}"),
+        probe("other"),
+        says(),
+        json!(["KEY", null]),
+        again(),
+        says(),
+        json!(["KEY", null]),
+    ];
+    for name in ["assistants", "agents", "mcp", "memory"] {
+        asked.extend([module(name, false), again(), says(), module(name, true)]);
+        asked.extend([says(), json!(["KEY", null]), again()]);
+    }
+    let asked: Vec<JsValue> = asked.iter().map(JsValue::from).collect();
+    let run = |server: Command, name: &str| {
+        let folder = Folder::new(name);
+        let temporary = folder.0.join("tmp");
+        std::fs::create_dir_all(&temporary).unwrap();
+        stand_in_claude(&temporary);
+        let record = folder.0.join("notion-calls");
+        let mut notion = Command::new(&node);
+        notion.arg(fixtures.join("notion.mjs")).arg(&record);
+        let mut notion = Atlassian(notion.stdout(Stdio::piped()).spawn().unwrap());
+        let mut listening = String::new();
+        let output = notion.0.stdout.take().unwrap();
+        BufReader::new(output).read_line(&mut listening).unwrap();
+        let listening = format!("127.0.0.1:{}", listening.trim());
+
+        let port = free_port();
+        let mut command = Program::command(server, &folder.0, &pages.0, port);
+        command.env(
+            "AGENTHUB_OAUTH_REDIRECT_URL",
+            format!("http://127.0.0.1:{port}/oauth/callback"),
+        );
+        with_node(&mut command, &temporary);
+        let program = Program::attending(command, port);
+        let mut side = Side::new(port, &folder.0);
+        side.enter();
+        let address = format!("http://{listening}/mcp");
+        side.saved.insert("notion_server".to_owned(), address);
+        side.saved.insert("turn".to_owned(), "none".to_owned());
+        side.person.push((listening, "NOTION"));
+        let mut seen: Vec<String> = Vec::new();
+        for step in &asked {
+            if string(Some(item(step, 0))).as_deref() == Some("NOTION") {
+                let list = r#"["GET /api/catalog/servers",null,{"as":"owner"}]"#;
+                let list = side.ask(&parse(list).unwrap());
+                let list = parse(list.rsplit_once('\n').unwrap().1).unwrap();
+                let is_notion =
+                    |server: &&JsValue| string(server.get("slug")).as_deref() == Some("notion");
+                let notion = items(&list).iter().find(is_notion).unwrap();
+                let id = string(notion.get("id")).unwrap();
+                side.saved.insert("notion".to_owned(), id);
+                seen.push("NOTION".to_owned());
+            } else if string(Some(item(step, 0))).as_deref() == Some("KEY") {
+                let kept = std::fs::read_to_string(folder.0.join("kept.json"));
+                let kept = parse(&kept.unwrap()).unwrap();
+                let token = string(kept.get("token")).unwrap();
+                side.saved.insert("turn".to_owned(), token);
+                seen.push("KEY".to_owned());
+            } else {
+                seen.push(side.ask(step));
+            }
+        }
+        program.leave();
+        let told = std::fs::read_to_string(folder.0.join("told")).unwrap();
+        let calls = std::fs::read_to_string(&record).unwrap();
+        (seen, told, calls)
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "turns-theirs"));
+        (run(ours(), "turns-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("TURNS_TRACE") {
+        let steps = asked.iter().map(stringify);
+        let lines = steps.zip(ours.0.iter().zip(&theirs.0));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        let mut trace: String = lines.collect();
+        trace.push_str(&format!("== told\n{}--\n{}", ours.1, theirs.1));
+        trace.push_str(&format!("== calls\n{}--\n{}", ours.2, theirs.2));
+        std::fs::write(kept, trace).unwrap();
+    }
+    let turns: Vec<String> = theirs.1.lines().map(str::to_owned).collect();
+    let formed = turns
+        .iter()
+        .filter(|turn| turn.contains("\"tools\":[{"))
+        .count();
+    assert!(formed > 2, "{turns:?}");
+    assert!(
+        turns.iter().any(|turn| turn.contains("mcp__hub__")),
+        "{turns:?}"
+    );
+    assert!(
+        theirs.2.contains("notion-query-data-sources"),
+        "{}",
+        theirs.2
+    );
+    let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(plain(lines(&ours.1), false), plain(lines(&theirs.1), false));
+    assert_eq!(lines(&ours.2), lines(&theirs.2));
+    let asked = JsValue::Array(asked);
+    let different = compare(&asked, ours.0, theirs.0, false);
+    let count = different.len();
+    assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
+}
+
+/// What each stand-in answers when it is asked for its models.
+#[cfg(unix)]
+fn known_programs() -> Value {
+    let claude = json!([{ "value": "opus", "displayName": "Opus", "supportedEffortLevels": ["low", "high"] }]);
+    let listed = json!({ "type": "control_response", "response": { "request_id": "models", "subtype": "success", "response": { "models": claude } } });
+    let codex = json!([{ "model": "gpt", "displayName": "GPT", "isDefault": true, "supportedReasoningEfforts": [{ "reasoningEffort": "low" }] }]);
+    let kiro = json!([{ "id": "model", "currentValue": "auto", "options": [{ "value": "auto", "name": "Auto" }] }]);
+    let answered =
+        |id: u8, result: Value| json!([{ "jsonrpc": "2.0", "id": id, "result": result }]);
+    json!({
+        "claude": [{ "when": "--input-format", "talk": [["initialize", [listed]]] }],
+        "codex": [{ "when": "app-server", "talk": [
+            ["\"initialize\"", [{ "id": 0, "result": {} }]],
+            ["model/list", [{ "id": 1, "result": { "data": codex, "nextCursor": null } }]],
+        ] }],
+        "kiro-cli": [
+            { "when": "acp", "talk": [
+                ["\"initialize\"", answered(0, json!({ "protocolVersion": 1 }))],
+                ["session/new", answered(1, json!({ "sessionId": "sess_1", "configOptions": kiro }))],
+            ] },
+            { "when": "--list-models", "out": [{ "models": [{ "model_id": "auto", "model_name": "Auto" }] }] },
+        ],
+    })
+}
+
+/// The program without the ones of the person: macOS refuses to start anything of Homebrew, of
+/// `/usr/local` or the keychain, but `node`. 1.0.3 looks at processes with `ps`, which has another
+/// owner and so only starts outside a sandbox. Elsewhere the stand-ins come first in the `PATH`.
+#[cfg(unix)]
+fn confined(server: Command) -> Command {
+    if !cfg!(target_os = "macos") {
+        return server;
+    }
+    let node = std::fs::canonicalize(node_says("process.execPath")).unwrap();
+    let profile = format!(
+        "(version 1)(allow default)(deny process-exec* (subpath \"/opt/homebrew\") (subpath \
+         \"/usr/local\") (literal \"/usr/bin/security\"))(allow process-exec* (literal \"{}\"))\
+         (allow process-exec (literal \"/bin/ps\") (with no-sandbox))",
+        node.display()
+    );
+    let mut confined = Command::new("/usr/bin/sandbox-exec");
+    let program = match server.get_program() == std::ffi::OsStr::new(&node_says("process.execPath"))
+    {
+        true => node.into_os_string(),
+        false => server.get_program().to_owned(),
+    };
+    confined.arg("-p").arg(profile).arg(program);
+    confined.args(server.get_args());
+    confined
+}
+
+/// A turn that asks the catalog, plans a team over a repository, launches it and closes it, with
+/// stand-ins of the programs of the agents.
+#[cfg(unix)]
+#[test]
+fn both_servers_form_a_team_from_a_turn() {
+    let pages = Folder::new("team-pages");
+    console(&pages.0);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let worker = fixtures.join("worker.mjs");
+    let run = |server: Command, name: &str| {
+        let folder = Folder::new(name);
+        let folder_path = std::fs::canonicalize(&folder.0).unwrap();
+        let temporary = folder_path.join("tmp");
+        let fake = folder_path.join("fake");
+        let repository = folder_path.join("repository");
+        for made in [&temporary, &fake, &repository] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        stand_in_claude(&temporary);
+        // Asked for its models, each program is `engine.mjs`; for what a member needs, `worker.mjs`.
+        let node = node_says("process.execPath");
+        let engine = fixtures.join("engine.mjs");
+        for program in ["codex", "kiro-cli"] {
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--version*|*--help*|*generate-json-schema*|*auth*) exec \
+                 '{node}' '{}' {program} \"$@\" ;;\nesac\nexec '{node}' '{}' {program} \"$@\"\n",
+                worker.display(),
+                engine.display()
+            );
+            std::fs::write(temporary.join(program), script).unwrap();
+        }
+        let script = serde_json::to_vec(&known_programs()).unwrap();
+        std::fs::write(fake.join("script.json"), script).unwrap();
+        let git = |asked: &[&str]| {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(&repository).env("GIT_CONFIG_GLOBAL", "");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+            let done = git.args(asked).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "uno"]);
+
+        let port = free_port();
+        let mut command = Program::command(confined(server), &folder_path, &pages.0, port);
+        let path = format!("{}:/usr/bin:/bin", temporary.display());
+        command
+            .env("PATH", path)
+            .env("FAKE_DIR", &fake)
+            .env("FAKE_WORKER", &worker)
+            .env("FAKE_ENGINE", &engine)
+            .env("STAND_IN", &fake)
+            .env(
+                "AGENTHUB_OAUTH_REDIRECT_URL",
+                format!("http://127.0.0.1:{port}/oauth/callback"),
+            );
+        let program = Program::attending(command, port);
+        let mut side = Side::new(port, &folder_path);
+        side.enter();
+        let made = json!({ "kind": "project", "title": "Faro", "data": {} });
+        let profile = json!({ "active": true, "roles": ["secretary"], "repository": repository });
+        let asked = [
+            json!(["POST /api/memory/call", { "operation": "create_entity", "input": made }, { "as": "owner", "save": { "faro": "/id" } }]),
+            person(
+                "PUT /api/assistants/projects/{{faro}}",
+                json!({ "version": 0, "config": profile }),
+            ),
+            json!([
+                "SQL INSERT INTO settings(key,value) VALUES('ai','{\"extraction\":\"claude_code\",\"extraction_model\":\"m1\",\"remote_processing_enabled\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                null
+            ]),
+            person(
+                "POST /api/assistants/projects/{{faro}}/chat",
+                json!({ "text": "PRUEBA EQUIPO" }),
+            ),
+        ];
+        let seen: Vec<String> = asked
+            .iter()
+            .map(|step| side.ask(&JsValue::from(step)))
+            .collect();
+        program.leave();
+        let told = std::fs::read_to_string(folder_path.join("told")).unwrap_or_default();
+        // The ids of the workspaces have the path inside.
+        let workspace = Regex::new(r"(?<=virtual:)[\w-]{20,}").unwrap();
+        let told = workspace.replace_all_with(&told, |found| {
+            let path = URL_SAFE_NO_PAD.decode(&told[found.range()]).unwrap();
+            String::from_utf8(path).unwrap()
+        });
+        let told = told.replace(folder_path.to_str().unwrap(), "FOLDER");
+        let logs: Vec<String> = std::fs::read_dir(&fake)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        (seen, told, logs)
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "team-theirs"));
+        (run(ours(), "team-ours"), theirs.join().unwrap())
+    });
+    if let Ok(kept) = std::env::var("TEAM_TRACE") {
+        let trace = format!(
+            "{}\n--\n{}\n== told\n{}--\n{}== files\n{:?}\n{:?}",
+            ours.0.join("\n"),
+            theirs.0.join("\n"),
+            ours.1,
+            theirs.1,
+            ours.2,
+            theirs.2
+        );
+        std::fs::write(kept, trace).unwrap();
+    }
+    let states = theirs.1.matches(r#"\"state\":\"launched\""#).count();
+    assert!(states > 0, "nothing was launched: {}", theirs.1);
+    // The member of the team was started on both sides.
+    for (_, _, files) in [&ours, &theirs] {
+        assert!(files.iter().any(|name| name == "claude.begun"), "{files:?}");
+    }
+    let lines = |text: &str| plain(text.lines().map(str::to_owned), false);
+    assert_eq!(lines(&ours.1), lines(&theirs.1));
 }
 
 /// What the programs of the computer tell of their quota and of what they used, who reads it, and

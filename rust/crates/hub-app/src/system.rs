@@ -36,18 +36,6 @@ pub fn account_home() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
-/// `os.release()`.
-#[cfg(unix)]
-pub fn release() -> String {
-    let name = rustix::system::uname();
-    name.release().to_string_lossy().into_owned()
-}
-
-#[cfg(windows)]
-pub fn release() -> String {
-    hub_gateway::platform::release()
-}
-
 /// To the clipboard of the system.
 #[cfg(not(target_os = "linux"))]
 pub fn copy(text: &str) {

@@ -75,10 +75,7 @@ async fn answer(shell: &Arc<Shell>, name: &str, args: &[Value]) -> Result<Value,
         }
         "getLanguage" => shell.preference.chosen().into(),
         "setLanguage" => {
-            let log: hub_desktop::Log = {
-                let shell = shell.clone();
-                Arc::new(move |line| shell.log(line))
-            };
+            let log = shell.logger();
             let chosen = shell.preference.choose(text(args, 0), &shell.texts, &log);
             shell.redraw();
             chosen.into()
@@ -142,11 +139,38 @@ async fn answer(shell: &Arc<Shell>, name: &str, args: &[Value]) -> Result<Value,
             downloads::write(url, token.expose(), &place).await?;
             Value::Null
         }
-        #[cfg(debug_assertions)]
-        "probe" => {
-            crate::probe::answer(shell, args);
+        #[cfg(target_os = "linux")]
+        "press" => {
+            shell.press(text(args, 0));
             Value::Null
         }
+        name if name.contains("Recording") => recording(shell, name, args).await?,
+        #[cfg(debug_assertions)]
+        "probe" => crate::probe::answer(shell, args).await,
         _ => return Err(format!("unknown call: {name}")),
     })
+}
+
+/// The interface gets how the recordings are after each call.
+async fn recording(shell: &Shell, name: &str, args: &[Value]) -> Result<Value, String> {
+    let recordings = shell.recordings().ok_or("the app is still opening")?;
+    let status = match name {
+        "getRecordingStatus" => recordings.status().await,
+        "setRecordingEnabled" => {
+            let Some(Value::Bool(enabled)) = args.first() else {
+                return Err("Invalid recording setting".to_owned());
+            };
+            recordings.enable(*enabled).await?;
+            return Ok(Value::Null);
+        }
+        "startRecording" => recordings.record_offer(text(args, 0)).await,
+        "stopRecording" => recordings.stop().await,
+        "dismissRecordingOffer" => recordings.dismiss(text(args, 0)),
+        "chooseRecordingCalendar" => {
+            let key = args.get(1).and_then(Value::as_str);
+            recordings.choose_calendar(text(args, 0), key)
+        }
+        _ => return Err(format!("unknown call: {name}")),
+    };
+    serde_json::to_value(status).map_err(|error| error.to_string())
 }

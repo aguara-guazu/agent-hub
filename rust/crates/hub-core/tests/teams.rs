@@ -2205,6 +2205,7 @@ fn who_leads_changes_while_a_stop_waits() {
             of_stop("status", json!({})),
             asks_stop(4, "update"),
             past("deadline_at"),
+            reaches("postponed"),
             of_stop("status", json!({})),
             json!(["rows", NOTICES]),
         ]);

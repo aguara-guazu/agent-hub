@@ -18,7 +18,7 @@ use hub_store::snapshot::SnapshotOptions;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::assembly::{self, Outside};
+use crate::assembly::{self, Here, Outside};
 use crate::hub::{Config, Hub};
 use crate::server::Options;
 use crate::server::running::{Background, Running};
@@ -240,6 +240,17 @@ pub async fn start(
         log: Arc::new(Log::new(&logs.join("core.log"))),
     };
     let arrival = settings.arrival;
+    let listening = Arc::new(OnceLock::<String>::new());
+    let here = Here {
+        hostname: host_name(),
+        base_url: base.clone(),
+        origin: {
+            let (listening, host) = (listening.clone(), settings.host.clone());
+            let expected = format!("http://{host}:{}", settings.port);
+            Arc::new(move || listening.get().unwrap_or(&expected).clone())
+        },
+        program: std::env::current_exe().map_err(|error| error.to_string())?,
+    };
     let hub = Hub::open(config, |store, upstream| {
         let config = service::Config {
             directory: memory,
@@ -255,7 +266,7 @@ pub async fn start(
             engines,
             arrival,
         };
-        assembly::memory(config, outside, upstream)
+        assembly::memory(config, outside, upstream, here)
     });
     let hub = hub.map_err(|error| error.to_string())?;
     hub.stock(settings.starter)
@@ -266,6 +277,8 @@ pub async fn start(
         Some(listener) => listener,
         None => listen(&settings.host, settings.port).await?,
     };
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let _ = listening.set(format!("http://{address}"));
     let options = Options {
         console: settings.console.filter(|console| console.is_dir()),
         origins: settings.origins,
