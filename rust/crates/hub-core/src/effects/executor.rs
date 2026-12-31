@@ -29,6 +29,8 @@ pub struct Outcome {
     pub state: &'static str,
     pub remote_ref: Option<String>,
     pub error_code: Option<String>,
+    /// Kept with the receipt and never told.
+    pub result_digest: Option<String>,
 }
 
 impl Outcome {
@@ -37,6 +39,7 @@ impl Outcome {
             state: SUCCEEDED,
             remote_ref: Some(remote_ref),
             error_code: None,
+            result_digest: None,
         }
     }
 
@@ -45,6 +48,7 @@ impl Outcome {
             state: REJECTED,
             remote_ref: None,
             error_code: Some(code.to_owned()),
+            result_digest: None,
         }
     }
 
@@ -53,6 +57,7 @@ impl Outcome {
             state: UNCERTAIN,
             remote_ref: None,
             error_code: Some(code.to_owned()),
+            result_digest: None,
         }
     }
 }
@@ -238,7 +243,7 @@ impl Executor {
         let completion = Completion {
             state: outcome.state.to_owned(),
             remote_ref: outcome.remote_ref.clone(),
-            result_digest: None,
+            result_digest: outcome.result_digest.clone(),
             error_code: outcome.error_code.clone(),
         };
         match store.complete_intent(intent_id, generation, &completion)? {
@@ -269,6 +274,7 @@ impl Executor {
                 state,
                 remote_ref: filled(intent.remote_ref),
                 error_code: filled(intent.error_code),
+                result_digest: None,
             });
         }
         let Some(adapter) = self.adapter(&intent.kind) else {
