@@ -130,6 +130,15 @@ fn loudness(sound: &[f32]) -> f32 {
     (sound.iter().map(|it| it * it).sum::<f32>() / sound.len() as f32).sqrt()
 }
 
+/// Without its silences and their edges: a busy computer may hold the thread that plays, and what
+/// is left of the tone in a silence goes through zero too.
+fn sounding(sound: &[f32]) -> Vec<f32> {
+    let pieces: Vec<&[f32]> = sound.chunks(480).collect();
+    let around = pieces.windows(3);
+    let inside = around.filter(|some| some.iter().all(|piece| loudness(piece) > 0.15));
+    inside.flat_map(|some| some[1].to_vec()).collect()
+}
+
 /// How many times each second the sound goes up through zero.
 fn pitch(sound: &[f32]) -> usize {
     let crossed = |pair: &&[f32]| pair[0] < 0.0 && pair[1] >= 0.0;
@@ -181,7 +190,8 @@ async fn both_tracks_are_written_as_they_sound() {
         assert_eq!(times, expected);
         let lasted = sound.len() as f64 / OPUS as f64;
         assert!((5.4..6.5).contains(&lasted), "{track:?}: {lasted}");
-        let heard = &sound[OPUS / 2..OPUS * 3 / 2];
+        let heard = &sounding(&sound[OPUS / 2..OPUS * 3 / 2]);
+        assert!(heard.len() > OPUS / 2, "{}", heard.len());
         assert!((435..=445).contains(&pitch(heard)), "{}", pitch(heard));
         assert!(
             (loudness(heard) - 0.212).abs() < 0.02,
@@ -341,7 +351,8 @@ async fn a_device_that_goes_away_is_opened_again() {
     drop(told);
     let (mic, _) = decoded(&notes.file(Track::Mic));
     assert!(loudness(&mic[OPUS * 6 / 10..OPUS * 8 / 10]) < 0.001);
-    let later = &mic[OPUS * 14 / 10..OPUS * 22 / 10];
+    let later = &sounding(&mic[OPUS * 9 / 10..]);
+    assert!(later.len() > OPUS / 2, "{}", later.len());
     assert!((435..=445).contains(&pitch(later)), "{}", pitch(later));
     // What came before the end is kept.
     let (system, _) = decoded(&notes.file(Track::System));
