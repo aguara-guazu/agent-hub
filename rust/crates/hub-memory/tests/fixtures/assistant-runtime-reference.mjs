@@ -16,6 +16,7 @@ globalThis.Date = class extends Real {
 const load = (path) => import(pathToFileURL(`${process.env.REPOSITORY}/packages/memory/dist/${path}`).href)
 const { MemoryDatabase } = await load("database.js")
 const { Resident } = await load("assistants/runtime.js")
+const { overviewChat } = await load("assistants/overview.js")
 const { MemoryError } = await load("contracts.js")
 
 const [, , directory, steps] = process.argv
@@ -27,18 +28,25 @@ let script = {}
 let calls = []
 const call = (name, value) => calls.push([name, value])
 const model = {
-  async run(role, project, config, prompt, input, schema, remoteAllowed) {
-    call("model", { role, project, prompt, input, remoteAllowed })
-    const answer = input.objective === undefined ? script.assessment : script.work
+  async run(role, project, config, prompt, input, schema, remoteAllowed, ...rest) {
+    const asked = { role, project, prompt, input, remoteAllowed }
+    const talking = /^(Respondé directamente|Respondé en el idioma|Contestá al dueño)/.test(prompt)
+    if (talking) {
+      asked.conversation = rest[1]?.conversation ?? null
+      asked.team = rest[1]?.team ?? true
+    }
+    call("model", asked)
+    const answer = talking ? script.chat : input.objective === undefined ? script.assessment : script.work
     if (!answer) throw new Error("sin respuesta")
     return answer
   },
-  async external() { return false },
+  async external() { return !!script.external },
   async gap() { return script.gap ?? null },
 }
-const lookup = async (project) => {
-  call("lookup", { project })
-  return []
+const lookup = async (project, query, exclude = {}) => {
+  const { jira, ...rest } = exclude
+  call("lookup", { project, query, ...rest, ...(jira ? { jira } : {}) })
+  return structuredClone(script.memory ?? [])
 }
 const access = async (project, watch) => {
   call("channel", { project, channel: watch.channel })
@@ -55,7 +63,11 @@ const access = async (project, watch) => {
       if (read.fail) throw new Error(read.fail)
       return structuredClone(read)
     },
-    async send() { throw new Error("sin envíos") },
+    async send() {
+      call("send", {})
+      if (!script.receipt) throw new Error("sin envíos")
+      return script.receipt
+    },
   }
 }
 const reader = async (query, take) => {
@@ -74,6 +86,14 @@ const resident = new Resident(
   async (project, issues) => call("mirror", { project, keys: issues.map((issue) => issue.key) }),
 )
 
+async function found(table, column, value) {
+  if (!value) return null
+  const [row] = await db.query(`SELECT * FROM ${table} WHERE ${column}=$1`, [value])
+  return row ?? null
+}
+
+const revision = (asked, row) => (asked.revision === "current" ? row?.revision : asked.revision)
+
 async function run(step) {
   if (step.clock) return void (now = Real.parse(step.clock))
   if (step.sql) return void (await db.query(step.sql))
@@ -86,6 +106,22 @@ async function run(step) {
   if (step.tick !== undefined) return void (await resident.tick(step.tick))
   if (step.scan) return void (await resident.scan(step.scan, step.force))
   if (step.changed) return void resident.trackingChanged(step.changed)
+  if (step.chat) {
+    const asked = step.chat
+    const row = await found("assistant_cases", "source_key", asked.source)
+    return await resident.chat(asked.project, row?.id ?? null, asked.text, asked.mode ?? "chat", revision(asked, row), asked.request)
+  }
+  if (step.overview) {
+    const asked = step.overview
+    const row = await found("assistant_cases", "source_key", asked.source)
+    const work = await found("assistant_work", "request_key", asked.work)
+    const input = asked.text === undefined ? undefined : {
+      text: asked.text, caseId: row?.id ?? null, workId: work?.id ?? null,
+      mode: asked.mode ?? "chat", revision: revision(asked, row),
+    }
+    return await overviewChat(resident, input)
+  }
+  if (step.shadow) return await resident.shadow(step.shadow.project, step.shadow.profile)
   if (step.status) return await resident.modelStatus()
   await resident.stop()
   return null

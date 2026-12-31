@@ -3,6 +3,7 @@
 pub mod agenda;
 pub mod attention;
 pub mod cases;
+pub mod chat;
 mod cli_events;
 pub mod cli_terminal;
 pub mod clock;

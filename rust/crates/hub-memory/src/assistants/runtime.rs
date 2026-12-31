@@ -15,6 +15,7 @@ use super::agenda::proximity;
 use super::attention::{Attention, Desk, Observation};
 use super::clock::local_clock;
 use super::jira::{AssistantJira, LiveIssue, assigned_to_owner, case_issue_key, issue_evidence};
+use super::model::AgentModel;
 use super::notifications::{Enabled, NotificationQueue};
 use super::notion::{ContractTracker, contract_signals, with_contract_context};
 use super::portfolio::{Identities, Origins, discover_bindings, enroll};
@@ -71,6 +72,7 @@ pub struct Outside {
 /// The parts of the assistants the scan drives.
 pub struct Parts {
     pub desk: Arc<dyn Desk>,
+    pub model: Arc<dyn AgentModel>,
     pub attention: Arc<Attention>,
     pub work: Arc<WorkQueue>,
     /// The one the desk reads through.
@@ -117,9 +119,9 @@ struct State {
 }
 
 pub struct Resident {
-    store: Store,
-    enabled: Enabled,
-    parts: Parts,
+    pub(super) store: Store,
+    pub(super) enabled: Enabled,
+    pub(super) parts: Parts,
     outside: Outside,
     state: Mutex<State>,
 }
@@ -331,7 +333,7 @@ impl Resident {
         (self.enabled)("assistants") && (self.enabled)("memory")
     }
 
-    fn now(&self) -> i64 {
+    pub(super) fn now(&self) -> i64 {
         self.store.context.clock.now_ms()
     }
 

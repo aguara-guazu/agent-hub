@@ -15,6 +15,7 @@ use hub_contracts::ContractError;
 use hub_contracts::modules::ModuleId;
 use hub_js::{JsValue, parse, parse_date, stringify};
 use hub_memory::assistants::attention::{Attention, Desk, Exclude};
+use hub_memory::assistants::chat::{Message, Overview};
 use hub_memory::assistants::jira::{AssistantJira, LiveEvidence, LiveIssue};
 use hub_memory::assistants::model::{AgentModel, Expected, Turn};
 use hub_memory::assistants::notifications::{Enabled, NotificationQueue};
@@ -82,12 +83,22 @@ impl hub_memory::Signals for World {
 }
 
 impl AgentModel for World {
+    fn external(&self) -> Reply<'_, bool, Error> {
+        let outside = self.outside();
+        Box::pin(async move { Ok(outside) })
+    }
+
     fn run<'a>(&'a self, turn: Turn<'a>, _: &'a Cancel) -> Reply<'a, JsValue, Error> {
-        self.call(
-            "model",
-            json!({ "role": turn.role, "project": turn.project, "prompt": turn.prompt, "input": turn.input.to_serde(), "remoteAllowed": turn.remote_allowed }),
-        );
+        let mut asked = json!({ "role": turn.role, "project": turn.project, "prompt": turn.prompt, "input": turn.input.to_serde(), "remoteAllowed": turn.remote_allowed });
+        if matches!(turn.expected, Expected::Chat) {
+            asked["conversation"] = json!(turn.conversation);
+        }
+        if matches!(turn.expected, Expected::Chat) {
+            asked["team"] = json!(turn.team);
+        }
+        self.call("model", asked);
         let name = match turn.expected {
+            Expected::Chat => "chat",
             Expected::Work { .. } => "work",
             _ => "assessment",
         };
@@ -98,6 +109,12 @@ impl AgentModel for World {
                 false => Ok(JsValue::from(&answer)),
             }
         })
+    }
+}
+
+impl World {
+    fn outside(&self) -> bool {
+        self.script()["external"] == true
     }
 }
 
@@ -169,7 +186,9 @@ impl Channel for Threads {
     }
 
     fn send<'a>(&'a mut self, _: &'a str, _: &'a str, _: &'a str) -> Reply<'a, String, Error> {
-        Box::pin(async { Err(refused(500, "sin envíos")) })
+        let receipt = self.0.script()["receipt"].as_str().map(str::to_owned);
+        self.0.call("send", json!({}));
+        Box::pin(async move { receipt.ok_or_else(|| refused(500, "sin envíos")) })
     }
 }
 
@@ -183,11 +202,26 @@ impl Desk for Sources {
     fn lookup<'a>(
         &'a self,
         project: &'a str,
-        _: &'a str,
-        _: Exclude,
+        query: &'a str,
+        exclude: Exclude,
     ) -> Reply<'a, Vec<JsValue>, Error> {
-        self.world.call("lookup", json!({ "project": project }));
-        Box::pin(async { Ok(Vec::new()) })
+        let mut asked = json!({ "project": project, "query": query });
+        if let Some(channel) = exclude.channel {
+            asked["channel"] = json!(channel);
+        }
+        if let Some(root) = exclude.root {
+            asked["root"] = json!(root);
+        }
+        if let Some(key) = exclude.key {
+            asked["key"] = json!(key);
+        }
+        if exclude.jira {
+            asked["jira"] = json!(true);
+        }
+        self.world.call("lookup", asked);
+        let memory = self.world.script()["memory"].as_array().cloned();
+        let memory: Vec<JsValue> = memory.iter().flatten().map(JsValue::from).collect();
+        Box::pin(async move { Ok(memory) })
     }
     fn channel<'a>(
         &'a self,
@@ -320,6 +354,7 @@ fn resident(store: &Store, world: &Arc<World>, directory: &Path) -> Arc<Resident
     });
     let parts = Parts {
         desk: desk.clone(),
+        model: world.clone(),
         attention: Arc::new(Attention::new(store.clone(), world.clone(), desk.clone())),
         work: Arc::new(WorkQueue::new(
             store.clone(),
@@ -342,6 +377,19 @@ fn resident(store: &Store, world: &Arc<World>, directory: &Path) -> Arc<Resident
     Resident::new(store.clone(), enabled, parts, outside)
 }
 
+/// A text without the identifiers drawn at random.
+fn blanked(text: &str) -> String {
+    let pattern = regress::Regex::new("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}").unwrap();
+    let mut plain = text.to_owned();
+    for found in pattern.find_iter(text) {
+        let id = &text[found.range()];
+        if !id.contains("-1111-4111-8111-") {
+            plain = plain.replace(id, "*");
+        }
+    }
+    plain
+}
+
 /// The keys of every object in order, and the identifiers each side draws at random blanked.
 fn level(value: &Value) -> Value {
     match value {
@@ -351,19 +399,20 @@ fn level(value: &Value) -> Value {
             keys.sort();
             // `now()` of the memory is the clock of each process.
             let entry = |key: &String| {
-                let drawn = key == "updated_at" || key == "observed_at";
+                let drawn = [
+                    "updated_at",
+                    "observed_at",
+                    "created_at",
+                    "snapshot",
+                    "sender_pid",
+                ]
+                .contains(&key.as_str());
                 let value = if drawn { json!("*") } else { level(&map[key]) };
                 (key.clone(), value)
             };
             Value::Object(keys.into_iter().map(entry).collect())
         }
-        Value::String(text)
-            if text.len() == 36
-                && uuid::Uuid::parse_str(text).is_ok()
-                && !text.contains("-1111-4111-8111-") =>
-        {
-            json!("*")
-        }
+        Value::String(text) => Value::String(blanked(text)),
         value => value.clone(),
     }
 }
@@ -375,6 +424,37 @@ fn line(value: &Value) -> String {
         calls.sort_by_key(Value::to_string);
     }
     stringify(&JsValue::from(&value))
+}
+
+/// The id and the revision of the row a step names.
+async fn found(
+    store: &Store,
+    table: &str,
+    column: &str,
+    value: &Value,
+) -> Option<(String, Option<f64>)> {
+    let value = value.as_str()?.to_owned();
+    let revision = match table {
+        "assistant_cases" => "revision",
+        _ => "attempts",
+    };
+    let query = format!("SELECT id,{revision} AS revision FROM {table} WHERE {column}=$1");
+    let rows = write(&store.context.db, move |sql| {
+        jsons(&sql.query(&query, &[value.into()])?)
+    })
+    .await
+    .unwrap()
+    .to_serde();
+    let row = rows.get(0)?;
+    Some((row["id"].as_str()?.to_owned(), row["revision"].as_f64()))
+}
+
+/// `current` is the revision the case has now; a number is sent as it is.
+fn revision(asked: &Value, case: Option<&(String, Option<f64>)>) -> Option<f64> {
+    match asked["revision"].as_str() {
+        Some("current") => case.and_then(|c| c.1),
+        _ => asked["revision"].as_f64(),
+    }
 }
 
 async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
@@ -412,6 +492,31 @@ async fn ours(memory: &Path, steps: &[Value]) -> Vec<String> {
                 resident.scan(project, step["force"] == true, false).await?;
             } else if let Some(project) = step["changed"].as_str() {
                 resident.tracking_changed(project);
+            } else if let Some(asked) = step.get("chat") {
+                let case = found(&store, "assistant_cases", "source_key", &asked["source"]).await;
+                let message = Message {
+                    project: asked["project"].as_str().unwrap().to_owned(),
+                    case: case.as_ref().map(|c| c.0.clone()),
+                    text: asked["text"].as_str().unwrap().to_owned(),
+                    rewrite: asked["mode"] == "rewrite",
+                    revision: revision(asked, case.as_ref()),
+                    request: asked["request"].as_str().map(str::to_owned),
+                };
+                return resident.chat(message).await;
+            } else if let Some(asked) = step.get("overview") {
+                let case = found(&store, "assistant_cases", "source_key", &asked["source"]).await;
+                let work = found(&store, "assistant_work", "request_key", &asked["work"]).await;
+                let input = asked["text"].as_str().map(|text| Overview {
+                    text: text.to_owned(),
+                    case: case.as_ref().map(|c| c.0.clone()),
+                    work: work.map(|w| w.0),
+                    rewrite: asked["mode"] == "rewrite",
+                    revision: revision(asked, case.as_ref()),
+                });
+                return resident.overview(input).await;
+            } else if let Some(asked) = step.get("shadow") {
+                let project = asked["project"].as_str().unwrap();
+                return resident.shadow(project, asked["profile"].clone()).await;
             } else if step["status"] == true {
                 return Ok(JsValue::from(&resident.model_status().await?));
             } else {
@@ -474,6 +579,385 @@ fn thread(root: &str, text: &str, author: &str, handled: bool, fingerprint: &str
             "source": { "connector_id": CONNECTOR, "channel": "C11", "team": "T11", "owner": "U11", "root": root, "ts": format!("{root}1"), "at": "2026-09-07T12:00:00.000Z", "question": true, "text": text } });
     }
     read
+}
+
+/// The turns of the owner: about a project, about an issue and about everything.
+fn talks(profile: &Value, board: &Value, assessment: &Value, done: &Value) -> Vec<Value> {
+    let delegate = json!({ "role": "pm", "objective": "Revisar el tablero" });
+    let memory = json!([
+        { "id": "m1", "title": "Nota", "text": "El acceso de Alfa se revisa los lunes", "remote": true },
+        { "id": "m2", "title": "Privada", "text": "Alfa acceso privado", "remote": false }
+    ]);
+    let script = |chat: Value, external: bool, memory: &Value| {
+        json!({ "jira": board, "assessment": assessment, "work": done, "chat": chat, "external": external, "memory": memory,
+            "roots": ["960.1"], "threads": { "960.1": thread("960.1", "¿Podés confirmar el acceso?", "U5", false, "k1") } })
+    };
+    let answered = json!({ "reply": "Va bien.", "delegate": null });
+    let delegated = json!({ "reply": "Lo encargo.", "delegate": delegate });
+    let shared = json!([memory[0]]);
+    let none = json!([]);
+    let plain = |memory: &Value| script(answered.clone(), false, memory);
+    let slack = "slack/T11/C11/960.1";
+    let jira = "jira/https://acme.atlassian.net/ABC-2";
+    let chat = |project: &str, source: Option<&str>, text: &str, more: Value, script: Value| {
+        let mut asked = json!({ "project": project, "source": source, "text": text });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            asked[key] = value.clone();
+        }
+        json!({ "chat": asked, "script": script })
+    };
+    let overview = |asked: Value, script: Value| json!({ "overview": asked, "script": script });
+    let mut steps = vec![clock("17:40"), tick(true, plain(&none))];
+    let mut wider = profile.clone();
+    wider["threshold"] = json!(1);
+    wider["delay_minutes"] = json!(0);
+    let mut paused = wider.clone();
+    paused["active"] = json!(false);
+    let mut late = wider.clone();
+    late["delay_minutes"] = json!(1440);
+    for proposed in [wider, paused, late] {
+        steps.push(json!({ "shadow": { "project": ALFA, "profile": proposed } }));
+    }
+    steps.push(json!({ "overview": {} }));
+    // Before anything private is read, the history of a project may leave this machine.
+    let opening = json!([
+        { "id": "o1", "title": "Uno", "text": "Nada que ver", "remote": true },
+        { "id": "o2", "title": "Dos", "text": "El acceso de los lunes", "remote": true },
+        { "id": "o3", "title": "Tres", "text": "Otra cosa", "remote": true },
+        { "id": "o4", "title": "Cuatro", "text": "Lunes de acceso", "remote": true }
+    ]);
+    steps.push(overview(
+        json!({ "text": "acceso de los lunes" }),
+        plain(&opening),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "Hablemos del acceso",
+        json!({}),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "¿Y ABC-2? Digo abc-2",
+        json!({}),
+        plain(&shared),
+    ));
+    let fresh = |root: &str, said: &str, memory: &Value| {
+        json!({ "jira": board, "assessment": assessment, "work": done, "chat": answered, "memory": memory,
+            "roots": [root], "threads": { root: thread(root, said, "U5", false, root) } })
+    };
+    steps.extend([
+        clock("17:41"),
+        tick(true, fresh("990.1", "¿Cómo va ABC-2?", &shared)),
+    ]);
+    steps.push(chat(
+        ALFA,
+        Some("slack/T11/C11/990.1"),
+        "¿Qué digo?",
+        json!({}),
+        plain(&shared),
+    ));
+    steps.extend([
+        clock("17:42"),
+        tick(true, fresh("955.1", "¿Me confirmás?", &shared)),
+    ]);
+    steps.push(overview(json!({ "text": "Más corto", "source": "slack/T11/C11/955.1", "mode": "rewrite", "revision": "current" }), fresh("955.1", "¿Me confirmás?", &memory)));
+    steps.push(overview(
+        json!({ "text": "¿Y esa tarea?", "work": "attention/slack/T11/C11/100.1/f1" }),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "¿Cómo vamos con el acceso?",
+        json!({ "request": "r1" }),
+        script(delegated.clone(), false, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "¿Y el acceso ahora?",
+        json!({}),
+        script(delegated.clone(), false, &shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "Seguimos con el acceso",
+        json!({}),
+        script(Value::Null, false, &none),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "¿Qué pasó con abc-2?",
+        json!({ "request": "r2" }),
+        script(delegated.clone(), false, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "Compará ABC-1 y ABC-2",
+        json!({}),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(jira),
+        "¿Sigue igual?",
+        json!({ "request": "r3" }),
+        script(delegated.clone(), false, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(jira),
+        "¿Sigue igual?",
+        json!({}),
+        script(Value::Null, false, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "¿Qué le contesto?",
+        json!({}),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "Más corto",
+        json!({ "mode": "rewrite", "revision": 99 }),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "Más corto",
+        json!({ "mode": "rewrite", "revision": "current" }),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "aceptar",
+        json!({}),
+        plain(&shared),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "  Enviálo. ",
+        json!({ "revision": "current" }),
+        plain(&shared),
+    ));
+    steps.push(chat(BETA, Some(jira), "¿Y esto?", json!({}), plain(&none)));
+    steps.push(overview(
+        json!({ "text": "¿Cómo van mis proyectos?" }),
+        script(delegated.clone(), false, &memory),
+    ));
+    steps.push(overview(
+        json!({ "text": "Revisá el acceso de Alfa" }),
+        script(delegated.clone(), false, &memory),
+    ));
+    steps.push(overview(
+        json!({ "text": "Prepará el informe" }),
+        script(delegated.clone(), false, &shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "Implementá lo de Alfa y Beta" }),
+        script(delegated.clone(), false, &shared),
+    ));
+    steps.push(overview(json!({ "text": "¿Y ABC-2?" }), plain(&shared)));
+    steps.push(overview(
+        json!({ "text": "Contame más", "source": jira }),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Y después?", "source": jira }),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Cómo va?", "work": "chat/r1" }),
+        plain(&memory),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Cómo va?", "work": "chat/r1", "source": jira }),
+        plain(&none),
+    ));
+    steps.push(overview(
+        json!({ "text": "Más corto", "source": slack, "mode": "rewrite", "revision": "current" }),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "Más corto", "source": slack, "mode": "rewrite", "revision": 99 }),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "mandalo", "source": slack }),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "mandalo", "source": slack, "revision": "current" }),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Cómo va todo?" }),
+        script(Value::Null, false, &none),
+    ));
+    // A model outside this machine reads only what may leave it.
+    steps.push(overview(
+        json!({ "text": "¿Novedades de Alfa?" }),
+        script(answered.clone(), true, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "¿Novedades?",
+        json!({}),
+        script(answered.clone(), true, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(jira),
+        "¿Novedades?",
+        json!({}),
+        script(answered.clone(), true, &memory),
+    ));
+    steps.push(sql(format!("UPDATE entities SET data=json_set(data,'$.remote_processing',json('false')) WHERE id='{ALFA}'")));
+    steps.push(chat(
+        ALFA,
+        Some(jira),
+        "¿Novedades?",
+        json!({}),
+        script(answered.clone(), true, &memory),
+    ));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "¿Novedades?",
+        json!({}),
+        plain(&shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Novedades?" }),
+        script(answered.clone(), true, &memory),
+    ));
+    steps.push(overview(json!({ "text": "¿Novedades?" }), plain(&shared)));
+    steps.push(sql(format!(
+        "UPDATE entities SET data=json_remove(data,'$.remote_processing') WHERE id='{ALFA}'"
+    )));
+    // Two followed projects, one of them with issues and tasks that stay on this machine.
+    for (key, kind, score, source, evidence) in [
+        ("meeting/g1", "meeting", 10, "{}", "[]"),
+        ("meeting/g2", "meeting", 9, "{\"remote\":false}", "[]"),
+        (
+            "slack/g3",
+            "slack",
+            9,
+            "{}",
+            "[{\"id\":\"x\",\"remote\":false}]",
+        ),
+        (
+            "meeting/g4",
+            "meeting",
+            3,
+            "{}",
+            "[{\"id\":\"y\",\"remote\":false}]",
+        ),
+    ] {
+        let id = format!("{}-1111-4111-8111-111111111111", key.replace('/', "-"));
+        steps.push(sql(format!("INSERT INTO assistant_cases(id,project_id,source_key,kind,title,score,reason,state,source,evidence,fingerprint,notify_after,updated_at) VALUES('{id}','{GAMMA}','{key}','{kind}','{key}',{score},'Motivo','open','{source}','{evidence}','f','2000-01-01T00:00:00.000Z','2000-01-01T00:00:00.000Z')")));
+        steps.push(sql(format!("INSERT INTO assistant_work(id,project_id,case_id,role,objective,request_key,state,scope,updated_at) VALUES('w{id}','{GAMMA}','{id}','pm','{key}','w/{key}','done','{{}}','2000-01-03T00:00:00.000Z')")));
+    }
+    steps.push(overview(
+        json!({ "text": "Implementá lo de Alfa y Gamma" }),
+        script(delegated.clone(), false, &opening),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Qué hay en Alfa y Gamma?" }),
+        script(answered.clone(), true, &shared),
+    ));
+    steps.push(overview(
+        json!({ "text": "¿Qué hay?" }),
+        script(answered.clone(), true, &shared),
+    ));
+    steps.push(chat(
+        GAMMA,
+        Some("meeting/g4"),
+        "¿De qué es?",
+        json!({}),
+        script(answered.clone(), true, &shared),
+    ));
+    steps.push(sql("DELETE FROM assistant_overview_messages"));
+    steps.push(sql("DELETE FROM assistant_messages"));
+    steps.push(overview(json!({ "text": "¿Todo bien?" }), plain(&shared)));
+    let kept = |value: &str| {
+        sql(format!(
+            "UPDATE entities SET data={value} WHERE id IN ('{ALFA}','{BETA}','{GAMMA}')"
+        ))
+    };
+    steps.push(kept("json_set(data,'$.remote_processing',json('false'))"));
+    steps.push(overview(
+        json!({ "text": "¿Y ahora?" }),
+        script(answered.clone(), true, &shared),
+    ));
+    steps.push(kept("json_remove(data,'$.remote_processing')"));
+    steps.push(json!({ "off": ["agents"] }));
+    steps.push(overview(
+        json!({ "text": "¿Cómo va?", "work": "chat/r1" }),
+        plain(&none),
+    ));
+    steps.push(chat(
+        ALFA,
+        None,
+        "Encargá esto",
+        json!({}),
+        script(delegated.clone(), false, &none),
+    ));
+    steps.push(overview(
+        json!({ "text": "Revisá Alfa" }),
+        script(delegated.clone(), false, &none),
+    ));
+    steps.push(json!({ "off": ["connections"] }));
+    steps.push(chat(
+        ALFA,
+        Some(slack),
+        "enviar",
+        json!({ "revision": "current" }),
+        plain(&none),
+    ));
+    steps.push(overview(
+        json!({ "text": "enviar", "source": slack, "revision": "current" }),
+        plain(&none),
+    ));
+    steps.push(json!({ "off": [] }));
+    // A draft accepted as it was reviewed is sent once.
+    for (root, common) in [("970.1", false), ("980.1", true)] {
+        let found = |receipt: Value| {
+            let mut cited = assessment.clone();
+            cited["citations"] = json!(["m1"]);
+            json!({ "jira": board, "assessment": cited, "work": done, "receipt": receipt, "memory": shared,
+                "roots": [root], "threads": { root: thread(root, "¿Lo confirmás?", "U5", false, root) } })
+        };
+        let source = format!("slack/T11/C11/{root}");
+        steps.extend([
+            clock(if common { "17:52" } else { "17:50" }),
+            tick(true, found(Value::Null)),
+        ]);
+        let asked =
+            json!({ "project": ALFA, "source": source, "text": "aceptar", "revision": "current" });
+        let asked = match common {
+            true => json!({ "overview": asked, "script": found(json!("1700.1")) }),
+            false => json!({ "chat": asked, "script": found(json!("1699.1")) }),
+        };
+        steps.push(asked);
+    }
+    steps.extend(dumps());
+    steps.push(json!({ "dump": "SELECT project_id,role,body,evidence FROM assistant_messages ORDER BY seq" }));
+    steps.push(json!({ "dump": "SELECT role,body,evidence,remote,projects,jira_key FROM assistant_overview_messages ORDER BY seq" }));
+    steps
 }
 
 fn steps() -> Vec<Value> {
@@ -647,6 +1131,7 @@ fn steps() -> Vec<Value> {
     steps.push(json!({ "changed": ALFA }));
     steps.push(json!({ "scan": ALFA, "force": false, "script": script }));
     steps.extend(dumps());
+    steps.extend(talks(&profile, &board, &assessment, &done));
     steps.push(json!({ "off": ["assistants"] }));
     steps.push(json!({ "scan": ALFA, "force": true }));
     steps.push(tick(true, script));
