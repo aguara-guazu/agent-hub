@@ -15,6 +15,7 @@ hub-contracts.workspace = true
 hub-gateway.workspace = true
 hub-js.workspace = true
 hub-mcp.workspace = true
+hub-store.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

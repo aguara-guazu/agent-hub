@@ -62,11 +62,10 @@ impl Core for World {
         let body = call
             .body
             .map_or(Value::Null, |body| serde_json::from_str(&body).unwrap());
-        let method = if call.post { "POST" } else { "GET" };
         let content = call.headers.first().map(|(_, value)| value.clone());
         self.write(vec![
             "call".into(),
-            method.into(),
+            call.method.as_str().into(),
             call.path.clone().into(),
             body,
             content.into(),

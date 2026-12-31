@@ -1163,6 +1163,7 @@ dependencies = [
  "hub-gateway",
  "hub-js",
  "hub-mcp",
+ "hub-store",
  "libc",
  "objc2-foundation",
  "objc2-service-management",

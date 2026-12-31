@@ -1,6 +1,7 @@
 //! `i18n.ts`: what the app says outside its window, in its two languages. The texts of the updater
 //! are in [`crate::update::text`].
 
+mod dates;
 mod table;
 
 use tokio::sync::watch;

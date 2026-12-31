@@ -15,7 +15,7 @@ use self::feed::{Cursor, Event, Feed};
 use super::{Host, Rounds, get};
 use crate::autostart_offer::AutostartOffer;
 use crate::i18n::Texts;
-use crate::session::Call;
+use crate::session::{Call, Method};
 use crate::{Clock, lock};
 
 const EVERY: Duration = Duration::from_secs(10);
@@ -120,7 +120,7 @@ impl Schedules {
             tokio::spawn(async move {
                 let call = Call {
                     path: "/api/memory/schedules/kick".to_owned(),
-                    post: true,
+                    method: Method::POST,
                     headers: Vec::new(),
                     body: None,
                 };

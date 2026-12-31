@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use super::{Host, Notice, Rounds, post};
+use super::{Host, Notice, Rounds, send};
 use crate::lock;
+use crate::session::Method;
 
 const EVERY: Duration = Duration::from_secs(15);
 
@@ -80,7 +81,7 @@ impl Reader {
         let receipt = Value::Object(receipt.collect::<Map<_, _>>());
         let id = shown.get("id").and_then(Value::as_str).unwrap_or_default();
         let path = format!("/api/assistants/notices/{id}/seen");
-        let answered = post(&*self.host, path, &receipt).await.ok()?;
+        let answered = send(&*self.host, Method::POST, path, &receipt).await.ok()?;
         answered.ok().then(|| *lock(&self.shown) = None)
     }
 
@@ -92,7 +93,9 @@ impl Reader {
         }
         let path = "/api/assistants/notices/claim".to_owned();
         let consumer = json!({ "consumer": self.consumer });
-        let answered = post(&*self.host, path, &consumer).await.ok()?;
+        let answered = send(&*self.host, Method::POST, path, &consumer)
+            .await
+            .ok()?;
         if !answered.ok() || !self.listens() {
             return None;
         }

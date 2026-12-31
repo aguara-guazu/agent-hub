@@ -270,33 +270,9 @@ fn the_menu_of_the_tray_is_the_one_of_1_0_3() {
         let menus = views.iter().map(|view| menu(view, &texts).iter().map(shown).collect::<Vec<_>>());
         json!({ "menus": menus.collect::<Vec<_>>(), "tips": [tooltip(None, &texts), tooltip(Some("⌘⇧A"), &texts)] })
     });
-    let sorted = |value: &Value| -> Value { serde_json::from_str(&hub_js_sorted(value)).unwrap() };
+    let sorted =
+        |value: &Value| -> Value { serde_json::from_str(&common::canonical(value)).unwrap() };
     assert_same(&sorted(&ours.to_vec().into()), &sorted(&theirs));
-}
-
-/// The keys of an object have no order here.
-fn hub_js_sorted(value: &Value) -> String {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<_> = map.iter().collect();
-            keys.sort_by_key(|(key, _)| *key);
-            let entries = keys
-                .iter()
-                .map(|(key, value)| format!("{}:{}", json!(key), hub_js_sorted(value)));
-            format!("{{{}}}", entries.collect::<Vec<_>>().join(","))
-        }
-        Value::Array(items) => {
-            format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(hub_js_sorted)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        other => other.to_string(),
-    }
 }
 
 #[test]

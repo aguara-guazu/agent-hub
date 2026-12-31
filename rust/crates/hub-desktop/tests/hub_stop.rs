@@ -109,7 +109,7 @@ impl Core for Fake {
                     .map(|(_, value)| value.clone())
             };
             self.trace.calls.lock().unwrap().push(json!([
-                if call.post { "POST" } else { "GET" },
+                call.method.as_str(),
                 call.path,
                 call.body,
                 header("Content-Type"),
