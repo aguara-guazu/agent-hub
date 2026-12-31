@@ -32,6 +32,7 @@ const { Store } = await load("core/dist/store.js")
 const { ensureLocalOwner } = await load("core/dist/local.js")
 const { createCoreScheduleEffects } = await load("core/dist/effects/wiring.js")
 
+const CODE = /[2-9A-HJ-NP-TV-Z]{4}-[2-9A-HJ-NP-TV-Z]{4}/
 const SCHEDULE = "INSERT INTO schedules(id,scope,template,template_version,kind,title,recurrence,delivery,misfire,grace_minutes,target_key,state,created_by_kind) VALUES('s','owner','daily_close',1,'synthesis','T','{}','[]','skip',0,'s','active','system')"
 
 const cases = JSON.parse(readFileSync(file, "utf8"))
@@ -68,8 +69,25 @@ async function run(directory, one) {
   web = [...(one.web ?? [])]
   log = []
   const fetcher = globalThis.fetch
+  let code = ""
+  const replies = {
+    slack_read_user_profile: () => ({ content: [{ type: "text", text: JSON.stringify({ user: { id: "U0AAAAAAA", team_id: "T1" } }) }] }),
+    slack_send_message: () => ({ content: [], structured_content: { ts: "1700000000.000100", channel: "D0BBBBBBB" } }),
+    slack_read_thread: () => ({ content: [], structured_content: { messages: [{ ts: "1700000000.000200", thread_ts: "1700000000.000100", user: "U0AAAAAAA", team: "T1", text: `${code} ok` }] } }),
+  }
+  const pool = { callTool: async (_agent, _spec, tool, args) => {
+    log.push(["call", tool])
+    if (tool === "slack_send_message") code = JSON.stringify(args).match(CODE)[0]
+    return { is_error: false, ...replies[tool]() }
+  } }
+  if (one.slack) {
+    store.insertMachine({ user_id: ownerId, hostname: "test", os: "test", daemon_version: "test" })
+    const server = store.insertServer({ user_id: ownerId, slug: "slack", display_name: "Slack", description: "", transport: "http", auth: "none", url: "https://slack.com/mcp", command: "", args: [], env: {}, cwd: "", headers: {},
+      secret_refs: {}, requires_host_access: false, container_image: "", allow_hosts: [], allow_ports: [], read_mounts: [], write_mounts: [] })
+    for (const name of Object.keys(replies)) store.insertTool({ server_id: server.id, name, title: name, exposed_name: `slack_${name}`, description: "", input_schema: { type: "object" }, definition_hash: "h" })
+  }
   const effects = createCoreScheduleEffects({
-    store, pool: {}, ownerId,
+    store, pool, ownerId,
     automationsEnabled: () => automations,
     moduleEnabled: (name) => switches[name] !== false,
     adapters: [{
@@ -82,7 +100,7 @@ async function run(directory, one) {
       execute: async (_context, prepared) => {
         log.push(["execute", prepared])
         if (prepared.result === "throw") throw new Error("lost")
-        return { state: prepared.result ?? "succeeded" }
+        return { state: prepared.result ?? "succeeded", ...(prepared.result ? {} : { remote_ref: "R-1" }) }
       },
       reconcile: async () => null,
     }],
@@ -129,6 +147,17 @@ async function run(directory, one) {
         answer = decisions.prepare("SELECT owner_id FROM decision_requests").all().map((row) => row.owner_id === ownerId ? "owner" : row.owner_id)
         decisions.close()
       }
+      else if (step === "set") {
+        const patch = { sending: { state: "sending", attempts: 2 }, cut: { state: "uncertain", error_code: "retry_failed" }, sent: { state: "sent", outbox_ref: "o", error_code: null }, failed: { state: "failed", outbox_ref: null, error_code: "auth" } }[args[1]]
+        await schedules.setDelivery(args[0], patch)
+        answer = null
+      } else if (step === "row") answer = (await db.query("SELECT state,attempts,outbox_ref,error_code FROM schedule_deliveries WHERE id=$1", [args[0]]))[0]
+      else if (step === "reconcile") {
+        const decisions = new DatabaseSync(join(directory, "decisions.sqlite"), { readOnly: true })
+        const intent = decisions.prepare("SELECT a.intent_id FROM action_intents a JOIN decision_items i ON i.request_id = a.request_id AND i.item_id = a.item_id WHERE i.ordinal = ?").get(args[0])
+        decisions.close()
+        answer = await effects.actions.reconcile(intent?.intent_id ?? "00000000-0000-4000-8000-000000000000")
+      }
       else if (step === "key") answer = Buffer.from(vault.read("decision-verifier")?.key ?? "", "base64").length
     } catch (error) {
       if (error.constructor.name === "NoActionableItems") answer = ["refused", "delivery_unavailable"]
@@ -136,7 +165,7 @@ async function run(directory, one) {
       else if (error.status) answer = ["refused", error.status, error.code]
       else answer = ["threw"]
     }
-    if (answer && answer.outbox_ref) answer.outbox_ref = "<outbox>"
+    if (step === "deliver" && answer.outbox_ref) answer.outbox_ref = "<outbox>"
     told.push([step, answer ?? null, log.splice(0)])
   }
   await db.close()

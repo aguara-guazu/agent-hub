@@ -20,6 +20,7 @@ use hub_memory::data::{js, object, string};
 use hub_memory::decisions::contract::{DecisionError, DecisionItemInput, DecisionRequestInput};
 use hub_memory::decisions::exclusions::MemoryExclusionSink;
 use hub_memory::decisions::replies::poll_gmail_replies;
+use hub_memory::decisions::routes::{DecisionEffects, DecisionFailure, DeliveryChange, Redelivery};
 use hub_memory::decisions::service::{DecisionService, Gated};
 use hub_memory::decisions::store::{DecisionStore, DecisionStoreOptions};
 use hub_memory::error::Error;
@@ -31,7 +32,7 @@ use hub_memory::schedules::push_policy::{DelegatedPushPolicy, delegated_push_pol
 use hub_memory::schedules::store::Ledger;
 use hub_memory::sql;
 use hub_memory::store::Store;
-use hub_store::Secret;
+use hub_store::{Param, Secret};
 
 use crate::jira_server;
 use crate::store::AUTOMATIONS;
@@ -42,7 +43,7 @@ use super::executor::{Adapter, Executor, REJECTED, SUCCEEDED};
 use super::git_push::{InstalledGit, Pusher};
 use super::git_push_adapter::{GitPushAdapter, Policies};
 use super::jira::{self, ServerOf};
-use super::review::{Approved, Review};
+use super::review::{Approved, Review, ReviewError};
 use super::slack::{SlackSelf, poll_replies};
 use super::tools::{Catalog, EffectServers};
 
@@ -414,7 +415,7 @@ impl CoreEffects {
     }
 
     /// The executor, for the reconciliation the person asks for.
-    pub async fn reconcile(&self, intent_id: &str) -> Result<(String, JsValue), Error> {
+    pub async fn receipt(&self, intent_id: &str) -> Result<JsValue, Error> {
         let ready = self.ready()?;
         let receipt = ready.executor.reconcile(intent_id).await.map_err(lost)?;
         let outcome = receipt.outcome;
@@ -428,7 +429,7 @@ impl CoreEffects {
         if let Some(code) = outcome.error_code {
             entries.push(("error_code".into(), js(code)));
         }
-        Ok((outcome.state.to_owned(), JsValue::Object(entries)))
+        Ok(JsValue::Object(entries))
     }
 
     /// Dispatches the approved intents one by one. An uncertain one never comes back by itself.
@@ -697,6 +698,115 @@ impl Effects for CoreEffects {
                     effect: Some(item.effect),
                 })
                 .collect())
+        })
+    }
+}
+
+fn failure(error: ReviewError) -> DecisionFailure {
+    match error {
+        ReviewError::Refused(status, code) => DecisionFailure::Refused(status, code),
+        ReviewError::Failed(error) => DecisionFailure::Failed(lost(error)),
+    }
+}
+
+impl DecisionEffects for CoreEffects {
+    fn view<'a>(&'a self, run_id: &'a str) -> Reply<'a, Option<JsValue>, DecisionFailure> {
+        Box::pin(async move { self.review()?.view(run_id).await.map_err(failure) })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        run_id: &'a str,
+        approve: bool,
+        ordinals: Vec<i64>,
+        digest: Option<String>,
+    ) -> Reply<'a, JsValue, DecisionFailure> {
+        Box::pin(async move {
+            let review = self.review()?;
+            let done = review.decide(run_id, approve, ordinals, digest).await;
+            done.map_err(failure)
+        })
+    }
+
+    fn revise<'a>(
+        &'a self,
+        run_id: &'a str,
+        ordinal: i64,
+        seconds: f64,
+    ) -> Reply<'a, JsValue, DecisionFailure> {
+        Box::pin(async move {
+            let review = self.review()?;
+            review
+                .revise(run_id, ordinal, seconds)
+                .await
+                .map_err(failure)
+        })
+    }
+
+    fn repropose<'a>(&'a self, run_id: &'a str) -> Reply<'a, JsValue, DecisionFailure> {
+        Box::pin(async move { self.review()?.repropose(run_id).await.map_err(failure) })
+    }
+
+    fn release_delivery<'a>(
+        &'a self,
+        run_id: &'a str,
+        integration: &'a str,
+    ) -> Reply<'a, usize, DecisionFailure> {
+        Box::pin(async move {
+            let review = self.review()?;
+            review
+                .release_delivery(run_id, integration)
+                .map_err(failure)
+        })
+    }
+
+    fn available(&self) -> Reply<'_, Availabilities, Error> {
+        Effects::available(self)
+    }
+
+    fn execute_delivery(&self, delivery: Redelivery) -> Reply<'_, DeliveryReceipt, Error> {
+        Box::pin(async move {
+            self.deliver(
+                &delivery.delivery_id,
+                &delivery.run_id,
+                &delivery.artifact_id,
+                &delivery.target,
+                delivery.generation,
+            )
+            .await
+        })
+    }
+
+    fn reconcile<'a>(&'a self, intent_id: &'a str) -> Reply<'a, JsValue, Error> {
+        Box::pin(self.receipt(intent_id))
+    }
+
+    fn set_delivery<'a>(&'a self, id: &'a str, change: DeliveryChange) -> Reply<'a, (), Error> {
+        let patch: Vec<(&'static str, Param)> = match change {
+            DeliveryChange::Sending { attempts } => {
+                vec![
+                    ("state", "sending".into()),
+                    ("attempts", (attempts as f64).into()),
+                ]
+            }
+            DeliveryChange::Cut => vec![
+                ("state", "uncertain".into()),
+                ("error_code", "retry_failed".into()),
+            ],
+            DeliveryChange::Done(receipt) => vec![
+                ("state", receipt.state.into()),
+                ("outbox_ref", receipt.outbox_ref.into()),
+                ("error_code", receipt.error_code.into()),
+            ],
+        };
+        let id = id.to_owned();
+        Box::pin(async move {
+            let context = &self.parts.store.context;
+            let now = context.clock.now_ms();
+            sql::write(&context.db, move |sql| {
+                Ledger::new(sql, now).set_delivery(&id, &patch)
+            })
+            .await
         })
     }
 }

@@ -6,6 +6,7 @@ pub mod contract;
 pub mod delivery;
 pub mod exclusions;
 pub mod replies;
+pub mod routes;
 pub mod service;
 pub mod store;
 pub mod verifier;

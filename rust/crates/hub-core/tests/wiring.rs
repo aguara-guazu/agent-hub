@@ -17,15 +17,16 @@ use hub_core::effects::executor::{
     ActionContext, Adapter, Outcome, REJECTED, SUCCEEDED, UNCERTAIN,
 };
 use hub_core::effects::review::ReviewError;
-use hub_core::effects::tools::{EffectServers, EffectTools};
+use hub_core::effects::tools::{EffectServers, EffectTools, ToolFailure};
 use hub_core::effects::wiring::{CoreEffects, Parts};
-use hub_gateway::runtime::CallTrace;
+use hub_gateway::runtime::{CallResult, CallTrace};
 use hub_js::{JsValue, iso_string, stringify};
 use hub_memory::connectors::google_auth::GoogleAuth;
 use hub_memory::connectors::http::{Web, WebAnswer, WebBody, WebRequest};
+use hub_memory::decisions::routes::{DecisionEffects, DeliveryChange};
 use hub_memory::log::Log;
 use hub_memory::schedules::contract::{
-    AttentionLine, Availability, DecisionRequest, Effects, Refusal,
+    AttentionLine, Availability, DecisionRequest, DeliveryReceipt, Effects, Refusal,
 };
 use hub_memory::schedules::store::Ledger;
 use hub_memory::store::Store;
@@ -43,6 +44,7 @@ struct Outside {
     off: Mutex<Vec<String>>,
     automations: AtomicBool,
     approved: AtomicBool,
+    code: Mutex<String>,
 }
 
 impl Outside {
@@ -104,32 +106,66 @@ impl Web for Fake {
     }
 }
 
-struct NoServers;
+/// The server of Slack of a case that has one; it replies with the code it was sent.
+struct Servers {
+    outside: Arc<Outside>,
+    slack: bool,
+}
 
-impl EffectServers for NoServers {
+impl EffectServers for Servers {
     fn candidates(&self, _: &[&str]) -> Vec<String> {
-        Vec::new()
+        self.slack.then(|| "slack".to_owned()).into_iter().collect()
     }
     fn published(&self, _: &[&str]) -> bool {
-        false
+        self.slack
     }
     fn for_server(&self, _: &str, _: CallTrace) -> Arc<dyn EffectTools> {
-        Arc::new(NoTools)
+        Arc::new(Slack(self.outside.clone()))
     }
 }
 
-struct NoTools;
+struct Slack(Arc<Outside>);
 
-impl EffectTools for NoTools {
+impl EffectTools for Slack {
     fn enabled(&self, _: &str) -> bool {
-        false
+        true
     }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _: JsValue,
-    ) -> Reply<'a, hub_gateway::runtime::CallResult, hub_core::effects::tools::ToolFailure> {
-        panic!("no tool is published: {name}")
+    fn call<'a>(&'a self, name: &'a str, arguments: JsValue) -> Reply<'a, CallResult, ToolFailure> {
+        self.0.note(json!(["call", name]));
+        let answer = match name {
+            "slack_read_user_profile" => {
+                let user = json!({ "user": { "id": "U0AAAAAAA", "team_id": "T1" } });
+                let block = json!({ "type": "text", "text": user.to_string() });
+                CallResult {
+                    content: vec![JsValue::from(&block)],
+                    is_error: false,
+                    structured_content: None,
+                }
+            }
+            "slack_send_message" => {
+                let pattern = "[2-9A-HJ-NP-TV-Z]{4}-[2-9A-HJ-NP-TV-Z]{4}";
+                let sent = stringify(&arguments);
+                let pattern = regress::Regex::new(pattern).unwrap();
+                let code = pattern.find(&sent).unwrap().range();
+                sent[code].clone_into(&mut self.0.code.lock().unwrap());
+                structured(&json!({ "ts": "1700000000.000100", "channel": "D0BBBBBBB" }))
+            }
+            _ => {
+                let code = self.0.code.lock().unwrap().clone();
+                structured(&json!({ "messages": [{ "ts": "1700000000.000200",
+                    "thread_ts": "1700000000.000100", "user": "U0AAAAAAA", "team": "T1",
+                    "text": format!("{code} ok") }] }))
+            }
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn structured(content: &Value) -> CallResult {
+    CallResult {
+        content: Vec::new(),
+        is_error: false,
+        structured_content: Some(JsValue::from(content)),
     }
 }
 
@@ -159,7 +195,7 @@ impl Adapter for Scripted {
         self.0.note(json!(["prepare", plain]));
         Box::pin(async move {
             match plain["result"] == "rejected" {
-                true => Err("no".to_owned()),
+                true => Err("prepare_failed".to_owned()),
                 false => Ok(effect),
             }
         })
@@ -180,7 +216,7 @@ impl Adapter for Scripted {
             };
             Ok(Outcome {
                 state,
-                remote_ref: None,
+                remote_ref: plain["result"].is_null().then(|| "R-1".to_owned()),
                 error_code: None,
                 result_digest: None,
             })
@@ -306,7 +342,10 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
     let effects = CoreEffects::new(Parts {
         store: store.clone(),
         owner_id: "owner".to_owned(),
-        servers: Arc::new(NoServers),
+        servers: Arc::new(Servers {
+            outside: outside.clone(),
+            slack: case["slack"] == true,
+        }),
         google,
         web,
         automations: Arc::new(move || on.automations.load(Ordering::SeqCst)),
@@ -399,7 +438,9 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
                 let approve = step[2].as_bool().unwrap();
                 let ordinals = step[3].as_array().unwrap();
                 let ordinals = ordinals.iter().map(|one| one.as_i64().unwrap()).collect();
-                let done = review.decide(&text(1), approve, ordinals, digest).await;
+                let done = review
+                    .decide(&text(1), approve, ordinals, Some(digest))
+                    .await;
                 if outside.approved.swap(false, Ordering::SeqCst) {
                     effects.action_tick().await.unwrap();
                 }
@@ -438,10 +479,12 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
                 .revoke_all()
                 .await
                 .map_or(json!(["threw"]), |n| json!(n)),
-            "available" => effects.available().await.map_or(json!(["threw"]), |found| {
-                json!({ "gmail_self": availability(&found.gmail_self),
+            "available" => Effects::available(&effects)
+                .await
+                .map_or(json!(["threw"]), |found| {
+                    json!({ "gmail_self": availability(&found.gmail_self),
                     "slack_self": availability(&found.slack_self) })
-            }),
+                }),
             "deliver" => match effects
                 .deliver("d", &text(1), &text(2), &text(3), 1.0)
                 .await
@@ -488,6 +531,43 @@ async fn run(case: &Value, directory: PathBuf) -> Value {
                     .unwrap();
                 let owners = statement.query_map([], |row| row.get::<_, String>(0));
                 json!(owners.unwrap().map(Result::unwrap).collect::<Vec<_>>())
+            }
+            "set" => {
+                let change = match text(2).as_str() {
+                    "sending" => DeliveryChange::Sending { attempts: 2 },
+                    "cut" => DeliveryChange::Cut,
+                    state => DeliveryChange::Done(DeliveryReceipt {
+                        state: state.to_owned(),
+                        outbox_ref: (state == "sent").then(|| "o".to_owned()),
+                        error_code: (state == "failed").then(|| "auth".to_owned()),
+                    }),
+                };
+                effects.set_delivery(&text(1), change).await.unwrap();
+                Value::Null
+            }
+            "row" => {
+                let statement = format!(
+                    "SELECT state,attempts,outbox_ref,error_code FROM schedule_deliveries \
+                     WHERE id='{}'",
+                    text(1)
+                );
+                query(&store, statement).await[0].clone()
+            }
+            "reconcile" => {
+                let intent = {
+                    let file = directory.join("decisions.sqlite");
+                    let decisions = rusqlite::Connection::open(file).unwrap();
+                    let found = decisions.query_row(
+                        "SELECT a.intent_id FROM action_intents a JOIN decision_items i ON \
+                         i.request_id = a.request_id AND i.item_id = a.item_id WHERE i.ordinal = ?",
+                        [whole(1)],
+                        |row| row.get::<_, String>(0),
+                    );
+                    found.unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".to_owned())
+                };
+                DecisionEffects::reconcile(&effects, &intent)
+                    .await
+                    .map_or(json!(["threw"]), |done| done.to_serde())
             }
             "key" => {
                 let saved = vault.read("decision-verifier").unwrap();
