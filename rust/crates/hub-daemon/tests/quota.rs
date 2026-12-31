@@ -1,10 +1,12 @@
 //! The quota telemetry against the modules of 1.0.x, with synthetic clients, hub and provider.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -36,22 +38,15 @@ fn write(path: PathBuf, content: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn executable(path: PathBuf, content: &str) -> PathBuf {
     let path = write(path, content);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    files::permit(&path, 0o755);
     path
 }
 
-fn node() -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap();
-    std::env::split_paths(&path)
-        .map(|directory| directory.join("node"))
-        .find(|candidate| candidate.is_file())
-        .unwrap()
-}
-
 fn reference() -> Command {
-    let mut command = Command::new(node());
+    let mut command = Command::new(stand_in::found("node"));
     command
         .arg(manifest().join("tests/fixtures/quota-reference.mjs"))
         .env("REPOSITORY", env!("AGENTHUB_REFERENCE"));
@@ -340,39 +335,35 @@ fn timeless(value: &mut Value) {
 }
 
 /// A client that answers the metadata requests of its protocol.
-fn fake_client(node: &Path) -> String {
-    format!(
-        r#"#!{}
-const lines = require("readline").createInterface({{ input: process.stdin }})
+/// It gets its name first.
+const FAKE_CLIENT: &str = r#"
+const lines = require("readline").createInterface({ input: process.stdin })
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\n")
 const reset = 4000000000
-const name = require("path").basename(process.argv[1])
+const name = process.argv[2]
 let ready = false, reads = 0
-lines.on("line", (line) => {{
+lines.on("line", (line) => {
   const packet = JSON.parse(line)
-  if (packet.type === "control_request") {{
-    const usage = {{ rate_limits_available: true, rate_limits: {{ five_hour: {{ utilization: 11, resets_at: "2099-01-01T00:00:00Z" }} }} }}
-    return send({{ type: "control_response", response: {{ request_id: packet.request_id, subtype: "success", response: packet.request.subtype === "get_usage" ? usage : {{}} }} }})
-  }}
+  if (packet.type === "control_request") {
+    const usage = { rate_limits_available: true, rate_limits: { five_hour: { utilization: 11, resets_at: "2099-01-01T00:00:00Z" } } }
+    return send({ type: "control_response", response: { request_id: packet.request_id, subtype: "success", response: packet.request.subtype === "get_usage" ? usage : {} } })
+  }
   if (packet.method === "initialized") return void (ready = true)
   if (packet.id === undefined) return
   const greeted = name === "kiro-cli" ? packet.params.protocolVersion === 1 : ready
-  if (packet.method === "initialize") {{
+  if (packet.method === "initialize") {
     if ((name === "kiro-cli") !== (packet.params.protocolVersion === 1)) return
-  }} else if (!greeted && name === "codex") return
+  } else if (!greeted && name === "codex") return
   if (packet.method === "account/read") reads += 1
-  const results = {{
-    initialize: {{}},
-    "account/read": {{ workspaceRouting: {{ chatgptAccountId: process.cwd().endsWith("switched") && reads > 1 ? "other-account" : "synthetic-account" }} }},
-    "account/rateLimits/read": {{ rateLimits: {{ limitId: "codex", primary: {{ usedPercent: 7, resetsAt: reset }}, secondary: null }} }},
-    "_kiro/account/getUsage": {{ success: true, data: {{ usageBreakdowns: [{{ resourceType: "CREDIT", hasLimit: true, used: 1, limit: 9 }}], overagesEnabled: false, bonusCredits: [], addOnCredits: [] }} }},
-  }}
-  send({{ id: packet.id, result: results[packet.method] }})
-}})
-"#,
-        node.display()
-    )
-}
+  const results = {
+    initialize: {},
+    "account/read": { workspaceRouting: { chatgptAccountId: process.cwd().endsWith("switched") && reads > 1 ? "other-account" : "synthetic-account" } },
+    "account/rateLimits/read": { rateLimits: { limitId: "codex", primary: { usedPercent: 7, resetsAt: reset }, secondary: null } },
+    "_kiro/account/getUsage": { success: true, data: { usageBreakdowns: [{ resourceType: "CREDIT", hasLimit: true, used: 1, limit: 9 }], overagesEnabled: false, bonusCredits: [], addOnCredits: [] } },
+  }
+  send({ id: packet.id, result: results[packet.method] })
+})
+"#;
 
 struct Stage {
     root: PathBuf,
@@ -392,8 +383,10 @@ impl Stage {
         let root = scratch(name);
         let (home, bin) = (root.join("home"), root.join("bin"));
         // Every client the probes look for is a fake that comes first in PATH.
+        let client = write(root.join("client.cjs"), FAKE_CLIENT);
+        std::fs::create_dir_all(&bin).unwrap();
         for (_, command) in CLIENTS {
-            executable(bin.join(command), &fake_client(&node()));
+            stand_in::stand_in(&bin, command, &client);
         }
         write(
             home.join(".local/share/opencode/auth.json"),
@@ -433,9 +426,9 @@ impl Stage {
             .args(["agent", extra])
             .env_clear()
             .env("REPOSITORY", env!("AGENTHUB_REFERENCE"))
-            .env("HOME", home)
+            .envs(stand_in::of_the_system(home, &std::env::temp_dir()))
             // `ps` identifies the session of the hook and writes its start time in local time.
-            .env("PATH", format!("{}:/bin", self.bin.display()))
+            .env("PATH", stand_in::search_path(&self.bin))
             .envs(std::env::var_os("TZ").map(|zone| ("TZ", zone)))
             .output()
             .unwrap();
@@ -661,11 +654,15 @@ async fn the_hook_probe_as_in_1_0_x() {
     let stage = Stage::new("hook");
     // The session of a client, told apart by its command line.
     let owner = |name: &str, args: &[&str]| {
-        let script = executable(
-            stage.root.join(name).join("codex"),
-            "#!/bin/sh\nsleep 30\nexit\n",
-        );
-        Command::new(script).args(args).spawn().unwrap()
+        let program = stage.root.join(name).join("codex");
+        #[cfg(unix)]
+        let program = executable(program, "#!/bin/sh\nsleep 30\nexit\n");
+        #[cfg(windows)]
+        let program = {
+            let waits = write(program.with_extension("cjs"), "setTimeout(() => {}, 30000)");
+            stand_in::runs(&program, &[waits.to_str().unwrap()])
+        };
+        Command::new(program).args(args).spawn().unwrap()
     };
     let env = stage.env();
     let probe = HookProbe {
@@ -696,6 +693,8 @@ async fn the_hook_probe_as_in_1_0_x() {
     std::fs::remove_dir_all(&stage.root).unwrap();
 }
 
+/// Windows has no way to ask a program to leave.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_is_told_to_stop_before_it_is_killed() {
     let root = scratch("claude");
@@ -725,16 +724,19 @@ async fn claude_is_told_to_stop_before_it_is_killed() {
 async fn an_oversized_claude_answer_is_invalid() {
     let root = scratch("oversized");
     // Lines of 16 bytes past 1 MiB without a control response: the limit falls on a line end.
-    let script = executable(
-        root.join("claude"),
-        "#!/bin/sh\nyes '{\"a\":\"1234567\"}' | head -n 70000\n",
+    let says = write(
+        root.join("says.cjs"),
+        "process.stdout.write('{\"a\":\"1234567\"}\\n'.repeat(70000))",
     );
+    let script = stand_in::runs(&root.join("claude"), &[says.to_str().unwrap()]);
     let claude = hub_daemon::chat::protocol::Executable {
         command: script.to_string_lossy().into_owned(),
         prefix: Vec::new(),
     };
     let limit = std::time::Duration::from_secs(10);
-    let env = [("PATH".to_owned(), "/bin:/usr/bin".to_owned())];
+    let env = stand_in::of_the_system(&root, &root);
+    let text = |text: std::ffi::OsString| text.into_string().unwrap();
+    let env: Vec<_> = env.into_iter().map(|(k, v)| (text(k), text(v))).collect();
     let answer = hub_daemon::quota::claude::read_claude_usage(&claude, &root, &env, limit).await;
     assert_eq!(answer.unwrap_err().0, "native_usage_invalid");
     std::fs::remove_dir_all(root).unwrap();
@@ -799,10 +801,7 @@ async fn a_lease_runs_one_probe_and_backs_off() {
     std::fs::create_dir(&lock).unwrap();
     assert!(!attempt(false).await.unwrap());
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(61);
-    std::fs::File::open(&lock)
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
+    files::dated(&lock, old);
     assert!(attempt(false).await.unwrap());
     assert!(!lock.exists());
     std::fs::remove_dir_all(root).unwrap();

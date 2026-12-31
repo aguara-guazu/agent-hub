@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
 #[path = "../../hub-memory/tests/common/stand_in.rs"]
 mod stand_in;
 
@@ -498,16 +500,7 @@ fn leave(folder: &Path) {
         std::fs::create_dir(folder.join(name)).unwrap();
     }
     for name in ["run-old", "run-file", "kept"] {
-        let mut open = std::fs::OpenOptions::new();
-        open.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            // `FILE_FLAG_BACKUP_SEMANTICS`: without it a folder does not open.
-            open.write(true).custom_flags(0x0200_0000);
-        }
-        let file = open.open(folder.join(name)).unwrap();
-        file.set_modified(old).unwrap();
+        files::dated(&folder.join(name), old);
     }
 }
 

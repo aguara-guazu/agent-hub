@@ -42,3 +42,16 @@ pub fn link(target: impl AsRef<Path>, link: impl AsRef<Path>) {
     #[cfg(windows)]
     std::os::windows::fs::symlink_dir(target, link).unwrap();
 }
+
+/// Gives a date to a file or a folder.
+pub fn dated(path: &Path, when: std::time::SystemTime) {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // `FILE_FLAG_BACKUP_SEMANTICS`: without it a folder does not open.
+        open.write(true).custom_flags(0x0200_0000);
+    }
+    open.open(path).unwrap().set_modified(when).unwrap();
+}

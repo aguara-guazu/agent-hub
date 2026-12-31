@@ -24,6 +24,8 @@ jobs:
           - tests: -p hub-store --test snapshot_progress --test recovery_codes
           - tests: -p hub-daemon --test adapters --test app --test cleanup --test inventory --test person_files
           - tests: -p hub-daemon --test session
+          - tests: -p hub-daemon --test cli --test quota
+          - tests: -p hub-core --test assistant_terminal
     runs-on: windows-latest
     timeout-minutes: 60
     env:
