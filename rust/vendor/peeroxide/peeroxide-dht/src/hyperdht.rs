@@ -3984,6 +3984,27 @@ mod tests {
         assert!(should_direct_connect(true, FIREWALL_RANDOM, true, true));
     }
 
+    #[test]
+    fn the_near_address_is_the_one_of_our_network() {
+        let at = |host: &str, port: u16| Ipv4Peer {
+            host: host.into(),
+            port,
+        };
+        let theirs = [
+            at("9.9.9.9", 1),
+            at("172.17.0.2", 2),
+            at("10.9.1.4", 3),
+            at("192.168.1.30", 4),
+        ];
+        let bound = |address: &str| address.parse::<SocketAddr>().ok();
+        let near = |ours: &str| near_address(bound(ours), &theirs).map(|near| near.port);
+        assert_eq!(near("192.168.1.9:7000"), Some(4));
+        assert_eq!(near("10.9.8.1:7000"), Some(3));
+        // None of ours, and still an address of theirs that is not public.
+        assert_eq!(near("198.51.100.2:7000"), Some(2));
+        assert!(near_address(bound("10.9.8.1:7000"), &theirs[..1]).is_none());
+    }
+
     // ── Scenario-matrix topology tests ───────────────────────────────────
     //
     // These map to the user-defined topology matrix:

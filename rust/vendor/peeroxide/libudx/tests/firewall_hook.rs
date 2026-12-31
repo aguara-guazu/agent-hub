@@ -45,6 +45,118 @@ async fn firewall_hook_accepts_first_packet() {
     .await;
 }
 
+// ── Waiting on several sockets ──────────────────────────────────────────────────
+
+/// A stream that waits on `sockets`, the first being its own, and the port of
+/// the socket that its hook is given.
+async fn waiting_on(
+    rt: &UdxRuntime,
+    sockets: &[UdxSocket],
+) -> (UdxStream, tokio::sync::oneshot::Receiver<u16>) {
+    let stream = rt.create_stream(LISTENER).await.expect("create the listening stream");
+    let (came_by, port) = tokio::sync::oneshot::channel();
+    stream
+        .set_firewall_hook(&sockets[0], DIALER, move |socket, _, _| {
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                let bound = socket.local_addr().await.expect("local address");
+                let _ = came_by.send(bound.port());
+            });
+            true
+        })
+        .expect("set_firewall_hook");
+    for socket in &sockets[1..] {
+        stream.handle().listen_on(socket).expect("listen on another socket");
+    }
+    (stream, port)
+}
+
+/// Stands between a dialer and `listener`, and tells where what comes back
+/// to the dialer leaves from.
+async fn between(
+    listener: SocketAddr,
+) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<SocketAddr>) {
+    let middle = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let address = middle.local_addr().expect("local address");
+    let (tell, sources) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut packet = [0u8; 2048];
+        let mut dialer = None;
+        while let Ok((length, source)) = middle.recv_from(&mut packet).await {
+            // The dialer is the first to talk.
+            let dialer = *dialer.get_or_insert(source);
+            let to = if source == dialer { listener } else { dialer };
+            if source != dialer && tell.send(source).is_err() {
+                return;
+            }
+            let _ = middle.send_to(&packet[..length], to).await;
+        }
+    });
+    (address, sources)
+}
+
+#[tokio::test]
+async fn a_stream_that_waits_on_several_sockets_stays_with_the_one_its_remote_comes_by() {
+    with_timeout(Duration::from_secs(20), async {
+        for chosen in 0..3 {
+            let rt = create_runtime();
+            let mut sockets = Vec::new();
+            let mut addresses = Vec::new();
+            for _ in 0..3 {
+                let (socket, address) = create_bound_socket(&rt).await;
+                sockets.push(socket);
+                addresses.push(address);
+            }
+            let (stream, port) = waiting_on(&rt, &sockets).await;
+            let mut listener = stream.into_async_stream();
+
+            let (middle, mut sources) = between(addresses[chosen]).await;
+            let (mut dialer, _socket) = dial(&rt, middle).await;
+            let mut heard = [0u8; 5];
+            listener.read_exact(&mut heard).await.expect("read");
+            assert_eq!(&heard, b"knock");
+            assert_eq!(port.await.expect("the hook's socket"), addresses[chosen].port());
+
+            listener.write_all(b"world").await.expect("answer");
+            dialer.read_exact(&mut heard).await.expect("read the answer");
+            assert_eq!(&heard, b"world");
+            while let Ok(source) = sources.try_recv() {
+                assert_eq!(source, addresses[chosen], "what it answers leaves by it");
+            }
+
+            // Its own keeps it, and the others are free for another stream of
+            // the same id.
+            for (index, socket) in sockets.iter().enumerate() {
+                let another = rt.create_stream(LISTENER).await.expect("create another stream");
+                let taken = another.set_firewall_hook(socket, DIALER, |_, _, _| true);
+                let held = index == 0 || index == chosen;
+                assert_eq!(taken.is_err(), held, "socket {index} of {chosen}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stream_dropped_while_it_waits_leaves_all_its_sockets() {
+    with_timeout(Duration::from_secs(10), async {
+        let rt = create_runtime();
+        let sockets = [create_bound_socket(&rt).await.0, create_bound_socket(&rt).await.0];
+        let (stream, _port) = waiting_on(&rt, &sockets).await;
+        drop(stream);
+        for socket in &sockets {
+            loop {
+                let another = rt.create_stream(LISTENER).await.expect("create another stream");
+                if another.set_firewall_hook(socket, DIALER, |_, _, _| true).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await;
+}
+
 // ── Written to, and shut down, before the hook fires ────────────────────────────
 //
 // A stream that waits on its firewall hook takes writes, and sends them once

@@ -43,3 +43,23 @@ impl Drop for RandomPunch {
         turns.last_ended = Some(Instant::now());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn punches_go_one_at_a_time_and_spaced_out() {
+        let punches = RandomPunches::default();
+        let turn = punches.begin().expect("the first one goes at once");
+        tokio::time::advance(INTERVAL * 2).await;
+        assert!(punches.begin().is_none(), "while one is on");
+
+        drop(turn);
+        assert!(punches.begin().is_none(), "right after one ended");
+        tokio::time::advance(INTERVAL - Duration::from_millis(1)).await;
+        assert!(punches.clone().begin().is_none(), "still too soon");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(punches.clone().begin().is_some());
+    }
+}
