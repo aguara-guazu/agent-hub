@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::module::ResidentTeams;
+use super::module::{ResidentTeams, masked};
 use super::sessions::{OpenTeams, TeamTurn};
 use crate::agents::teams::{Errand, Teams, Which};
 use crate::cancel::Cancel;
@@ -314,7 +314,7 @@ impl ResidentGrants {
         let operation = body["operation"].as_str().unwrap_or_default();
         let backend = &self.inner.backend;
         let answer = backend.call(errand, operation, body["input"].clone()).await;
-        uncached(answer.map(|answer| Response::json(200, answer)))
+        uncached(masked(answer.map(|answer| Response::json(200, answer))))
     }
 }
 
@@ -349,7 +349,7 @@ impl Module for ResidentGrants {
     }
 
     fn handle(&self, _route: &'static Route, request: Request) -> Reply<'_, Response> {
-        Box::pin(async move { Ok(self.serve(request).await?) })
+        Box::pin(async move { Ok(masked(self.serve(request).await)?) })
     }
 
     fn busy(&self) -> Reply<'_, Busy> {

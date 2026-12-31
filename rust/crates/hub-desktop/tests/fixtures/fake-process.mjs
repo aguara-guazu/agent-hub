@@ -8,6 +8,8 @@ import { join } from "node:path"
 
 const role = process.argv[2] === "daemon" ? "daemon" : "core"
 const state = join(process.env.AGENTHUB_LOG_DIR, "..")
+// On Windows this runs below the program that the supervisor started.
+const pid = process.platform === "win32" ? process.ppid : process.pid
 const record = (...entry) => appendFileSync(join(state, "trace"), `${JSON.stringify([role, ...entry])}\n`)
 
 let ended = false
@@ -40,7 +42,7 @@ function serve() {
   const bootstrap = process.env.AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN
   const queues = scenario.routes ?? {}
   let upgrade = scenario.upgrade
-    ? { phase: "migrating", progress: 0.5, revision: 1, elapsed: 1, remaining: null, error: scenario.upgrade, status: 1, pid: process.pid }
+    ? { phase: "migrating", progress: 0.5, revision: 1, elapsed: 1, remaining: null, error: scenario.upgrade, status: 1, pid }
     : null
   let source = ""
 

@@ -308,7 +308,8 @@ fn an_earlier_backup_is_reused_only_while_the_data_match() {
         let receipt = profile.store().create(CreateOptions::default()).unwrap();
         assert!(receipt.retention.removed.is_empty(), "{receipt:?}");
         for hub in profile.hubs() {
-            assert_eq!(profile.run(hub, "names", &[]), format!("backups/{id}.ahb"));
+            let names = profile.run(hub, "names", &[]).replace('\\', "/");
+            assert_eq!(names, format!("backups/{id}.ahb"));
         }
     }
 }
@@ -415,7 +416,7 @@ fn concurrent_publications_move_the_backup_once() {
 }
 
 /// A backup killed at the given durable step; `false` once the step is past the last one.
-#[cfg(feature = "crash-points")]
+#[cfg(all(unix, feature = "crash-points"))]
 fn create_killed(profile: &Profile, hub: Hub, parent: Option<&str>, step: u64) -> bool {
     use std::os::unix::process::ExitStatusExt;
     let mut command = match hub {
@@ -449,14 +450,14 @@ fn create_killed(profile: &Profile, hub: Hub, parent: Option<&str>, step: u64) -
     output.status.signal() == Some(9)
 }
 
-#[cfg(feature = "crash-points")]
+#[cfg(all(unix, feature = "crash-points"))]
 fn assert_whole_backups(profile: &Profile, context: &str) {
     for listed in profile.store().list().unwrap() {
         assert!(listed.verified, "{context}: {:?}", listed.path);
     }
 }
 
-#[cfg(feature = "crash-points")]
+#[cfg(all(unix, feature = "crash-points"))]
 fn assert_live_data(profile: &Profile, context: &str) {
     let value: String = Connection::open(profile.root.join("hub.db"))
         .unwrap()
@@ -470,7 +471,7 @@ fn assert_live_data(profile: &Profile, context: &str) {
     );
 }
 
-#[cfg(feature = "crash-points")]
+#[cfg(all(unix, feature = "crash-points"))]
 #[test]
 fn a_second_migration_survives_a_backup_killed_halfway() {
     set_key();
@@ -517,7 +518,7 @@ fn a_second_migration_survives_a_backup_killed_halfway() {
     }
 }
 
-#[cfg(feature = "crash-points")]
+#[cfg(all(unix, feature = "crash-points"))]
 #[test]
 fn a_first_migration_survives_a_backup_killed_halfway() {
     set_key();

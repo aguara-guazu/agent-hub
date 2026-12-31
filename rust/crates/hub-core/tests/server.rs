@@ -3126,3 +3126,191 @@ fn both_servers_stop_and_come_back() {
     let count = different.len();
     assert!(different.is_empty(), "{count}\n{}", different.join("\n"));
 }
+
+/// A module turned off and on again before the first change ends: the assistants wait for the
+/// conversation in course, so the changes after the first one arrive behind it. A daemon waits for
+/// its policy meanwhile.
+#[cfg(unix)]
+#[test]
+fn both_servers_apply_changes_of_a_module_that_overlap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const OVERLAPS: [(&str, &[bool]); 7] = [
+        ("assistants", &[false, true]),
+        ("assistants", &[false, true, false]),
+        ("memory", &[false, true]),
+        ("mcp", &[false, true]),
+        ("connections", &[false, true]),
+        ("skills", &[false, true]),
+        ("agents", &[false, true]),
+    ];
+    const TURN: Duration = Duration::from_millis(300);
+    let pages = Folder::new("overlap-pages");
+    console(&pages.0);
+    let asks = |what: &str| person(what, Value::Null);
+    let run = |server: Command, name: &str| {
+        let folder = Folder::new(name);
+        let claude = folder.0.join("tmp/claude");
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        let answered = json!({
+            "type": "result", "subtype": "success", "session_id": "s1",
+            "usage": { "input_tokens": 3, "output_tokens": 6 },
+            "structured_output": { "reply": "Todo en orden" },
+        });
+        // The call that finds `hold` says so, and takes its time even when told to stop.
+        let script = format!(
+            "#!/bin/sh\n/bin/cat >/dev/null\nif /bin/rm \"$HOME/hold\" 2>/dev/null; then\n\
+             trap '' TERM; echo held >> \"$HOME/holding\"; /bin/sleep 5\nfi\necho '{answered}'\n"
+        );
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+
+        let port = free_port();
+        let program = Program::start(server, &folder.0, &pages.0, port);
+        let mut side = Side::new(port, &folder.0);
+        side.enter();
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let ask = |side: &mut Side, step: &Value| {
+            let answer = side.ask(&JsValue::from(step));
+            (step.to_string(), answer)
+        };
+        let config = json!({ "active": true, "roles": ["secretary"], "repository": "" });
+        let project = json!({ "operation": "create_entity", "input": { "kind": "project", "title": "Faro" } });
+        let machine = json!({ "hostname": "mac-uno", "os": "darwin", "daemon_version": "1.0.3" });
+        let agents =
+            json!({ "agents": [{ "cli_kind": "claude_code", "config_path": "/h/.claude.json" }] });
+        for step in [
+            json!(["POST /api/memory/call", project, { "as": "owner", "save": { "faro": "/id" } }]),
+            person(
+                "PUT /api/assistants/projects/{{faro}}",
+                json!({ "version": 0, "config": config }),
+            ),
+            person("POST /api/assistants/projects/{{faro}}/scan", json!({})),
+            json!([
+                "WAIT SELECT count(*)>0 AND count(*)=count(last_scan) FROM assistant_profiles",
+                null
+            ]),
+            json!([
+                "SQL INSERT INTO settings(key,value) VALUES('ai','{\"extraction\":\"claude_code\",\"extraction_model\":\"m1\",\"remote_processing_enabled\":true}') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                null
+            ]),
+            json!(["POST /api/machines/enroll", machine, { "as": "owner", "save": { "daemon": "/token", "machine": "/machine/id" } }]),
+            json!(["POST /api/machines/{{machine}}/agents", agents, { "as": "daemon", "save": { "agent": "/0/id" } }]),
+        ] {
+            seen.push(ask(&mut side, &step));
+        }
+        let apart = |side: &Side| Side {
+            port: side.port,
+            folder: side.folder.clone(),
+            saved: side.saved.clone(),
+            person: side.person.clone(),
+            held: None,
+        };
+        let policy = "GET /api/sync/snapshot/{{agent}}";
+        for (round, (module, changes)) in OVERLAPS.iter().enumerate() {
+            let step =
+                json!([policy, null, { "as": "daemon", "save": { "policy": "/snapshot_hash" } }]);
+            seen.push(ask(&mut side, &step));
+            std::fs::write(folder.0.join("hold"), "").unwrap();
+            let text = json!({ "text": format!("¿Qué hay? {round}") });
+            let chat = person("POST /api/assistants/projects/{{faro}}/chat", text);
+            let waiting = json!([
+                format!("{policy}?known_hash={{{{policy}}}}&wait=2"),
+                null,
+                { "as": "daemon" },
+            ]);
+            std::thread::scope(|scope| {
+                let mut other = apart(&side);
+                let chat = scope.spawn(move || ask(&mut other, &chat));
+                let limit = Instant::now() + Duration::from_secs(30);
+                let told = || std::fs::read_to_string(folder.0.join("holding")).unwrap_or_default();
+                while told().lines().count() <= round {
+                    assert!(Instant::now() < limit, "nobody was held");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut other = apart(&side);
+                let waiting = scope.spawn(move || ask(&mut other, &waiting));
+                std::thread::sleep(TURN);
+                let switches: Vec<_> = changes
+                    .iter()
+                    .map(|on| {
+                        let what = format!("PUT /api/modules/{module}");
+                        let step = person(&what, json!({ "enabled": on }));
+                        let mut other = apart(&side);
+                        let asked = scope.spawn(move || ask(&mut other, &step));
+                        std::thread::sleep(TURN);
+                        asked
+                    })
+                    .collect();
+                // Each one answers once applied: one that answers what the last one left was
+                // still in course when the last one arrived.
+                let left = format!("\"{module}\":{}", changes.last().unwrap());
+                for asked in switches {
+                    let (step, answer) = asked.join().unwrap();
+                    assert!(answer.contains(&left), "no overlap: {step}\n{answer}");
+                    seen.push((step, answer));
+                }
+                seen.push(waiting.join().unwrap());
+                seen.push(chat.join().unwrap());
+            });
+            let ends_off = changes.last() == Some(&false);
+            let after = [
+                asks("GET /api/modules"),
+                json!([policy, null, { "as": "daemon" }]),
+                asks("GET /api/assistants/notices"),
+                asks("GET /api/assistants/settings"),
+            ];
+            for step in after {
+                seen.push(ask(&mut side, &step));
+            }
+            if ends_off {
+                let what = format!("PUT /api/modules/{module}");
+                let step = person(&what, json!({ "enabled": true }));
+                seen.push(ask(&mut side, &step));
+            }
+        }
+        // What fails on its own, without anybody stopping it: the database refuses the review.
+        for step in [
+            json!([
+                "SQL CREATE TRIGGER broken BEFORE UPDATE OF last_scan ON assistant_profiles WHEN new.last_scan IS NOT NULL BEGIN SELECT RAISE(ABORT,'sin lugar'); END",
+                null
+            ]),
+            person("POST /api/assistants/projects/{{faro}}/scan", json!({})),
+            json!(["ROWS SELECT last_error FROM assistant_profiles", null]),
+        ] {
+            seen.push(ask(&mut side, &step));
+        }
+        program.leave();
+        seen
+    };
+    let (ours, theirs) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| run(theirs(), "overlap-theirs"));
+        (run(ours(), "overlap-ours"), theirs.join().unwrap())
+    });
+    let asked: Vec<JsValue> = ours
+        .iter()
+        .map(|(step, _)| JsValue::from(&json!([step, null, {}])))
+        .collect();
+    let answers = |seen: Vec<(String, String)>| {
+        let moments = r#"(?<="lease_pid":)\d+|(?<="snapshot":")\w{64}|(?<=\d\d/\d\d · )\d\d:\d\d"#;
+        let moments = Regex::new(moments).unwrap();
+        let told = seen
+            .into_iter()
+            .map(|(_, answer)| moments.replace_all(&answer, "MOMENT").to_string());
+        told.collect::<Vec<_>>()
+    };
+    let (ours, theirs) = (answers(ours), answers(theirs));
+    if let Ok(kept) = std::env::var("OVERLAP_TRACE") {
+        let lines = asked.iter().map(stringify).zip(ours.iter().zip(&theirs));
+        let lines =
+            lines.map(|(step, (ours, theirs))| format!("== {step}\n{ours}\n--\n{theirs}\n"));
+        std::fs::write(kept, lines.collect::<String>()).unwrap();
+    }
+    let different = compare(&JsValue::Array(asked), ours, theirs, false);
+    assert!(
+        different.is_empty(),
+        "{}\n{}",
+        different.len(),
+        different.join("\n")
+    );
+}
