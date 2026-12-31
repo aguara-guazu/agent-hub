@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-/// 0 on Windows, whose files have no mode.
+/// On Windows, what Node says of a file that can be written or not.
 pub fn mode(path: &Path) -> u32 {
     #[cfg(unix)]
     {
@@ -16,8 +16,8 @@ pub fn mode(path: &Path) -> u32 {
     }
     #[cfg(windows)]
     {
-        std::fs::symlink_metadata(path).unwrap();
-        0
+        let written = std::fs::symlink_metadata(path).unwrap().permissions();
+        if written.readonly() { 0o444 } else { 0o666 }
     }
 }
 
@@ -28,7 +28,11 @@ pub fn permit(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
     #[cfg(windows)]
-    let _ = (path, mode);
+    {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(mode & 0o200 == 0);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
 }
 
 /// A link to a folder, as the person makes it.

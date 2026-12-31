@@ -72,8 +72,8 @@ fn sync_with(home: &Path, kind: &str, skills: &[&str], endpoint: &Endpoint) -> V
     for step in 0..3 {
         let planned = match step {
             0 => plan(&system(), kind, &snapshot, endpoint, home, &[]),
-            1 => plan_memory_hooks(&system(), &snapshot, endpoint, home, false),
-            _ => plan_usage_statusline(&snapshot, endpoint, home, false),
+            1 => plan_memory_hooks(&system(), &snapshot, endpoint, home, cfg!(windows)),
+            _ => plan_usage_statusline(&snapshot, endpoint, home, cfg!(windows)),
         };
         let applied = apply_changes(&planned.changes).unwrap();
         drift.extend(
@@ -88,8 +88,13 @@ fn sync_with(home: &Path, kind: &str, skills: &[&str], endpoint: &Endpoint) -> V
 }
 
 fn remove_all(home: &Path, connected: &[&str]) -> Vec<String> {
-    let applied = cleanup(&system(), home, connected, false).unwrap();
+    let applied = cleanup(&system(), home, connected, cfg!(windows)).unwrap();
     applied.drift.iter().map(|item| item.describe()).collect()
+}
+
+/// The paths of a text as they are written in the tests.
+fn with_slashes(text: &str) -> String {
+    text.replace('\\', "/")
 }
 
 /// Every file and link outside the folder of the daemon.
@@ -231,13 +236,13 @@ fn a_cut_run_leaves_nothing_behind() {
         .as_object()
         .unwrap()
         .iter()
-        .filter(|(key, _)| key.contains("skills/alpha"))
+        .filter(|(key, _)| with_slashes(key).contains("skills/alpha"))
         .map(|(key, digest)| (key.clone(), digest.clone()))
         .collect();
     record["files"]
         .as_object_mut()
         .unwrap()
-        .retain(|key, _| !key.contains("skills/alpha"));
+        .retain(|key, _| !with_slashes(key).contains("skills/alpha"));
     record["skills"] = json!({});
     std::fs::write(&manifest, record.to_string()).unwrap();
     write(&home, ".agenthub/pending.json", &json!(pending).to_string());
@@ -493,7 +498,7 @@ fn files_of_the_hub_without_record_go_only_as_the_hub_writes_them() {
         let drift = remove_all(&home, &[]);
         for (_, file) in files_of {
             assert_eq!(home.join(file).exists(), edited, "{file}");
-            let told = drift.iter().any(|item| item.contains(file));
+            let told = drift.iter().any(|item| with_slashes(item).contains(file));
             assert_eq!(told, edited, "{file}: {drift:?}");
         }
         std::fs::remove_dir_all(home).unwrap();

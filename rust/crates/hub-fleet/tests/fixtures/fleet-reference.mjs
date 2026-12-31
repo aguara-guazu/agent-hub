@@ -1,9 +1,10 @@
 // The workers of 1.0.3 with the same orders.
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 
 const [folder, repository] = process.argv.slice(2)
-const { FleetProcessManager } = await import(join(repository, "packages/memory/dist/agents/fleet-process.js"))
+const { FleetProcessManager } = await import(pathToFileURL(join(repository, "packages/memory/dist/agents/fleet-process.js")).href)
 const { orders, timing } = JSON.parse(readFileSync(join(folder, "orders.json"), "utf8"))
 const events = [], told = []
 const fleet = new FleetProcessManager(join(folder, "logs"), {

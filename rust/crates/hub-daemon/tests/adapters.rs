@@ -141,8 +141,8 @@ fn replay(home: &Path, kind: &str, steps: &[Value]) -> Vec<Value> {
         for stage in 0..3 {
             let planned = match stage {
                 0 => plan(&system, kind, &snapshot, &target, home, &gemini),
-                1 => plan_memory_hooks(&system, &snapshot, &target, home, false),
-                _ => plan_usage_statusline(&snapshot, &target, home, false),
+                1 => plan_memory_hooks(&system, &snapshot, &target, home, cfg!(windows)),
+                _ => plan_usage_statusline(&snapshot, &target, home, cfg!(windows)),
             };
             let applied = apply_changes(&planned.changes).unwrap();
             let drift = planned.drift.iter().chain(&applied.drift);

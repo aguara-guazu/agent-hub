@@ -5,6 +5,8 @@
 
 #[path = "../../hub-memory/tests/common/files.rs"]
 mod files;
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
@@ -160,15 +162,10 @@ impl Stage {
 
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let fixture = manifest.join("tests/fixtures/app-reference.mjs");
-        let repository = Path::new(env!("AGENTHUB_REFERENCE"))
-            .canonicalize()
-            .unwrap();
+        let repository = Path::new(env!("AGENTHUB_REFERENCE"));
+        let repository = hub_js::path::realpath_promises(repository).unwrap();
         // Found before a child gets a PATH without the clients of this machine.
-        let path = std::env::var_os("PATH").unwrap();
-        let node = std::env::split_paths(&path)
-            .map(|directory| directory.join("node"))
-            .find(|candidate| candidate.is_file())
-            .unwrap();
+        let node = stand_in::found("node");
         let mut server = Command::new(&node)
             .arg(&fixture)
             .arg("serve")
