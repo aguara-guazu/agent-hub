@@ -1,7 +1,8 @@
 //! Files that the person keeps: where, and their contents from the core without going through the
-//! page.
+//! page. The place that the person chose only changes when its contents are whole.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -25,6 +26,61 @@ impl Places {
     }
 }
 
+/// A file that is being written, in a folder of its own that leaves with it: next to its place it
+/// could step on another one, and macOS may ask the person about that folder.
+pub struct Part {
+    folder: PathBuf,
+    file: PathBuf,
+    place: PathBuf,
+}
+
+impl Part {
+    pub fn new(place: PathBuf) -> io::Result<Self> {
+        let folder = std::env::temp_dir().join(format!("agent-hub-{}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&folder)?;
+        #[cfg(windows)]
+        std::fs::create_dir(&folder)?;
+        Ok(Self {
+            file: folder.join("download"),
+            folder,
+            place,
+        })
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    #[cfg(not(windows))]
+    pub fn place(&self) -> &Path {
+        &self.place
+    }
+
+    /// Puts it in its place, over what is there.
+    pub fn keep(&self) -> io::Result<()> {
+        match std::fs::rename(&self.file, &self.place) {
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+            renamed => return renamed,
+        }
+        let beside = format!(".agent-hub-{}.part", uuid::Uuid::new_v4());
+        let beside = self.place.with_file_name(beside);
+        let kept =
+            std::fs::copy(&self.file, &beside).and_then(|_| std::fs::rename(&beside, &self.place));
+        if kept.is_err() {
+            let _ = std::fs::remove_file(&beside);
+        }
+        kept
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
 /// `None` when the person does not want to.
 pub async fn choose(app: &tauri::AppHandle, name: &str) -> Option<PathBuf> {
     let (answer, answered) = tokio::sync::oneshot::channel();
@@ -40,8 +96,18 @@ pub async fn choose(app: &tauri::AppHandle, name: &str) -> Option<PathBuf> {
     Some(chosen.path().to_owned())
 }
 
-/// The answer of the core to `place`, which only changes when it is whole.
-pub async fn write(url: String, token: &str, place: &Path) -> Result<(), String> {
+/// [`choose`] from the main thread, which waits.
+#[cfg(not(windows))]
+pub fn choose_now(name: &str) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(place) = crate::probe::saved() {
+        return Some(place);
+    }
+    rfd::FileDialog::new().set_file_name(name).save_file()
+}
+
+/// The answer of the core to `place`.
+pub async fn write(url: String, token: &str, place: PathBuf) -> Result<(), String> {
     let client = hub_desktop::http::client()?;
     let failed = |error: reqwest::Error| hub_desktop::http::failure(&error);
     let mut response = client
@@ -60,22 +126,16 @@ pub async fn write(url: String, token: &str, place: &Path) -> Result<(), String>
             _ => status,
         });
     }
-    let mut name = place.file_name().unwrap_or_default().to_owned();
-    name.push(".part");
-    let part = place.with_file_name(name);
-    let written = async {
-        let told = |error: std::io::Error| error.to_string();
-        let mut file = tokio::fs::File::create(&part).await.map_err(told)?;
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
-            file.write_all(&chunk).await.map_err(told)?;
-        }
-        file.sync_all().await.map_err(told)?;
-        drop(file);
-        tokio::fs::rename(&part, place).await.map_err(told)
-    };
-    let written = written.await;
-    if written.is_err() {
-        let _ = tokio::fs::remove_file(&part).await;
+    let told = |error: io::Error| error.to_string();
+    let part = Part::new(place).map_err(told)?;
+    let mut file = tokio::fs::File::create(part.file()).await.map_err(told)?;
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        file.write_all(&chunk).await.map_err(told)?;
     }
-    written
+    file.sync_all().await.map_err(told)?;
+    drop(file);
+    tokio::task::spawn_blocking(move || part.keep())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(told)
 }

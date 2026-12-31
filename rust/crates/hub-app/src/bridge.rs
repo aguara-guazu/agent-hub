@@ -136,7 +136,7 @@ async fn answer(shell: &Arc<Shell>, name: &str, args: &[Value]) -> Result<Value,
             }
             let token = desktop.session().await.map_err(failed)?;
             let url = format!("{}{path}", desktop.base_url());
-            downloads::write(url, token.expose(), &place).await?;
+            downloads::write(url, token.expose(), place).await?;
             Value::Null
         }
         #[cfg(target_os = "linux")]

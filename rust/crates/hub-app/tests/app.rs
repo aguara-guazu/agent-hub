@@ -153,6 +153,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
     let scratch = Scratch(std::fs::canonicalize(&folder).unwrap());
     let probe = scratch.0.join("probe.js");
     std::fs::write(&probe, include_str!("fixtures/probe.js")).unwrap();
+    std::fs::write(probe.with_extension("saved"), "lo que había").unwrap();
     let ended = run(&scratch.0, &probe, &["--updated", "--hidden"]);
     let log = std::fs::read_to_string(scratch.0.join("data/logs/core.log")).unwrap_or_default();
     let found = std::fs::read_to_string(probe.with_extension("json"));
@@ -169,6 +170,7 @@ fn the_app_opens_its_page_and_ends_in_order() {
         "autostart": false,
         "refused": true,
         "outside": { "value": null },
+        "saved": ["primero", "segundo"],
         "opens": null,
         "api": 200,
         "restarted": true,

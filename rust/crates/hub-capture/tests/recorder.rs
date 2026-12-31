@@ -250,6 +250,58 @@ async fn what_is_heard_later_keeps_its_place() {
     assert!((apart - expected).abs() < 120.0, "{expected} {apart}");
 }
 
+/// A device that takes long to tell its rate, once.
+struct Slow(AtomicUsize);
+
+impl Source for Slow {
+    fn rate(&self) -> Option<u32> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 8 {
+            std::thread::sleep(Duration::from_millis(2500));
+        }
+        Some(16_000)
+    }
+}
+
+/// What was said while nobody was reading keeps its place, and so does all that comes later.
+#[tokio::test]
+async fn a_thread_that_stops_for_a_while_moves_nothing() {
+    let open = move |line: Line| {
+        let began = Instant::now();
+        std::thread::spawn(move || {
+            for turn in 0..350_u32 {
+                let next = began + Duration::from_millis(20) * (turn + 1);
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                // A fifth of a second in each one.
+                let sounds = turn % 50 < 10;
+                let piece = tone(16_000, turn as usize * 320, 320);
+                line.hear(if sounds { piece } else { vec![0.0; 320] });
+            }
+            std::mem::forget(line);
+        });
+        Ok(Box::new(Slow(AtomicUsize::new(0))) as Box<dyn Source>)
+    };
+    let mic = Input {
+        open: Box::new(open),
+        waits: false,
+    };
+    let system = plays(16_000, Duration::from_millis(100), |_| {});
+    let notes = recorded(mic, system, Duration::from_millis(6500)).await;
+
+    let (mic, _) = decoded(&notes.file(Track::Mic));
+    let lasted = mic.len() as f64 / OPUS as f64;
+    assert!((6.2..6.8).contains(&lasted), "{lasted}");
+    for second in 1..6 {
+        let around = &mic[OPUS * second - OPUS / 2..OPUS * second + OPUS / 2];
+        let mut pieces = around.chunks(480);
+        let first = pieces.position(|some| loudness(some) > 0.05);
+        let first = first.map(|at| at as f64 / 100.0 - 0.5);
+        assert!(
+            first.is_some_and(|at| at.abs() < 0.12),
+            "{second}: {first:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_device_that_goes_away_is_opened_again() {
     let opened = Arc::new(AtomicUsize::new(0));

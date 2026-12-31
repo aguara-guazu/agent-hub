@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
  * Opens the libraries of an installed app, and then the app with data of its own until its page listens.
- * Usage: node packaging/check.mjs <program>
+ * Usage: node packaging/check.mjs <program> [folder of the programs, when they are not next to it]
  */
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
 
 const program = resolve(process.argv[2])
-const beside = dirname(program)
+const beside = process.argv[3] ? resolve(process.argv[3]) : dirname(realpathSync(program))
 const libraries = [["..", "Resources"], ["resources"], ["..", "lib", "Agent Hub"]].map(parts => join(beside, ...parts, "lib")).find(existsSync)
 const models = join(beside, `agenthub-infer${process.platform === "win32" ? ".exe" : ""}`)
 const opened = spawnSync(models, ["libraries", libraries], { encoding: "utf8" })

@@ -835,7 +835,8 @@ impl Desktop {
 
     /// `false` when the app restarts with another port.
     async fn ensure_core_port(&self) -> Result<bool, Error> {
-        if self.variable("AGENTHUB_HUB_PORT").is_some() {
+        let chosen = self.variable("AGENTHUB_HUB_PORT");
+        if chosen.is_some_and(|port| !port.is_empty()) {
             return Ok(true);
         }
         match environment::choose_port(&self.state_dir, self.port).await? {

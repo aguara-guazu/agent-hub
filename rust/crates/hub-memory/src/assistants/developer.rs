@@ -206,8 +206,9 @@ pub fn scope_for<'a>(
             "El repositorio debe estar registrado en el proyecto",
         )?;
         let top = git(&repo, &["rev-parse", "--show-toplevel"], cancel).await?;
+        // On Windows git writes it with other separators.
         require(
-            Some(top.as_str()) == repo.to_str(),
+            real_path(Path::new(&top)).is_ok_and(|top| top == repo),
             400,
             "Elegí la raíz del repositorio",
         )?;
@@ -223,7 +224,7 @@ pub fn scope_for<'a>(
             .into_iter()
             .collect();
         Ok(Some(WorkScope {
-            repository: top,
+            repository: repo.to_string_lossy().into_owned(),
             base,
             files: files
                 .drain(..)
