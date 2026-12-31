@@ -883,3 +883,23 @@ fn reads_the_state_that_started_nothing() {
     assert!(store.read().unwrap().enabled);
     assert!(!store.dir.exists());
 }
+
+/// 1.0.3 writes the state from its one thread; here the start and the console write it at once.
+#[test]
+fn keeps_the_changes_of_two_writers_of_the_state() {
+    let scratch = Scratch::new();
+    let store = Store::new(&scratch.0);
+    let versions = store.clone();
+    let writer = std::thread::spawn(move || {
+        for patch in 1..=200 {
+            versions.note_installed(&format!("1.0.{patch}")).unwrap();
+        }
+    });
+    for turn in 0..200 {
+        store.set_enabled(turn % 2 == 0).unwrap();
+    }
+    writer.join().unwrap();
+    let state = store.read().unwrap();
+    assert_eq!(state.max_installed, "1.0.200");
+    assert!(!state.enabled);
+}
