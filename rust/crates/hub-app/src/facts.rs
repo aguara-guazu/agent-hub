@@ -161,6 +161,12 @@ impl Facts {
         }
     }
 
+    /// What is opened to start the app.
+    pub fn opened(&self) -> PathBuf {
+        let image = hub_desktop::appimage::image();
+        image.map_or_else(|| self.executable.clone(), PathBuf::from)
+    }
+
     pub fn autostart(&self, log: Log) -> Autostart {
         #[cfg(target_os = "macos")]
         let target = Target::Native(std::sync::Arc::new(hub_desktop::login_item::MainApp));
@@ -172,7 +178,7 @@ impl Facts {
         let target = Target::Linux {
             config_home: application_data(&self.home),
             app_name: APP_NAME.to_owned(),
-            executable: folder("APPIMAGE").unwrap_or_else(|| self.executable.clone()),
+            executable: self.opened(),
         };
         // A build that is not installed would leave an entry to a file that goes away.
         Autostart::new(target, self.isolated || !self.packaged, log)

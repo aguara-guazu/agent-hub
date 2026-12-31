@@ -1,6 +1,7 @@
 //! `desktop/src`: what the desktop app does without showing anything.
 
 pub mod active_tile;
+pub mod appimage;
 pub mod autostart;
 pub mod autostart_offer;
 pub mod clients;

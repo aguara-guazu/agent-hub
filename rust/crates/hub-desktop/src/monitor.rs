@@ -67,7 +67,9 @@ pub fn open(
 
 /// `true` when it recorded something before it ended.
 async fn record(program: PathBuf, args: [&str; 6], heard: &mut impl FnMut(&[u8])) -> bool {
-    let child = tokio::process::Command::new(program)
+    let mut program = tokio::process::Command::new(program);
+    crate::appimage::clean(program.as_std_mut());
+    let child = program
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

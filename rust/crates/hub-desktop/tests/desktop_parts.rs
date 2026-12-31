@@ -782,3 +782,43 @@ mod monitor {
         }
     }
 }
+
+#[test]
+fn the_programs_of_the_person_do_not_take_the_libraries_of_the_image() {
+    let changes = |variables: &[(&str, &str)]| {
+        let variables = variables.iter();
+        let variables =
+            variables.map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let text = |value: OsString| value.into_string().unwrap();
+        hub_desktop::appimage::changes(variables)
+            .into_iter()
+            .map(|(name, value)| (text(name), value.map(text)))
+            .collect::<Vec<_>>()
+    };
+    let with = |folder: &str| {
+        changes(&[
+            ("PATH", "/tmp/.mount_x/usr/bin:/usr/bin:/tmp/.mount_xy/bin"),
+            ("APPDIR", folder),
+            ("GTK_PATH", "/tmp/.mount_x/usr/lib/gtk-3.0"),
+            ("XDG_DATA_DIRS", "/tmp/.mount_x/usr/share:/usr/share:"),
+            ("GDK_BACKEND", "x11"),
+            ("APPIMAGE", "/home/a/AgentHub.AppImage"),
+            ("HOME", "/home/a"),
+        ])
+    };
+    let changed = |name: &str, value: Option<&str>| (name.to_owned(), value.map(str::to_owned));
+    let expected = [
+        changed("PATH", Some("/usr/bin:/tmp/.mount_xy/bin")),
+        changed("APPDIR", None),
+        changed("GTK_PATH", None),
+        changed("XDG_DATA_DIRS", Some("/usr/share")),
+        changed("GDK_BACKEND", None),
+    ];
+    assert_eq!(with("/tmp/.mount_x"), expected);
+    assert_eq!(with("/tmp/.mount_x/"), expected);
+    assert_eq!(with(""), []);
+    assert_eq!(
+        changes(&[("GDK_BACKEND", "wayland"), ("PATH", "/usr/bin")]),
+        []
+    );
+}
