@@ -206,17 +206,20 @@ fn profile_parts(
     cwd: Option<&Path>,
     include_mtime: bool,
 ) -> String {
-    let relative: &[&str] = match cli {
-        "codex_cli" => &[".codex/config.toml"],
-        "claude_code" => &[".claude/settings.json", ".claude/settings.local.json"],
+    let relative: &[[&str; 2]] = match cli {
+        "codex_cli" => &[[".codex", "config.toml"]],
+        "claude_code" => &[
+            [".claude", "settings.json"],
+            [".claude", "settings.local.json"],
+        ],
         _ => &[],
     };
     let mut overrides = Vec::new();
     if let Some(cwd) = cwd.filter(|_| !relative.is_empty()) {
         let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         for directory in cwd.ancestors() {
-            for name in relative {
-                let config = directory.join(name);
+            for [folder, file] in relative {
+                let config = directory.join(folder).join(file);
                 let Ok(info) = std::fs::metadata(&config) else {
                     continue;
                 };

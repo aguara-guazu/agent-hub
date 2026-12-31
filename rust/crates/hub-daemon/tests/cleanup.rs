@@ -1,10 +1,11 @@
 //! What is left of the files of the person once clients are disconnected.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use hub_daemon::adapters::{
@@ -71,8 +72,8 @@ fn sync_with(home: &Path, kind: &str, skills: &[&str], endpoint: &Endpoint) -> V
     for step in 0..3 {
         let planned = match step {
             0 => plan(&system(), kind, &snapshot, endpoint, home, &[]),
-            1 => plan_memory_hooks(&system(), &snapshot, endpoint, home, false),
-            _ => plan_usage_statusline(&snapshot, endpoint, home, false),
+            1 => plan_memory_hooks(&system(), &snapshot, endpoint, home, cfg!(windows)),
+            _ => plan_usage_statusline(&snapshot, endpoint, home, cfg!(windows)),
         };
         let applied = apply_changes(&planned.changes).unwrap();
         drift.extend(
@@ -87,8 +88,13 @@ fn sync_with(home: &Path, kind: &str, skills: &[&str], endpoint: &Endpoint) -> V
 }
 
 fn remove_all(home: &Path, connected: &[&str]) -> Vec<String> {
-    let applied = cleanup(&system(), home, connected, false).unwrap();
+    let applied = cleanup(&system(), home, connected, cfg!(windows)).unwrap();
     applied.drift.iter().map(|item| item.describe()).collect()
+}
+
+/// The paths of a text as they are written in the tests.
+fn with_slashes(text: &str) -> String {
+    text.replace('\\', "/")
 }
 
 /// Every file and link outside the folder of the daemon.
@@ -98,7 +104,12 @@ fn files(home: &Path) -> BTreeMap<String, Vec<u8>> {
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory).unwrap().flatten() {
             let path = entry.path();
-            let name = path.strip_prefix(home).unwrap().display().to_string();
+            let name = path
+                .strip_prefix(home)
+                .unwrap()
+                .display()
+                .to_string()
+                .replace('\\', "/");
             let kind = entry.file_type().unwrap();
             if name == ".agenthub" {
                 continue;
@@ -141,18 +152,24 @@ fn disconnecting_every_client_leaves_the_files_as_they_were() {
         write(&home, path, content);
     }
     let before = files(&home);
+    let launcher = home.join(if cfg!(windows) {
+        ".agenthub/bin/agenthub-codex.ps1"
+    } else {
+        ".local/bin/agenthub-codex"
+    });
     for _ in 0..2 {
         for kind in CLI_KINDS {
             let drift = sync(&home, kind, &["alpha"]);
             assert!(drift.is_empty(), "{kind}: {drift:?}");
         }
-        assert!(files(&home).contains_key(".local/bin/agenthub-codex"));
+        assert!(launcher.exists());
         assert!(files(&home).contains_key(".claude/skills/alpha"));
         // A second pass over the same state writes over what the hub left.
         sync(&home, "claude_code", &["alpha", "beta"]);
         let drift = remove_all(&home, &[]);
         assert!(drift.is_empty(), "{drift:?}");
         assert_eq!(files(&home), before);
+        assert!(!launcher.exists());
         assert!(!home.join(".agenthub/skills/alpha").exists());
         assert!(!home.join(".agenthub/pending.json").exists());
     }
@@ -225,13 +242,13 @@ fn a_cut_run_leaves_nothing_behind() {
         .as_object()
         .unwrap()
         .iter()
-        .filter(|(key, _)| key.contains("skills/alpha"))
+        .filter(|(key, _)| with_slashes(key).contains("skills/alpha"))
         .map(|(key, digest)| (key.clone(), digest.clone()))
         .collect();
     record["files"]
         .as_object_mut()
         .unwrap()
-        .retain(|key, _| !key.contains("skills/alpha"));
+        .retain(|key, _| !with_slashes(key).contains("skills/alpha"));
     record["skills"] = json!({});
     std::fs::write(&manifest, record.to_string()).unwrap();
     write(&home, ".agenthub/pending.json", &json!(pending).to_string());
@@ -260,23 +277,25 @@ fn a_link_without_record_is_of_the_person() {
     let target = home.join(".agenthub/skills/alpha");
     let link = home.join(".claude/skills/alpha");
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    files::link(&target, &link);
     assert!(sync(&home, "claude_code", &["alpha"]).is_empty());
     assert!(remove_all(&home, &[]).is_empty());
     assert!(std::fs::symlink_metadata(&link).is_ok());
     std::fs::remove_dir_all(home).unwrap();
 }
 
+// Windows writes in a folder whose attributes are of only reading.
+#[cfg(unix)]
 #[test]
 fn a_write_that_fails_is_not_left_in_course() {
     let home = fresh("failed");
     let directory = home.join(".gemini");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    files::permit(&directory, 0o500);
     let drift = sync(&home, "gemini_cli", &[]);
     assert!(!drift.is_empty());
     assert!(!home.join(".agenthub/pending.json").exists());
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    files::permit(&directory, 0o700);
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -485,7 +504,7 @@ fn files_of_the_hub_without_record_go_only_as_the_hub_writes_them() {
         let drift = remove_all(&home, &[]);
         for (_, file) in files_of {
             assert_eq!(home.join(file).exists(), edited, "{file}");
-            let told = drift.iter().any(|item| item.contains(file));
+            let told = drift.iter().any(|item| with_slashes(item).contains(file));
             assert_eq!(told, edited, "{file}: {drift:?}");
         }
         std::fs::remove_dir_all(home).unwrap();

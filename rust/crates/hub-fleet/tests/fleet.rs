@@ -1,6 +1,5 @@
 //! The same orders to the same programs with this crate and with 1.0.3. The programs are simulated:
 //! each follows its steps and notes what it is told. Needs `node` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod common;
@@ -12,7 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{
-    difference, environment, fixtures, heard, is_there, joined, launcher, plain, prepare, processes,
+    difference, environment, fixtures, heard, in_json, is_there, joined, launcher, plain, prepare,
+    processes, without_the_last,
 };
 use hub_fleet::fleet::{Fleet, KiroInfo, Observer, Start, Timing, Unopened};
 use hub_fleet::launch::Environment;
@@ -101,7 +101,24 @@ async fn until(fleet: &Fleet, id: &str, state: &str, gone: bool) {
     }
 }
 
+/// Windows ends a program without letting it note what it was just told: there it is ended once it
+/// has nothing else to note.
+async fn settled(environment: &Environment) {
+    let log = PathBuf::from(&environment[OsStr::new("FAKE_LOG")]);
+    let noted = || fs::metadata(&log).map_or(0, |file| file.len());
+    let (mut known, mut since) = (noted(), Instant::now());
+    while cfg!(windows) && since.elapsed() < Duration::from_millis(500) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if noted() != known {
+            (known, since) = (noted(), Instant::now());
+        }
+    }
+}
+
 async fn run(fleet: &Fleet, order: &Value, environment: &Environment) -> Value {
+    if matches!(order[0].as_str(), Some("stop" | "close")) {
+        settled(environment).await;
+    }
     let told = |status: Result<Status, Fault>| match status {
         // What it is by then depends on how fast the program was.
         Ok(status) => status.id.into(),
@@ -194,7 +211,7 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     prepare(&folder);
     fs::write(folder.join("steps.json"), case.steps.to_string()).unwrap();
     let orders = json!({ "orders": case.orders, "timing": case.timing }).to_string();
-    let orders = orders.replace("$FOLDER", folder.join("work").to_str().unwrap());
+    let orders = orders.replace("$FOLDER", &in_json(&folder.join("work")));
     fs::write(folder.join("orders.json"), &orders).unwrap();
 
     let mut reference = tokio::process::Command::new("node");
@@ -218,6 +235,7 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     for order in orders["orders"].as_array().unwrap() {
         answers.push(run(&fleet, order, &environment).await);
     }
+    settled(&environment).await;
     fleet.close().await;
     let ours = json!({
         "answers": answers,
@@ -250,8 +268,25 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
     if theirs.to_string().contains("fleet_dispatch_failed") {
         return None;
     }
-    let different = difference(&plain(&ours), &plain(&theirs), "");
-    different.map(|different| format!("{}: {different}", case.name))
+    let (mut ours, mut theirs) = (plain(&ours), plain(&theirs));
+    if cfg!(windows) {
+        without_the_last(&mut ours["heard"], &mut theirs["heard"]);
+    }
+    let steps = |side: &Value| {
+        let event = |event: &Value| {
+            let asked = event["questions"].as_array().map(Vec::len);
+            let known = ["state", "error_code", "hub_signal", "cleanup_state"];
+            format!("{:?} {asked:?}", known.map(|name| &event[name]))
+        };
+        let events = side["events"].as_array().unwrap().iter().map(event);
+        events.collect::<Vec<_>>().join("\n      ")
+    };
+    let different = difference(&ours, &theirs, "")?;
+    let (ours, theirs) = (steps(&ours), steps(&theirs));
+    Some(format!(
+        "{}: {different}\n    ours:\n      {ours}\n    theirs:\n      {theirs}",
+        case.name
+    ))
 }
 
 /// One group at a time: each case is two programs and one more for 1.0.3.
@@ -262,7 +297,7 @@ fn check(cases: Vec<Case>) {
     let base = std::env::temp_dir().join(format!("hub-fleet-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&base).unwrap();
     // The programs see the folder without its links.
-    let base = Arc::new(base.canonicalize().unwrap());
+    let base = Arc::new(hub_js::path::realpath_promises(&base).unwrap());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

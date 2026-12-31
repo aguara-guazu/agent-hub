@@ -71,7 +71,11 @@ async function drive([mode, origin, stateDir, agentId, extra]) {
     process.stdout.write(JSON.stringify(lines))
   } else if (mode === "hook") {
     const { runQuotaHookProbe } = await dist("usage-quota-hook.js")
-    await runQuotaHookProbe(stateDir, agentId, JSON.parse(extra))
+    const { inspectNativeProcess } = await import(pathToFileURL(`${process.env.REPOSITORY}/packages/gateway/dist/native-process.js`).href)
+    const input = JSON.parse(extra), began = Date.now()
+    const known = await inspectNativeProcess(input.process_id)
+    process.stdout.write(JSON.stringify({ known: known ?? null, took: Date.now() - began }))
+    await runQuotaHookProbe(stateDir, agentId, input)
   } else if (mode === "http") {
     const { readHttpQuota } = await dist("usage-quota-http.js")
     const fetcher = (url, init) => fetch(origin + new URL(url).pathname, init)

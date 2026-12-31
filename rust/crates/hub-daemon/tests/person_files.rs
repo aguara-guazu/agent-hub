@@ -1,10 +1,11 @@
 //! Where the Rust daemon keeps more of the files of the person than 1.0.2 does.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
 
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -26,7 +27,7 @@ fn write(home: &Path, relative: &str, content: &str, mode: u32) -> PathBuf {
     let path = home.join(relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, content).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    files::permit(&path, mode);
     path
 }
 
@@ -35,7 +36,7 @@ fn read(path: &Path) -> String {
 }
 
 fn mode(path: &Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    files::mode(path)
 }
 
 fn value(json: &Value) -> JsValue {
@@ -94,8 +95,10 @@ fn big_integers_repeated_keys_and_permissions_stay() {
         assert!(written.contains(kept), "{kept} in {written}");
     }
     assert_eq!(written.matches("\"mine\"").count(), 2);
-    assert_eq!(mode(&config), 0o640);
-    assert_eq!(mode(&home.join(".claude/settings.json")), 0o600);
+    if cfg!(unix) {
+        assert_eq!(mode(&config), 0o640);
+        assert_eq!(mode(&home.join(".claude/settings.json")), 0o600);
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -127,7 +130,7 @@ fn a_read_only_file_and_one_that_is_not_text_are_not_written() {
         "{drift:?}"
     );
     assert_eq!(read(&config), "{}");
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    files::permit(&config, 0o600);
     std::fs::write(&config, [b'{', 0xff, b'}']).unwrap();
     let (applied, drift) = sync(&home, "gemini_cli", &[], "/hub");
     assert!(

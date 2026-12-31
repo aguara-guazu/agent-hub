@@ -44,7 +44,7 @@ for (const name of ["decoder", "speech", "speech_small", "diarization"]) {
       setTimeout(() => { states[name] = after.slice(5) }, 500)
     },
     unload: async () => { globalThis.calls.push(["unload", name]) },
-    executable: async () => join(root, "fake-decoder.mjs"),
+    executable: async () => join(root, process.platform === "win32" ? "fake-decoder.exe" : "fake-decoder"),
     transcribe: async (samples, _signal, language) => {
       let peak = 0
       for (const sample of samples) peak = Math.max(peak, Math.abs(sample))

@@ -2,7 +2,9 @@
 //! Needs `node` and `packages/daemon/dist`.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
+
+#[path = "../../hub-memory/tests/common/stand_in.rs"]
+mod stand_in;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -45,14 +47,10 @@ impl Stage {
         write(root.join("bundle/app"), "");
         write(root.join("bundle/resources/app/package.json"), "{}");
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let repository = Path::new(env!("AGENTHUB_REFERENCE"))
-            .canonicalize()
-            .unwrap();
-        let path = std::env::var_os("PATH").unwrap();
-        let node = std::env::split_paths(&path)
-            .map(|directory| directory.join("node"))
-            .find(|candidate| candidate.is_file())
-            .unwrap();
+        let repository = Path::new(env!("AGENTHUB_REFERENCE"));
+        let repository = hub_js::path::realpath_sync(repository).unwrap();
+        let node = stand_in::found("node");
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
         let mut server = Command::new(&node)
             .arg(manifest.join("tests/fixtures/app-reference.mjs"))
             .arg("serve")
@@ -146,9 +144,9 @@ impl Stage {
             .args(arguments)
             .current_dir(&self.root)
             .env_clear()
-            .env("HOME", &home)
+            .envs(stand_in::of_the_system(&home, &self.root.join("tmp")))
             // No client of this machine is on the path.
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", stand_in::search_path(&self.root.join("bin")))
             .env("TZ", "UTC")
             .env("REPOSITORY", &self.repository)
             .env("REFERENCE_EXECUTABLE", self.root.join("bundle/app"))
@@ -523,7 +521,8 @@ fn a_closed_input_ends_the_loop_of_the_desktop_app() {
         ("AGENTHUB_STDIN_LIFELINE", "1"),
         ("AGENTHUB_DESKTOP_BOOTSTRAP_TOKEN", "synthetic-bootstrap"),
     ];
-    for signal in [None, Some("-TERM")] {
+    // Windows has no way to ask a program to leave.
+    for signal in [None, cfg!(unix).then_some("-TERM")] {
         let mut child = stage
             .command(Side::Rust, &["run"], &env)
             .stdin(Stdio::piped())

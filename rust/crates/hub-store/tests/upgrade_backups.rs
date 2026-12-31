@@ -9,7 +9,6 @@
     clippy::print_stderr,
     clippy::print_stdout
 )]
-#![cfg(unix)]
 
 use hub_store::snapshot::*;
 use hub_store::{Database, DatabaseOptions};

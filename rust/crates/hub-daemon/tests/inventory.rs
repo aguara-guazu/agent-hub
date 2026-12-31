@@ -2,9 +2,10 @@
 //! Needs `node` and `packages/daemon/dist`.
 
 #![allow(clippy::unwrap_used)]
-#![cfg(unix)]
 
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+#[path = "../../hub-memory/tests/common/files.rs"]
+mod files;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,11 +40,10 @@ fn populate(home: &Path) {
     write(home, ".agents/skills/empty/readme", "x");
     write(home, ".agents/skills/.hidden/SKILL.md", "x");
     write(home, ".agents/skills/loose", "x");
-    symlink(
+    files::link(
         home.join(".agents/skills/alpha"),
         home.join(".agents/skills/linked"),
-    )
-    .unwrap();
+    );
     write(
         home,
         ".agents/.skill-lock.json",
@@ -76,20 +76,18 @@ fn populate(home: &Path) {
         r#"{"mcp":{"o":{}}}"#,
     );
     let locked = write(home, ".kiro/settings/mcp.json", "{}");
-    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    files::permit(&locked, 0o000);
     write(home, ".claude/skills/personal/SKILL.md", "x");
     write(home, ".claude/skills/file", "x");
     write(home, ".agenthub/skills/kept/SKILL.md", "x");
-    symlink(
+    files::link(
         home.join(".agenthub/skills/kept"),
         home.join(".claude/skills/kept"),
-    )
-    .unwrap();
-    symlink(
+    );
+    files::link(
         "../../.agents/skills/alpha",
         home.join(".claude/skills/alpha"),
-    )
-    .unwrap();
+    );
     write(home, ".codex/skills", "not a folder");
     // A copy the hub made where it could not link.
     write(home, ".claude/skills/copied/SKILL.md", "x");
@@ -109,8 +107,12 @@ fn inventories_as_in_1_0_x() {
     let output = Command::new("node")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inventory-reference.mjs"))
         .arg(&home)
-        .env("REPOSITORY", repository.canonicalize().unwrap())
+        .env(
+            "REPOSITORY",
+            hub_js::path::realpath_promises(repository).unwrap(),
+        )
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env_remove("XDG_CONFIG_HOME")
         .output()
         .unwrap();

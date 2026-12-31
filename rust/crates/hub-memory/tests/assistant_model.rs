@@ -1,11 +1,11 @@
 //! The project model of the assistants against 1.0.3: who may run a turn, what is asked and what is
 //! accepted. Needs `node` and the compiled packages.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "common/stand_in.rs"]
+mod stand_in;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -354,9 +354,10 @@ async fn turns_of_the_project_model_match() {
     for path in [&mine, &theirs, &programs] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let claude = programs.join("claude");
+    // It leaves what it was asked beside itself.
+    let claude = programs.join("claude.cjs");
     std::fs::copy(fixtures().join("assistant-model-claude.cjs"), &claude).unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stand_in::stand_in(&programs, "claude", &claude);
     let file = folder.join("steps.json");
     let steps = steps();
     std::fs::write(&file, serde_json::to_vec(&steps).unwrap()).unwrap();
