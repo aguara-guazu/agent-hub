@@ -107,6 +107,14 @@ impl Recorder {
                 task.abort();
             }
         }
+        // The sound does not wait for the reader to leave.
+        if let Some(names) = self.names.clone() {
+            names.end();
+            // One that is dropped may be outside the runtime, and then the reader goes with it.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move { names.close().await });
+            }
+        }
     }
 }
 
@@ -142,11 +150,7 @@ impl Capture for Recorder {
     fn stop(&self) -> BoxFuture<'_, Result<(), String>> {
         self.cancel();
         let running = std::mem::take(&mut *lock(&self.running));
-        let names = self.names.clone();
         Box::pin(async move {
-            if let Some(names) = names {
-                names.close().await;
-            }
             let ended = async {
                 for track in running {
                     if track.opened.load(Ordering::SeqCst) {
@@ -161,9 +165,6 @@ impl Capture for Recorder {
 
     fn close(&self) {
         self.cancel();
-        if let Some(names) = self.names.clone() {
-            tokio::spawn(async move { names.close().await });
-        }
     }
 
     fn read_names(&self, source: Source) -> BoxFuture<'_, Result<(), String>> {
