@@ -81,6 +81,9 @@ fn build(case: &Case) -> Install {
         "swapped" => (TO, Some(FROM)),
         "gone-new" => (TO, None),
         "gone-old" => (FROM, None),
+        // Replaced by hand, with the download still beside it.
+        "replaced" => (TO, Some(TO)),
+        "replaced-unreadable" => (TO, Some("")),
         _ => (FROM, Some(FROM)),
     };
     bundle(&install.installed, installed);
@@ -364,9 +367,9 @@ fn discards_an_exchange_that_never_happened() {
             Some("las dos rutas"),
         ),
         (
-            "another version runs",
+            "another version runs than the installed one",
             with(|stuck| stuck.case.running = TO),
-            Some("la app que corre"),
+            Some("no es la que corre"),
         ),
         (
             "the new app recorded",
@@ -476,6 +479,143 @@ fn sees_an_exchange_that_is_running() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(!seen);
+}
+
+/// A transaction left in `swap_intent` or `ambiguous` and found by a version installed by hand,
+/// and each condition that is missing to discard it.
+#[test]
+fn discards_the_download_that_an_installation_by_hand_left() {
+    let base = Case {
+        phase: Some(Phase::Ambiguous),
+        layout: "replaced",
+        running: TO,
+        watchdog: "dead",
+        state: "present",
+        extra: "",
+    };
+    let cases = [
+        ("every condition", base, false, None),
+        (
+            "every condition in swap_intent",
+            Case {
+                phase: Some(Phase::SwapIntent),
+                ..base
+            },
+            false,
+            None,
+        ),
+        (
+            "the exchange did happen: what is beside is the backup",
+            Case {
+                layout: "swapped",
+                ..base
+            },
+            false,
+            Some("no es la descarga"),
+        ),
+        (
+            "an unreadable version beside the bundle",
+            Case {
+                layout: "replaced-unreadable",
+                ..base
+            },
+            false,
+            Some("no se puede leer"),
+        ),
+        (
+            "nothing beside the bundle",
+            Case {
+                layout: "gone-new",
+                ..base
+            },
+            false,
+            Some("no se puede leer"),
+        ),
+        (
+            "another version installed than the one that runs",
+            Case {
+                running: "1.2.0",
+                ..base
+            },
+            false,
+            Some("no es la que corre"),
+        ),
+        (
+            "a living watchdog",
+            Case {
+                watchdog: "alive",
+                ..base
+            },
+            false,
+            Some("vigía"),
+        ),
+        (
+            "a watchdog that cannot be inspected",
+            Case {
+                watchdog: "unknown",
+                ..base
+            },
+            false,
+            Some("vigía"),
+        ),
+        (
+            "no record of the watchdog",
+            Case {
+                watchdog: "none",
+                ..base
+            },
+            false,
+            Some("vigía"),
+        ),
+        (
+            "an exchange running",
+            base,
+            true,
+            Some("intercambio en curso"),
+        ),
+    ];
+    for (name, case, swapping, missing) in cases {
+        let install = build(&case);
+        let update = &install.update_dir;
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let before = (install.installed.exists(), install.incoming.exists());
+        let logs = RefCell::new(Vec::new());
+        let found = recover_transaction(&RecoveryDeps {
+            state_dir: &install.state_dir,
+            update_dir: update,
+            installed: &installed,
+            version: case.running,
+            remove_tree: &|path| fs::remove_dir_all(path),
+            pid: std::process::id(),
+            alive: &|_| case.watchdog == "alive",
+            gone: &|_| case.watchdog == "dead",
+            no_swap: &|| !swapping,
+            log: &|line| logs.borrow_mut().push(line.to_owned()),
+        })
+        .unwrap();
+        assert!(install.installed.exists(), "{name}");
+        let journal = journal::journal_file(update).exists();
+        match missing {
+            None => {
+                assert_eq!(found.name(), "cleaned", "{name}");
+                assert!(!journal && !install.incoming.exists(), "{name}");
+            }
+            Some(reason) => {
+                assert_eq!(found.name(), "ambiguous", "{name}");
+                assert!(journal, "{name}");
+                assert_eq!(
+                    (install.installed.exists(), install.incoming.exists()),
+                    before,
+                    "{name}"
+                );
+                let logs = logs.borrow();
+                assert!(
+                    logs.iter().any(|line| line.contains(reason)),
+                    "{name}: {logs:?}"
+                );
+            }
+        }
+    }
 }
 
 /// The recovery of a version installed by hand over a prepared update, and each condition that is
