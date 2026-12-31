@@ -231,6 +231,7 @@ pub fn memory(folder: &Path, redirect_url: &str) -> impl FnOnce(&Store, Arc<Upst
                 env!("CARGO_BIN_EXE_agenthub-core").into(),
                 "cli-host".into(),
             ],
+            readers: None,
         };
         let here = Here {
             hostname: "equipo".to_owned(),

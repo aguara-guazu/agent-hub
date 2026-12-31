@@ -12,6 +12,7 @@ publish = false
 # Exact versions, shared by every crate. Member manifests reference them with `workspace = true`.
 [workspace.dependencies]
 hub-capture = { path = "crates/hub-capture" }
+hub-engines = { path = "crates/hub-engines" }
 hub-fleet = { path = "crates/hub-fleet" }
 hub-gateway = { path = "crates/hub-gateway" }
 toml_edit = { version = "=0.25.22", default-features = false, features = ["parse", "display"] }
@@ -85,6 +86,7 @@ arboard = { version = "=3.7.0", default-features = false }
 block2 = "=0.6.2"
 cpal = "=0.18.2"
 gtk = "=0.19.0"
+jsonschema = { version = "=0.68.0", default-features = false }
 keepawake = "=0.6.1"
 notify-rust = "=4.19.1"
 objc2 = "=0.6.5"

@@ -9,7 +9,11 @@ use hub_core::companions::Nearby;
 use hub_core::start::{Settings, run};
 use hub_core::team_client;
 use hub_core::web::Network;
+use hub_engines::{Key, OpenCode, Person, Programs, Services, TeamCatalog};
 use hub_fleet::launch::Launcher;
+use hub_memory::connectors::http::Web;
+use hub_memory::data::string;
+use hub_store::vault::Vault;
 
 /// The first argument with which this program is the head of the session of a worker.
 #[cfg(unix)]
@@ -27,26 +31,56 @@ fn launcher(own: &OsString) -> Launcher {
     }
 }
 
+/// The one that the person saved for `service`.
+fn key(settings: &Settings, service: &'static str) -> Key {
+    let vault = Vault::new(settings.memory.clone());
+    Arc::new(move || {
+        let saved = vault.read(service).ok().flatten()?;
+        string(saved.expose().get("api_key"))
+    })
+}
+
 fn attend() -> Result<(), String> {
     let settings = Settings::read(|name| std::env::var(name).ok())?;
     let own = std::env::current_exe().map_err(|error| error.to_string())?;
     let own = OsString::from(own);
-    let nearby = Arc::new(Nearby::here(&std::env::home_dir().unwrap_or_default()));
+    let home = std::env::home_dir().unwrap_or_default();
+    let nearby = Arc::new(Nearby::here(&home));
+    let web: Arc<dyn Web> = Arc::new(Network::new()?);
+    let host = vec![own.clone(), CLI_HOST.into()];
+    let readers = Programs::new(
+        host.clone(),
+        &home,
+        &settings.memory,
+        key(&settings, "kiro"),
+    );
+    let readers = Arc::new(readers);
+    let engines = Arc::new(Person {
+        programs: readers.clone(),
+        opencode: OpenCode::new(host.clone(), &home, &settings.memory, web.clone()),
+        services: Services::new(web.clone(), key(&settings, "deepseek")),
+        native: Absent,
+    });
     let outside = Outside {
-        infer: Arc::new(Absent),
-        web: Arc::new(Network::new()?),
+        infer: engines.clone(),
+        web,
         programs: nearby.clone(),
         processes: nearby,
-        catalog: Arc::new(Absent),
+        catalog: Arc::new(TeamCatalog(readers.clone())),
         launcher: launcher(&own),
-        turns: vec![own, CLI_HOST.into()],
+        turns: host,
+        readers: Some(readers),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(hub_js::JSON_THREAD_STACK)
         .build()
         .map_err(|error| error.to_string())?;
-    let outcome = runtime.block_on(run(settings, Arc::new(Absent), outside));
+    let outcome = runtime.block_on(async {
+        let outcome = run(settings, engines.clone(), outside).await;
+        engines.opencode.close().await;
+        outcome
+    });
     // What is still blocked does not hold the end of the process.
     runtime.shutdown_background();
     outcome

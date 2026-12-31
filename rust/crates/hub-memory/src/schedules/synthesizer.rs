@@ -46,7 +46,12 @@ impl Synthesizer for EngineSynthesizer {
             let config = self.store.read(AiConfig::load).await;
             let config = config.map_err(|_| SynthesisFailure::default())?;
             let answer = self.infer.extract(&config, asked, cancel).await;
-            let answer = answer.map_err(|_| SynthesisFailure::default())?;
+            let answer = answer.map_err(|failure| {
+                let code = failure.error.and_then(|error| error.code);
+                SynthesisFailure {
+                    quota_exhausted: code.as_deref() == Some("quota_exhausted"),
+                }
+            })?;
             let usage = answer.usage;
             Ok(Synthesized {
                 value: (&answer.answer).into(),
