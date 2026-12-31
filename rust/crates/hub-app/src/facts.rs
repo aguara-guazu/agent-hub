@@ -95,6 +95,12 @@ impl Facts {
         })
     }
 
+    /// What installs WebView2, which the package brings.
+    #[cfg(windows)]
+    pub fn webview_setup(&self) -> PathBuf {
+        self.resources.join("MicrosoftEdgeWebview2Setup.exe")
+    }
+
     /// The memory of the core.
     pub fn memory_dir(&self) -> PathBuf {
         folder("AGENTHUB_MEMORY_DIR").unwrap_or_else(|| self.state_dir.join("memory"))

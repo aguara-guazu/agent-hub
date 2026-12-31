@@ -129,6 +129,10 @@ pub fn run(arguments: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(windows)]
+    if !crate::webview::is_ready(&facts) {
+        return ExitCode::FAILURE;
+    }
     widen_path(&facts);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
