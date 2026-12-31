@@ -41,6 +41,7 @@ fn headless(arguments: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    hub_js::process::raise_open_files();
     let arguments: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|argument| argument.to_string_lossy().into_owned())

@@ -141,8 +141,8 @@ function appImage({ app, resources }) {
     copyFileSync(join(app, name), join(beside, `${name}-${triple}`))
     return join(beside, name)
   })
-  // The library of the tray is opened while running, so nothing says that the programs need it.
-  const tray = "libayatana-appindicator3.so.1"
+  // Opened while running, so nothing says that the programs need them: the tray, and what the web view draws with.
+  const opened = ["libayatana-appindicator3.so.1", "libGLESv2.so.2"]
   const libraries = execFileSync("pkg-config", ["--variable=libdir", "ayatana-appindicator3-0.1"], { encoding: "utf8" }).trim()
   const players = join(beside, "players")
   mkdirSync(players, { recursive: true })
@@ -153,7 +153,7 @@ function appImage({ app, resources }) {
       category: "DeveloperTool",
       externalBin: programs,
       resources: { [`${resources}/app/`]: "app/", [`${resources}/lib/`]: "lib/" },
-      linux: { appimage: { bundleMediaFramework: true, files: { [`/usr/lib/${tray}`]: join(libraries, tray) } } },
+      linux: { appimage: { bundleMediaFramework: true, files: Object.fromEntries(opened.map(name => [`/usr/lib/${name}`, join(libraries, name)])) } },
     },
   }
   const cli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js")

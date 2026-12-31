@@ -114,6 +114,7 @@ fn attend() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    hub_js::process::raise_open_files();
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
     if first.as_ref().is_some_and(|first| first == CLI_HOST) {

@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    hub_js::process::raise_open_files();
     let daemon = std::thread::Builder::new()
         .name("daemon".to_owned())
         .stack_size(hub_js::JSON_THREAD_STACK)
