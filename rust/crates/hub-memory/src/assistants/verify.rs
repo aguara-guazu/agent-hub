@@ -10,7 +10,8 @@ use hub_contracts::ContractError;
 use hub_fleet::launch::Environment;
 use hub_fleet::programs;
 use hub_js::path::is_absolute;
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 
 use crate::cancel::Cancel;
 use crate::error::{Error, Result};
@@ -34,7 +35,7 @@ pub(super) fn real_path(path: &Path) -> std::io::Result<PathBuf> {
 
 /// The environment of this process, with the folders where programs are installed: an app opened
 /// from the desktop inherits a short `PATH`.
-fn searched(home: &Path) -> Environment {
+pub(super) fn searched(home: &Path) -> Environment {
     let mut environment: Environment = std::env::vars_os().collect();
     let own = environment
         .get(OsStr::new("PATH"))
@@ -71,6 +72,47 @@ fn spoken(command: &Command) -> String {
     words.join(" ")
 }
 
+/// What a program has to clean up after itself before it is killed.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Asks the program to leave, so that git removes its locks, and kills it when it does not.
+async fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        let id = child.id().and_then(|id| i32::try_from(id).ok());
+        if let Some(id) = id.and_then(Pid::from_raw) {
+            // An error means it already left.
+            let _ = kill_process(id, Signal::TERM);
+            if tokio::time::timeout(GRACE, child.wait()).await.is_ok() {
+                return;
+            }
+        }
+    }
+    let _ = child.kill().await;
+}
+
+/// Reads `from` into `kept`, and fails once it passes `limit`.
+async fn collect(
+    from: Option<impl AsyncRead + Unpin>,
+    kept: &mut Vec<u8>,
+    limit: usize,
+    stream: &str,
+) -> Result<()> {
+    let Some(mut from) = from else { return Ok(()) };
+    let mut piece = vec![0; 8192];
+    loop {
+        let read = from.read(&mut piece).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        kept.extend_from_slice(piece.get(..read).unwrap_or_default());
+        if kept.len() > limit {
+            return Err(failed(format!("{stream} maxBuffer length exceeded")));
+        }
+    }
+}
+
 /// Runs a program to its end and fails as `execFile` does.
 pub(super) async fn completed(
     mut command: Command,
@@ -79,25 +121,46 @@ pub(super) async fn completed(
     cancel: &Cancel,
 ) -> Result<Vec<u8>> {
     let spoken = spoken(&command);
-    command.stdin(Stdio::null()).kill_on_drop(true);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
-    let done = cancel
-        .or(tokio::time::timeout(limit, command.output()))
-        .await
-        .ok_or_else(|| failed("The operation was aborted"))?;
-    let output = match done {
-        Ok(output) => output?,
-        Err(_) => return Err(failed(format!("Command failed: {spoken}\n"))),
+    let mut child = command.spawn()?;
+    let (output, errors) = (child.stdout.take(), child.stderr.take());
+    let (mut written, mut told) = (Vec::new(), Vec::new());
+    let ran = async {
+        let (status, (), ()) = tokio::try_join!(
+            async { child.wait().await.map_err(Error::from) },
+            collect(output, &mut written, output_limit, "stdout"),
+            collect(errors, &mut told, output_limit, "stderr"),
+        )?;
+        Ok::<_, Error>(status)
     };
-    if output.stdout.len() > output_limit || output.stderr.len() > output_limit {
-        return Err(failed("stdout maxBuffer length exceeded"));
-    }
-    if !output.status.success() {
-        let told = String::from_utf8_lossy(&output.stderr);
+    let done = cancel.or(tokio::time::timeout(limit, ran)).await;
+    let status = match done {
+        Some(Ok(Ok(status))) => status,
+        Some(Ok(Err(error))) => {
+            stop(&mut child).await;
+            return Err(error);
+        }
+        Some(Err(_)) => {
+            stop(&mut child).await;
+            let told = String::from_utf8_lossy(&told);
+            return Err(failed(format!("Command failed: {spoken}\n{told}")));
+        }
+        None => {
+            stop(&mut child).await;
+            return Err(failed("The operation was aborted"));
+        }
+    };
+    if !status.success() {
+        let told = String::from_utf8_lossy(&told);
         return Err(failed(format!("Command failed: {spoken}\n{told}")));
     }
-    Ok(output.stdout)
+    Ok(written)
 }
 
 fn folder(path: &Path) -> &Path {
@@ -188,7 +251,14 @@ fn sandboxed(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn sandboxed(_: &Path, _: &[String], _: Option<&Path>, _: &Path, _: &Path) -> Result<Command> {
+fn sandboxed(
+    _: &Path,
+    _: &[String],
+    _: Option<&Path>,
+    _: &Path,
+    _: &Path,
+    _: &Environment,
+) -> Result<Command> {
     Err(ContractError::new(
         409,
         "Las verificaciones personalizadas requieren un entorno de ejecución aislado",
@@ -210,7 +280,11 @@ pub async fn verify_worktree(
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let suffix = suffix.get(..6).ok_or_else(ContractError::internal)?;
     let temp = std::env::temp_dir().join(format!("hub-verify-{suffix}"));
-    std::fs::create_dir(&temp)?;
+    // It is the home of the command: only its owner reads it.
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&temp)?;
     let ran = async {
         let temp = real_path(&temp)?;
         let node = node_folder(&environment);
@@ -242,4 +316,67 @@ pub async fn verify_worktree(
     // The verification decides the outcome; a leftover directory does not.
     let _ = std::fs::remove_dir_all(&temp);
     ran.map(drop)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+
+    fn shell(script: &str, folder: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]).current_dir(folder);
+        command
+    }
+
+    fn scratch() -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("hub-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[tokio::test]
+    async fn output_without_end_stops_at_the_limit() {
+        let folder = scratch();
+        for (script, stream) in [("yes", "stdout"), ("yes >&2", "stderr")] {
+            let cancel = Cancel::never();
+            let ran = completed(
+                shell(script, &folder),
+                Duration::from_secs(30),
+                1000,
+                &cancel,
+            );
+            let ran = tokio::time::timeout(Duration::from_secs(10), ran).await;
+            let error = ran.unwrap().unwrap_err().to_string();
+            assert_eq!(error, format!("{stream} maxBuffer length exceeded"));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_git_leaves_no_lock() {
+        let folder = scratch();
+        let prepare = "git init -q && git config filter.slow.clean 'sleep 3; cat' \
+            && echo '* filter=slow' > .git/info/attributes && echo uno > a";
+        let cancel = Cancel::never();
+        let limit = Duration::from_secs(30);
+        completed(shell(prepare, &folder), limit, 1000, &cancel)
+            .await
+            .unwrap();
+        let (handle, cancel) = Cancel::pair();
+        let mut add = Command::new("git");
+        add.args(["add", "a"]).current_dir(&folder);
+        let lock = folder.join(".git/index.lock");
+        let seen = lock.clone();
+        let interrupt = async move {
+            while !seen.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            handle.cancel();
+        };
+        let (ran, ()) = tokio::join!(completed(add, limit, 1000, &cancel), interrupt);
+        assert_eq!(ran.unwrap_err().to_string(), "The operation was aborted");
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

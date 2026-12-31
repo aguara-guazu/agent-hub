@@ -388,6 +388,17 @@ fn steps(checkout: &str) -> Vec<Value> {
         save(9, base(json!({})), 0),
         save(1, base(json!({})), 99),
     ]);
+    // A save that is refused leaves no profile of a project that had none.
+    steps.push(sql(format!(
+        "INSERT INTO entities(id,kind,title,data) VALUES('{}','project','Nuevo','{{}}')",
+        id(8)
+    )));
+    steps.push(save(
+        8,
+        base(json!({ "slack": [watch(shared, "C0BETA")] })),
+        0,
+    ));
+    steps.extend(dumps());
     // The version of project 1 depends on what discovery stored.
     for version in 0..5 {
         steps.push(save(1, base(json!({ "jira_assignee_scope": "project", "slack": [watch(slack, "C0ALAMO")], "github_repos": ["acme/alamo"] })), version));
