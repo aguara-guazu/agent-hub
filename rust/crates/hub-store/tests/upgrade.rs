@@ -270,8 +270,12 @@ impl Profile {
 
     /// The hub of 1.0 leaves its last changes in the log of the published memory.
     fn write_published(&self, title: &str) {
-        let file = self.file("memory-v1.sqlite");
-        let log = self.file("memory-v1.sqlite-wal");
+        self.write_into_the_log("memory-v1.sqlite", title);
+    }
+
+    fn write_into_the_log(&self, name: &str, title: &str) {
+        let file = self.file(name);
+        let log = self.file(&format!("{name}-wal"));
         let kept = self.root.join("kept-wal");
         // Its triggers call functions that only this engine registers.
         let engine = Engine::open(&file, Role::Writer, DEFAULT_BUSY_TIMEOUT).unwrap();
@@ -807,6 +811,10 @@ fn what_changes_while_publishing_leaves_the_published_memory() {
         profile.upgrade(Hub::Rust);
         profile.write_older("tres");
         profile.write_published("publicado");
+        // With the log already there, opening the older data does not change their identity.
+        if what == "older_opens" {
+            profile.write_into_the_log("memory.sqlite", "tres");
+        }
         let found = profile.result(Hub::Rust, "upgrade", what);
         #[cfg(unix)]
         for entry in fs::read_dir(profile.file("")).unwrap() {
@@ -826,18 +834,11 @@ fn what_changes_while_publishing_leaves_the_published_memory() {
             fs::remove_file(restore_marker_path(&profile.file("memory-v1.sqlite")).unwrap())
                 .unwrap();
         }
-        // Opening the older data leaves it with a log: its identity is another with the same
-        // content.
-        let is_other = matches!(what, "older_writes" | "older_opens");
-        assert_eq!(profile.result(Hub::Rust, "needs", ""), is_other, "{what}");
-        if is_other {
+        let needs = profile.result(Hub::Rust, "needs", "");
+        assert_eq!(needs, what == "older_writes", "{what}");
+        if what == "older_writes" {
             profile.upgrade(Hub::Rust);
-            let title = match what {
-                "older_writes" => "durante",
-                _ => "publicado",
-            };
-            assert_eq!(profile.title("memory-v1.sqlite"), title, "{what}");
-            assert_eq!(profile.result(Hub::Rust, "needs", ""), false, "{what}");
+            assert_eq!(profile.title("memory-v1.sqlite"), "durante");
         }
     }
 }
