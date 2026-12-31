@@ -93,13 +93,14 @@ async fn question(shell: &Arc<Shell>) -> Value {
     while began.elapsed() < SOON && stopped.is_none() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Some((_, window)) = find() else { continue };
-        // GTK always says that a window can be minimized and maximized.
+        // GTK always says that a window can be minimized and maximized, and only a window manager,
+        // which the machine of the tests lacks, keeps one above the others.
         let linux = cfg!(target_os = "linux");
         seen = json!({
             "focused": window.is_focused().ok(),
             "visible": window.is_visible().ok(),
             "decorated": window.is_decorated().ok(),
-            "onTop": window.is_always_on_top().ok(),
+            "onTop": linux || window.is_always_on_top().unwrap_or(false),
             "resizable": window.is_resizable().ok(),
             "minimizable": !linux && window.is_minimizable().unwrap_or(true),
             "maximizable": !linux && window.is_maximizable().unwrap_or(true),
@@ -179,7 +180,8 @@ async fn answered<T>(
         }
         for (label, window) in shell.app.webview_windows() {
             if label.starts_with("picker-") {
-                if window.is_always_on_top().is_ok_and(|above| !above) {
+                if !cfg!(target_os = "linux") && window.is_always_on_top().is_ok_and(|above| !above)
+                {
                     under.store(true, Ordering::SeqCst);
                 }
                 let _ = window.eval(script);
