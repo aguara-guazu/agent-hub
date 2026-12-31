@@ -1,0 +1,49 @@
+//! `agenthub-infer <role> <libraries> <model>`: runs one model and answers what the hub asks
+//! through its pipes. It ends when the hub closes its input, whatever it is doing.
+
+mod library;
+mod pdf;
+mod pipe;
+mod text;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use hub_infer::wire::{Ask, Role, Told};
+
+/// What went wrong, for the person.
+type Failure = String;
+type Answer = Result<(Told, Vec<Vec<u8>>), Failure>;
+
+/// A model in memory.
+trait Model {
+    fn answer(&mut self, ask: Ask, blobs: Vec<Vec<u8>>) -> Answer;
+}
+
+fn load(role: Role, libraries: PathBuf, model: PathBuf) -> Result<Box<dyn Model>, Failure> {
+    match role {
+        Role::Text => Ok(Box::new(text::Text::load(&libraries, &model)?)),
+        Role::Pdf => Ok(Box::new(pdf::Reader::load(&libraries)?)),
+        Role::Vision | Role::Audio | Role::Speech => {
+            Err("Este módulo no está disponible en esta versión".to_owned())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let mut arguments = std::env::args_os().skip(1);
+    let role = arguments.next();
+    let role = role.and_then(|role| Role::named(role.to_str()?));
+    let (Some(role), Some(libraries), Some(model)) = (role, arguments.next(), arguments.next())
+    else {
+        eprintln!("agenthub-infer <role> <libraries> <model>");
+        return ExitCode::from(2);
+    };
+    match pipe::serve(|| load(role, libraries.into(), model.into())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}

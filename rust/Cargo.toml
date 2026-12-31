@@ -19,6 +19,7 @@ toml_edit = { version = "=0.25.22", default-features = false, features = ["parse
 hub-contracts = { path = "crates/hub-contracts" }
 hub-daemon = { path = "crates/hub-daemon" }
 hub-desktop = { path = "crates/hub-desktop" }
+hub-infer = { path = "crates/hub-infer" }
 hub-js = { path = "crates/hub-js" }
 hub-mcp = { path = "crates/hub-mcp" }
 hub-memory = { path = "crates/hub-memory" }
@@ -80,6 +81,12 @@ webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = 
 windows-sys = "=0.61.2"
 zeroize = "=1.9.2"
 zstd = "=0.13.3"
+
+# The models of this computer. The version of the bindings goes with the one of the library.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24", "load-dynamic"] }
+pdfium-render = "=0.9.8"
+png = "=0.18.1"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 
 # The app with windows. Tauri, its tools and its plugins move together.
 arboard = { version = "=3.7.0", default-features = false }
