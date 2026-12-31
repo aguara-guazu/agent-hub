@@ -23,6 +23,7 @@ pub mod server;
 pub mod session;
 pub mod start;
 pub mod store;
+pub mod team_client;
 mod unmanaged;
 pub mod upgrade;
 pub mod upstream;

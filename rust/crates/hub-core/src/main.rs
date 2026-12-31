@@ -7,6 +7,7 @@ use std::sync::Arc;
 use hub_core::assembly::{Absent, Outside};
 use hub_core::companions::Nearby;
 use hub_core::start::{Settings, run};
+use hub_core::team_client;
 use hub_core::web::Network;
 use hub_fleet::launch::Launcher;
 
@@ -51,8 +52,12 @@ fn attend() -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().is_some_and(|first| first == CLI_HOST) {
+    let first = arguments.next();
+    if first.as_ref().is_some_and(|first| first == CLI_HOST) {
         return ExitCode::from(hub_core::cli_host::run(arguments));
+    }
+    if first.is_some_and(|first| first == team_client::COMMAND) {
+        return team_client::run(arguments);
     }
     #[cfg(unix)]
     {
