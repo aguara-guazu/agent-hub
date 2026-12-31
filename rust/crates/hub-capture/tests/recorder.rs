@@ -189,7 +189,12 @@ async fn both_tracks_are_written_as_they_sound() {
         let expected: Vec<u64> = (0..times.len() as u64).map(|turn| turn * 20).collect();
         assert_eq!(times, expected);
         let lasted = sound.len() as f64 / OPUS as f64;
-        assert!((5.4..6.5).contains(&lasted), "{track:?}: {lasted}");
+        // The silence of a source is followed from up to a second behind, and a look later.
+        let least = match track {
+            Track::Mic => 5.4,
+            Track::System => 4.9,
+        };
+        assert!((least..6.5).contains(&lasted), "{track:?}: {lasted}");
         let heard = &sounding(&sound[OPUS / 2..OPUS * 3 / 2]);
         assert!(heard.len() > OPUS / 2, "{}", heard.len());
         assert!((435..=445).contains(&pitch(heard)), "{}", pitch(heard));
