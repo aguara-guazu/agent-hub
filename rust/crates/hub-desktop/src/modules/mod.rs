@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod assistants;
 pub mod schedules;
+pub mod transcriptions;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::session::{Answered, Call, Core};
+use crate::session::{Answered, Call, Core, Method};
 use crate::{BoxFuture, lock};
 
 /// A notification of the system whose click opens a route of the interface.
@@ -33,17 +34,22 @@ pub trait Host: Core {
 async fn get(host: &dyn Host, path: impl Into<String>) -> Result<Answered, String> {
     let call = Call {
         path: path.into(),
-        post: false,
+        method: Method::GET,
         headers: Vec::new(),
         body: None,
     };
     host.call(call).await
 }
 
-async fn post(host: &dyn Host, path: String, body: &Value) -> Result<Answered, String> {
+async fn send(
+    host: &dyn Host,
+    method: Method,
+    path: impl Into<String>,
+    body: &Value,
+) -> Result<Answered, String> {
     let call = Call {
-        path,
-        post: true,
+        path: path.into(),
+        method,
         headers: vec![("Content-Type", "application/json".to_owned())],
         body: Some(body.to_string()),
     };

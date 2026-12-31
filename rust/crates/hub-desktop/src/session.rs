@@ -8,6 +8,7 @@ use hmac::{Hmac, Mac};
 use hub_contracts::Secret;
 use hub_contracts::core::UpgradeStatus;
 use hub_js::JsValue;
+pub use reqwest::Method;
 use serde_json::Value;
 use sha2::Sha256;
 use tokio::time::{Instant, timeout_at};
@@ -211,7 +212,7 @@ pub async fn answers_as_hub(base_url: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
     pub path: String,
-    pub post: bool,
+    pub method: Method,
     pub headers: Vec<(&'static str, String)>,
     pub body: Option<String>,
 }
@@ -263,11 +264,7 @@ impl SessionCore {
 
     async fn send(&self, call: &Call, token: &str) -> Result<Answered, String> {
         let url = format!("{}{}", self.base_url, call.path);
-        let mut request = if call.post {
-            self.client.post(url)
-        } else {
-            self.client.get(url)
-        };
+        let mut request = self.client.request(call.method.clone(), url);
         for (name, value) in &call.headers {
             request = request.header(*name, value);
         }

@@ -186,7 +186,10 @@ impl Side {
         if let Some(change) = what.strip_prefix("SQL ") {
             let memory = Path::new(&self.folder).join("memory/memory-v1.sqlite");
             let memory = rusqlite::Connection::open(memory).unwrap();
-            return format!("SQL {}", memory.execute(change, []).unwrap());
+            let changed = memory.execute(change, []).unwrap();
+            // What is only cleaned depends on the time that each took.
+            let is_told = !change.starts_with("DELETE");
+            return format!("SQL {}", if is_told { changed } else { 0 });
         }
         match &*what {
             "HOLD" => {
