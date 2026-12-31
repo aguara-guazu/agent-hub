@@ -8,8 +8,8 @@
  */
 import { execFileSync, spawn } from "node:child_process"
 import { createHmac } from "node:crypto"
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { setTimeout as wait } from "node:timers/promises"
@@ -22,10 +22,12 @@ const next = process.argv[4] ? resolve(process.argv[4]) : old
 const image = installer.endsWith(".AppImage")
 const home = homedir()
 const data = windows ? join(process.env.APPDATA, "Agent Hub") : join(home, ".config", "Agent Hub")
-const env = { ...process.env, AGENTHUB_MEMORY_WORKER: "0", AGENTHUB_NO_AUTO_UPDATE: "1", AGENTHUB_STARTER_CATALOG: "0" }
+const env = { ...process.env, AGENTHUB_MEMORY_WORKER: "0", AGENTHUB_NO_AUTO_UPDATE: "1" }
 const began = Date.now()
 const say = (...what) => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6), ...what)
 const wrong = []
+const output = join(tmpdir(), "upgrade-output.txt")
+const heard = () => ["ignore", openSync(output, "a"), openSync(output, "a")]
 const must = (fine, what) => { say(fine ? "ok   " : "WRONG", what); if (!fine) wrong.push(what) }
 
 for (const folder of [".claude", ".codex", ".gemini"]) mkdirSync(join(home, folder), { recursive: true })
@@ -55,7 +57,7 @@ async function ask(what, body) {
 const call = (operation, input = {}) => ask("POST /api/memory/call", { operation, input })
 
 async function ready(which) {
-  const limit = Date.now() + 180_000
+  const limit = Date.now() + 90_000
   let last
   while (Date.now() < limit) {
     try {
@@ -76,9 +78,9 @@ async function kept() {
 }
 
 class Bridge {
-  constructor(name) {
+  constructor(name, config = readFileSync(configs.claude, "utf8")) {
     this.name = name
-    const { command, args = [], env: own = {} } = JSON.parse(readFileSync(configs.claude, "utf8")).mcpServers.hub
+    const { command, args = [], env: own = {} } = JSON.parse(config).mcpServers.hub
     say(`${name}: ${command} ${args.join(" ")}`)
     this.program = spawn(command, args, { env: { ...env, ...own }, stdio: ["pipe", "pipe", "inherit"] })
     this.waiting = new Map()
@@ -114,7 +116,14 @@ const running = () => (windows
   : run("ps", ["-eo", "pid=,args="]).split("\n").filter(line => /agent-?hub/i.test(line) && !/upgrade\.mjs|xvfb|dbus-run/.test(line)).join("\n"))
 const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
 
-const first = spawn(old, ["--hidden"], { env, stdio: "ignore", detached: true })
+function told() {
+  console.log(`== output\n${existsSync(output) ? readFileSync(output, "utf8").slice(-6000) : ""}`)
+  const logs = join(data, "logs")
+  for (const name of readdirSync(logs)) console.log(`== ${name}\n${readFileSync(join(logs, name), "utf8").split("\n").slice(-60).join("\n")}`)
+}
+process.on("uncaughtException", error => { say(error.stack); say(running()); told(); process.exit(1) })
+
+const first = spawn(old, ["--hidden"], { env, stdio: heard(), detached: true })
 first.on("error", error => say("the old version", error.message))
 await ready("the old version")
 const [, project] = await call("create_entity", { kind: "project", title: "Faro ñandú", data: { description: "Proyecto de la prueba", folders: ["/trabajo/faro"] } })
@@ -144,7 +153,9 @@ if (image) {
   copyFileSync(installer, `${old}.incoming`)
   chmodSync(`${old}.incoming`, 0o755)
   renameSync(`${old}.incoming`, old)
-  spawn(old, ["--hidden", "--updated"], { env: { ...inherited, APPIMAGE: old }, stdio: "ignore", detached: true })
+  writeFileSync(output, "")
+  spawn(old, ["--hidden", "--updated"], { env: inherited, stdio: heard(), detached: true })
+    .on("exit", (code, signal) => say(`the new version ended with ${code ?? signal}`))
 } else {
   spawn(installer, ["--updated", "/S", "--force-run"], { env, stdio: "ignore", detached: true })
   for (let turn = 0; turn < 240 && alive(first.pid); turn += 1) await wait(500)
@@ -156,24 +167,34 @@ const now = running()
 say(now)
 must(/agenthub-core/.test(now), "the hub is the new one")
 const after = await kept()
+/** What changes by itself is left out, and each list is told by its elements. */
+const plain = value => JSON.parse(JSON.stringify(value, (key, held) => (["last_seen_at", "generated_at", "last_snapshot_hash", "last_hash"].includes(key) ? undefined : held)))
+for (const what of ["/api/catalog/servers", "/api/catalog/skills"]) {
+  const [was, is] = [before[what][1], after[what][1]].map(list => new Map(plain(list).map(item => [item.slug, item])))
+  for (const slug of new Set([...was.keys(), ...is.keys()])) {
+    if (!was.has(slug) || !is.has(slug)) say(`${what} ${slug}: ${was.has(slug) ? "gone" : "new"}`)
+    else for (const key of Object.keys(was.get(slug))) if (JSON.stringify(was.get(slug)[key]) !== JSON.stringify(is.get(slug)[key])) say(`${what} ${slug}.${key}: ${JSON.stringify(was.get(slug)[key]).slice(0, 160)} -> ${JSON.stringify(is.get(slug)[key]).slice(0, 160)}`)
+  }
+}
 for (const [what, was] of Object.entries(before)) {
-  const [one, other] = [JSON.stringify(was), JSON.stringify(after[what])]
+  const [one, other] = [JSON.stringify(plain(was)), JSON.stringify(plain(after[what]))]
   must(one === other, `${what} is the same (${was[0]}, ${one.length})`)
   if (one !== other) { let at = 0; while (one[at] === other[at]) at += 1; console.log(`  before ${one.slice(Math.max(0, at - 120), at + 300)}\n  after  ${other.slice(Math.max(0, at - 120), at + 300)}`) }
 }
 for (const [name, text] of Object.entries(contents())) { must(text === files[name], `the configuration of ${name} is the same`); if (text !== files[name]) console.log(text) }
 say(`the bridge that was open sees ${await open.tools()} tools`)
+const older = new Bridge("a client that was open", files.claude)
+must(await older.tools() === tools, "what the old version wrote still opens the hub")
 const again = new Bridge("a new bridge")
 const seen = await again.tools()
 must(seen === tools, `a client sees ${seen} tools`)
 must((await call("write_note", { text: "Después de actualizar", project_id: project.id }))[0] === 200, "a note is written")
 if (!image) { say(readdirSync(dirname(next)).join(" ")); must(!existsSync(join(dirname(next), "resources", "app", "packages")), "the old version left no files") }
-for (const bridge of [open, again]) bridge.program.kill()
+for (const bridge of [open, older, again]) bridge.program.kill()
 if (windows) run("taskkill", ["/IM", basename(next), "/F", "/T"])
 else for (const line of now.split("\n")) { const pid = Number(line.trim().split(" ")[0]); if (pid) try { process.kill(pid) } catch { /* It ended with another one. */ } }
 await wait(5000)
 say("left running:", running() || "nothing")
-const logs = join(data, "logs")
-for (const name of readdirSync(logs)) console.log(`== ${name}\n${readFileSync(join(logs, name), "utf8").split("\n").slice(-60).join("\n")}`)
+told()
 if (wrong.length) { console.log(`\nWRONG:\n${wrong.join("\n")}`); process.exit(1) }
 process.exit(0)

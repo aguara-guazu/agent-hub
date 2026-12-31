@@ -19,9 +19,17 @@ jobs:
       matrix:
         include:
           - os: windows-latest
+            from: windows-latest
             old: AgentHub-Setup-x64.exe
           - os: windows-11-arm
-            old: AgentHub-Setup-arm64.exe
+            from: windows-latest
+            old: AgentHub-Setup-x64.exe
+          - os: ubuntu-22.04
+            from: ubuntu-22.04
+            old: AgentHub-x86_64.AppImage
+          - os: ubuntu-24.04-arm
+            from: ubuntu-22.04-arm
+            old: AgentHub-arm64.AppImage
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -33,10 +41,13 @@ jobs:
         with:
           node-version: 24
       - run: gh release download v1.0.1 --pattern ${{ matrix.old }} --dir published
-      - run: gh run download 52977566790 --name rust-${{ matrix.os }} --dir built
+      - run: gh run download 52977566790 --name rust-${{ matrix.from }} --dir built
       - if: ${{ runner.os == 'Windows' }}
         shell: pwsh
         run: |
+          # The installer opens the app with the variables of the session, not with these.
+          setx AGENTHUB_MEMORY_WORKER 0
+          setx AGENTHUB_NO_AUTO_UPDATE 1
           Start-Process "published\${{ matrix.old }}" -ArgumentList "/S" -Wait
           $program = "$env:LOCALAPPDATA\Programs\agent-hub\Agent Hub.exe"
           if (-not (Test-Path $program)) { Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Depth 1; throw "It is not in $program" }
@@ -45,7 +56,7 @@ jobs:
       - if: ${{ runner.os == 'Linux' }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends libfuse2 xvfb dbus-x11 libasound2 libgtk-3-0 libnss3
+          sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 ${{ matrix.os == 'ubuntu-22.04' && 'libfuse2 libasound2' || 'libfuse2t64 libasound2t64' }}
           mkdir -p ~/Apps
           cp "published/${{ matrix.old }}" ~/Apps/AgentHub.AppImage
           chmod +x ~/Apps/AgentHub.AppImage
