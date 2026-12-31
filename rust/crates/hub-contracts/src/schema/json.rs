@@ -83,6 +83,17 @@ impl Schema {
                     entry("enum", JsValue::Array(values)),
                 ]
             }
+            Kind::Literal(value) => {
+                let kind = if value.is_boolean() {
+                    "boolean"
+                } else {
+                    "string"
+                };
+                vec![
+                    entry("type", text(kind)),
+                    entry("const", JsValue::from(value)),
+                ]
+            }
             Kind::Array(item) => {
                 let mut schema = self.limits(["minItems", "maxItems"]);
                 schema.push(entry("type", text("array")));
@@ -90,7 +101,7 @@ impl Schema {
                 schema
             }
             Kind::Object { fields, unknown } => object(fields, *unknown, recursive),
-            Kind::Variants { options, .. } => {
+            Kind::Variants { options, .. } | Kind::Union(options) => {
                 let options = options.iter();
                 let options = options.map(|option| JsValue::Object(option.described(recursive)));
                 vec![entry("anyOf", JsValue::Array(options.collect()))]

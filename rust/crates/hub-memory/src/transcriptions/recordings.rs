@@ -15,6 +15,7 @@ use hub_contracts::parse;
 use hub_contracts::schema::{
     Schema, any, array, boolean, number, object, partial_record, preprocess, string,
 };
+use hub_js::path::is_absolute;
 use hub_js::{JsValue, parse_date};
 use hub_store::Transaction;
 use serde::Deserialize;
@@ -418,7 +419,7 @@ fn register_locked(store: &Store, request: Option<&Value>) -> Result<JsValue> {
     let input = REGISTER.parse(request)?;
     let source = PathBuf::from(input["directory"].as_str().unwrap_or_default());
     let absolute = "La carpeta de la grabación debe ser una ruta absoluta";
-    check(source.is_absolute(), absolute, 422)?;
+    check(is_absolute(&source), absolute, 422)?;
     let raw = fs::read_to_string(source.join("meta.json")).unwrap_or_default();
     check(!raw.is_empty(), "La carpeta no contiene una grabación", 404)?;
     let raw: Value = serde_json::from_str(&raw)

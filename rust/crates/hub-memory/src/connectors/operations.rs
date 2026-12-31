@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use hub_contracts::ContractError;
 use hub_contracts::error::check;
 use hub_contracts::memory::{CONNECTOR_INPUT, INSTANT, id};
-use hub_contracts::schema::{Schema, any, array, boolean, object, string};
+use hub_contracts::schema::{Schema, array, boolean, object, string, union};
 use hub_js::JsValue;
 use hub_store::{Param, Secret, Transaction};
 use serde_json::{Value, json};
@@ -22,12 +22,6 @@ use crate::module::{Call, Operation};
 use crate::projects::entities::check_projects;
 use crate::sql::{json as row_json, jsons, one, write};
 
-/// `z.union([instant, z.iso.date()])`.
-fn moment(value: &Value) -> Result<bool, &'static str> {
-    static DATE: LazyLock<Schema> = LazyLock::new(|| string().date());
-    Ok(INSTANT.parse(Some(value)).is_ok() || DATE.parse(Some(value)).is_ok())
-}
-
 fn since_before_until(input: &Value) -> Result<bool, &'static str> {
     let given = |key: &str| input[key].as_str().is_some_and(|text| !text.is_empty());
     Ok(!given("until") || given("since"))
@@ -41,7 +35,7 @@ static SAVE: LazyLock<Schema> = LazyLock::new(|| {
         .extend(vec![("id", id().optional())])
 });
 static SYNC: LazyLock<Schema> = LazyLock::new(|| {
-    let moment = || any().refine_with(moment, "Invalid input").optional();
+    let moment = || union(vec![INSTANT.clone(), string().date()]).optional();
     object(vec![("id", id()), ("since", moment()), ("until", moment())])
         .strict()
         .refine_with(since_before_until, "until requiere since")

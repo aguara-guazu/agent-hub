@@ -37,7 +37,10 @@ fn holds_a_process() -> String {
 #[derive(Clone, Debug)]
 pub enum Which {
     /// Of the automation of one project, or of all of them.
-    Derived(Option<String>),
+    Derived {
+        project: Option<String>,
+        reason: String,
+    },
     /// Of the assistant of one project, or of all of them.
     Resident(Option<String>),
 }
@@ -256,12 +259,16 @@ impl Teams {
 
     /// Ends the teams of whoever no longer may have them. It does not depend on the session that
     /// led them nor on the switch of the collaboration.
-    pub async fn close_all(&self, which: Which, reason: &str) -> Result<Closed> {
+    pub async fn close_all(&self, which: Which) -> Result<Closed> {
+        let (project, own, reason) = match which {
+            Which::Derived { project, reason } => (project, "delegation_project_id", reason),
+            Which::Resident(project) => (
+                project,
+                "json_extract(plan,'$.resident_project_id')",
+                "Se desactivó el asistente o la colaboración de este proyecto.".to_owned(),
+            ),
+        };
         let read = self.read(move |_, room| {
-            let (project, own) = match &which {
-                Which::Derived(project) => (project, "delegation_project_id"),
-                Which::Resident(project) => (project, "json_extract(plan,'$.resident_project_id')"),
-            };
             let query = format!(
                 "SELECT * FROM chat_team_plans WHERE {own} IS NOT NULL AND ($1 IS NULL OR \
                  {own}=$1) AND (state NOT IN ('paused','cancelled','completed') OR {})",
@@ -272,7 +279,7 @@ impl Teams {
         let mut told = Closed::default();
         for plan in read.await? {
             let id = id_of(&plan);
-            let failure = match self.close_one(&plan, reason).await {
+            let failure = match self.close_one(&plan, &reason).await {
                 Ok(uncertain) if uncertain.is_empty() => {
                     told.closed.push(id);
                     continue;

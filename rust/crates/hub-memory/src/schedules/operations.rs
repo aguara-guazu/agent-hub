@@ -7,7 +7,7 @@ use hub_contracts::error::{check, parse};
 use hub_contracts::memory::{JSON_OBJECT, id, instant};
 use hub_contracts::modules::ModuleId;
 use hub_contracts::schema::{
-    Schema, array, boolean, coerced_number, number, object, one_of, string,
+    Schema, array, boolean, coerced_number, literal, number, object, one_of, string, union,
 };
 use hub_js::JsValue;
 use hub_store::Transaction;
@@ -191,18 +191,17 @@ static REVISION: LazyLock<Schema> =
     LazyLock::new(|| strict(vec![("expected_revision", revision())]));
 static RUN_REQUEST: LazyLock<Schema> =
     LazyLock::new(|| strict(vec![("request_id", request_id().optional())]));
-static READ_SOME: LazyLock<Schema> = LazyLock::new(|| {
-    strict(vec![
+static RUNS_READ: LazyLock<Schema> = LazyLock::new(|| {
+    let some = vec![
         ("read", boolean()),
         ("run_ids", array(id()).min(1).max(200)),
-    ])
-});
-static READ_ALL: LazyLock<Schema> = LazyLock::new(|| {
-    strict(vec![
-        ("read", boolean()),
-        ("all", boolean()),
+    ];
+    let all = vec![
+        ("read", literal(true)),
+        ("all", literal(true)),
         ("project_id", id().optional()),
-    ])
+    ];
+    union(vec![strict(some), strict(all)])
 });
 
 const OPERATIONS: &[Operation] = &[
@@ -387,14 +386,7 @@ impl Schedules {
 
     async fn read_runs(&self, request: &Request) -> Result<JsValue> {
         let body = request.body.as_ref().map(JsValue::to_serde);
-        let body = body.as_ref();
-        let input = match parse::<Value>(&READ_SOME, body) {
-            Ok(input) => input,
-            Err(_) => match parse::<Value>(&READ_ALL, body) {
-                Ok(input) if input["read"] == true && input["all"] == true => input,
-                _ => return Err(ContractError::new(422, ": Invalid input").into()),
-            },
-        };
+        let input: Value = parse(&RUNS_READ, body.as_ref())?;
         let read = input["read"] == true;
         let ids: Option<Vec<String>> = input["run_ids"].as_array().map(|ids| {
             let mut unique = Vec::new();

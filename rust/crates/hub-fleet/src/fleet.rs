@@ -12,6 +12,8 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use hub_js::path::is_absolute;
+
 use crate::kiro::{Opening, V3_ARGUMENTS, is_v3};
 use crate::launch::{Environment, Launcher};
 use crate::moment;
@@ -290,7 +292,7 @@ impl Fleet {
             false => Ok(()),
         };
         closed()?;
-        if how.id.is_empty() || how.model.is_empty() || !how.folder.is_absolute() {
+        if how.id.is_empty() || how.model.is_empty() || !is_absolute(&how.folder) {
             return Err(Fault("fleet_invalid_start"));
         }
         if let Some(previous) = self.session(&how.id) {

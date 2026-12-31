@@ -58,10 +58,7 @@ const hears = {
       reply(packet, { turn: { id: turn, status: "inProgress" } })
     }
     if (packet.method === "turn/steer") reply(packet, { turnId: turn })
-    if (packet.method === "turn/interrupt") {
-      reply(packet, {})
-      say({ method: "turn/completed", params: { threadId: conversation, turn: { id: turn, status: "interrupted" } } })
-    }
+    if (packet.method === "turn/interrupt") reply(packet, {})
   },
   "kiro-cli"(packet) {
     if (packet.method === "initialize") reply(packet, { agentCapabilities: { loadSession: true } })
@@ -94,6 +91,7 @@ const does = {
   codex: {
     ends: () => say({ method: "turn/completed", params: { threadId: conversation, turn: { id: turn, status: "completed" } } }),
     fails: () => say({ method: "turn/completed", params: { threadId: conversation, turn: { id: turn, status: "failed", error: {} } } }),
+    interrupted: () => say({ method: "turn/completed", params: { threadId: conversation, turn: { id: turn, status: "interrupted" } } }),
     exhausts: () => say({ method: "turn/completed", params: { threadId: conversation, turn: { id: turn, status: "failed", error: { codexErrorInfo: "usageLimitExceeded" } } } }),
     asks: (id, questions) => say({ id, method: "item/tool/requestUserInput", params: { threadId: conversation, turnId: turn, questions } }),
     says: text => say({ method: "item/completed", params: { threadId: conversation, turnId: turn, item: { id: text, type: "agentMessage", text } } }),

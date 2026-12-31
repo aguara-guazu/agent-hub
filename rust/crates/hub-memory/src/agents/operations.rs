@@ -7,7 +7,7 @@ use hub_contracts::ContractError;
 use hub_contracts::error::{check, parse};
 use hub_contracts::memory::{id, instant};
 use hub_contracts::modules::ModuleId;
-use hub_contracts::schema::{Schema, array, coerced_number, number, object, one_of, string};
+use hub_contracts::schema::{Schema, array, coerced_number, number, object, one_of, string, union};
 use hub_js::JsValue;
 use serde_json::Value;
 use tokio::task::AbortHandle;
@@ -140,17 +140,15 @@ static GRANTED: LazyLock<Schema> = LazyLock::new(|| {
         ("project_id", id().optional()),
     ])
 });
-static DECIDED: LazyLock<Schema> = LazyLock::new(|| decided(string().regex(WORD)));
-static DECIDED_OF_KINDS: LazyLock<Schema> =
-    LazyLock::new(|| decided(array(string().regex(WORD)).max(20)));
-
-fn decided(kind: Schema) -> Schema {
+static DECIDED: LazyLock<Schema> = LazyLock::new(|| {
+    let kind = || string().regex(WORD);
+    let kind = union(vec![kind(), array(kind()).max(20)]);
     paged(vec![
         ("project_id", id().optional()),
         ("channel_id", id().optional()),
         ("kind", kind.optional()),
     ])
-}
+});
 
 fn paged(mut fields: super::Fields) -> Schema {
     fields.extend([
@@ -358,7 +356,6 @@ impl Agents {
         let schema = match path {
             REQUESTS => &REQUESTED,
             GRANTS => &GRANTED,
-            _ if matches!(request.query.get("kind"), Some(JsValue::Array(_))) => &DECIDED_OF_KINDS,
             _ => &DECIDED,
         };
         let filter = parse(schema, Some(&request.query.to_serde()))?;

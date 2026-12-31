@@ -937,6 +937,8 @@ async fn mail_is_finished_after_a_cut_and_keeps_no_secret() {
     assert_eq!(count(late).await, 0);
     let halfway = "SELECT 1 FROM settings WHERE key LIKE 'gmail_pending:%'";
     assert_eq!(count(halfway).await, 0);
+    // Windows does not remove a file that is open.
+    world.store.context.db.close();
     std::fs::remove_dir_all(root).unwrap();
 }
 

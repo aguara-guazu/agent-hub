@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::data::{Data, js, object};
 use crate::engines::LocalModel;
+use crate::log::private_folder;
 use crate::module::{JobFailure, JobRun};
 use crate::projects::sources::FRAGMENT_UNITS;
 use crate::transcriptions::process;
@@ -80,10 +81,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Result<Self, JobFailure> {
         let path = std::env::temp_dir().join(format!("agenthub-media-{}", uuid::Uuid::new_v4()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).map_err(local)?;
+        private_folder(&path).map_err(local)?;
         Ok(Self(path))
     }
 }

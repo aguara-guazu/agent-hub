@@ -8,8 +8,8 @@ import { pathToFileURL } from "node:url"
 const load = path => import(pathToFileURL(`${process.env.REPOSITORY}/packages/memory/dist/${path}`).href)
 const { MemoryDatabase } = await load("database.js")
 const { MemoryStore } = await load("store.js")
-const { MemoryError } = await load("contracts.js")
-const { LocalChat } = await load("agents/local-chat.js")
+const { MemoryError, parse } = await load("contracts.js")
+const { LocalChat, chatCoordinatorInput, chatDeleteChannelInput, chatKickInput } = await load("agents/local-chat.js")
 const { HubTeamRuntime } = await load("agents/team-hub.js")
 const { TeamOrchestration } = await load("agents/team-orchestration.js")
 const { UsageQuotas } = await load("agents/usage-quotas.js")
@@ -114,9 +114,28 @@ const run = {
     if (!on.agents) await fleet.suspend()
     return null
   },
+  // What a route does with what the person asks for in the screen.
+  person: async (action, body) => {
+    const user = "la-persona"
+    const input = { kick: chatKickInput.strict(), coordinator: chatCoordinatorInput, "channels/delete": chatDeleteChannelInput }[action]
+    if (input) body = parse(input, body)
+    if (action === "kick") return chat.kick(body, { user_id: user })
+    if (action === "channels/restore") return chat.restoreChannel(body.channel_id)
+    const result = action === "coordinator" ? await chat.designateCoordinator(body, user) : await chat.deleteChannel(body, { user_id: user })
+    return { ...result, ...await teams.stopTransferredPlans(result.affected_plans) }
+  },
+  git: async (folder, asked) => { git(join(directory, "..", folder), "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...asked); return null },
+  rest: time => nap(time).then(() => null),
+  alive: many => within(`${many} alive`, async () => fleet.liveCount() === many),
+  base: async (folder, revision) => git(join(directory, "..", folder), "rev-parse", revision).trim(),
+  branches: async folder => git(join(directory, "..", folder), "for-each-ref", "--format=%(subject)", "refs/heads").split("\n").filter(Boolean).sort(),
+  file: async (path, text) => { writeFileSync(join(directory, "..", path), text); return null },
+  sees: async (binding, observation) => {
+    const { transitions } = await usage.ingest(observation, await usage.bind(binding))
+    return transitions.length
+  },
   quota: async (binding, observation) => {
-    const bound = await usage.bind(binding)
-    const { transitions } = await usage.ingest(observation, bound)
+    const { transitions } = await usage.ingest(observation, await usage.bind(binding))
     return outcomes(await recovery().onTransitions(transitions))
   },
   recover: async () => outcomes(await recovery({ restart: ({ member_id, generation }) => teams.continueMemberFresh(member_id, generation) }).recover()),
@@ -134,12 +153,20 @@ const run = {
   sql: query => db.query(query).then(() => null),
   rows: query => db.query(query),
 }
+const ofAMember = new Set(["activity", "commits", "heard", "invitation", "order", "ready", "until", "wake", "works", "writes"])
+const isNobody = async (step, name) => {
+  const found = await member(name)
+  return !found?.[["activity", "ready", "wake"].includes(step) ? "session_id" : "workspace_path"]
+}
 const answers = []
 for (const [name, ...args] of steps) {
   const keep = run[name].length < args.length ? args.pop() : undefined
   await nap(2)
   let answer
-  try { answer = (await run[name](...(await fill(args)))) ?? null } catch (error) {
+  try {
+    const filled = await fill(args)
+    answer = ofAMember.has(name) && await isNobody(name, filled[0]) ? "nobody" : await run[name](...filled) ?? null
+  } catch (error) {
     answer = { refused: error instanceof MemoryError ? [error.statusCode, error.message, error.code ?? null] : [500, "error interno", null], why: error instanceof MemoryError ? undefined : String(error.stack) }
   }
   if (keep) kept[keep] = answer?.private ?? JSON.parse(JSON.stringify(answer))

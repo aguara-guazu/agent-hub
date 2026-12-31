@@ -225,8 +225,15 @@ async fn compared(case: Case, base: Arc<PathBuf>) -> Option<String> {
         "told": *notes.told.lock().unwrap(),
         "heard": heard(&folder, "ours"),
     });
+    // Linux keeps a killed process until whoever took it in attends to it.
     let mut left = processes(&folder, "ours");
-    left.retain(|process| is_there(*process));
+    for _ in 0..100 {
+        left.retain(|process| is_there(*process));
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let reference = reference.await.unwrap();
     let error = String::from_utf8_lossy(&reference.stderr);

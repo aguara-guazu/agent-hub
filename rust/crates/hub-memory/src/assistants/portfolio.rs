@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hub_contracts::assistants::{PORTFOLIO_POLICY, PROFILE, WATCH};
 use hub_js::JsValue;
+use hub_js::path::is_absolute;
 use hub_store::{Param, Row, Transaction};
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use regress::Regex;
@@ -490,7 +491,7 @@ fn folders(project: &Project) -> Vec<String> {
         .data
         .strings("folders")
         .into_iter()
-        .filter(|folder| Path::new(folder).is_absolute())
+        .filter(|folder| is_absolute(folder))
         .collect()
 }
 

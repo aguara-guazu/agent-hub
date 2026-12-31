@@ -12,13 +12,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hub_contracts::ContractError;
 use hub_contracts::core::sha256;
 use hub_contracts::error::check;
-use hub_js::path::realpath_promises;
+use hub_js::path::{is_absolute, realpath_promises};
 use hub_js::utf16_len;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::folders::{real, shown};
-use super::commands::{Commands, LIMIT, Mute};
+#[cfg(unix)]
+use super::commands::LIMIT;
+use super::commands::{Commands, Mute};
 use crate::data::new_id;
 
 pub const VIRTUAL: &str = "virtual";
@@ -207,7 +209,7 @@ impl Workspaces {
         let invalid = || refused(400, "Identificador de worktree del Hub inválido.");
         check(is_safe(id), &invalid().message, 400)?;
         if let Some(token) = id.strip_prefix("hub-virtual:") {
-            let path = decode(token).filter(|path| Path::new(path).is_absolute());
+            let path = decode(token).filter(|path| is_absolute(path));
             let path = path.ok_or_else(|| refused(400, "Identificador virtual inválido."))?;
             return self.virtual_folder(&path).await;
         }
@@ -218,11 +220,7 @@ impl Workspaces {
         };
         let path = path.ok_or_else(invalid)?;
         let message = "El Hub necesita una ruta absoluta de un worktree Git local.";
-        check(
-            is_safe(&path) && Path::new(&path).is_absolute(),
-            message,
-            409,
-        )?;
+        check(is_safe(&path) && is_absolute(&path), message, 409)?;
         let missing = "El worktree Git no está disponible en esta computadora.";
         let resolved = realpath_promises(Path::new(&path)).map_err(|_| refused(409, missing))?;
         let resolved = shown(&resolved);

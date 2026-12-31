@@ -9,6 +9,12 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_LINKS: u32 = 40;
 
+/// `path.isAbsolute`: on Windows it also takes a path of the current drive, which `Path` does not.
+pub fn is_absolute(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    path.is_absolute() || (cfg!(windows) && path.has_root())
+}
+
 /// `path.resolve`: absolute and lexically normalized, without following links.
 pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     let mut out = PathBuf::new();

@@ -8,6 +8,7 @@ use hub_contracts::ContractError;
 use hub_contracts::error::{check, issue_field};
 use hub_contracts::schema::Failure;
 use hub_js::JsValue;
+use hub_js::path::{is_absolute, realpath_promises};
 use hub_store::{Param, Row, Transaction};
 
 use super::admin::{Admin, Principal};
@@ -170,11 +171,9 @@ fn strings(values: &[String]) -> JsValue {
     JsValue::Array(values.iter().map(|value| js(value.as_str())).collect())
 }
 
-/// The canonical path without the verbatim prefix of Windows.
 fn real_path(path: &str) -> Option<String> {
-    let path = std::fs::canonicalize(path).ok()?;
-    let path = path.to_str()?;
-    Some(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned())
+    let path = realpath_promises(Path::new(path)).ok()?;
+    path.to_str().map(str::to_owned)
 }
 
 fn remote_name(name: &str) -> bool {
@@ -899,7 +898,7 @@ impl Activations {
                 reason,
             ));
         }
-        if !Path::new(&entry.repo_path).is_absolute() {
+        if !is_absolute(&entry.repo_path) {
             let message = "repo_path debe ser una ruta absoluta.";
             return Err(unusable(message, "repo_path", "path_not_absolute"));
         }

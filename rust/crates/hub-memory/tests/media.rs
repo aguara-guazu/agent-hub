@@ -393,7 +393,8 @@ impl Side {
 fn masked(value: &Value, labels: &HashMap<String, String>) -> Value {
     let mut text = value.to_string();
     for (label, id) in labels {
-        text = text.replace(id, label);
+        let id = Value::from(id.as_str()).to_string();
+        text = text.replace(id.trim_matches('"'), label);
     }
     let ids = regress::Regex::new("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}").unwrap();
     let dates = regress::Regex::new(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?").unwrap();

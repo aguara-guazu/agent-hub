@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use hub_gateway::native_process::{Inspection, inspect_native_process};
 use hub_js::JsValue;
+use hub_js::path::is_absolute;
 use tokio::io::AsyncWriteExt;
 
 use super::installed::within;
@@ -179,10 +180,7 @@ impl HookProbe<'_> {
             Some(JsValue::Number(pid)) if pid.fract() == 0.0 && *pid > 1.0 => *pid as u32,
             _ => return Ok(()),
         };
-        if native.is_empty()
-            || native.encode_utf16().count() > 512
-            || !Path::new(&cwd).is_absolute()
-        {
+        if native.is_empty() || native.encode_utf16().count() > 512 || !is_absolute(&cwd) {
             return Ok(());
         }
         let Inspection::Running(owner) = inspect_native_process(pid).await else {
