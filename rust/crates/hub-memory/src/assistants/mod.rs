@@ -12,11 +12,13 @@ pub mod model;
 pub mod notion;
 pub mod notion_reader;
 pub mod portfolio;
+pub mod sessions;
 pub mod settings;
 pub mod signal;
 pub mod signals;
 pub mod slack;
 pub mod teams;
+pub mod terminal;
 pub mod verify;
 pub mod work;
 
