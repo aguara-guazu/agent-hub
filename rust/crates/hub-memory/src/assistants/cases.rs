@@ -45,6 +45,11 @@ pub fn forget_contracts(sql: &Transaction<'_>, project: Option<&str>) -> Result<
         "UPDATE assistant_cases SET state='closed',fingerprint='',revision=revision+1,updated_at=now() WHERE kind='contract' AND state='open' AND ($1 IS NULL OR project_id=$1)",
         &project,
     )?;
+    sql.query(
+        "UPDATE assistant_work SET state='cancelled',updated_at=now() WHERE state IN ('queued','running','paused','blocked')
+    AND (request_key LIKE 'attention/%' OR request_key LIKE 'child/%') AND case_id IN(SELECT id FROM assistant_cases WHERE kind='contract' AND ($1 IS NULL OR project_id=$1))",
+        &project,
+    )?;
     Ok(())
 }
 
