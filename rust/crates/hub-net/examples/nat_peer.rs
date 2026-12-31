@@ -44,6 +44,11 @@ async fn meet(
 async fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [bootstrap, bind, topic, server, client, name] = arguments.try_into().unwrap();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_env("NAT_LOG"))
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
     let mut network = HubNetwork::start(NetworkConfig {
         bootstrap: vec![bootstrap],
         bind_host: bind,

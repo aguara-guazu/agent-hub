@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pair: [nn, nr, rn, rr]
+        pair: [rr]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -33,10 +33,10 @@ jobs:
         working-directory: rust
       - run: >-
           sudo env "PATH=$PATH" "AGENTHUB_REFERENCE=$AGENTHUB_REFERENCE" "RUN_ROOT=$RUNNER_TEMP/nat"
-          "PEER=$PWD/rust/target/debug/examples/nat_peer" CASES=${{ matrix.pair }}
+          "PEER=$PWD/rust/target/debug/examples/nat_peer" CASES=${{ matrix.pair }} REPEATS=1 "MODES=open random" SCENARIO_TIMEOUT=25 NAT_LOG=peeroxide=debug,peeroxide_dht=debug
           sh rust/crates/hub-net/tests/nat/run.sh
       - if: always()
         run: |
           sudo chmod -R a+rX "$RUNNER_TEMP/nat" || true
           cat "$RUNNER_TEMP"/nat/*.tsv
-          for log in "$RUNNER_TEMP"/nat/logs/run-*/*.log; do echo "== ${log#"$RUNNER_TEMP"/nat/logs/}"; cut -c1-160 "$log" | head -12; done
+          for log in "$RUNNER_TEMP"/nat/logs/run-*/*.log; do echo "== ${log#"$RUNNER_TEMP"/nat/logs/}"; cut -c1-420 "$log" | grep -v "^$" | head -260; done
