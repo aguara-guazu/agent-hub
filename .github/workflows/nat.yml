@@ -1,0 +1,42 @@
+name: NAT
+
+on:
+  push:
+    branches: ["aguara-guazu/nat-*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pair:
+    name: ${{ matrix.pair }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [nn, nr, rn, rr]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/reference
+      - run: sudo apt-get update -q && sudo apt-get install -yq nftables conntrack iproute2 jq
+      - run: cargo build -p hub-net --example nat_peer
+        working-directory: rust
+      - run: >-
+          sudo env "PATH=$PATH" "AGENTHUB_REFERENCE=$AGENTHUB_REFERENCE" "RUN_ROOT=$RUNNER_TEMP/nat"
+          "PEER=$PWD/rust/target/debug/examples/nat_peer" CASES=${{ matrix.pair }}
+          sh rust/crates/hub-net/tests/nat/run.sh
+      - if: always()
+        run: |
+          sudo chmod -R a+rX "$RUNNER_TEMP/nat"
+          cat "$RUNNER_TEMP"/nat/*.tsv
+          for log in "$RUNNER_TEMP"/nat/logs/run-*/*.log; do echo "== ${log#"$RUNNER_TEMP"/nat/logs/}"; cut -c1-160 "$log" | head -12; done
