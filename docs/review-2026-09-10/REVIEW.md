@@ -6,7 +6,7 @@ La conexión inicial y los formularios funcionan, pero la sincronización de est
 
 ### 1. [P1] Una sesión abierta puede ejecutar un server después de apagarlo
 
-Ubicación: [packages/gateway/src/policy.ts:355](../../packages/gateway/src/policy.ts#L355), [packages/gateway/src/server.ts:147](../../packages/gateway/src/server.ts#L147).
+Ubicación: [packages/gateway/src/policy.ts:355](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/packages/gateway/src/policy.ts#L355), [packages/gateway/src/server.ts:147](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/packages/gateway/src/server.ts#L147).
 
 El daemon guarda snapshots con un archivo temporal y `rename`. El gateway observa el archivo original con `fs.watch`, sin volver a suscribirse al reemplazo. En esta Mac, después de una primera actualización, las siguientes dejan de actualizar la vista. Cada llamada consulta `store.current`, sin comprobar el archivo vigente.
 
@@ -28,7 +28,7 @@ Evidencia: `revocation_after_prior_snapshot_update`, `same_session_toggle` y `co
 
 ### 2. [P1] Apagar una skill en un cliente borra el archivo que utilizan los otros
 
-Ubicación: [packages/daemon/src/adapters/skills.ts:165](../../packages/daemon/src/adapters/skills.ts#L165).
+Ubicación: [packages/daemon/src/adapters/skills.ts:165](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/packages/daemon/src/adapters/skills.ts#L165).
 
 `planRemovals` incluye el store canónico entre las carpetas que limpia usando solamente el snapshot de un cliente. No comprueba si otros clientes todavía necesitan la skill.
 
@@ -40,7 +40,7 @@ Evidencia: `skill_off_in_codex_only` en [evidence.json](evidence.json).
 
 ### 3. [P1] Codex y Gemini no pueden tener estados independientes en la misma raíz de skills
 
-Ubicación: [packages/daemon/src/adapters/skills.ts:36](../../packages/daemon/src/adapters/skills.ts#L36).
+Ubicación: [packages/daemon/src/adapters/skills.ts:36](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/packages/daemon/src/adapters/skills.ts#L36).
 
 Ambos adaptadores administran `.agents/skills`. Aunque se arregle la retención del store, un único enlace físico no puede representar simultáneamente ON para Codex y OFF para Gemini. Aplicar el snapshot vacío de Gemini elimina el enlace que Codex necesita.
 
@@ -52,7 +52,7 @@ Evidencia: [shared-root-evidence.json](shared-root-evidence.json).
 
 ### 4. [P2] El preload compilado no carga con el sandbox de Electron
 
-Ubicación: [desktop/src/preload.ts:1](../../desktop/src/preload.ts#L1), [desktop/src/window.ts:28](../../desktop/src/window.ts#L28).
+Ubicación: [desktop/src/preload.ts:1](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/desktop/src/preload.ts#L1), [desktop/src/window.ts:28](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/desktop/src/window.ts#L28).
 
 El build conserva imports ESM en `preload.js`, mientras la ventana usa `sandbox: true`. Al cargarlo en Electron se emite `Cannot use import statement outside a module` y `typeof window.agentHub` devuelve `undefined`.
 
@@ -64,7 +64,7 @@ Evidencia: [preload-evidence.json](preload-evidence.json) y [desktop-evidence.js
 
 ### 5. [P2] Las CLI detectadas después del enrolamiento no se registran al sincronizar
 
-Ubicación: [packages/daemon/src/app.ts:327](../../packages/daemon/src/app.ts#L327).
+Ubicación: [packages/daemon/src/app.ts:327](https://github.com/aguara-guazu/agent-hub/blob/86eab619242c6339b1ad78edaa32afbe3230aa3f/packages/daemon/src/app.ts#L327).
 
 La detección y el registro se ejecutan durante el enrolamiento. `syncOnce` consulta los agentes ya registrados en el core, pero no reconcilia esa lista con las CLI presentes en disco.
 
