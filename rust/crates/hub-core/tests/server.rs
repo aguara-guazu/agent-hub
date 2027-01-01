@@ -3047,7 +3047,7 @@ fn it_says_why_it_does_not_start() {
     assert_eq!(strange, "[core] error: AGENTHUB_HUB_PORT no es un puerto\n");
     assert!(!folder.0.join("without/hub.db").exists());
 
-    let database = folder.0.join("damaged/hub.db");
+    let database = folder.0.join("damaged").join("hub.db");
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     std::fs::write(&database, [0xFF; 4096]).unwrap();
     let damaged = said(ours(), "damaged", port, |_| {});
@@ -3089,7 +3089,7 @@ fn it_says_why_it_does_not_start() {
         assert!(refused.contains("«Restaurar un respaldo»"), "{refused}");
     }
 
-    let memory = folder.0.join("no-memory/memory");
+    let memory = folder.0.join("no-memory").join("memory");
     std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
     std::fs::write(&memory, "x").unwrap();
     let said = said(ours(), "no-memory", port, |_| {});

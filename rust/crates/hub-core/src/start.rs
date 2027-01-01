@@ -222,7 +222,8 @@ fn unopened(file: &Path, why: impl std::fmt::Display) -> String {
 fn unusable(folder: &Path, why: impl std::fmt::Display) -> String {
     format!(
         "{why}. Carpeta: {}. Tiene tus datos: no la borres. Revisá que sea una carpeta (un \
-         archivo en su lugar se mueve a otro sitio sin borrarlo), que tenga permiso de lectura y escritura y que quede espacio en el disco.",
+         archivo en su lugar se mueve a otro sitio sin borrarlo), que tenga permiso de lectura y \
+         escritura y que quede espacio en el disco.",
         folder.display()
     )
 }
