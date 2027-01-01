@@ -1,12 +1,16 @@
 //! Carries out planned changes, and reports what on disk no longer says what the hub left.
 
+use crate::config::System;
 use crate::paths::Under;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::base::CLI_KINDS;
+use super::clients::config_paths;
 use super::files;
+use super::hooks::hook_paths;
 use super::manifest::{Manifest, manifest_path};
 use super::plan::{Action, DriftItem, Edit, FileChange};
 use super::region::{
@@ -382,8 +386,9 @@ pub fn detect_drift(home: &Path, targets: &[(PathBuf, Region)]) -> Vec<DriftItem
     items
 }
 
-/// Removes the temporaries of a dead process next to the files of the manifest.
-pub fn sweep_stale_temporaries(home: &Path) -> Vec<PathBuf> {
+/// Removes the temporaries of a dead process next to the files of the manifest and to the
+/// configuration and hook files of every client, which stay out of it once disconnected.
+pub fn sweep_stale_temporaries(system: &System<'_>, home: &Path) -> Vec<PathBuf> {
     let manifest = Manifest::load(home);
     let mut paths = vec![manifest_path(home)];
     paths.extend(
@@ -393,5 +398,16 @@ pub fn sweep_stale_temporaries(home: &Path) -> Vec<PathBuf> {
             .filter_map(|key| key.rsplit_once('#'))
             .map(|(path, _)| PathBuf::from(path)),
     );
+    for kind in CLI_KINDS {
+        paths.extend(config_paths(system, kind, home));
+        paths.extend(hook_paths(system, kind, home, cfg!(windows)));
+    }
+    // The temporaries of a linked file are beside the one it points at.
+    let linked: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| is_symlink(path))
+        .filter_map(|path| config_file(path).ok().flatten())
+        .collect();
+    paths.extend(linked);
     files::sweep(&paths, STALE_TEMPORARY)
 }

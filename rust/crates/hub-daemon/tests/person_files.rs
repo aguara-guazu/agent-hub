@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use hub_daemon::adapters::{
-    Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, cleanup, plan, read_drift,
+    Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, cleanup, plan,
+    read_drift, sweep_stale_temporaries,
 };
 use hub_daemon::config::System;
 use hub_js::JsValue;
@@ -386,4 +387,45 @@ fn a_file_found_empty_where_the_hub_had_written_is_left() {
         );
         std::fs::remove_dir_all(home).unwrap();
     }
+}
+
+fn nobody(_: &str) -> Option<String> {
+    None
+}
+
+fn old(path: &Path) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(at).unwrap();
+}
+
+#[test]
+fn the_temporaries_of_a_disconnected_client_are_swept() {
+    let home = fresh("orphans");
+    let system = System {
+        env: &nobody,
+        home: "/nonexistent".into(),
+    };
+    let ours = [
+        write(&home, "..claude.json.41.1700000000000.tmp", "{}", 0o600),
+        write(&home, ".codex/.config.toml.41.1700000000000.tmp", "", 0o600),
+        write(
+            &home,
+            ".claude/.settings.json.41.1700000000000.tmp",
+            "{}",
+            0o600,
+        ),
+    ];
+    let theirs = [
+        write(&home, ".claude.json.tmp.41.1700000000000", "{}", 0o600),
+        write(&home, ".claude.json.41.1700000000000.tmp", "{}", 0o600),
+        write(&home, "..claude.json.bak.tmp", "{}", 0o600),
+        write(&home, "..other.json.41.1700000000000.tmp", "{}", 0o600),
+    ];
+    let recent = write(&home, "..claude.json.42.1700000000000.tmp", "{}", 0o600);
+    ours.iter().chain(&theirs).for_each(|path| old(path));
+    sweep_stale_temporaries(&system, &home);
+    assert!(ours.iter().all(|path| !path.exists()));
+    assert!(theirs.iter().chain([&recent]).all(|path| path.exists()));
+    std::fs::remove_dir_all(home).unwrap();
 }
