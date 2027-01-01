@@ -153,6 +153,10 @@ pub async fn fetch(
         pieces(&source.client, &url, file, &partial, tell).await?;
         if digest(&partial).await? != file.sha256 {
             tokio::fs::remove_file(&partial).await.map_err(written)?;
+            // A shorter file is taken as the start of the next download: this one was not.
+            if here > 0 && here < file.bytes {
+                tokio::fs::remove_file(&path).await.map_err(written)?;
+            }
             let message =
                 "La descarga del modelo no coincide con su huella. Reintentá desde Ajustes.";
             return Err(message.to_owned());

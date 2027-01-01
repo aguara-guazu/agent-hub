@@ -1035,3 +1035,18 @@ async fn two_that_download_the_same_do_not_mix_their_files() {
     });
     assert_eq!(downloads.count(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shorter_file_that_is_not_the_start_is_downloaded_whole() {
+    let here = Here::new(Duration::from_secs(30)).await;
+    std::fs::create_dir_all(here.weights().parent().unwrap()).unwrap();
+    std::fs::write(here.weights(), "xxxxx").unwrap();
+    here.local.install(TEXT).unwrap();
+    let refused = "La descarga del modelo no coincide con su huella. Reintentá desde Ajustes.";
+    assert_eq!(here.settled(TEXT).await["error"], refused);
+    here.asked();
+    here.local.install(TEXT).unwrap();
+    let status = here.settled(TEXT).await;
+    assert_eq!(status["state"], "ready", "{status:?}");
+    assert_eq!(here.asked()[0], "model.onnx_data 0-8388607");
+}
