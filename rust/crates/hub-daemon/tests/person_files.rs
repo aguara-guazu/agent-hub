@@ -429,3 +429,44 @@ fn the_temporaries_of_a_disconnected_client_are_swept() {
     assert!(theirs.iter().chain([&recent]).all(|path| path.exists()));
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn an_emptied_file_is_taken_again_once_it_is_filled_or_removed() {
+    for filled in [Some("{\"mine\":2}"), None] {
+        let home = fresh("refilled");
+        let config = write(&home, ".claude.json", "{\"mine\":1}", 0o600);
+        sync(&home, "claude_code", &[], "/hub");
+        std::fs::write(&config, "").unwrap();
+        let (_, drift) = sync(&home, "claude_code", &[], "/hub");
+        assert!(
+            drift.iter().any(|item| item.contains("borralo")),
+            "{drift:?}"
+        );
+        match filled {
+            Some(content) => std::fs::write(&config, content).unwrap(),
+            None => std::fs::remove_file(&config).unwrap(),
+        }
+        let (_, drift) = sync(&home, "claude_code", &[], "/hub");
+        assert!(drift.is_empty(), "{drift:?}");
+        assert!(read(&config).contains("/hub"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn a_client_with_an_emptied_file_is_disconnected_without_a_record_left() {
+    for empty in ["", " \n"] {
+        let home = fresh("emptied-gone");
+        let config = write(&home, ".claude.json", "{\"mine\":1}", 0o600);
+        sync(&home, "claude_code", &[], "/hub");
+        std::fs::write(&config, empty).unwrap();
+        assert!(disconnect(&home).is_empty());
+        assert_eq!(read(&config), empty);
+        let recorded = Manifest::load(&home).files;
+        assert!(
+            !recorded.keys().any(|key| key.contains(".claude.json")),
+            "{recorded:?}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

@@ -325,7 +325,8 @@ impl Planner<'_> {
         // What a program leaves while it rewrites the file: writing over it would drop the rest.
         if recorded.is_some() && content.as_ref().is_some_and(|it| it.trim().is_empty()) {
             let reason = format!(
-                "{} está vacío y el hub había escrito en él; no lo toca",
+                "{} está vacío y el hub había escrito en él; no lo toca. Si lo vaciaste a \
+                 propósito, borralo: el hub lo crea de nuevo",
                 path.display()
             );
             return self.blocked(path, &region, Unreadable(reason));
