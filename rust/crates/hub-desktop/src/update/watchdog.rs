@@ -36,6 +36,8 @@ const OLD_APP_EXIT: Duration = Duration::from_secs(10 * 60);
 /// Without an exchange in course a watchdog does not live longer.
 const IDLE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const STOP_GRACE: Duration = Duration::from_secs(25);
+/// For an app that has just started, and may not even listen after its bundle changed.
+const REOPENED_GRACE: Duration = Duration::from_secs(5);
 /// Wait for a registered new app that stopped existing, before rolling back early.
 const NEW_APP_GONE_GRACE: Duration = Duration::from_secs(5);
 /// An app opened again before the exchange cancels it as it starts, before its core. What has run
@@ -47,6 +49,8 @@ const SWAP_START_TOLERANCE_MS: i64 = 1_500;
 const RELAUNCH_CONFIRM: Duration = Duration::from_secs(60);
 const READY_WAIT: Duration = Duration::from_secs(10);
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
+/// How a version is opened when nobody asked for it.
+const SILENT: [&str; 2] = ["--hidden", "--updated"];
 
 fn pause(milliseconds: u64) {
     thread::sleep(Duration::from_millis(milliseconds));
@@ -334,7 +338,12 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Opens the installed app with the transaction, and confirms that it is the one that runs.
-fn launch_installed(installed: &Path, name: &str, id: &str) -> Result<Identity, String> {
+fn launch_installed(
+    installed: &Path,
+    name: &str,
+    id: &str,
+    arguments: &[&str],
+) -> Result<Identity, String> {
     if name.is_empty() || name.contains('/') {
         return Err("nombre de ejecutable inválido".to_owned());
     }
@@ -345,7 +354,7 @@ fn launch_installed(installed: &Path, name: &str, id: &str) -> Result<Identity, 
     }
     let mut command = Command::new(&executable);
     command
-        .args(["--hidden", "--updated"])
+        .args(arguments)
         .env("AGENTHUB_UPDATE_TX", id)
         .env_remove("ELECTRON_RUN_AS_NODE")
         .env_remove("AGENTHUB_UPDATE_WATCHDOG");
@@ -405,6 +414,24 @@ fn run_helper(
         let helper = helper.display();
         Err(format!("Command failed: {helper} {installed} {incoming}"))
     }
+}
+
+/// Ends these processes, by force after `grace`. `false` when one is still there.
+fn end(victims: &[Identity], grace: Duration) -> bool {
+    let remaining = || victims.iter().filter(|victim| same_process(victim));
+    for victim in remaining() {
+        let _ = kill_tree(victim.pid, Signal::Terminate);
+    }
+    let grace = Instant::now() + grace;
+    while remaining().next().is_some() && Instant::now() < grace {
+        pause(500);
+    }
+    // The identity is checked again right before forcing: the pid may have been reused.
+    for victim in remaining() {
+        let _ = kill_tree(victim.pid, Signal::Kill);
+    }
+    pause(500);
+    remaining().next().is_none()
 }
 
 struct Watch<'a> {
@@ -495,11 +522,12 @@ impl Watch<'_> {
         record_launch(&self.args.update_dir, &self.args.transaction, identity)
     }
 
-    fn launch(&self, transaction: &Transaction) -> Result<Identity, String> {
+    fn launch(&self, transaction: &Transaction, arguments: &[&str]) -> Result<Identity, String> {
         launch_installed(
             Path::new(&transaction.paths.installed),
             &self.args.executable_name,
             &transaction.id,
+            arguments,
         )
     }
 
@@ -518,17 +546,16 @@ impl Watch<'_> {
         acquire_swap_lock(&self.args.update_dir, &self.me).map_err(|error| error.to_string())
     }
 
-    /// Whether the person opened the installed app after the one that began the update: it cannot
-    /// lose its bundle while it runs.
-    fn opened_again(&self, transaction: &Transaction) -> bool {
+    /// The installed app that the person opened after the one that began the update.
+    fn reopened(&self, transaction: &Transaction) -> Vec<Identity> {
         let Some(seen) = self.swap_seen_ms else {
-            return false;
+            return Vec::new();
         };
         let app = Path::new(&transaction.paths.installed)
             .join("Contents/MacOS")
             .join(&self.args.executable_name);
         let Ok(app) = app.canonicalize() else {
-            return false;
+            return Vec::new();
         };
         let is_app = |process: &Process| {
             let is_old = process.pid == transaction.old_app.pid;
@@ -540,7 +567,14 @@ impl Watch<'_> {
                     .canonicalize()
                     .is_ok_and(|executable| executable == app)
         };
-        list_processes().is_ok_and(|processes| processes.iter().any(is_app))
+        let processes = list_processes().unwrap_or_default();
+        let reopened = processes.into_iter().filter(is_app);
+        reopened
+            .map(|process| Identity {
+                pid: process.pid,
+                start: process.start,
+            })
+            .collect()
     }
 
     /// Only watches until there is an exchange. `Ok` is the transaction to exchange.
@@ -587,7 +621,8 @@ impl Watch<'_> {
                 let seen = *self.swap_seen_ms.get_or_insert_with(journal::now_ms);
                 // The old app is closing or closed: the health deadline runs from its end.
                 if !old_alive {
-                    if found.phase == Phase::SwapIntent && self.opened_again(&found) {
+                    // It cannot lose its bundle while it runs.
+                    if found.phase == Phase::SwapIntent && !self.reopened(&found).is_empty() {
                         pause(200);
                         continue;
                     }
@@ -639,7 +674,7 @@ impl Watch<'_> {
         if !self.helper_verified(&helper) {
             return Err("el agenthub-swap ya no coincide con el verificado".to_owned());
         }
-        if self.opened_again(&current) {
+        if !self.reopened(&current).is_empty() {
             return Ok(None);
         }
         run_helper(
@@ -654,8 +689,18 @@ impl Watch<'_> {
             return Err("el helper no dejó las versiones en los lados esperados".to_owned());
         }
         let swapped = self.advance(Phase::Swapped, Patch::default())?;
+        // One that started while the helper did has the code of a version that is no longer there.
+        // The new one takes its place, and opens as the person asked.
+        let reopened = self.reopened(&swapped);
+        let arguments: &[&str] = if reopened.is_empty() {
+            &SILENT
+        } else {
+            self.log("la app se volvió a abrir durante el intercambio; se cierra y se abre la versión nueva");
+            end(&reopened, REOPENED_GRACE);
+            &[]
+        };
         drop(lock);
-        let identity = self.launch(&swapped)?;
+        let identity = self.launch(&swapped, arguments)?;
         self.launched(identity).map(Some)
     }
 
@@ -691,20 +736,7 @@ impl Watch<'_> {
         self.log(&format!(
             "se detienen {count} proceso(s) de la versión nueva"
         ));
-        let remaining = || victims.iter().filter(|victim| same_process(victim));
-        for victim in remaining() {
-            let _ = kill_tree(victim.pid, Signal::Terminate);
-        }
-        let grace = Instant::now() + STOP_GRACE;
-        while remaining().next().is_some() && Instant::now() < grace {
-            pause(500);
-        }
-        // The identity is checked again right before forcing: the pid may have been reused.
-        for victim in remaining() {
-            let _ = kill_tree(victim.pid, Signal::Kill);
-        }
-        pause(500);
-        Ok(remaining().next().is_none())
+        Ok(end(&victims, STOP_GRACE))
     }
 
     /// After admission the new app drains its core by itself: it is only asked and watched.
@@ -754,7 +786,7 @@ impl Watch<'_> {
     /// Opens the restored app once and waits for it to write `started-<id>.json` with its pid,
     /// start time and the old version. Being born is not enough: the single instance may end it.
     fn relaunch_and_confirm(&self, transaction: &Transaction) -> bool {
-        let Ok(identity) = self.launch(transaction) else {
+        let Ok(identity) = self.launch(transaction, &SILENT) else {
             return false;
         };
         let deadline = Instant::now() + self.args.relaunch_confirm;
@@ -906,7 +938,7 @@ impl Watch<'_> {
         }
         if transaction.phase == Phase::Swapped && failure.is_none() {
             match self
-                .launch(&transaction)
+                .launch(&transaction, &SILENT)
                 .and_then(|identity| self.launched(identity))
             {
                 Ok(launched) => transaction = launched,

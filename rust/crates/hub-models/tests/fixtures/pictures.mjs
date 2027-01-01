@@ -53,6 +53,11 @@ const files = {
   "large-sixteen.png": drawn(2500, 200, 3).toColourspace("rgb16").png(),
   "small.svg": svg(260, 130),
   "large.svg": svg(4000, 130),
+  "line.png": drawn(200_000, 1, 3).png(),
+  "column.png": drawn(1, 100_000, 3).png(),
+  "strip.png": drawn(10_000, 3, 4).png(),
+  "strip.jpg": drawn(20_000, 3, 3).jpeg(),
+  "strip.webp": drawn(3, 12_000, 3).webp({ effort: 0 }),
 }
 for (let orientation = 1; orientation <= 8; orientation++) {
   files[`turned-${orientation}.jpg`] = drawn(90, 61, 3).jpeg().withMetadata({ orientation })

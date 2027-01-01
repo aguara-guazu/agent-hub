@@ -26,10 +26,16 @@ tokenizers.workspace = true
 [dev-dependencies]
 hub-mcp.workspace = true
 hub-memory.workspace = true
+libc.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+libc.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 rustix = { workspace = true, features = ["stdio"] }
 
 [lints]

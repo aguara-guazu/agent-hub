@@ -115,6 +115,12 @@ fn open(app: &mut tauri::App, facts: Facts) -> Result<(), Box<dyn std::error::Er
     let launch = facts.launch(app.package_info().version.to_string());
     let shell = Shell::new(app.handle().clone(), facts);
     let desktop = Desktop::new(launch, shell.texts.clone(), shell.clone())?;
+    let weak = Arc::downgrade(&desktop);
+    hub_desktop::record_panics(Arc::new(move |line| {
+        if let Some(desktop) = weak.upgrade() {
+            desktop.core_line(line);
+        }
+    }));
     shell.attach(desktop.clone());
     app.manage(shell.clone());
     tauri::async_runtime::spawn(async move { desktop.start(shell).await });

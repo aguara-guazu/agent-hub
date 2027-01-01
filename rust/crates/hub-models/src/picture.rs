@@ -302,7 +302,7 @@ impl Pictures {
         }
         picture = picture.in_device_space()?;
         if let Some(side) = side {
-            picture = picture.reduced(picture.times(side))?;
+            picture = picture.reduced(picture.shrinks(side))?;
         }
         if angle != D0 {
             // SAFETY: a picture of the library. Turning it needs all its rows at once.
@@ -416,12 +416,19 @@ impl<'a> Picture<'a> {
         self.step(|from, to| unsafe { step(from, to, value, END) })
     }
 
-    /// How many times smaller it has to be to fit.
-    fn times(&self, side: f64) -> f64 {
+    /// How many times smaller each side has to be to fit. They differ when one is so short that
+    /// it would be left without pixels.
+    fn shrinks(&self, side: f64) -> (f64, f64) {
         let (width, height) = self.sides();
         let (width, height) = (f64::from(width), f64::from(height));
         let times = (width / side).max(height / side).max(1.0);
-        times.min(width).min(height)
+        (times.min(width), times.min(height))
+    }
+
+    /// The factor of both sides for the loader, which takes a single one.
+    fn times(&self, side: f64) -> f64 {
+        let (across, down) = self.shrinks(side);
+        across.min(down)
     }
 
     fn in_device_space(self) -> Result<Picture<'a>, Failure> {
@@ -472,14 +479,18 @@ impl<'a> Picture<'a> {
         })
     }
 
-    fn reduced(&self, times: f64) -> Result<Picture<'a>, Failure> {
+    fn reduced(&self, (across, down): (f64, f64)) -> Result<Picture<'a>, Failure> {
         let library = &self.library.0;
         let format = self.property(library.vips_image_get_format);
         // SAFETY: a picture of the library, a place for another and a list without options.
         let alone = |step: Step| move |from, to| unsafe { step(from, to, END) };
-        // SAFETY: the same, with the scale.
-        let scaled = |from, to| unsafe { (library.vips_resize)(from, to, 1.0 / times, END) };
-        if times == 1.0 {
+        let scaled = |from, to| {
+            let (scale, vscale) = (1.0 / across, 1.0 / down);
+            let name = c"vscale".as_ptr();
+            // SAFETY: the same, with the scale; the option is a number.
+            unsafe { (library.vips_resize)(from, to, scale, name, vscale, END) }
+        };
+        if across == 1.0 && down == 1.0 {
             return self.with(library.vips_cast, format);
         }
         if !self.has_alpha() {

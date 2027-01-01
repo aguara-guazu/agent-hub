@@ -3,6 +3,7 @@
 //! `agenthub-infer libraries <libraries>` only says whether they open.
 
 mod audio;
+mod ceiling;
 mod library;
 mod ocr;
 mod pdf;
@@ -36,9 +37,15 @@ fn load(role: Role, libraries: PathBuf, model: PathBuf) -> Result<Box<dyn Model>
         }
         Role::Vision => Ok(Box::new(vision::Vision::load(&libraries, &model)?)),
         Role::Audio => Ok(Box::new(audio::Audio::load(&libraries, &model)?)),
-        Role::Pdf => Ok(Box::new(pdf::Reader::load(&libraries)?)),
+        Role::Pdf => {
+            ceiling::watch(ceiling::MOST).map_err(library::told)?;
+            Ok(Box::new(pdf::Reader::load(&libraries)?))
+        }
         Role::Voices => Ok(Box::new(voices::Voices::load(&libraries, &model)?)),
-        Role::Ocr => Ok(Box::new(ocr::Ocr::load(&libraries, &model)?)),
+        Role::Ocr => {
+            ceiling::watch(ceiling::MOST).map_err(library::told)?;
+            Ok(Box::new(ocr::Ocr::load(&libraries, &model)?))
+        }
         Role::Speech => Ok(Box::new(speech::Speech::load(&libraries, &model)?)),
     }
 }

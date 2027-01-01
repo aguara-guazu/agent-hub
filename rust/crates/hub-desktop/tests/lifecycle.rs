@@ -477,7 +477,7 @@ fn normalized(text: &str, side: &Side, port: u16) -> String {
 
 /// What one side left: the trace up to the end of the app, the lines of the app in `core.log` and
 /// the stop that stays stored.
-fn left(side: &Side, port: u16) -> Value {
+fn left(side: &Side, port: u16, is_waiting: bool) -> Value {
     let trace = fs::read_to_string(side.state.join("trace")).unwrap();
     let mut events: Vec<String> = Vec::new();
     for line in trace.lines() {
@@ -488,6 +488,10 @@ fn left(side: &Side, port: u16) -> Value {
         // The probe of the health of an update runs beside everything else; its requests have their
         // own test with the orchestration.
         if event[3] == "/api/modules" {
+            continue;
+        }
+        // Asked every two seconds while the leaders are awaited: how many times depends on the machine.
+        if is_waiting && event[3] == "/api/internal/hub-stop/status" {
             continue;
         }
         let ended = event[0] == "app" && event[1] == "exit";
@@ -529,12 +533,14 @@ async fn compare(scenarios: Vec<(&str, Value)>) {
     let mut differences = Vec::new();
     for (name, scenario) in scenarios {
         let port = free_port();
+        let status = &scenario["core"]["routes"]["/api/internal/hub-stop/status"];
+        let is_waiting = status[0]["body"]["state"] == "waiting_confirmations";
         let theirs = side(&scenario);
         reference(&scenario, &theirs, port);
-        let wanted = left(&theirs, port);
+        let wanted = left(&theirs, port, is_waiting);
         let ours = side(&scenario);
         run(&scenario, &ours, port).await;
-        let found = left(&ours, port);
+        let found = left(&ours, port, is_waiting);
         if found != wanted {
             differences.push(format!(
                 "{name}\n  1.0.3: {}\n  found: {}",
@@ -793,7 +799,7 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
         let since = Instant::now();
         run(&scenario, &side, port).await;
         assert!(since.elapsed() < Duration::from_secs(10), "no wait");
-        let events = left(&side, port)["events"].clone();
+        let events = left(&side, port, false)["events"].clone();
         let box_of_the_error = json!(["app", "error_box", "Agent Hub", message]).to_string();
         let exit = json!(["app", "exit", 0]).to_string();
         let wanted = if told {
@@ -824,7 +830,7 @@ async fn does_not_start_over_a_1_0_x_that_runs() {
     ending.await.unwrap();
     assert!(since.elapsed() >= Duration::from_secs(1));
     assert!(
-        left(&side, port)["events"]
+        left(&side, port, false)["events"]
             .to_string()
             .contains("modules start")
     );
@@ -848,7 +854,7 @@ async fn shows_its_window_when_a_1_0_x_is_opened_over_it() {
     let side = side(&scenario);
     let port = free_port();
     run(&scenario, &side, port).await;
-    let events = left(&side, port)["events"].clone();
+    let events = left(&side, port, false)["events"].clone();
     let events: Vec<&str> = events
         .as_array()
         .unwrap()
