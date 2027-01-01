@@ -207,6 +207,17 @@ async fn listen(host: &str, port: u16) -> Result<TcpListener, String> {
     })
 }
 
+/// The failure to open a database of the person, with its file and what can be done about it.
+fn unopened(file: &Path, why: impl std::fmt::Display) -> String {
+    format!(
+        "no se pudo abrir {} ({why}). Tiene tus datos: no lo borres. Revisá que ese archivo, su \
+         carpeta y los que terminan en -wal y -shm tengan permiso de lectura y escritura y que \
+         quede espacio en el disco. Si está dañado, cerrá Agent Hub, mové los tres archivos a otra \
+         carpeta y volvé a abrir: arranca con una base vacía.",
+        file.display()
+    )
+}
+
 /// Opens everything and attends. A restore that was left in the middle goes first, before anything
 /// opens a database, and the data of an earlier version come next.
 pub async fn start(
@@ -232,6 +243,8 @@ pub async fn start(
     let base = url::Url::parse(&settings.oauth_redirect_url);
     let base = base.map_err(|_| "AGENTHUB_OAUTH_REDIRECT_URL no es una dirección")?;
     let base = base.origin().ascii_serialization();
+    let database = settings.database.clone();
+    let remembered = memory.join(hub_store::paths::MEMORY_FILE);
     let config = Config {
         database: settings.database,
         session_secret: settings.session_secret,
@@ -275,11 +288,11 @@ pub async fn start(
         };
         assembly::memory(config, outside, upstream, here)
     });
-    let hub = hub.map_err(|error| error.to_string())?;
+    let hub = hub.map_err(|error| unopened(&database, error))?;
     hub.stock(settings.starter)
         .map_err(|error| error.to_string())?;
     let arrived = hub.memory.arrive().await;
-    arrived.map_err(|error| error.message)?;
+    arrived.map_err(|error| unopened(&remembered, error.message))?;
     let listener = match listener {
         Some(listener) => listener,
         None => listen(&settings.host, settings.port).await?,

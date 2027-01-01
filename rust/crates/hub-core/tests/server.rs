@@ -3046,6 +3046,15 @@ fn it_says_why_it_does_not_start() {
     });
     assert_eq!(strange, "[core] error: AGENTHUB_HUB_PORT no es un puerto\n");
     assert!(!folder.0.join("without/hub.db").exists());
+
+    let database = folder.0.join("damaged/hub.db");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    std::fs::write(&database, [0xFF; 4096]).unwrap();
+    let damaged = said(ours(), "damaged", port, |_| {});
+    let named = format!("[core] error: no se pudo abrir {}", database.display());
+    assert!(damaged.contains(&named), "{damaged}");
+    assert!(damaged.contains("no lo borres"), "{damaged}");
+    assert_eq!(std::fs::read(&database).unwrap(), [0xFF; 4096]);
 }
 
 /// Any program of the person can read what another one began with.
