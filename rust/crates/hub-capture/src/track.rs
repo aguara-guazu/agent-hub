@@ -21,8 +21,11 @@ const JITTER: f64 = 0.25;
 /// A source that hears nothing, as the one of Windows while nothing plays, is followed from behind.
 const FOLLOWED_AFTER: f64 = 1.0;
 const FOLLOWED_FROM: f64 = 0.5;
-/// Tries to open a device again after it goes away, or another one takes its place.
-const TRIES: usize = 3;
+/// The peak under which a piece is silence: -50 dBFS, over the hiss of an idle microphone and
+/// under soft speech.
+const QUIET: f32 = 0.003;
+/// For how long a device is opened again after it goes away, or another one takes its place.
+const OPEN_FOR: Duration = Duration::from_secs(10);
 const TRY_EVERY: Duration = Duration::from_millis(300);
 /// A device that worked for less than this did not work.
 const WORKS_AFTER: Duration = Duration::from_secs(2);
@@ -162,6 +165,8 @@ struct Take {
     /// How much of the track is written, in seconds.
     written: f64,
     cut: Instant,
+    /// Ahead of the clock by more than [`JITTER`], and not back with it yet.
+    is_early: bool,
 }
 
 impl Take {
@@ -170,6 +175,11 @@ impl Take {
         let missing = at.saturating_duration_since(self.began).as_secs_f64() - lasts - self.written;
         if missing > JITTER {
             self.silence(missing, rate)?;
+        }
+        // After a burst, or with a fast device, silence is left out until the track is on time.
+        self.is_early = missing < -JITTER || (self.is_early && missing < 0.0);
+        if self.is_early && samples.iter().all(|it| it.abs() < QUIET) {
+            return Ok(());
         }
         self.written += lasts;
         self.voice.hear(samples, rate)
@@ -248,6 +258,7 @@ impl Worker {
             began,
             written: 0.0,
             cut: Instant::now(),
+            is_early: false,
         })
     }
 
@@ -288,7 +299,8 @@ impl Worker {
 
     fn listen(&self, opened: &mut Opened, take: &mut Option<Take>) -> Result<(), String> {
         let mut looked = Instant::now();
-        let mut failures = 0;
+        // Since when there is no device that works.
+        let mut without = None;
         while !self.shared.is_stopping() {
             let mut lost = None;
             match opened.said.recv_timeout(TICK) {
@@ -320,11 +332,10 @@ impl Worker {
                 if let Some(take) = take {
                     self.flush(take, &opened.said, opened.rate)?;
                 }
-                failures = match opened.at.elapsed() > WORKS_AFTER {
-                    true => 0,
-                    false => failures + 1,
-                };
-                self.open_again(opened, why, failures)?;
+                if opened.at.elapsed() > WORKS_AFTER {
+                    without = None;
+                }
+                self.open_again(opened, why, *without.get_or_insert_with(Instant::now))?;
             }
             if let Some(take) = take {
                 if let Some(level) = take.voice.loudest() {
@@ -340,8 +351,8 @@ impl Worker {
     }
 
     /// The time without a device stays as silence.
-    fn open_again(&self, opened: &mut Opened, why: String, failures: usize) -> Result<(), String> {
-        for _ in failures..TRIES {
+    fn open_again(&self, opened: &mut Opened, why: String, since: Instant) -> Result<(), String> {
+        while since.elapsed() < OPEN_FOR {
             std::thread::sleep(TRY_EVERY);
             if self.shared.is_stopping() {
                 return Ok(());
@@ -352,5 +363,34 @@ impl Worker {
             }
         }
         Err(why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fast_device_stays_with_the_clock() {
+        let began = Instant::now();
+        let mut take = Take {
+            voice: Voice::new().expect("encoder"),
+            began,
+            written: 0.0,
+            cut: began,
+            is_early: false,
+        };
+        let (voice, silence) = ([0.3; 4800], [0.0; 4800]);
+        // Three hours in pieces of 100 ms, from a device that is 100 ppm fast.
+        for turn in 1..=108_000_u32 {
+            let at = began + Duration::from_secs_f64(f64::from(turn) * 0.1 * 0.999_9);
+            let piece = if turn % 10 < 7 { &voice } else { &silence };
+            take.hear(at, piece, 48_000).expect("heard");
+            if turn % 50 == 0 {
+                take.voice.take();
+            }
+        }
+        let ahead = take.written - 10_800.0 * 0.999_9;
+        assert!(ahead.abs() <= JITTER, "{ahead}");
     }
 }
