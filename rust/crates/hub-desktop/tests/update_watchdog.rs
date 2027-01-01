@@ -1031,6 +1031,47 @@ exit $code
         println!("test opened_again ... ok");
     }
 
+    /// The same, between the last look of the watchdog and the exchange, with an app that does not
+    /// end when it is asked to.
+    fn opened_meanwhile() {
+        let scenario = Scenario {
+            old: "stubborn",
+            health: 20_000,
+            ..scenario("opened meanwhile", "healthy")
+        };
+        let mut world = World::new(scenario, Side::Port, true);
+        let hold = world.control.join("hold-before-1");
+        fs::write(&hold, "").unwrap();
+        let watchdog = world.start(Side::Port);
+        world.advance(Phase::SwapIntent, None);
+        world.quit_old_app();
+        wait_for("the helper", || world.control.join("reached").exists());
+        let mut opened = Command::new(world.install.installed.join("Contents/MacOS/Hub"))
+            .spawn()
+            .unwrap();
+        wait_for("the app opened again", || {
+            world.notes().contains("1.0.0 opened [] ")
+        });
+        fs::remove_file(&hold).unwrap();
+        let ended = std::thread::spawn(move || opened.wait());
+        wait_exit(&watchdog);
+        let notes = world.notes();
+        assert!(ended.is_finished(), "{notes}");
+        assert!(
+            notes.contains(&format!("1.1.0 opened [] {ID}")),
+            "with its window: {notes}"
+        );
+        assert_eq!(notes.matches(" opened ").count(), 2, "{notes}");
+        let installed = World::version_of(&world.install.installed);
+        assert_eq!(installed.as_deref(), Some("1.1.0"), "{notes}");
+        let outcome = world.outcome();
+        assert_eq!(outcome["running"], 1, "{outcome:#}");
+        let log = outcome["log"].to_string();
+        assert!(log.contains("versión nueva confirmada"), "{log}");
+        world.end();
+        println!("test opened_meanwhile ... ok");
+    }
+
     /// Why the watchdog is not left running, with the texts of the port.
     fn preparation_failures() {
         let world = World::new(scenario("preparation", "healthy"), Side::Port, false);
@@ -1146,6 +1187,7 @@ exit $code
         std::thread::scope(|scope| {
             scope.spawn(preparation_failures);
             scope.spawn(opened_again);
+            scope.spawn(opened_meanwhile);
         });
         let mut failed = Vec::new();
         let mut ported = Vec::new();
