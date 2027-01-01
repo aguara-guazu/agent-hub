@@ -413,6 +413,11 @@ impl Stage {
             "failed" => ear().failed(track(1), text(2)),
             // Only of this side: 1.0.3 reads the names inside its own window.
             "named" => ear().name(at(1), text(2)),
+            // Only of this side: a track that opens with its first piece already waiting.
+            "heard" => {
+                ear().began(track(1), at(2));
+                ear().audio(track(1), text(3).into_bytes());
+            }
             "audio" => ear().audio(track(1), text(2).into_bytes()),
             "levels" => {
                 let level = |name: &str| step[1].get(name).and_then(Value::as_f64);
@@ -1166,4 +1171,29 @@ fn the_names_of_who_talks_are_kept_with_the_recording() {
             hint(13_000, "Bruno")
         ])
     );
+}
+
+#[test]
+fn a_track_is_in_the_record_of_the_recording_before_it_has_a_file() {
+    let folder = Scratch::new();
+    let scenario = json!({ "answers": answers(&json!([])), "steps": [
+        ["start"], ["tray", "recording-start"], ["heard", "mic", 100, "uno"],
+    ] });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(run(&scenario, &folder.0));
+    let recording = fs::read_dir(folder.0.join("recordings")).unwrap();
+    let recording = recording.map(|entry| entry.unwrap().path());
+    let recording = recording.filter(|path| path.is_dir()).last().unwrap();
+    let written = |name: &str| {
+        fs::metadata(recording.join(name))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    assert!(written("meta.json") <= written("mic.webm"));
 }
