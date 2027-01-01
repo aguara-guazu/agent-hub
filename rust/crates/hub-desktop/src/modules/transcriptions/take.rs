@@ -302,7 +302,11 @@ impl Recordings {
     async fn listen(self, number: u64, mut heard: mpsc::UnboundedReceiver<Work>) {
         while let Some(work) = heard.recv().await {
             match work {
-                Work::Began(track, at) => self.began(number, track, at),
+                // Saved before the next work: a track that meta.json lacks is not delivered.
+                Work::Began(track, at) => {
+                    self.began(number, track, at);
+                    self.save(number).await;
+                }
                 Work::Failed(track, message) => self.failed(number, track, &message),
                 Work::Audio(track, bytes) => self.write(number, track, bytes).await,
                 Work::Levels(mic, system) => {
@@ -337,7 +341,6 @@ impl Recordings {
             started_at,
             ..TrackMeta::default()
         });
-        take.save();
         self.log(&format!("[recording] pista {} abierta", track.name()));
     }
 
