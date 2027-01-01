@@ -412,18 +412,18 @@ impl Assets {
         folder.create(&self.folder).await.map_err(written)?;
         for file in self.files() {
             let path = self.folder.join(file.name);
-            if digest(&path).await.is_ok_and(|hash| hash == file.sha256) {
-                continue;
+            if !digest(&path).await.is_ok_and(|hash| hash == file.sha256) {
+                let fresh = self.fresh(file);
+                let arrived = match self.bring(file, &fresh).await {
+                    Ok(()) => place(fresh.clone(), path.clone()).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = arrived {
+                    let _ = tokio::fs::remove_file(&fresh).await;
+                    return Err(error);
+                }
             }
-            let fresh = self.fresh(file);
-            let arrived = match self.bring(file, &fresh).await {
-                Ok(()) => place(fresh.clone(), path.clone()).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = arrived {
-                let _ = tokio::fs::remove_file(&fresh).await;
-                return Err(error);
-            }
+            // Also for a file that was already here: a download cut after its place left it without.
             #[cfg(unix)]
             if [FFMPEG, FFPROBE].contains(&file.name) {
                 let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);

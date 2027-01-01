@@ -953,3 +953,24 @@ async fn the_reader_of_pdf_keeps_the_last_document() {
         (422, "El lector PDF se cerró antes de terminar")
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_left_without_its_permission_gets_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let decoder = LocalModel::Decoder;
+    let here = Here::new(Duration::from_secs(30)).await;
+    // As a download cut between the place of the file and its permission leaves it.
+    let folder = here.models().join("ffmpeg-b6.1.1");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(ASSETS[0].name);
+    std::fs::write(&path, "listo").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    here.local.install(decoder).unwrap();
+    assert_eq!(here.settled(decoder).await["state"], "ready");
+    assert!(here.asked().is_empty());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
