@@ -1,6 +1,7 @@
 //! A JSON document that is edited and written back without the losses of `JSON.parse`: repeated
 //! keys stay where they are and integers beyond the range of a double keep their digits.
 
+use std::mem::discriminant;
 use std::ops::Range;
 
 use hub_js::{JsString, JsValue};
@@ -100,10 +101,17 @@ impl Document {
 
     /// The document written as `original`, a JSON text, is: what says the same keeps its bytes,
     /// and the members of a changed object or list keep their order and spacing.
+    /// A result that does not read back as the document is replaced by [`Self::to_text`].
     pub fn to_text_over(&self, original: &str) -> String {
-        if hub_js::parse(original).is_err() {
-            return self.to_text();
-        }
+        let spliced = self.spliced(original);
+        spliced
+            .filter(|out| Self::parse(out).is_ok_and(|read| read == *self))
+            .unwrap_or_else(|| self.to_text())
+    }
+
+    /// `None` when `original` is not JSON.
+    fn spliced(&self, original: &str) -> Option<String> {
+        hub_js::parse(original).ok()?;
         let mut reader = Reader {
             text: original,
             at: 0,
@@ -125,7 +133,7 @@ impl Document {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        out
+        Some(out)
     }
 
     /// `JSON.stringify(value, null, 2)`, followed by a newline.
@@ -317,16 +325,32 @@ impl<'a> Style<'a> {
         }
         match (document, old) {
             (Document::Object(entries), Some(old)) if matches!(old.value, Document::Object(_)) => {
+                // Of the entries of one name, first the one that says the same, then one of its
+                // kind that shares something with it, then any.
                 let mut taken = vec![false; old.members.len()];
-                let found = entries.iter().map(|(key, value)| {
-                    let at = (0..old.members.len())
-                        .find(|&at| !taken[at] && old.members[at].key.as_ref() == Some(key));
-                    if let Some(at) = at {
-                        taken[at] = true;
+                let mut found: Vec<_> = entries
+                    .iter()
+                    .map(|(key, value)| (Some(key), value, None))
+                    .collect();
+                for claim in [Claim::Same, Claim::Shares, Claim::Any] {
+                    for (key, value, at) in &mut found {
+                        if at.is_some() {
+                            continue;
+                        }
+                        *at = (0..old.members.len())
+                            .rev()
+                            .filter(|&old_at| {
+                                !taken[old_at] && old.members[old_at].key.as_ref() == *key
+                            })
+                            .map(|old_at| (old_at, &old.members[old_at].value.value))
+                            .filter(|(_, old)| claim.accepts(value, old))
+                            .max_by_key(|(_, old)| likeness(value, old))
+                            .map(|(old_at, _)| old_at);
+                        if let Some(at) = *at {
+                            taken[at] = true;
+                        }
                     }
-                    (Some(key), value, at)
-                });
-                let found: Vec<_> = found.collect();
+                }
                 self.members(('{', '}'), &found, old, depth, out);
             }
             (Document::Array(items), Some(old)) if matches!(old.value, Document::Array(_)) => {
@@ -337,25 +361,39 @@ impl<'a> Style<'a> {
                     .iter()
                     .map(|item| {
                         let rest = old.members.get(next..).unwrap_or_default();
-                        let at = rest.iter().position(|member| member.value.value == *item);
+                        let at = rest
+                            .iter()
+                            .position(|member| Claim::Same.accepts(item, &member.value.value));
                         let at = at.map(|at| at + next);
                         next = at.map_or(next, |at| at + 1);
                         (None, item, at)
                     })
                     .collect();
-                let mut after = 0;
-                for at in 0..found.len() {
-                    if found[at].2.is_none() {
-                        let until = found[at..].iter().find_map(|entry| entry.2);
-                        let free = after < until.unwrap_or(old.members.len());
-                        found[at].2 = free.then_some(after);
+                // Changed items take, between the ones that stayed, first an item that shares
+                // something with them and then one of their kind.
+                for claim in [Claim::Shares, Claim::Any] {
+                    let mut after = 0;
+                    for at in 0..found.len() {
+                        if found[at].2.is_none() {
+                            let until = found[at..].iter().find_map(|entry| entry.2);
+                            let free = after..until.unwrap_or(old.members.len());
+                            let item = found[at].1;
+                            found[at].2 = free
+                                .rev()
+                                .map(|old_at| (old_at, &old.members[old_at].value.value))
+                                .filter(|(_, old)| discriminant(*old) == discriminant(item))
+                                .filter(|(_, old)| claim.accepts(item, old))
+                                // Of two that are as alike, the first one.
+                                .max_by_key(|(_, old)| likeness(item, old))
+                                .map(|(old_at, _)| old_at);
+                        }
+                        after = found[at].2.map_or(after, |old_at| old_at + 1);
                     }
-                    after = found[at].2.map_or(after, |old| old + 1);
                 }
                 self.members(('[', ']'), &found, old, depth, out);
             }
             _ if self.is_compact => compact(document, out),
-            _ => indented(document, self.unit, depth, out),
+            _ => indented(document, self.unit, depth, false, out),
         }
     }
 
@@ -410,6 +448,59 @@ impl<'a> Style<'a> {
     }
 }
 
+/// Which entry of the text an entry that is written may take its bytes from.
+#[derive(Clone, Copy)]
+enum Claim {
+    Same,
+    Shares,
+    Any,
+}
+
+impl Claim {
+    fn accepts(self, new: &Document, old: &Document) -> bool {
+        match self {
+            // An empty list or object says what another one does: it does not tell which is.
+            Self::Same => new == old && !is_empty_container(new),
+            Self::Shares => discriminant(new) == discriminant(old) && shared(new, old) > 0,
+            Self::Any => true,
+        }
+    }
+}
+
+/// Whether both are of one kind, how many of the strings and numbers of `old` are in `new`, and
+/// whether they say the same.
+fn likeness(new: &Document, old: &Document) -> (bool, usize, bool) {
+    let is_alike = discriminant(new) == discriminant(old);
+    (is_alike, shared(new, old), new == old)
+}
+
+fn is_empty_container(document: &Document) -> bool {
+    match document {
+        Document::Scalar(_) => false,
+        Document::Array(items) => items.is_empty(),
+        Document::Object(entries) => entries.is_empty(),
+    }
+}
+
+/// The strings, numbers and literals inside a value.
+fn leaves<'a>(document: &'a Document, found: &mut Vec<&'a Document>) {
+    match document {
+        Document::Scalar(_) => found.push(document),
+        Document::Array(items) => items.iter().for_each(|item| leaves(item, found)),
+        Document::Object(entries) => {
+            entries.iter().for_each(|(_, item)| leaves(item, found));
+        }
+    }
+}
+
+/// How many of the strings and numbers inside `old` are still inside `new`.
+fn shared(new: &Document, old: &Document) -> usize {
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    leaves(new, &mut ours);
+    leaves(old, &mut theirs);
+    theirs.iter().filter(|leaf| ours.contains(leaf)).count()
+}
+
 fn compact(document: &Document, out: &mut String) {
     match document {
         Document::Scalar(raw) => out.push_str(raw),
@@ -460,10 +551,11 @@ fn property_rank(key: &JsString) -> (u8, u32) {
 }
 
 fn write(document: &Document, depth: usize, out: &mut String) {
-    indented(document, "  ", depth, out);
+    indented(document, "  ", depth, true, out);
 }
 
-fn indented(document: &Document, unit: &str, depth: usize, out: &mut String) {
+/// `as_javascript` puts the keys that are array indexes first.
+fn indented(document: &Document, unit: &str, depth: usize, as_javascript: bool, out: &mut String) {
     let indent = unit.repeat(depth + 1);
     let close = |out: &mut String, empty: bool, mark: char| {
         if !empty {
@@ -482,21 +574,192 @@ fn indented(document: &Document, unit: &str, depth: usize, out: &mut String) {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 separator(out, index);
-                indented(item, unit, depth + 1, out);
+                indented(item, unit, depth + 1, as_javascript, out);
             }
             close(out, items.is_empty(), ']');
         }
         Document::Object(entries) => {
             out.push('{');
             let mut ordered: Vec<_> = entries.iter().collect();
-            ordered.sort_by_key(|(key, _)| property_rank(key));
+            if as_javascript {
+                ordered.sort_by_key(|(key, _)| property_rank(key));
+            }
             for (index, (key, item)) in ordered.into_iter().enumerate() {
                 separator(out, index);
                 out.push_str(&hub_js::stringify(&JsValue::String(key.clone())));
                 out.push_str(": ");
-                indented(item, unit, depth + 1, out);
+                indented(item, unit, depth + 1, as_javascript, out);
             }
             close(out, entries.is_empty(), '}');
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Xorshift: the same documents in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            usize::try_from(self.0 % sides as u64).unwrap_or_default()
+        }
+
+        fn space(&mut self) -> &'static str {
+            const SPACES: [&str; 8] = ["", "", " ", "\t", "\n", "\r\n", "\n    ", "  \n\t"];
+            SPACES[self.below(SPACES.len())]
+        }
+    }
+
+    /// A value written at random. No two of its strings and numbers say the same.
+    fn written(dice: &mut Dice, depth: usize, serial: &mut u32, out: &mut String) {
+        *serial += 1;
+        let kind = dice.below(if depth > 3 { 4 } else { 8 });
+        match kind {
+            0 => out.push_str(&format!("{serial}.50")),
+            1 => out.push_str(&format!("\"caf\\u00e9 \\/ {serial}\"")),
+            2 => out.push_str(&format!("1234567890123456{serial:04}")),
+            3 => out.push_str(["true", "null", "1E400", "-0"][dice.below(4)]),
+            _ => container(dice, kind < 6, depth, serial, out),
+        }
+    }
+
+    fn container(
+        dice: &mut Dice,
+        is_object: bool,
+        depth: usize,
+        serial: &mut u32,
+        out: &mut String,
+    ) {
+        out.push(if is_object { '{' } else { '[' });
+        let size = dice.below(4);
+        for at in 0..size {
+            out.push_str(if at == 0 { "" } else { "," });
+            out.push_str(dice.space());
+            if is_object {
+                // Few names, so that some repeat.
+                let name = ["a", "b", "7", "1", "\\u00e9", "hooks"][dice.below(6)];
+                out.push_str(&format!("\"{name}\"{}:{}", dice.space(), dice.space()));
+            }
+            written(dice, depth + 1, serial, out);
+            out.push_str(dice.space());
+        }
+        if size == 0 {
+            out.push_str(dice.space());
+        }
+        out.push(if is_object { '}' } else { ']' });
+    }
+
+    /// Adds, removes, changes or empties something, at any depth.
+    fn change(dice: &mut Dice, document: &mut Document, serial: &mut u32) {
+        *serial += 1;
+        let added = Document::from_value(&JsValue::String(format!("new {serial}").as_str().into()));
+        let added = match dice.below(3) {
+            0 => Document::Object(vec![("inner".into(), Document::Array(vec![added]))]),
+            _ => added,
+        };
+        match document {
+            Document::Object(entries) => match dice.below(6) {
+                0 => entries.push((format!("k{serial}").as_str().into(), added)),
+                1 if !entries.is_empty() => {
+                    entries.remove(dice.below(entries.len()));
+                }
+                2 => entries.clear(),
+                3 if !entries.is_empty() => {
+                    let at = dice.below(entries.len());
+                    entries[at].1 = added;
+                }
+                _ if !entries.is_empty() => {
+                    let at = dice.below(entries.len());
+                    change(dice, &mut entries[at].1, serial);
+                }
+                _ => entries.push((format!("k{serial}").as_str().into(), added)),
+            },
+            Document::Array(items) => match dice.below(6) {
+                0 => items.insert(dice.below(items.len() + 1), added),
+                1 if !items.is_empty() => {
+                    items.remove(dice.below(items.len()));
+                }
+                2 => items.clear(),
+                _ if !items.is_empty() => {
+                    let at = dice.below(items.len());
+                    change(dice, &mut items[at], serial);
+                }
+                _ => items.push(added),
+            },
+            scalar => *scalar = added,
+        }
+    }
+
+    /// Every value of a text, with the bytes that write it.
+    fn parts<'a>(text: &'a str, node: &Node, found: &mut Vec<(Document, &'a str)>) {
+        let bytes = text.get(node.start..node.end).expect("inside the text");
+        found.push((node.value.clone(), bytes));
+        for member in &node.members {
+            parts(text, &member.value, found);
+        }
+    }
+
+    fn values<'a>(document: &'a Document, found: &mut Vec<&'a Document>) {
+        found.push(document);
+        match document {
+            Document::Scalar(_) => {}
+            Document::Array(items) => items.iter().for_each(|item| values(item, found)),
+            Document::Object(entries) => {
+                entries.iter().for_each(|(_, item)| values(item, found));
+            }
+        }
+    }
+
+    #[test]
+    fn random_changes_to_random_texts_keep_what_they_do_not_touch() {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        let mut serial = 0;
+        for _ in 0..5_000 {
+            let mut original = dice.space().to_owned();
+            let is_object = dice.below(4) > 0;
+            container(&mut dice, is_object, 0, &mut serial, &mut original);
+            original.push_str(dice.space());
+            let mut document = Document::parse(&original).expect("a JSON text");
+            for _ in 0..=dice.below(3) {
+                change(&mut dice, &mut document, &mut serial);
+            }
+            let out = document.spliced(&original).expect("a JSON text");
+            let read = Document::parse(&out);
+            assert_eq!(
+                read.ok().as_ref(),
+                Some(&document),
+                "{original:?} -> {out:?}"
+            );
+
+            let mut before = Vec::new();
+            let mut reader = Reader {
+                text: &original,
+                at: 0,
+            };
+            parts(&original, &reader.node(), &mut before);
+            let mut after = Vec::new();
+            values(&document, &mut after);
+            for (value, bytes) in &before {
+                // Only a value that no other one says is known to be the same one. A list or
+                // object without a numbered string or number may come to say what another did.
+                let mut numbered = Vec::new();
+                leaves(value, &mut numbered);
+                let is_telling = numbered.iter().any(|leaf| {
+                    !matches!(leaf, Document::Scalar(raw) if ["true", "null", "0"].contains(&raw.as_str()))
+                });
+                let is_one =
+                    is_telling && before.iter().filter(|(other, _)| other == value).count() == 1;
+                if is_one && after.contains(&value) {
+                    assert!(out.contains(bytes), "{bytes:?}: {original:?} -> {out:?}");
+                }
+            }
         }
     }
 }
