@@ -56,11 +56,16 @@ fn is_reservation(path: &Path) -> bool {
                 continue;
             }
             let kept = look(&entry.path()).ok()??;
-            let recorded = text(field(field(&mark, "empty")?, "name"));
+            let record = field(&mark, "empty")?;
+            let recorded = |name| text(field(record, name));
+            // The mark names the file that was set aside by name, device and inode.
+            let place = format!("{}/{}/", recorded("dev")?, recorded("ino")?);
             if name != *empty
-                || recorded.as_deref() != Some(empty.as_str())
+                || recorded("name").as_deref() != Some(empty.as_str())
                 || !kept.is_single_file()
                 || kept.size() != 0
+                || kept.place() != place
+                || kept.place().split('/').any(|part| part == "0")
             {
                 return None;
             }
