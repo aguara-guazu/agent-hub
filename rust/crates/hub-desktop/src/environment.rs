@@ -23,6 +23,9 @@ pub fn base_url(port: u16) -> String {
     format!("http://{CORE_HOST}:{port}")
 }
 
+/// Argument with which the app starts again on a port that it could not store.
+pub const PORT_ARGUMENT: &str = "--hub-port=";
+
 /// File with the port chosen by an earlier start: the OAuth addresses carry it.
 fn port_file(state: &Path) -> PathBuf {
     state.join("hub-port")
@@ -249,9 +252,11 @@ pub async fn bind_problem(port: u16) -> Option<&'static str> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PortDecision {
     Keep,
-    /// Another port was stored: the app starts again with it. `line` is for the log.
+    /// The app starts again with another port. `stored` is whether the next lives find it in the
+    /// file; `line` is for the log.
     Restart {
         port: u16,
+        stored: bool,
         line: String,
     },
     Unavailable {
@@ -283,12 +288,23 @@ async fn choose_among(
         if other == port || bind_problem(other).await.is_some() {
             continue;
         }
-        fs::write(port_file(state), other.to_string())?;
-        let line = format!(
+        let mut line = format!(
             "[desktop] el puerto {port} no se puede usar ({problem}); la app se reinicia con el \
              {other}"
         );
-        return Ok(PortDecision::Restart { port: other, line });
+        let written = fs::write(port_file(state), other.to_string());
+        let stored = written.is_ok();
+        if let Err(error) = written {
+            line.push_str(&format!(
+                ". No se pudo guardar en {} ({error}): vale hasta que la app se cierre",
+                port_file(state).display()
+            ));
+        }
+        return Ok(PortDecision::Restart {
+            port: other,
+            stored,
+            line,
+        });
     }
     Ok(PortDecision::Unavailable { port, problem })
 }
@@ -326,6 +342,27 @@ mod tests {
                 problem: "EADDRINUSE"
             }
         );
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_port_that_cannot_be_stored_is_still_taken() {
+        let state = std::env::temp_dir().join(format!("hub-desktop-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(state.join("hub-port")).unwrap();
+        let taken = std::net::TcpListener::bind((CORE_HOST, 0)).unwrap();
+        let free = std::net::TcpListener::bind((CORE_HOST, 0)).unwrap();
+        let port = |listener: &std::net::TcpListener| listener.local_addr().unwrap().port();
+        let (taken_port, free_port) = (port(&taken), port(&free));
+        drop(free);
+        std::thread::spawn(move || taken.incoming().for_each(drop));
+        let decision = choose_among(&state, taken_port, &[], &[free_port])
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            PortDecision::Restart { port, stored: false, ref line }
+                if port == free_port && line.contains("hub-port")
+        ));
         fs::remove_dir_all(state).unwrap();
     }
 }

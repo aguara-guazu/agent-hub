@@ -300,7 +300,15 @@ impl Desktop {
         let state_dir = variable("AGENTHUB_DESKTOP_STATE_DIR")
             .filter(|path| !path.is_empty())
             .map_or_else(|| launch.state_dir.clone(), PathBuf::from);
-        let port = environment::core_port(&state_dir, variable("AGENTHUB_HUB_PORT").as_deref());
+        let given = variable("AGENTHUB_HUB_PORT").or_else(|| {
+            let mut arguments = launch.arguments.iter();
+            arguments.find_map(|found| {
+                found
+                    .strip_prefix(environment::PORT_ARGUMENT)
+                    .map(str::to_owned)
+            })
+        });
+        let port = environment::core_port(&state_dir, given.as_deref());
         let bootstrap = environment::random_secret()?;
         let drain_secret = environment::random_secret()?;
         let core_log = Arc::new(OnceLock::<hub_memory::log::Log>::new());
@@ -870,6 +878,20 @@ impl Desktop {
         }
     }
 
+    /// The arguments of the app that starts again on `port`, or `None` to keep the current ones.
+    fn arguments_for_port(&self, port: u16, stored: bool) -> Option<Vec<String>> {
+        let current = &self.launch.arguments;
+        let mut next: Vec<String> = current
+            .iter()
+            .filter(|argument| !argument.starts_with(environment::PORT_ARGUMENT))
+            .cloned()
+            .collect();
+        if !stored {
+            next.push(format!("{}{port}", environment::PORT_ARGUMENT));
+        }
+        (next != *current).then_some(next)
+    }
+
     /// `false` when the app restarts with another port.
     async fn ensure_core_port(&self) -> Result<bool, Error> {
         let chosen = self.variable("AGENTHUB_HUB_PORT");
@@ -878,9 +900,9 @@ impl Desktop {
         }
         match environment::choose_port(&self.state_dir, self.port).await? {
             PortDecision::Keep => Ok(true),
-            PortDecision::Restart { line, .. } => {
+            PortDecision::Restart { port, stored, line } => {
                 self.core_line(&line);
-                self.surface.relaunch(None);
+                self.surface.relaunch(self.arguments_for_port(port, stored));
                 self.surface.exit(0);
                 Ok(false)
             }
