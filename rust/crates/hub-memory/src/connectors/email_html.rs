@@ -60,7 +60,7 @@ patterns! {
     FENCE = r"^\s{0,3}(```+|~~~+)";
     RULE = r"^\s{0,3}([-*_])(\s*\1){2,}\s*$";
     LIST_ITEM = r"^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$";
-    TABLE_SEPARATOR = r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$";
+    TABLE_SEPARATOR = r"^\s*(?:\|\s*)?:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*(?:\|\s*)?$";
     QUOTE = r"^\s{0,3}>";
     QUOTE_MARK = r"^\s{0,3}>\s?";
     INDENTED = r"^\s+\S";
@@ -511,4 +511,39 @@ pub fn render_self_email(
          Agent Hub envió este correo a tu propia cuenta. Los canales de cada automatización se cambian en la app, en Automatizaciones.</td></tr>\
          </table></td></tr></table></body></html>"
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_separator_row_is_told_as_its_first_pattern_told_it() {
+        let form =
+            regress::Regex::new(r"^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$").unwrap();
+        let mut texts = vec![String::new()];
+        for _ in 0..7 {
+            texts = texts
+                .iter()
+                .flat_map(|text| [' ', '|', ':', '-', 'a'].map(|next| format!("{text}{next}")))
+                .collect();
+            for text in &texts {
+                let expected = form.find(text).is_some();
+                assert_eq!(matches(&TABLE_SEPARATOR, text), expected, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_spaces_is_read_once() {
+        let from = Instant::now();
+        assert!(!matches(
+            &TABLE_SEPARATOR,
+            &format!("{}a", " ".repeat(200_000))
+        ));
+        assert!(from.elapsed() < Duration::from_secs(10));
+    }
 }
