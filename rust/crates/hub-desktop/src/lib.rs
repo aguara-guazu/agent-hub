@@ -49,6 +49,16 @@ pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// Takes one line of the technical log of the updater and of the processes.
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// A task that panics ends alone, and nobody reads the error output of an app opened from its icon.
+/// For once in the process, before its tasks start.
+pub fn record_panics(log: Log) {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        log(&format!("[desktop] {panic}"));
+        usual(panic);
+    }));
+}
+
 /// A lock whose holder cannot leave the value half changed.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

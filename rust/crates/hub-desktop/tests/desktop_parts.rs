@@ -901,3 +901,20 @@ fn the_image_of_another_program_is_not_the_one_of_this_app() {
         assert_eq!(image(folder, file), None, "{folder} {file}");
     }
 }
+
+#[test]
+#[allow(clippy::panic)]
+fn a_task_that_panics_is_told_in_the_log() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let lines = told.clone();
+    hub_desktop::record_panics(Arc::new(move |line| {
+        lines.lock().unwrap().push(line.to_owned());
+    }));
+    let task = std::thread::spawn(|| panic!("what went wrong"));
+    assert!(task.join().is_err());
+    let told = told.lock().unwrap();
+    let found = told.iter().any(|line| {
+        line.starts_with("[desktop] panicked at ") && line.ends_with("\nwhat went wrong")
+    });
+    assert!(found, "{told:?}");
+}
