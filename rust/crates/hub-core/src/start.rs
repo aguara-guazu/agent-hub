@@ -309,7 +309,13 @@ pub async fn start(
     hub.stock(settings.starter)
         .map_err(|error| unusable(&secrets, error))?;
     let arrived = hub.memory.arrive().await;
-    arrived.map_err(|error| unopened(&remembered, error.message))?;
+    arrived.map_err(|error| {
+        format!(
+            "{} Después podés restaurar un respaldo en Ajustes › Proyectos y memoria › \
+             Respaldos, en «Restaurar un respaldo».",
+            unopened(&remembered, error.message)
+        )
+    })?;
     let listener = match listener {
         Some(listener) => listener,
         None => listen(&settings.host, settings.port).await?,

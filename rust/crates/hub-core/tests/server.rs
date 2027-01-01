@@ -3066,6 +3066,23 @@ fn it_says_why_it_does_not_start() {
         assert_eq!(std::fs::read_to_string(memory.join(part)).unwrap(), "x");
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let closed = folder.0.join("closed-memory");
+        let file = closed.join("memory/memory-v1.sqlite");
+        // A first start makes the database of the memory.
+        console(&pages.0);
+        drop(Program::start(ours(), &closed, &pages.0, free_port()));
+        let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
+        mode(0o200).unwrap();
+        let refused = said(ours(), "closed-memory", port, |_| {});
+        mode(0o600).unwrap();
+        let named = format!("no se pudo abrir {}", file.display());
+        assert!(refused.contains(&named), "{refused}");
+        assert!(refused.contains("«Restaurar un respaldo»"), "{refused}");
+    }
+
     let memory = folder.0.join("no-memory/memory");
     std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
     std::fs::write(&memory, "x").unwrap();
