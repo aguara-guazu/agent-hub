@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use hub_contracts::memory::trimmed;
+use hub_contracts::memory::{is_space, trimmed};
 use hub_js::{JsString, JsValue};
 use regress::Regex;
 
@@ -107,13 +107,10 @@ fn split_units(text: &[u16], size: usize) -> Vec<Part> {
 type Pattern = LazyLock<Option<Regex>>;
 
 static BLANK_LINE: Pattern = LazyLock::new(|| Regex::new(r"\n\s*\n").ok());
-static TIMED_LINE: Pattern = LazyLock::new(|| Regex::new(r"\d+:\d+.*-->").ok());
 static TIMES: Pattern = LazyLock::new(|| {
     Regex::new(r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})")
         .ok()
 });
-static VOICE: Pattern = LazyLock::new(|| Regex::new(r"<v\s+([^>]+)>").ok());
-static TAG: Pattern = LazyLock::new(|| Regex::new(r"<[^>]*>").ok());
 static CAPTION_SPEAKER: Pattern = LazyLock::new(|| Regex::new(r"^([^:\n]{1,120}):\s").ok());
 static SPEAKER_LINE: Pattern = LazyLock::new(|| {
     Regex::new(r"^\s*(?:\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*[-–]?\s*)?([^:\n]{1,120}):\s+(.+)$").ok()
@@ -147,6 +144,57 @@ fn milliseconds(clock: &str) -> f64 {
     (seconds * 1000.0 + 0.5).floor()
 }
 
+// What follows is read by hand: as patterns each one takes quadratic time over a line made for it,
+// and anyone who shares a file or a meeting chooses its content.
+
+/// `\d+:\d+.*-->`.
+fn is_timed(line: &str) -> bool {
+    line.split(['\r', '\u{2028}', '\u{2029}']).any(|piece| {
+        let clock = piece.as_bytes().windows(3).position(|found| {
+            found[0].is_ascii_digit() && found[1] == b':' && found[2].is_ascii_digit()
+        });
+        clock.is_some_and(|at| piece[at + 3..].contains("-->"))
+    })
+}
+
+/// The group of `<v\s+([^>]+)>`.
+fn voice(text: &str) -> Option<&str> {
+    for (at, opening) in text.match_indices("<v") {
+        let rest = &text[at + opening.len()..];
+        if !rest.starts_with(is_space) {
+            continue;
+        }
+        // Without a `>` here, none of the later ones closes either.
+        let inside = &rest[..rest.find('>')?];
+        let name = inside.trim_start_matches(is_space);
+        if !name.is_empty() {
+            return Some(name);
+        }
+        // Only spaces: the group takes the last one and `\s+` the others.
+        if let Some((last, _)) = inside.char_indices().next_back()
+            && last > 0
+        {
+            return Some(&inside[last..]);
+        }
+    }
+    None
+}
+
+/// The text without what matches `<[^>]*>`.
+fn untagged(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, tagged)) = rest.split_once('<') {
+        let Some((_, after)) = tagged.split_once('>') else {
+            break;
+        };
+        clean.push_str(before);
+        rest = after;
+    }
+    clean.push_str(rest);
+    clean
+}
+
 struct Spoken {
     text: String,
     speaker: Option<String>,
@@ -156,13 +204,12 @@ struct Spoken {
 
 fn caption(block: &str) -> Option<Spoken> {
     let lines: Vec<&str> = block.split('\n').collect();
-    let timed = |line: &&str| groups::<1>(&TIMED_LINE, line).is_some();
-    let at = lines.iter().position(timed)?;
+    let at = lines.iter().position(|line| is_timed(line))?;
     let times = groups::<3>(&TIMES, lines.get(at)?);
     let clock = |index: usize| times?.get(index).copied().flatten().map(milliseconds);
     let body = lines.get(at + 1..).unwrap_or_default().join("\n");
-    let voice = groups::<2>(&VOICE, &body).and_then(|found| found[1]);
-    let clean = split(&TAG, &body).concat();
+    let voice = voice(&body);
+    let clean = untagged(&body);
     let clean = trimmed(&clean);
     let label = groups::<2>(&CAPTION_SPEAKER, clean).and_then(|found| found[1]);
     let content = match (voice, label) {
