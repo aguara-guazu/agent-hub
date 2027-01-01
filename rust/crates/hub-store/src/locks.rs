@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -122,7 +122,44 @@ fn text_pragma(database: &Connection, pragma: &str) -> Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 
+/// First bytes of a SQLite database.
+const HEADER: &[u8] = b"SQLite format 3\0";
+
+/// A lock database holds nothing: a file in its place that is not one is emptied, which keeps its
+/// inode and so the locks of whoever has it, and an empty folder is removed.
+fn mend_lock_database(path: &Path) -> Result<()> {
+    let Ok(info) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if info.is_dir() {
+        // Only an empty one goes.
+        let _ = fs::remove_dir(path);
+        return Ok(());
+    }
+    if !info.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if info.permissions().mode() & 0o400 == 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).at(path)?;
+        }
+    }
+    let mut start = Vec::new();
+    let file = fs::File::open(path).at(path)?;
+    file.take(HEADER.len() as u64)
+        .read_to_end(&mut start)
+        .at(path)?;
+    if !start.is_empty() && start != HEADER {
+        let file = fs::OpenOptions::new().write(true).open(path).at(path)?;
+        file.set_len(0).at(path)?;
+    }
+    Ok(())
+}
+
 fn open_lock_database(path: &Path) -> Result<Connection> {
+    mend_lock_database(path)?;
     ensure_lock_database(path)?;
     let database = Connection::open(path)?;
     database.busy_timeout(Duration::ZERO)?;

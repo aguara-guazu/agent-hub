@@ -386,3 +386,29 @@ fn file_operations_keep_the_lock_of_this_process() {
     assert!(!free_for_another_process(&lock));
     drop(held);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_damaged_lock_database_is_mended() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let directory = std::env::temp_dir().join(format!("hub-store-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("data.lock");
+    let lock = directory.join("data.lock.sqlite");
+    let take = || acquire_file_lock(&path, LockOptions::default()).map(drop);
+    take().unwrap();
+
+    std::fs::write(&lock, b"not a database").unwrap();
+    let inode = lock.metadata().unwrap().ino();
+    take().unwrap();
+    assert_eq!(lock.metadata().unwrap().ino(), inode);
+
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o200)).unwrap();
+    take().unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    take().unwrap();
+    assert!(lock.is_file());
+    std::fs::remove_dir_all(directory).unwrap();
+}
