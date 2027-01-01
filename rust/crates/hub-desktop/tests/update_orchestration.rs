@@ -1371,6 +1371,7 @@ async fn is_watched_before_the_core_starts() {
         ("launched", VERSION, &me, false, true),
         ("swapped", VERSION, &me, false, false),
         ("healthy", VERSION, &gone, false, false),
+        // The person opened this version again before it was exchanged.
         ("swap_intent", NEXT, &gone, false, false),
     ] {
         let side = Side::new();
@@ -1393,14 +1394,15 @@ async fn is_watched_before_the_core_starts() {
             fs::create_dir_all(&folder).unwrap();
             fs::copy(program, folder.join(name)).unwrap();
         }
-        let journal = || {
-            journal::read_transaction(&side.state_dir.join("update"))
-                .found()
-                .unwrap()
-        };
-        let before = journal();
+        let journal = || journal::read_transaction(&side.state_dir.join("update")).found();
+        let before = journal().unwrap();
         let found = port(&Scenario::new(phase, "watch"), &side).await;
-        let after = journal();
+        if to == NEXT {
+            assert!(journal().is_none(), "{phase}: {}", found["logs"]);
+            assert!(!side.incoming.exists(), "{phase}: {}", found["logs"]);
+            continue;
+        }
+        let after = journal().unwrap();
         let name = format!("{phase}, to {to}: {}", found["logs"]);
         let new_app = if is_recorded {
             Some(&me)

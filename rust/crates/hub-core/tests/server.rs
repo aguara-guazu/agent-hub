@@ -220,7 +220,8 @@ impl Side {
             let [first, second] = [0, 1].map(|at| item(item(&step, 1), at).clone());
             let (port, request) = (self.port, self.request(&first));
             let waiting = std::thread::spawn(move || send(port, &request, false));
-            std::thread::sleep(Duration::from_millis(300));
+            let reaches = if cfg!(windows) { 1_500 } else { 300 };
+            std::thread::sleep(Duration::from_millis(reaches));
             let second = self.ask(&second);
             let changed = Instant::now();
             let waiting = waiting.join().unwrap();
@@ -2993,13 +2994,16 @@ fn two_programs_write_in_the_same_database() {
                 turn.wait();
                 for number in 0..200 {
                     let key = format!("setting-{program}-{number}");
+                    let began = Instant::now();
                     let done = store.work(|sql| {
                         let servers = sql.all_servers()?;
                         sql.set_setting(&key, &servers.len().to_string())
                     });
                     done.unwrap();
-                    // A lock that is taken again at once never lets the other one in.
-                    std::thread::sleep(Duration::from_millis(2));
+                    // A lock that is taken again at once never lets the other one in. On a slow
+                    // disk it is held for longer.
+                    let free = began.elapsed().as_millis().clamp(2, 50);
+                    std::thread::sleep(Duration::from_millis(u64::try_from(free).unwrap()));
                 }
             });
         }
