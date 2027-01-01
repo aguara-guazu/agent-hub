@@ -218,7 +218,7 @@ impl Book<'_, '_> {
             .map(|row| text(&row, "item_key"))
             .or_else(|| key.map(str::to_owned))
             .unwrap_or_else(|| digest(&js(locator)));
-        let heads = self.heads(project, &item)?;
+        let previous = self.publication_head_ids(project, &item)?;
         let index: HashMap<String, usize> = fragments
             .iter()
             .enumerate()
@@ -278,7 +278,7 @@ impl Book<'_, '_> {
         let publication = object([
             ("kind", js("publication")),
             ("key", js(item)),
-            ("previous", heads.ids()),
+            ("previous", strings(previous)),
             ("title", js(text(&source, "title"))),
             ("source_kind", js(kind)),
             ("fragments", JsValue::Array(said.collect())),

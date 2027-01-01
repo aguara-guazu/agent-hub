@@ -1,7 +1,7 @@
 //! The signed log of each shared project, its messages,
 //! receipts and claims.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hub_contracts::Secret;
 use hub_contracts::error::check;
@@ -597,15 +597,35 @@ impl Book<'_, '_> {
                 payload: json(row, "payload")?,
             });
         }
-        let superseded: Vec<String> = heads
-            .iter()
-            .flat_map(|head| match field(&head.payload, "previous") {
-                JsValue::Array(previous) => previous.clone(),
-                _ => Vec::new(),
-            })
-            .filter_map(|id| id.as_str_units().map(|id| id.to_string_lossy()))
-            .collect();
+        let superseded = superseded(heads.iter().map(|head| field(&head.payload, "previous")));
         heads.retain(|head| !superseded.contains(&head.id));
         Ok(heads)
     }
+
+    /// The ids of `publication_heads`, without reading what was published: every source asks for
+    /// them on each pass.
+    pub fn publication_head_ids(&self, project_id: &str, key: &str) -> Result<Vec<String>> {
+        let rows = self.sql.query(
+            "SELECT id,payload->'previous' AS \"previous:json\" FROM shared_events WHERE project_id=$1 AND \
+             payload->>'kind'='publication' AND payload->>'key'=$2 ORDER BY id",
+            &[project_id.into(), key.into()],
+        )?;
+        let mut previous = Vec::new();
+        for row in &rows {
+            previous.push(json(row, "previous")?);
+        }
+        let superseded = superseded(previous.iter());
+        let ids = rows.iter().map(|row| text(row, "id"));
+        Ok(ids.filter(|id| !superseded.contains(id)).collect())
+    }
+}
+
+/// The ids in the lists `previous`.
+fn superseded<'a>(previous: impl Iterator<Item = &'a JsValue>) -> HashSet<String> {
+    let lists = previous.filter_map(|previous| match previous {
+        JsValue::Array(previous) => Some(previous),
+        _ => None,
+    });
+    let ids = lists.flatten().filter_map(JsValue::as_str_units);
+    ids.map(|id| id.to_string_lossy()).collect()
 }
