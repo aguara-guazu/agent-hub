@@ -662,7 +662,9 @@ impl Desktop {
     /// `false` when the app has to end without going on.
     #[cfg(unix)]
     async fn close_legacy_rollback(self: &Arc<Self>, inherited: Option<&str>) -> (bool, bool) {
-        use crate::update::health::{LegacyRollback, close_legacy_rollback};
+        use crate::update::health::{
+            LegacyRollback, close_legacy_rollback, set_aside_damaged_journal,
+        };
 
         if !(self.launch.packaged && cfg!(target_os = "macos")) {
             return (true, false);
@@ -690,6 +692,21 @@ impl Desktop {
         };
         let update_dir = self.store.dir.clone();
         let state_dir = self.state_dir.to_string_lossy().into_owned();
+        match set_aside_damaged_journal(&update_dir, installed.as_deref(), inherited) {
+            Ok(None) => {}
+            Ok(Some(copy)) => {
+                let log = self.state_dir.join("logs").join("core.log");
+                self.core_log
+                    .get_or_init(|| hub_memory::log::Log::new(&log));
+                self.core_line(&format!(
+                    "[updater] el journal de actualización es ilegible; quedó en {}",
+                    copy.display()
+                ));
+            }
+            Err(error) => console(&format!(
+                "[updater] no se pudo apartar el journal ilegible: {error}"
+            )),
+        }
         let closed = close_legacy_rollback(&LegacyRollback {
             update_dir: &update_dir,
             state_dir: &state_dir,

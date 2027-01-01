@@ -32,6 +32,37 @@ impl Journal {
     }
 }
 
+/// How the name of a damaged journal that was set aside starts.
+const DAMAGED: &str = "transaction.json.danado-";
+
+fn damaged_copies(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(DAMAGED))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// While there is one, no cleanup removes a bundle: what the journal knew of them is unread.
+pub fn has_damaged_copy(dir: &Path) -> bool {
+    !damaged_copies(dir).is_empty()
+}
+
+/// Renames the journal, keeping only this copy of a damaged one.
+pub fn set_journal_aside(dir: &Path) -> io::Result<PathBuf> {
+    let stamp = now_iso().replace([':', '.'], "-");
+    let copy = dir.join(format!("{DAMAGED}{stamp}"));
+    let older = damaged_copies(dir);
+    fs::rename(journal_file(dir), &copy)?;
+    for old in older.iter().filter(|old| **old != copy) {
+        // Only files: a folder in the place of the journal stays.
+        let _ = fs::remove_file(old);
+    }
+    Ok(copy)
+}
+
 pub fn journal_file(dir: &Path) -> PathBuf {
     dir.join("transaction.json")
 }

@@ -23,7 +23,7 @@ use hub_desktop::command::System;
 use hub_desktop::update::contract::{Identity, Phase};
 use hub_desktop::update::health::{
     HealthDeps, LegacyRollback, StableHealth, close_legacy_rollback, confirm_when_healthy,
-    when_stably_healthy,
+    set_aside_damaged_journal, when_stably_healthy,
 };
 use hub_desktop::update::hint::Answer;
 use hub_desktop::update::journal::{self, Journal};
@@ -2028,7 +2028,11 @@ async fn closes_the_rollback_of_0_15_as_the_reference() {
                 taken += usize::from(found);
                 json!({ "result": found })
             }
-            Err(error) => json!({ "error": error.to_string() }),
+            // What follows the sentence of the original names the files that are in the way.
+            Err(error) => {
+                let told = error.to_string();
+                json!({ "error": told.split_inclusive("la memoria.").next() })
+            }
         };
         assert_eq!(ours, expected[0], "{case:?}");
         // The identities of the processes differ between the sides.
@@ -2054,6 +2058,50 @@ async fn closes_the_rollback_of_0_15_as_the_reference() {
     } else {
         assert_eq!(taken, 0);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_damaged_journal_is_set_aside_only_without_an_old_copy() {
+    async fn close(install: &Install) -> Result<bool, hub_desktop::Error> {
+        close_legacy_rollback(&LegacyRollback {
+            update_dir: &install.update_dir,
+            state_dir: &install.state_dir,
+            installed: install.installed.to_str(),
+            version: "1.0.0",
+            expected_id: None,
+            runtime_ready: &|_| Box::pin(async { true }),
+            runner: &System,
+        })
+        .await
+    }
+
+    let install = swapped_install("0.15.6", "1.0.0");
+    let file = journal::journal_file(&install.update_dir);
+    let installed = install.installed.to_str();
+    let set_aside = |expected| set_aside_damaged_journal(&install.update_dir, installed, expected);
+
+    fs::write(&file, "{").unwrap();
+    assert!(set_aside(None).unwrap().is_none());
+    let told = close(&install).await.unwrap_err().to_string();
+    for named in [&file, &install.incoming] {
+        assert!(told.contains(named.to_str().unwrap()), "{told}");
+    }
+    assert!(file.exists() && install.incoming.exists());
+
+    fs::remove_dir_all(&install.incoming).unwrap();
+    assert!(set_aside(Some(ID)).unwrap().is_none());
+    assert!(!journal::has_damaged_copy(&install.update_dir));
+    let first = set_aside(None).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&first).unwrap(), "{");
+    assert!(!file.exists() && journal::has_damaged_copy(&install.update_dir));
+    assert!(!close(&install).await.unwrap());
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    fs::write(&file, "[").unwrap();
+    let second = set_aside(None).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&second).unwrap(), "[");
+    assert!(!first.exists());
 }
 
 /// 1.0.3 does not open while anything of an update is beside it without a journal, as the copy of a

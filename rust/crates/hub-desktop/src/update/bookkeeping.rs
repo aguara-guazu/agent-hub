@@ -523,6 +523,13 @@ impl Application {
     /// Drops the copies of the runtime that nothing needs any more.
     #[cfg(unix)]
     fn collect_runtimes(self: &Arc<Self>, startup: bool, keep: Vec<String>) {
+        if journal::has_damaged_copy(&self.setup.store.dir) {
+            self.log(
+                "[updater] hay un journal dañado guardado; no se borran copias de versiones \
+                 anteriores",
+            );
+            return;
+        }
         let application = self.clone();
         tokio::spawn(async move {
             let setup = &application.setup;

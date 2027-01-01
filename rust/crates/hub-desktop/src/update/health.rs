@@ -186,19 +186,19 @@ pub fn confirm_when_healthy(deps: HealthDeps) -> Result<Watching, Error> {
 }
 
 #[cfg(unix)]
-pub use legacy::{LegacyRollback, close_legacy_rollback};
+pub use legacy::{LegacyRollback, close_legacy_rollback, set_aside_damaged_journal};
 
 #[cfg(unix)]
 mod legacy {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tokio::time::Instant;
 
     use super::super::contract::{Healthy, Phase, Transaction, dir_name, incoming_prefix};
     use super::super::journal::{
-        self, Journal, Patch, Sides, bundle_version, healthy_file, inspect_sides, read_transaction,
-        rollback_request_file,
+        self, Journal, Patch, Sides, bundle_version, healthy_file, inspect_sides, journal_file,
+        read_transaction, rollback_request_file, set_journal_aside,
     };
     use super::super::watchdog::{Settled, settled};
     use super::advance;
@@ -225,18 +225,57 @@ mod legacy {
         )
     }
 
-    /// Whether what is beside the bundle may be the only copy of a version from before the upgrade of
-    /// the memory. A copy of a download that was cut leaves the same name, with a later version or
-    /// without one, and it does not keep the app from opening.
-    fn has_old_backup(installed: &str) -> bool {
+    /// What is beside the bundle that may be the only copy of a version from before the upgrade
+    /// of the memory. A copy of a download that was cut leaves the same name, with a later version
+    /// or without one.
+    fn old_backup(installed: &str) -> std::io::Result<Option<PathBuf>> {
         let prefix = incoming_prefix(installed);
-        let beside = std::fs::read_dir(dir_name(installed));
-        beside
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-            .any(|entry| bundle_version(&entry.path()).is_some_and(|found| found.starts_with("0.")))
+        let mut beside = std::fs::read_dir(dir_name(installed))?.flatten();
+        let old = beside.find(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&prefix)
+                && bundle_version(&entry.path()).is_some_and(|found| found.starts_with("0."))
+        });
+        Ok(old.map(|entry| entry.path()))
+    }
+
+    /// Sets a damaged journal aside when nothing asks for it: no transaction was handed to this
+    /// start, and it is known that no version from before the upgrade is beside the bundle. The
+    /// answer is where it was left.
+    pub fn set_aside_damaged_journal(
+        update_dir: &Path,
+        installed: Option<&str>,
+        expected_id: Option<&str>,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let free = expected_id.is_none()
+            && installed.is_some_and(|installed| matches!(old_backup(installed), Ok(None)));
+        if !free || !matches!(read_transaction(update_dir), Journal::Corrupt(_)) {
+            return Ok(None);
+        }
+        set_journal_aside(update_dir).map(Some)
+    }
+
+    /// [`failure`] with the files that are in the way and what can be done with them.
+    fn refusal(update_dir: &Path, damaged: bool, old: Option<&Path>) -> Error {
+        let journal = journal_file(update_dir);
+        let journal = journal.display();
+        let what = match old {
+            Some(old) => {
+                let state = if damaged { "está dañado" } else { "falta" };
+                let moved = if damaged { "esos dos" } else { "esa copia" };
+                format!(
+                    "El archivo {journal} {state} y al lado de la aplicación quedó {}, que puede \
+                     ser la única copia de tu versión anterior. Mové {moved} a otra carpeta sin \
+                     borrar nada y volvé a abrir Agent Hub. Con esa copia podés volver a la versión \
+                     anterior.",
+                    old.display()
+                )
+            }
+            None if damaged => {
+                format!("El archivo {journal} está dañado. Volvé a abrir Agent Hub.")
+            }
+            None => return failure(),
+        };
+        Error::Update(format!("{} {what}", failure()))
     }
 
     /// The watchdog of 0.15 only knows the health marker: before changing data its window to take
@@ -247,11 +286,12 @@ mod legacy {
         let initial = match read_transaction(update_dir) {
             Journal::Found(initial) => *initial,
             other => {
-                if options.expected_id.is_some()
-                    || matches!(other, Journal::Corrupt(_))
-                    || options.installed.is_some_and(has_old_backup)
-                {
-                    return Err(failure());
+                let damaged = matches!(other, Journal::Corrupt(_));
+                let old = options
+                    .installed
+                    .and_then(|installed| old_backup(installed).ok().flatten());
+                if options.expected_id.is_some() || damaged || old.is_some() {
+                    return Err(refusal(update_dir, damaged, old.as_deref()));
                 }
                 return Ok(false);
             }
