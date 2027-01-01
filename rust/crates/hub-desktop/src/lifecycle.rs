@@ -904,7 +904,8 @@ impl Desktop {
     ) -> Result<(), Error> {
         let previous = inherited.map(|intent| intent.source_id.clone());
         let previous = previous.unwrap_or_default();
-        let session_secret = environment::persistent_secret(&self.state_dir.join("jwt.secret"))?;
+        let secret = self.state_dir.join("jwt.secret");
+        let session_secret = environment::persistent_secret(&secret, &*self.log)?;
         let application = Arc::downgrade(&self.application);
         let source = previous.clone();
         let _ = self.environment.set(Environment {
