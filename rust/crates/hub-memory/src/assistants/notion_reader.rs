@@ -133,20 +133,28 @@ fn captured<'a>(regex: &LazyLock<Option<Regex>>, text: &'a str) -> Option<&'a st
     text.get(found.group(1)?)
 }
 
+/// The text up to the last `closing` tag. Past it, each opening tag would make its pattern read to
+/// the end of the page before failing. `closing` is written in lowercase.
+fn closed<'a>(text: &'a str, closing: &str) -> &'a str {
+    let end = text.to_ascii_lowercase().rfind(closing);
+    &text[..end.map_or(0, |at| at + closing.len())]
+}
+
 /// The unfiltered, ungrouped table view of `collection` that a page declares.
 fn complete_table(document: &str, collection: &str) -> Result<Option<String>> {
     static VIEW: LazyLock<Option<Regex>> = LazyLock::new(|| {
         pattern(
-            r#"<view url="\{*(view:\/\/[a-f\d-]+)\}*">\s*([\s\S]*?)\s*<\/view>"#,
+            r#"<view url="\{*(view:\/\/[a-f\d-]+)\}*">([\s\S]*?)<\/view>"#,
             "i",
         )
     });
-    for found in VIEW.iter().flat_map(|p| p.find_iter(document)) {
+    let tags = closed(document, "</view>");
+    for found in VIEW.iter().flat_map(|p| p.find_iter(tags)) {
         let part = |group| found.group(group).and_then(|range| document.get(range));
         let (Some(url), Some(body)) = (part(1), part(2)) else {
             continue;
         };
-        let view: Value = parsed(body)?;
+        let view: Value = parsed(trimmed(body))?;
         let holds = |name: &str| truthy_value(&view[name]);
         let listed = |name: &str| match &view[name] {
             Value::Array(items) => !items.is_empty(),
@@ -167,39 +175,42 @@ fn complete_table(document: &str, collection: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-async fn source(read: &dyn NotionRead, reference: &str, cancel: &Cancel) -> Result<Source> {
+/// The URL and the content of the only data source of a page.
+fn declared_source(document: &str) -> (Option<&str>, Option<&str>) {
     static DECLARED: LazyLock<Option<Regex>> = LazyLock::new(|| {
         pattern(
             r#"<data-source url="\{*(collection:\/\/[a-f\d-]+)\}*">([\s\S]*?)<\/data-source>"#,
             "i",
         )
     });
-    static STATE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        pattern(
-            r"<data-source-state>\s*([\s\S]*?)\s*<\/data-source-state>",
-            "",
-        )
-    });
+    let tags = closed(document, "</data-source>");
+    let mut declared = DECLARED.iter().flat_map(|p| p.find_iter(tags));
+    let (only, more) = (declared.next(), declared.next());
+    let part = |group| {
+        let found = only.as_ref().filter(|_| more.is_none())?;
+        document.get(found.group(group)?)
+    };
+    (part(1), part(2))
+}
+
+fn declared_state(body: &str) -> Option<&str> {
+    static STATE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| pattern(r"<data-source-state>([\s\S]*?)<\/data-source-state>", ""));
+    captured(&STATE, closed(body, "</data-source-state>")).map(trimmed)
+}
+
+async fn source(read: &dyn NotionRead, reference: &str, cancel: &Cancel) -> Result<Source> {
     let args = json!({ "id": reference });
     let result = read.read(Tool::Fetch, &args, cancel).await?;
     let document = coerced(&result["text"]);
-    // The iterator of the matches is not `Send`: it is dropped before the next read.
-    let (url, body) = {
-        let mut declared = DECLARED.iter().flat_map(|p| p.find_iter(&document));
-        let (only, more) = (declared.next(), declared.next());
-        let part = |group| {
-            let found = only.as_ref().filter(|_| more.is_none())?;
-            document.get(found.group(group)?)
-        };
-        (part(1), part(2))
-    };
+    let (url, body) = declared_source(&document);
     let (Some(url), Some(body)) = (url, body) else {
         return Err(refused(
             422,
             "Notion requiere una base con una sola fuente o el enlace collection:// de la fuente de contratos",
         ));
     };
-    let state = captured(&STATE, body).filter(|state| !state.is_empty());
+    let state = declared_state(body).filter(|state| !state.is_empty());
     let (Some(_), Some(state)) = (notion_id(url), state) else {
         return Err(refused(
             502,
@@ -686,4 +697,37 @@ pub async fn read_notion_contracts(
         result.push(ContractRow { contract, projects });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn the_declarations_of_a_page_are_read() {
+        let view = "<view url=\"{{view://ab-1}}\">\n {\"dataSourceUrl\":\"{{collection://c}}\",\"type\":\"table\"} \n</VIEW>";
+        let found = complete_table(view, "collection://c").unwrap();
+        assert_eq!(found.as_deref(), Some("view://ab-1"));
+        let page = "<data-source url=\"{{collection://ab}}\">\n<data-source-state>\u{a0}{} \n</data-source-state></Data-Source>";
+        let (url, body) = declared_source(page);
+        assert_eq!(url, Some("collection://ab"));
+        assert_eq!(declared_state(body.unwrap()), Some("{}"));
+    }
+
+    #[test]
+    fn a_page_made_to_be_read_again_and_again_is_read_once() {
+        let from = Instant::now();
+        let open = "<view url=\"view://a\">";
+        let spaced = format!("{open}a{}a", " ".repeat(200_000));
+        for text in [spaced, open.repeat(20_000)] {
+            complete_table(&text, "collection://c").unwrap();
+        }
+        declared_source(&"<data-source url=\"collection://a\">".repeat(20_000));
+        declared_state(&"<data-source-state>".repeat(20_000));
+        declared_state(&format!("<data-source-state>a{}a", " ".repeat(200_000)));
+        assert!(from.elapsed() < Duration::from_secs(10));
+    }
 }
