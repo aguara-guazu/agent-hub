@@ -1,6 +1,7 @@
 //! Durable local delivery to the memory. Only memory writes and Jira reads
 //! are replayed, never Jira mutations. The folder is shared with other gateways and with 1.0.1.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -16,6 +17,10 @@ use crate::policy::SnapshotView;
 use crate::runtime::{CallResult, CallTrace, ConnectionPool, result_text};
 
 const BLOCKED_BACKSTOP_MS: u64 = 5 * 60_000;
+const RETRY_MAX_MS: u64 = 5 * 60_000;
+/// Attempts after which a delivery counts as chronic: its waits grow up to `CHRONIC_MAX_MS`.
+const CHRONIC_ATTEMPTS: u64 = 20;
+const CHRONIC_MAX_MS: u64 = 60 * 60_000;
 const LOCK_BACKOFF_MAX_MS: u64 = 30_000;
 /// A lock this old is older than any delivery.
 const LOCK_ABANDONED: Duration = Duration::from_secs(15 * 60);
@@ -202,15 +207,16 @@ fn age(path: &Path) -> Option<Duration> {
 
 /// Removes the lock of an owner that will not return.
 fn recover(lock: &Path) {
+    let without_pid = || age(lock).is_some_and(|age| age > LOCK_WITHOUT_PID);
     let abandoned = match std::fs::read(lock.join("pid")) {
         Ok(pid) => match String::from_utf8_lossy(&pid).trim().parse::<u32>() {
             Ok(pid) if pid > 0 => {
                 !crate::platform::process_alive(pid)
                     || age(lock).is_some_and(|age| age > LOCK_ABANDONED)
             }
-            _ => false,
+            _ => without_pid(),
         },
-        Err(_) => age(lock).is_some_and(|age| age > LOCK_WITHOUT_PID),
+        Err(_) => without_pid(),
     };
     if abandoned {
         let _ = std::fs::remove_dir_all(lock);
@@ -238,12 +244,34 @@ impl Drop for Lock {
     }
 }
 
+/// A delivery whose lock was taken by another process.
+struct LockWait {
+    until: u64,
+    failures: u32,
+}
+
 #[derive(Default)]
 struct State {
-    lock_retry_at: u64,
-    lock_failures: u32,
+    /// By file name.
+    lock_waits: HashMap<String, LockWait>,
     /// Date of the folder and moment of the last time `changed` reported it.
     seen: Option<(Option<SystemTime>, Instant)>,
+}
+
+/// Not due yet, unless the policy that blocked it is another one now.
+fn waits(record: &JsValue, snapshot_hash: &str) -> bool {
+    let blocked_hash = get_str(record, "blocked_hash");
+    let same_policy = !snapshot_hash.is_empty() && blocked_hash.as_deref() == Some(snapshot_hash);
+    number(record.get("available_at")).is_some_and(|at| at > now_ms() as f64)
+        && (blocked_hash.is_none() || same_policy)
+}
+
+fn retry_wait(attempts: u64) -> u64 {
+    if attempts > CHRONIC_ATTEMPTS {
+        CHRONIC_MAX_MS
+    } else {
+        (5000 << attempts.saturating_sub(1).min(6)).min(RETRY_MAX_MS)
+    }
 }
 
 /// How a delivery ended.
@@ -330,23 +358,48 @@ impl MemoryOutbox {
     /// Earliest retry time of a queued delivery, in milliseconds since the epoch. `None` when the
     /// outbox is empty. An entry that cannot be read is due now, so a drain isolates it.
     pub fn next_available(&self) -> Option<u64> {
-        let next = self
-            .names()
+        self.names()
             .iter()
             .map(|name| {
-                read_record(&self.directory.join(name))
-                    .ok()
-                    .filter(|record| entry_of(name, record).is_some())
+                self.peek(name)
                     .and_then(|record| number(record.get("available_at")))
                     .map_or(0, |at| at.max(0.0) as u64)
+                    .max(self.locked_until(name))
             })
-            .min()?;
-        let lock_retry_at = self.state().lock_retry_at;
-        Some(if lock_retry_at > now_ms() {
-            next.max(lock_retry_at)
-        } else {
-            next
-        })
+            .min()
+    }
+
+    fn peek(&self, name: &str) -> Option<JsValue> {
+        read_record(&self.directory.join(name))
+            .ok()
+            .filter(|record| entry_of(name, record).is_some())
+    }
+
+    fn locked_until(&self, name: &str) -> u64 {
+        self.state()
+            .lock_waits
+            .get(name)
+            .map_or(0, |wait| wait.until)
+    }
+
+    /// Takes the lock of a delivery. Otherwise backs off from it and, when its owner will not
+    /// return, removes it.
+    fn take(&self, name: &str) -> Option<Lock> {
+        let path = self.directory.join(format!("{name}.lock"));
+        if let Some(lock) = Lock::take(path.clone()) {
+            self.state().lock_waits.remove(name);
+            return Some(lock);
+        }
+        let mut state = self.state();
+        let wait = state.lock_waits.entry(name.to_owned()).or_insert(LockWait {
+            until: 0,
+            failures: 0,
+        });
+        wait.until = now_ms() + (1000u64 << wait.failures.min(5)).min(LOCK_BACKOFF_MAX_MS);
+        wait.failures += 1;
+        drop(state);
+        recover(&path);
+        None
     }
 
     pub fn has(&self, id: &str) -> bool {
@@ -360,20 +413,24 @@ impl MemoryOutbox {
         pool: &ConnectionPool,
     ) {
         let _turn = self.draining.lock().await;
-        for name in self.names() {
+        let names = self.names();
+        self.state()
+            .lock_waits
+            .retain(|name, _| names.binary_search(name).is_ok());
+        for name in names {
+            // Every lock changes the folder that the other gateways read: only a due delivery
+            // takes one.
+            if self.locked_until(&name) > now_ms()
+                || self
+                    .peek(&name)
+                    .is_some_and(|record| waits(&record, &view().snapshot_hash))
+            {
+                continue;
+            }
             let path = self.directory.join(&name);
-            let lock_path = self.directory.join(format!("{name}.lock"));
-            let Some(_lock) = Lock::take(lock_path.clone()) else {
-                // Another gateway or the daemon owns this delivery: back off instead of spinning.
-                let mut state = self.state();
-                state.lock_failures += 1;
-                let wait = (1000u64 << (state.lock_failures - 1).min(5)).min(LOCK_BACKOFF_MAX_MS);
-                state.lock_retry_at = now_ms() + wait;
-                drop(state);
-                recover(&lock_path);
+            let Some(_lock) = self.take(&name) else {
                 continue;
             };
-            self.state().lock_failures = 0;
             let record = read_record(&path)
                 .ok()
                 .and_then(|record| Some((entry_of(&name, &record)?, record)));
@@ -401,11 +458,7 @@ impl MemoryOutbox {
         view: &SnapshotView,
         pool: &ConnectionPool,
     ) {
-        let blocked_hash = get_str(&record, "blocked_hash");
-        let same_policy = !view.snapshot_hash.is_empty()
-            && blocked_hash.as_deref() == Some(view.snapshot_hash.as_str());
-        let due_later = number(record.get("available_at")).is_some_and(|at| at > now_ms() as f64);
-        if due_later && (blocked_hash.is_none() || same_policy) {
+        if waits(&record, &view.snapshot_hash) {
             return;
         }
         let id = get_str(&record, "id").unwrap_or_default();
@@ -415,16 +468,23 @@ impl MemoryOutbox {
                 return;
             }
             Outcome::Blocked => {
+                let before = (get_str(&record, "blocked_hash").as_deref()
+                    == Some(view.snapshot_hash.as_str()))
+                .then(|| number(record.get("blocked_for")))
+                .flatten()
+                .map_or(0, |wait| (wait.max(0.0) as u64).min(CHRONIC_MAX_MS));
+                let wait = (before * 2).clamp(BLOCKED_BACKSTOP_MS, CHRONIC_MAX_MS);
+                set(&mut record, "blocked_for", JsValue::Number(wait as f64));
                 set(&mut record, "blocked_hash", string(&view.snapshot_hash));
-                let at = now_ms() + BLOCKED_BACKSTOP_MS;
+                let at = now_ms() + wait;
                 set(&mut record, "available_at", JsValue::Number(at as f64));
             }
             Outcome::Failed => {
                 let attempts = number(record.get("attempts")).unwrap_or_default() + 1.0;
                 set(&mut record, "attempts", JsValue::Number(attempts));
                 remove(&mut record, "blocked_hash");
-                let wait = (5000u64 << (attempts as u64 - 1).min(6)).min(300_000);
-                let at = now_ms() + wait;
+                remove(&mut record, "blocked_for");
+                let at = now_ms() + retry_wait(attempts as u64);
                 set(&mut record, "available_at", JsValue::Number(at as f64));
             }
         }
