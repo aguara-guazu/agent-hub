@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use hub_daemon::adapters::{
-    Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, cleanup, plan, read_drift,
+    Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, cleanup, plan,
+    plan_memory_hooks, read_drift, sweep_stale_temporaries,
 };
 use hub_daemon::config::System;
 use hub_js::JsValue;
@@ -384,6 +385,152 @@ fn a_file_found_empty_where_the_hub_had_written_is_left() {
             drift.iter().any(|item| item.contains("está vacío")),
             "{drift:?}"
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+fn nobody(_: &str) -> Option<String> {
+    None
+}
+
+fn old(path: &Path) {
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(at).unwrap();
+}
+
+#[test]
+fn the_temporaries_of_a_disconnected_client_are_swept() {
+    let home = fresh("orphans");
+    let system = System {
+        env: &nobody,
+        home: "/nonexistent".into(),
+    };
+    let ours = [
+        write(&home, "..claude.json.41.1700000000000.tmp", "{}", 0o600),
+        write(&home, ".codex/.config.toml.41.1700000000000.tmp", "", 0o600),
+        write(
+            &home,
+            ".claude/.settings.json.41.1700000000000.tmp",
+            "{}",
+            0o600,
+        ),
+    ];
+    let theirs = [
+        write(&home, ".claude.json.tmp.41.1700000000000", "{}", 0o600),
+        write(&home, ".claude.json.41.1700000000000.tmp", "{}", 0o600),
+        write(&home, "..claude.json.bak.tmp", "{}", 0o600),
+        write(&home, "..other.json.41.1700000000000.tmp", "{}", 0o600),
+    ];
+    let recent = write(&home, "..claude.json.42.1700000000000.tmp", "{}", 0o600);
+    ours.iter().chain(&theirs).for_each(|path| old(path));
+    sweep_stale_temporaries(&system, &home);
+    assert!(ours.iter().all(|path| !path.exists()));
+    assert!(theirs.iter().chain([&recent]).all(|path| path.exists()));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_emptied_file_is_taken_again_once_it_is_filled_or_removed() {
+    for filled in [Some("{\"mine\":2}"), None] {
+        let home = fresh("refilled");
+        let config = write(&home, ".claude.json", "{\"mine\":1}", 0o600);
+        sync(&home, "claude_code", &[], "/hub");
+        std::fs::write(&config, "").unwrap();
+        let (_, drift) = sync(&home, "claude_code", &[], "/hub");
+        assert!(
+            drift.iter().any(|item| item.contains("borralo")),
+            "{drift:?}"
+        );
+        match filled {
+            Some(content) => std::fs::write(&config, content).unwrap(),
+            None => std::fs::remove_file(&config).unwrap(),
+        }
+        let (_, drift) = sync(&home, "claude_code", &[], "/hub");
+        assert!(drift.is_empty(), "{drift:?}");
+        assert!(read(&config).contains("/hub"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn a_client_with_an_emptied_file_is_disconnected_without_a_record_left() {
+    for empty in ["", " \n"] {
+        let home = fresh("emptied-gone");
+        let config = write(&home, ".claude.json", "{\"mine\":1}", 0o600);
+        sync(&home, "claude_code", &[], "/hub");
+        std::fs::write(&config, empty).unwrap();
+        assert!(disconnect(&home).is_empty());
+        assert_eq!(read(&config), empty);
+        let recorded = Manifest::load(&home).files;
+        assert!(
+            !recorded.keys().any(|key| key.contains(".claude.json")),
+            "{recorded:?}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn only_the_skill_folders_the_hub_made_are_removed() {
+    for had_one in [false, true] {
+        let home = fresh("roots");
+        let root = home.join(".claude/skills");
+        if had_one {
+            std::fs::create_dir_all(&root).unwrap();
+        }
+        sync(&home, "claude_code", &["alpha"], "/hub");
+        assert!(root.join("alpha").exists());
+        assert!(disconnect(&home).is_empty());
+        assert_eq!(root.exists(), had_one);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// A pass with the hooks of memory, which `tools` turns on.
+fn hooks(home: &Path, kind: &str, tools: &[&str]) {
+    let system = System {
+        env: &nobody,
+        home: "/nonexistent".into(),
+    };
+    let tools: Vec<_> = tools.iter().map(|name| json!({ "name": name })).collect();
+    let snapshot = value(&json!({
+        "agent_instance_id": "a1", "cli_kind": kind, "skills": [], "denied": [],
+        "servers": [{ "tools": tools }],
+    }));
+    let mut gateway = endpoint("/hub");
+    gateway.args = ["gateway", "--agent", "a1", "--state-dir", "/state"]
+        .map(str::to_owned)
+        .to_vec();
+    let planned = plan_memory_hooks(&system, &snapshot, &gateway, home, cfg!(windows));
+    apply_changes(&planned.changes).unwrap();
+}
+
+#[test]
+fn hooks_turned_off_and_disconnected_leave_the_file_as_it_was() {
+    let files = [
+        ("claude_code", ".claude/settings.json"),
+        ("codex_cli", ".codex/hooks.json"),
+        ("gemini_cli", ".gemini/settings.json"),
+    ];
+    let originals = [
+        "{\n\t\"theme\": 1\n}\n",
+        "{\"hooks\":{}}",
+        "{\"hooks\":{\"Other\":[],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}",
+    ];
+    for ((kind, file), original) in files
+        .iter()
+        .flat_map(|it| originals.map(|text| (*it, text)))
+    {
+        let home = fresh("hooks-off");
+        let config = write(&home, file, original, 0o600);
+        for _ in 0..10 {
+            hooks(&home, kind, &["chat_join", "usage_status", "finish_notes"]);
+            assert_ne!(read(&config), original, "{kind}: the hooks went in");
+            hooks(&home, kind, &[]);
+        }
+        assert!(disconnect(&home).is_empty());
+        assert_eq!(read(&config), original, "{kind}");
         std::fs::remove_dir_all(home).unwrap();
     }
 }

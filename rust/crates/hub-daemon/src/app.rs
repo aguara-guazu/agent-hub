@@ -16,6 +16,7 @@ use crate::SCRIPT_RUNTIME;
 use crate::adapters::{
     Action, Applied, DriftItem, Endpoint, FileChange, account_cache_stamp, apply_changes,
     belongs_to, cleanup, plan, plan_memory_hooks, plan_usage_statusline, read_account_skills,
+    sweep_stale_temporaries,
 };
 use crate::config::{DaemonConfig, GatewayLaunch, System, gateway_launch};
 use crate::detection::{Clients, detect_clis};
@@ -777,6 +778,11 @@ impl DaemonApp {
         let home = &self.config.home;
         self.with_system(|system| cleanup(system, home, &connected, cfg!(windows)))
             .map_err(io)
+    }
+
+    /// Removes what a process that died left beside the files it was writing.
+    pub fn sweep_temporaries(&self) {
+        self.with_system(|system| sweep_stale_temporaries(system, &self.config.home));
     }
 
     /// Removes what the hub wrote for every client, as on an uninstall.

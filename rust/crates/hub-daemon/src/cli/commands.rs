@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use super::{Arguments, EXIT_ERROR, EXIT_OK, say, variable, warn};
 use crate::Error;
-use crate::adapters::{Applied, sweep_stale_temporaries};
+use crate::adapters::Applied;
 use crate::app::{DaemonApp, Pass, SyncReport, diff_for, normalize_tool_name};
 #[cfg(unix)]
 use crate::chat::line::{Key, LineEditor};
@@ -563,7 +563,7 @@ pub(super) async fn run(app: &DaemonApp, arguments: &Arguments) -> Result<i32, E
     }
     let (stop, stopped) = watch::channel(false);
     watch_for_stop(&stop)?;
-    sweep_stale_temporaries(&app.config.home);
+    app.sweep_temporaries();
 
     let changed = Cell::new(false);
     let sources = Sources {

@@ -110,7 +110,7 @@ fn wrong_type(key: &str, kind: &str) -> Unreadable {
 }
 
 /// A group without the commands of the hub; `None` when nothing else was in it.
-fn of_the_person(group: &Document) -> Option<Document> {
+pub(super) fn of_the_person(group: &Document) -> Option<Document> {
     if !is_hub_hook(&value_of(group)) {
         return Some(group.clone());
     }
@@ -325,7 +325,8 @@ impl Planner<'_> {
         // What a program leaves while it rewrites the file: writing over it would drop the rest.
         if recorded.is_some() && content.as_ref().is_some_and(|it| it.trim().is_empty()) {
             let reason = format!(
-                "{} está vacío y el hub había escrito en él; no lo toca",
+                "{} está vacío y el hub había escrito en él; no lo toca. Si lo vaciaste a \
+                 propósito, borralo: el hub lo crea de nuevo",
                 path.display()
             );
             return self.blocked(path, &region, Unreadable(reason));
