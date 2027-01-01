@@ -2846,6 +2846,7 @@ dependencies = [
  "hub-js",
  "hub-mcp",
  "hub-memory",
+ "libc",
  "libloading",
  "ort",
  "pdfium-render",
@@ -2857,6 +2858,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
