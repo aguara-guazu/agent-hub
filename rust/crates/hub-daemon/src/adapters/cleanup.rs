@@ -16,7 +16,7 @@ use super::document::Document;
 use super::files::{self, History};
 use super::hooks::{hook_paths, written_by_hub};
 use super::manifest::Manifest;
-use super::plan::{Action, DriftItem, Edit, FileChange};
+use super::plan::{Action, DriftItem, Edit, FileChange, of_the_person};
 use super::region::{
     Region, RegionKind, Unreadable, config_bytes, config_file, decode, read_region, region_digest,
 };
@@ -213,6 +213,60 @@ fn without(
     Ok(after.to_text_over(&content))
 }
 
+/// What of `original` is of the person: without the hook groups of the hub, nor what only held
+/// them.
+fn of_the_original(original: &str) -> Option<Document> {
+    let mut document = Document::parse(original).ok()?;
+    let mut only_ours = false;
+    if let Some(events) = document.get_mut("hooks").and_then(Document::as_object_mut)
+        && !events.is_empty()
+    {
+        events.retain_mut(|(_, groups)| {
+            let Document::Array(groups) = groups else {
+                return true;
+            };
+            let had = !groups.is_empty();
+            *groups = groups.iter().filter_map(of_the_person).collect();
+            !had || !groups.is_empty()
+        });
+        only_ours = events.is_empty();
+    }
+    if only_ours {
+        document.remove("hooks");
+    }
+    Some(document)
+}
+
+/// `content` without the empty lists and objects that turning hooks and rules off left, which
+/// the person did not have.
+fn without_leftovers(content: String, original: &str) -> String {
+    let (Some(mut document), Some(person)) =
+        (Document::parse(&content).ok(), of_the_original(original))
+    else {
+        return content;
+    };
+    let before = document.clone();
+    for key in ["hooks", "permissions"] {
+        let theirs = person.get(key);
+        let Some(found) = document.get_mut(key) else {
+            continue;
+        };
+        if let Some(entries) = found.as_object_mut() {
+            entries.retain(|(name, value)| {
+                let kept = theirs.and_then(|theirs| theirs.get(&name.to_string_lossy()));
+                !empty(value) || kept.is_some()
+            });
+        }
+        if empty(found) && theirs.is_none() {
+            document.remove(key);
+        }
+    }
+    match document == before {
+        true => content,
+        false => document.to_text_over(&content),
+    }
+}
+
 /// The document with its keys in one order and the last value of each, as `JSON.parse` takes
 /// them. Numbers keep their written form: large integers differ by their digits.
 fn canonical(document: Document) -> Document {
@@ -270,6 +324,14 @@ fn clean_file(
     let toml_file = regions
         .iter()
         .any(|region| region.kind == RegionKind::TomlTable);
+    let first = match history.created() {
+        true => Some("{}"),
+        false => original.as_deref(),
+    };
+    let next = match first {
+        Some(first) if !toml_file => without_leftovers(next, first),
+        _ => next,
+    };
     let shown = path.to_string_lossy().into_owned();
     if files::is_read_only(&target) {
         return Err(Unreadable(format!(
@@ -290,7 +352,7 @@ fn clean_file(
     }
     // Nothing of the hub is left, as after a run cut once the file was restored.
     let absent = |region: &Region| matches!(region_digest(path, region), Ok(None));
-    if regions.iter().all(absent) {
+    if regions.iter().all(absent) && same_data(path, toml_file, &next, &current) {
         history.close().map_err(io_error)?;
         return Ok(true);
     }
@@ -460,6 +522,21 @@ pub fn cleanup(
     }
     for (path, region) in marked(system, home, windows) {
         add(path, None, region);
+    }
+    // Hooks that were turned off leave no record, and their empty lists stay in the file.
+    for kind in CLI_KINDS {
+        for path in hook_paths(system, kind, home, windows) {
+            let is_json = path
+                .extension()
+                .is_some_and(|extension| extension == "json");
+            let is_whole = path
+                .file_stem()
+                .is_some_and(|stem| stem == ANTIGRAVITY_HOOKS);
+            if is_json && !is_whole && History::of(home, &path).written() {
+                let hooks = Region::new(RegionKind::JsonHooks, &["hooks"], "");
+                add(path, None, hooks);
+            }
+        }
     }
     // Links go before the store they point at.
     groups.sort_by_key(|(path, _)| path.starts_with(&store));

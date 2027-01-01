@@ -110,7 +110,7 @@ fn wrong_type(key: &str, kind: &str) -> Unreadable {
 }
 
 /// A group without the commands of the hub; `None` when nothing else was in it.
-fn of_the_person(group: &Document) -> Option<Document> {
+pub(super) fn of_the_person(group: &Document) -> Option<Document> {
     if !is_hub_hook(&value_of(group)) {
         return Some(group.clone());
     }

@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 use hub_daemon::adapters::{
     Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, cleanup, plan,
-    read_drift, sweep_stale_temporaries,
+    plan_memory_hooks, read_drift, sweep_stale_temporaries,
 };
 use hub_daemon::config::System;
 use hub_js::JsValue;
@@ -483,6 +483,54 @@ fn only_the_skill_folders_the_hub_made_are_removed() {
         assert!(root.join("alpha").exists());
         assert!(disconnect(&home).is_empty());
         assert_eq!(root.exists(), had_one);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// A pass with the hooks of memory, which `tools` turns on.
+fn hooks(home: &Path, kind: &str, tools: &[&str]) {
+    let system = System {
+        env: &nobody,
+        home: "/nonexistent".into(),
+    };
+    let tools: Vec<_> = tools.iter().map(|name| json!({ "name": name })).collect();
+    let snapshot = value(&json!({
+        "agent_instance_id": "a1", "cli_kind": kind, "skills": [], "denied": [],
+        "servers": [{ "tools": tools }],
+    }));
+    let mut gateway = endpoint("/hub");
+    gateway.args = ["gateway", "--agent", "a1", "--state-dir", "/state"]
+        .map(str::to_owned)
+        .to_vec();
+    let planned = plan_memory_hooks(&system, &snapshot, &gateway, home, cfg!(windows));
+    apply_changes(&planned.changes).unwrap();
+}
+
+#[test]
+fn hooks_turned_off_and_disconnected_leave_the_file_as_it_was() {
+    let files = [
+        ("claude_code", ".claude/settings.json"),
+        ("codex_cli", ".codex/hooks.json"),
+        ("gemini_cli", ".gemini/settings.json"),
+    ];
+    let originals = [
+        "{\n\t\"theme\": 1\n}\n",
+        "{\"hooks\":{}}",
+        "{\"hooks\":{\"Other\":[],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}}",
+    ];
+    for ((kind, file), original) in files
+        .iter()
+        .flat_map(|it| originals.map(|text| (*it, text)))
+    {
+        let home = fresh("hooks-off");
+        let config = write(&home, file, original, 0o600);
+        for _ in 0..10 {
+            hooks(&home, kind, &["chat_join", "usage_status", "finish_notes"]);
+            assert_ne!(read(&config), original, "{kind}: the hooks went in");
+            hooks(&home, kind, &[]);
+        }
+        assert!(disconnect(&home).is_empty());
+        assert_eq!(read(&config), original, "{kind}");
         std::fs::remove_dir_all(home).unwrap();
     }
 }
