@@ -1581,13 +1581,223 @@ fn a_log_is_read_as_far_as_it_holds() {
                 "{hub:?} {name}"
             );
             if expected.is_empty() {
-                sums.push(profile.receipt()["source_sha256"].clone());
+                let receipt = profile.receipt();
+                sums.push([
+                    receipt["source_sha256"].clone(),
+                    receipt["backupSource"].clone(),
+                ]);
             }
         }
         assert!(
             sums.windows(2).all(|pair| pair[0] == pair[1]),
             "{name}: {sums:?}"
         );
+    }
+}
+
+/// Dates a file or a folder as written at `from_now`.
+#[cfg(unix)]
+fn dated(path: &Path, from_now: i64) {
+    let span = std::time::Duration::from_secs(from_now.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    let at = if from_now < 0 { now - span } else { now + span };
+    fs::File::open(path).unwrap().set_modified(at).unwrap();
+}
+
+/// The state the importer of 0.15.12 writes, an hour old.
+#[cfg(unix)]
+fn importer_state(profile: &Profile, state: &str, size: usize) {
+    let file = profile.file("migration.json");
+    let mut text = state.as_bytes().to_vec();
+    text.resize(size.max(text.len()), b' ');
+    fs::write(&file, text).unwrap();
+    dated(&file, -3600);
+}
+
+/// The folder that takes the name of the temporary file of the importer, as `change` leaves it.
+fn reserved(profile: &Profile, change: impl FnOnce(&mut Value)) -> PathBuf {
+    let folder = profile.file("memory.sqlite.migrating");
+    fs::create_dir(&folder).unwrap();
+    let mut mark = json!({ "version": 1, "kind": "agenthub-legacy-import-reservation", "attempt": ID, "empty": { "name": format!("empty-{ID}") } });
+    change(&mut mark);
+    fs::write(folder.join("reserva.json"), mark.to_string()).unwrap();
+    folder
+}
+
+/// A reservation with the empty database it set aside, recorded as 1.0.3 records it.
+#[cfg(unix)]
+fn set_aside(profile: &Profile, change: impl FnOnce(&mut Value)) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let folder = reserved(profile, |_| {});
+    let name = format!("empty-{ID}");
+    fs::write(folder.join(&name), "").unwrap();
+    let file = fs::metadata(folder.join(&name)).unwrap();
+    let mark = folder.join("reserva.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
+    value["empty"] =
+        json!({ "name": name, "dev": file.dev().to_string(), "ino": file.ino().to_string() });
+    change(&mut value);
+    fs::write(mark, value.to_string()).unwrap();
+    folder
+}
+
+fn sized(file: &Path, size: usize) {
+    let mut text = fs::read(file).unwrap();
+    text.resize(size, b' ');
+    fs::write(file, text).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn what_the_importer_left_settles_whether_it_runs() {
+    let busy = "upgrade_legacy_busy";
+    let kept = format!("empty-{ID}");
+    type Left = Box<dyn Fn(&Profile)>;
+    let state = |text: &'static str, size: usize| -> Left {
+        Box::new(move |p| importer_state(p, text, size))
+    };
+    let mark = |change: fn(&mut Value)| -> Left { Box::new(move |p| drop(reserved(p, change))) };
+    let aside = |change: fn(&mut Value)| -> Left { Box::new(move |p| drop(set_aside(p, change))) };
+    let completed = r#"{"state":"completed"}"#;
+    let cases: Vec<(&str, Left, &str)> = vec![
+        ("completed", state(completed, 0), ""),
+        ("failed", state(r#"{"state":"failed"}"#, 0), ""),
+        (
+            "running long ago",
+            state(
+                r#"{"state":"running","updated_at":"2020-01-01T00:00:00.000Z"}"#,
+                0,
+            ),
+            "",
+        ),
+        (
+            "running now",
+            state(
+                r#"{"state":"running","updated_at":"2999-01-01T00:00:00.000Z"}"#,
+                0,
+            ),
+            busy,
+        ),
+        ("another state", state(r#"{"state":"paused"}"#, 0), busy),
+        ("the largest state", state(completed, 1 << 20), ""),
+        ("a larger state", state(completed, (1 << 20) + 1), busy),
+        (
+            "written a little ahead",
+            Box::new(move |p| {
+                importer_state(p, completed, 0);
+                dated(&p.file("migration.json"), 40);
+            }),
+            busy,
+        ),
+        (
+            "an old temporary file",
+            Box::new(|p| {
+                let file = p.file("memory.sqlite.migrating");
+                fs::write(&file, "x").unwrap();
+                dated(&file, -3600);
+            }),
+            "",
+        ),
+        ("a reservation", mark(|_| {}), ""),
+        ("with its empty file", aside(|_| {}), ""),
+        (
+            "another version",
+            mark(|mark| mark["version"] = json!(2)),
+            busy,
+        ),
+        (
+            "another kind",
+            mark(|mark| mark["kind"] = json!("other")),
+            busy,
+        ),
+        (
+            "no attempt",
+            mark(|mark| mark["attempt"] = json!("x")),
+            busy,
+        ),
+        (
+            "a file it does not name",
+            Box::new(|p| fs::write(reserved(p, |_| {}).join("other"), "").unwrap()),
+            busy,
+        ),
+        (
+            "an empty file with content",
+            Box::new({
+                let kept = kept.clone();
+                move |p| fs::write(set_aside(p, |_| {}).join(&kept), "x").unwrap()
+            }),
+            busy,
+        ),
+        (
+            "an empty file not recorded",
+            aside(|mark| drop(mark.as_object_mut().unwrap().remove("empty"))),
+            busy,
+        ),
+        (
+            "another name recorded",
+            aside(|mark| mark["empty"]["name"] = json!("other")),
+            busy,
+        ),
+        (
+            "another device recorded",
+            aside(|mark| mark["empty"]["dev"] = json!("1")),
+            busy,
+        ),
+        (
+            "another file recorded",
+            aside(|mark| mark["empty"]["ino"] = json!("1")),
+            busy,
+        ),
+        (
+            "no file recorded",
+            aside(|mark| drop(mark["empty"].as_object_mut().unwrap().remove("ino"))),
+            busy,
+        ),
+        (
+            "a recorded name of its own",
+            Box::new(|p| {
+                let folder = set_aside(p, |mark| mark["empty"]["name"] = json!("other"));
+                fs::rename(folder.join(format!("empty-{ID}")), folder.join("other")).unwrap();
+            }),
+            busy,
+        ),
+        (
+            "an empty file named twice",
+            Box::new(move |p| {
+                fs::hard_link(set_aside(p, |_| {}).join(&kept), p.file("twice")).unwrap();
+            }),
+            busy,
+        ),
+        (
+            "the largest mark",
+            Box::new(|p| sized(&reserved(p, |_| {}).join("reserva.json"), 4096)),
+            "",
+        ),
+        (
+            "a larger mark",
+            Box::new(|p| sized(&reserved(p, |_| {}).join("reserva.json"), 4097)),
+            busy,
+        ),
+        (
+            "a mark named twice",
+            Box::new(|p| {
+                let folder = reserved(p, |_| {});
+                fs::hard_link(folder.join("reserva.json"), p.file("twice")).unwrap();
+            }),
+            busy,
+        ),
+    ];
+    for (name, left, expected) in cases {
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            left(&profile);
+            let found = profile.result(hub, "upgrade", "");
+            assert_eq!(
+                found.as_str().unwrap_or_default(),
+                expected,
+                "{hub:?} {name}"
+            );
+        }
     }
 }
 
