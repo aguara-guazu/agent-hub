@@ -516,6 +516,15 @@ impl Watch<'_> {
             .filter(|transaction| transaction.id == self.args.transaction)
     }
 
+    /// Whether the new version confirmed its health and closed the transaction between two looks: it
+    /// removes the backup first and the journal last.
+    fn closed(&self, transaction: &Transaction) -> bool {
+        let installed = &transaction.paths.installed;
+        matches!(read_transaction(&self.args.update_dir), Journal::Missing)
+            && !has_incoming_remnants(installed)
+            && bundle_version(Path::new(installed)).as_ref() == Some(&transaction.to.version)
+    }
+
     fn advance(&self, phase: Phase, patch: Patch) -> Result<Transaction, String> {
         advance_phase(&self.args.update_dir, &self.args.transaction, phase, patch)
     }
@@ -976,6 +985,10 @@ impl Watch<'_> {
         while Instant::now() < deadline {
             match settled(dir, &self.args.transaction) {
                 Settled::Healthy => {
+                    self.log("versión nueva confirmada");
+                    return Ok(Outcome::Healthy);
+                }
+                Settled::Ambiguous if self.closed(&transaction) => {
                     self.log("versión nueva confirmada");
                     return Ok(Outcome::Healthy);
                 }

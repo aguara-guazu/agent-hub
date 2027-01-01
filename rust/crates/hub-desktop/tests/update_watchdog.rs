@@ -1075,6 +1075,27 @@ exit $code
         println!("test opened_meanwhile::{old} ... ok");
     }
 
+    /// The new version confirmed its health and removed the backup and the journal before the next
+    /// look of the watchdog. 1.0.3 writes that the outcome is ambiguous.
+    fn closed_between_looks() {
+        let mut world = World::new(scenario("closed", "silent"), Side::Port, true);
+        let watchdog = world.start(Side::Port);
+        world.advance(Phase::SwapIntent, None);
+        world.quit_old_app();
+        let phase = || journal::read_transaction(world.update()).found();
+        wait_for("the new version", || {
+            phase().is_some_and(|found| found.phase == Phase::Launched)
+        });
+        fs::remove_dir_all(&world.install.incoming).unwrap();
+        journal::clear_transaction_files(world.update(), ID).unwrap();
+        wait_exit(&watchdog);
+        let log = world.outcome()["log"].to_string();
+        assert!(log.contains("versión nueva confirmada"), "{log}");
+        assert!(!log.contains("ambiguo"), "{log}");
+        world.end();
+        println!("test closed_between_looks ... ok");
+    }
+
     /// Why the watchdog is not left running, with the texts of the port.
     fn preparation_failures() {
         let world = World::new(scenario("preparation", "healthy"), Side::Port, false);
@@ -1190,6 +1211,7 @@ exit $code
         std::thread::scope(|scope| {
             scope.spawn(preparation_failures);
             scope.spawn(opened_again);
+            scope.spawn(closed_between_looks);
             scope.spawn(|| opened_meanwhile("stubborn"));
             scope.spawn(|| opened_meanwhile("restored"));
         });
