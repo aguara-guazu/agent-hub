@@ -32,9 +32,10 @@ uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 libc.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 rustix = { workspace = true, features = ["stdio"] }
 
 [lints]
