@@ -218,6 +218,15 @@ fn unopened(file: &Path, why: impl std::fmt::Display) -> String {
     )
 }
 
+/// A failure over a folder of the data, with its path and what can be done about it.
+fn unusable(folder: &Path, why: impl std::fmt::Display) -> String {
+    format!(
+        "{why}. Carpeta: {}. Tiene tus datos: no la borres. Revisá que sea una carpeta, que tenga \
+         permiso de lectura y escritura y que quede espacio en el disco.",
+        folder.display()
+    )
+}
+
 /// Opens everything and attends. A restore that was left in the middle goes first, before anything
 /// opens a database, and the data of an earlier version come next.
 pub async fn start(
@@ -238,13 +247,16 @@ pub async fn start(
         let told = |line: &str| note("[core] ", line);
         upgrade::attend(data, settings.bootstrap_token.clone(), attending, told).await;
     }
-    recover_restore(&memory, &logs, &snapshots)
-        .map_err(|error| format!("no se pudo completar la recuperación de respaldos: {error}"))?;
+    recover_restore(&memory, &logs, &snapshots).map_err(|error| {
+        let why = format!("no se pudo completar la recuperación de respaldos: {error}");
+        unusable(&memory.join("backups"), why)
+    })?;
     let base = url::Url::parse(&settings.oauth_redirect_url);
     let base = base.map_err(|_| "AGENTHUB_OAUTH_REDIRECT_URL no es una dirección")?;
     let base = base.origin().ascii_serialization();
     let database = settings.database.clone();
     let remembered = memory.join(hub_store::paths::MEMORY_FILE);
+    let secrets = memory.join("secrets");
     let config = Config {
         database: settings.database,
         session_secret: settings.session_secret,
@@ -290,7 +302,7 @@ pub async fn start(
     });
     let hub = hub.map_err(|error| unopened(&database, error))?;
     hub.stock(settings.starter)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| unusable(&secrets, error))?;
     let arrived = hub.memory.arrive().await;
     arrived.map_err(|error| unopened(&remembered, error.message))?;
     let listener = match listener {
