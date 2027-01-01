@@ -14,7 +14,7 @@ use hub_daemon::app::Environment as Variables;
 use hub_daemon::state::DaemonState;
 use tokio::task::JoinHandle;
 
-use crate::command::{Runner, System};
+use crate::command::{COPY_LIMIT, Limited, QUERY_LIMIT, Runner, System};
 use crate::environment::{
     self, CORE_HOST, Environment, FALLBACK_CORE_PORTS, PortDecision, base_url,
 };
@@ -678,7 +678,7 @@ impl Desktop {
                     return false;
                 };
                 let valid = crate::gateway_runtime::copy_is_valid(
-                    &System,
+                    &Limited::new(COPY_LIMIT, QUERY_LIMIT),
                     Path::new(&installed),
                     &executable,
                     &version,
@@ -968,7 +968,7 @@ impl Desktop {
                 state_dir: &self.state_dir,
                 executable: &self.launch.executable,
                 version: &self.launch.version,
-                runner: &System,
+                runner: &Limited::new(COPY_LIMIT, QUERY_LIMIT),
                 verify_signature: true,
             })
             .await;

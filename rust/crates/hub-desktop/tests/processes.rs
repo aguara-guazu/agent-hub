@@ -14,7 +14,7 @@ use hmac::{Hmac, Mac};
 use hub_contracts::Secret;
 use hub_contracts::core::UpgradeStatus;
 use hub_desktop::BoxFuture;
-use hub_desktop::command::System;
+use hub_desktop::command::{Limited, Runner as _, System};
 use hub_desktop::environment::{PortDecision, choose_port};
 use hub_desktop::process_identity::{self, Identity};
 use hub_desktop::session::{
@@ -619,4 +619,26 @@ async fn what_is_said_last_is_noted_before_the_end() {
     }
     let heard = heard.lock().unwrap().clone();
     assert_eq!(heard, ["late", "exit"]);
+}
+
+/// A tool that hangs is killed with what it started, and fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_past_its_time_is_killed_with_its_group() {
+    let scratch = Scratch::new();
+    let mark = scratch.0.join("late");
+    let script = format!("(sleep 2; touch '{}') & sleep 30", mark.display());
+    let runner = Limited::new(Duration::from_millis(300), Duration::from_millis(300));
+    let began = std::time::Instant::now();
+    let failed = runner
+        .run("/bin/sh", vec!["-c".into(), script.into()])
+        .await
+        .unwrap_err();
+    assert!(failed.message.ends_with("ETIMEDOUT"), "{}", failed.message);
+    assert!(began.elapsed() < Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!mark.exists());
+    let runner = Limited::new(Duration::from_secs(10), Duration::from_secs(10));
+    let said = runner.run("/bin/sh", vec!["-c".into(), "echo done".into()]);
+    assert_eq!(said.await.unwrap(), "done\n");
 }
