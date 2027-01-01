@@ -1615,6 +1615,7 @@ fn importer_state(profile: &Profile, state: &str, size: usize) {
 }
 
 /// The folder that takes the name of the temporary file of the importer, as `change` leaves it.
+#[cfg(unix)]
 fn reserved(profile: &Profile, change: impl FnOnce(&mut Value)) -> PathBuf {
     let folder = profile.file("memory.sqlite.migrating");
     fs::create_dir(&folder).unwrap();
@@ -1641,6 +1642,7 @@ fn set_aside(profile: &Profile, change: impl FnOnce(&mut Value)) -> PathBuf {
     folder
 }
 
+#[cfg(unix)]
 fn sized(file: &Path, size: usize) {
     let mut text = fs::read(file).unwrap();
     text.resize(size, b' ');
