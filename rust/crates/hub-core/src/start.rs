@@ -221,8 +221,8 @@ fn unopened(file: &Path, why: impl std::fmt::Display) -> String {
 /// A failure over a folder of the data, with its path and what can be done about it.
 fn unusable(folder: &Path, why: impl std::fmt::Display) -> String {
     format!(
-        "{why}. Carpeta: {}. Tiene tus datos: no la borres. Revisá que sea una carpeta, que tenga \
-         permiso de lectura y escritura y que quede espacio en el disco.",
+        "{why}. Carpeta: {}. Tiene tus datos: no la borres. Revisá que sea una carpeta (un \
+         archivo en su lugar se mueve a otro sitio sin borrarlo), que tenga permiso de lectura y escritura y que quede espacio en el disco.",
         folder.display()
     )
 }
@@ -236,6 +236,11 @@ pub async fn start(
 ) -> Result<Running, String> {
     let (memory, logs) = (settings.memory.clone(), settings.logs.clone());
     let snapshots = settings.snapshots();
+    // Taken as data of an earlier version, it would fail and ask to try again without end.
+    if std::fs::metadata(&memory).is_ok_and(|found| !found.is_dir()) {
+        let why = "la memoria local no es una carpeta";
+        return Err(unusable(&memory, why));
+    }
     let mut listener = None;
     if upgrade::is_needed(&memory) {
         let attending = listener.insert(listen(&settings.host, settings.port).await?);

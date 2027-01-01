@@ -3065,6 +3065,14 @@ fn it_says_why_it_does_not_start() {
         assert!(said.contains(&named), "{said}");
         assert_eq!(std::fs::read_to_string(memory.join(part)).unwrap(), "x");
     }
+
+    let memory = folder.0.join("no-memory/memory");
+    std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    std::fs::write(&memory, "x").unwrap();
+    let said = said(ours(), "no-memory", port, |_| {});
+    let named = format!("Carpeta: {}", memory.display());
+    assert!(said.contains(&named), "{said}");
+    assert_eq!(std::fs::read_to_string(&memory).unwrap(), "x");
 }
 
 /// Any program of the person can read what another one began with.
