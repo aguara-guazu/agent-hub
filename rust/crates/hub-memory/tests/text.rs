@@ -6,6 +6,7 @@ mod common;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::Dice;
 use hub_js::{JsValue, stringify};
@@ -44,6 +45,15 @@ const LINES: &[&str] = &[
     "<b>",
     "</b>",
     "<i",
+    "<",
+    ">",
+    "<v",
+    "<v ",
+    "1:",
+    ":1",
+    " --",
+    "\u{2029}",
+    "\u{2003}",
     "<00:00:01.000>",
     "&amp;",
     "&lt;b&gt;",
@@ -234,4 +244,30 @@ fn transcripts_and_names_are_read_like_1_0_3() {
         compatible > 100 && related > 100 && accepted > 50,
         "{compatible} {related} {accepted}"
     );
+}
+
+/// Far more than reading any of these once takes, and far less than reading it from every place.
+const ONCE: Duration = Duration::from_secs(10);
+
+#[test]
+fn captions_made_to_be_read_again_and_again_are_read_once() {
+    let many = |unit: &str| unit.repeat(100_000 / unit.len());
+    let caption = "00:00.000 --> 00:01.000\n";
+    let from = Instant::now();
+    for text in [
+        format!("{caption}{}", many("<")),
+        format!("{caption}{}", many("<v ")),
+        format!("x -->\n{}", many("1")),
+        format!("x -->\n{}", many("1:")),
+    ] {
+        parse_transcript(&text);
+        assert!(from.elapsed() < ONCE, "{:?}", &text[..40]);
+    }
+}
+
+#[test]
+fn blank_lines_without_end_are_read_once() {
+    let from = Instant::now();
+    split_text(&" \n".repeat(200_000), 4_000);
+    assert!(from.elapsed() < ONCE);
 }

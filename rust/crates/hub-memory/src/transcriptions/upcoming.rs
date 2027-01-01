@@ -35,7 +35,7 @@ static PLATFORMS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             r#"\bteams\.(?:(?:microsoft|live)\.com|cloud\.microsoft)(?=[/:?#\s"'<>]|$)"#,
             "Microsoft Teams",
         ),
-        (r"([a-z0-9-]+\.)?zoom\.us\/", "Zoom"),
+        (r"zoom\.us\/", "Zoom"),
         (r"webex\.com", "Webex"),
         (r"meet\.jit\.si", "Jitsi"),
         (r"whereby\.com", "Whereby"),
@@ -393,5 +393,24 @@ impl Upcoming {
         }
         events.sort_by(|a, b| a.start.cmp(&b.start));
         Ok((events, verified))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_description_without_a_link_is_read_once() {
+        let text = format!(r#"{{"description":"{}"}}"#, "a".repeat(200_000));
+        let event = hub_js::parse(&text).unwrap();
+        let from = Instant::now();
+        assert!(platform(&event).is_none());
+        assert!(from.elapsed() < Duration::from_secs(10));
+        let event = hub_js::parse(r#"{"location":"https://us02web.Zoom.us/j/1"}"#).unwrap();
+        assert!(platform(&event).is_some());
     }
 }

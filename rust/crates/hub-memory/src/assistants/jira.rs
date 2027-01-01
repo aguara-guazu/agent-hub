@@ -358,13 +358,13 @@ impl LiveEvidence {
 /// The client a text names: quoted after its label, or capitalized words after it.
 fn prospect(text: &str) -> Option<String> {
     captured(
-        r#"\b(?:cliente(?: potencial)?|empresa|prospecto|company|client)\s*[:=]?\s+[«“"]([^»”"\n]{2,100})[»”"]"#,
+        r#"\b(?:cliente(?: potencial)?|empresa|prospecto|company|client)(?:\s*[:=])?\s+[«“"]([^»”"\n]{2,100})[»”"]"#,
         "iu",
         text,
     )
     .or_else(|| {
         captured(
-            r"\b(?:[Cc]liente(?: potencial)?|[Ee]mpresa|[Pp]rospecto|[Cc]ompany|[Cc]lient)\s*[:=]?\s+(\p{Lu}[\p{L}\d.-]*(?:\s+\p{Lu}[\p{L}\d.-]*){0,3})",
+            r"\b(?:[Cc]liente(?: potencial)?|[Ee]mpresa|[Pp]rospecto|[Cc]ompany|[Cc]lient)(?:\s*[:=])?\s+(\p{Lu}[\p{L}\d.-]*(?:\s+\p{Lu}[\p{L}\d.-]*){0,3})",
             "u",
             text,
         )
@@ -827,5 +827,22 @@ impl AssistantJira {
             remote: Some(remote && shown.iter().all(|item| item.remote)),
             resolved: exact.map(|item| closed(&item.issue)),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn a_name_announced_and_never_written_is_read_once() {
+        let from = Instant::now();
+        assert!(prospect(&format!("cliente{}x", " ".repeat(200_000))).is_none());
+        assert!(from.elapsed() < Duration::from_secs(10));
+        assert_eq!(prospect("cliente : Acme").as_deref(), Some("Acme"));
+        assert_eq!(prospect("cliente= \"acme\"").as_deref(), Some("acme"));
     }
 }

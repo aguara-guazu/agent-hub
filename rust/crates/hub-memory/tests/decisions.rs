@@ -958,3 +958,12 @@ async fn decisions_match_the_reference() {
     world.db.close();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_reply_of_separators_is_read_once() {
+    let from = std::time::Instant::now();
+    for unit in [" ", "."] {
+        hub_memory::decisions::verifier::parse_reply(&format!("aprobar{}x", unit.repeat(200_000)));
+    }
+    assert!(from.elapsed() < std::time::Duration::from_secs(10));
+}

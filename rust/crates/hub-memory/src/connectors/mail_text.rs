@@ -19,7 +19,6 @@ macro_rules! patterns {
 }
 
 patterns! {
-    ADDRESSED = r"^(.*)<([^>]+)>\s*$", "";
     QUOTED_NAME = r#"^"(.*)"$"#, "";
     ESCAPED = r"\\(.)", "";
     ATTRIBUTION = r"^\s*(on|el)\s.+\s(wrote|escribió)\s*:\s*$", "i";
@@ -52,6 +51,19 @@ pub(super) struct Address {
     pub email: String,
 }
 
+/// The groups of `^(.*)<([^>]+)>\s*$` over a trimmed item. Read by hand: as a pattern it takes
+/// quadratic time over a run of `<a`, and the sender of a message chooses its headers.
+fn addressed(item: &str) -> Option<(&str, &str)> {
+    let body = item.strip_suffix('>')?;
+    let from = body.rfind('>').map_or(0, |at| at + 1);
+    let line = body
+        .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .unwrap_or(body.len());
+    let mut openings = body.get(from..line)?.rmatch_indices('<');
+    let at = from + openings.find(|(at, _)| from + at + 1 < body.len())?.0;
+    Some((&body[..at], &body[at + 1..]))
+}
+
 /// An RFC 5322 address list as Gmail returns it, already decoded.
 pub(super) fn addresses(value: &str) -> Vec<Address> {
     let mut items = Vec::new();
@@ -74,17 +86,13 @@ pub(super) fn addresses(value: &str) -> Vec<Address> {
     let mut out: Vec<Address> = Vec::new();
     for item in &items {
         let item_trimmed = trimmed(item);
-        let found = ADDRESSED.as_ref().and_then(|form| form.find(item_trimmed));
-        let group = |index: usize| {
-            let range = found.as_ref().and_then(|found| found.group(index));
-            range.map(|range| &item_trimmed[range])
-        };
-        let email = group(2).unwrap_or(item);
+        let found = addressed(item_trimmed);
+        let email = found.map_or(item.as_str(), |(_, email)| email);
         let email = hub_js::lower(trimmed(email)).into_owned();
         if valid.parse(Some(&email.as_str().into())).is_err() {
             continue;
         }
-        let name = trimmed(group(1).unwrap_or_default());
+        let name = trimmed(found.map_or("", |(name, _)| name));
         let name = match QUOTED_NAME.as_ref().and_then(|form| form.find(name)) {
             Some(found) => found.group(1).map_or("", |range| &name[range]),
             None => name,
@@ -460,4 +468,38 @@ pub(super) fn tidy(text: &str) -> String {
         })
         .collect();
     collapse(&lines.join("\n"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn an_address_is_split_as_its_pattern_splits_it() {
+        let form = pattern(r"^(.*)<([^>]+)>\s*$", "").unwrap();
+        let mut texts = vec![String::new()];
+        for _ in 0..7 {
+            texts = texts
+                .iter()
+                .flat_map(|text| ['<', '>', 'a', ' ', '\n'].map(|next| format!("{text}{next}")))
+                .collect();
+            for text in texts.iter().map(|text| trimmed(text)) {
+                let found = form.find(text);
+                let expected =
+                    found.and_then(|found| Some((&text[found.group(1)?], &text[found.group(2)?])));
+                assert_eq!(addressed(text), expected, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_of_openings_without_end_is_read_once() {
+        let from = Instant::now();
+        addresses(&"<a".repeat(500_000));
+        addresses(&format!("{}>", "<".repeat(200_000)));
+        assert!(from.elapsed() < Duration::from_secs(10));
+    }
 }
