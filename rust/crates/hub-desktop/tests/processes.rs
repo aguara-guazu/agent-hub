@@ -14,7 +14,9 @@ use hmac::{Hmac, Mac};
 use hub_contracts::Secret;
 use hub_contracts::core::UpgradeStatus;
 use hub_desktop::BoxFuture;
-use hub_desktop::command::{Limited, Runner as _, System};
+use hub_desktop::command::System;
+#[cfg(unix)]
+use hub_desktop::command::{Limited, Runner as _};
 use hub_desktop::environment::{PortDecision, choose_port};
 use hub_desktop::process_identity::{self, Identity};
 use hub_desktop::session::{

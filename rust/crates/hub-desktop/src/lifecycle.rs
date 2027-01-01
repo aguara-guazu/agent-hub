@@ -14,7 +14,9 @@ use hub_daemon::app::Environment as Variables;
 use hub_daemon::state::DaemonState;
 use tokio::task::JoinHandle;
 
-use crate::command::{COPY_LIMIT, Limited, QUERY_LIMIT, Runner, System};
+#[cfg(unix)]
+use crate::command::{COPY_LIMIT, Limited, QUERY_LIMIT};
+use crate::command::{Runner, System};
 use crate::environment::{
     self, CORE_HOST, Environment, FALLBACK_CORE_PORTS, PortDecision, base_url,
 };

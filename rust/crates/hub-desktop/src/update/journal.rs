@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hub_js::JsValue;
 use sha2::{Digest as _, Sha256};
@@ -45,9 +45,19 @@ fn damaged_copies(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// While there is one, no cleanup removes a bundle: what the journal knew of them is unread.
+/// More than any transaction lasts.
+const DAMAGED_MATTERS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether a damaged journal may still be of a transaction in course: until then no cleanup removes
+/// a bundle, as what it knew of them is unread.
 pub fn has_damaged_copy(dir: &Path) -> bool {
-    !damaged_copies(dir).is_empty()
+    damaged_copies(dir).iter().any(|copy| {
+        // Renaming it kept the time of its last write.
+        let written = fs::metadata(copy).and_then(|found| found.modified());
+        written.map_or(true, |at| {
+            at.elapsed().is_ok_and(|ago| ago < DAMAGED_MATTERS)
+        })
+    })
 }
 
 /// Renames the journal, keeping only this copy of a damaged one.

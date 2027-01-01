@@ -23,7 +23,7 @@ use hub_desktop::command::System;
 use hub_desktop::update::contract::{Identity, Phase};
 use hub_desktop::update::health::{
     HealthDeps, LegacyRollback, StableHealth, close_legacy_rollback, confirm_when_healthy,
-    set_aside_damaged_journal, when_stably_healthy,
+    when_stably_healthy,
 };
 use hub_desktop::update::hint::Answer;
 use hub_desktop::update::journal::{self, Journal};
@@ -2079,7 +2079,13 @@ async fn a_damaged_journal_is_set_aside_only_without_an_old_copy() {
     let install = swapped_install("0.15.6", "1.0.0");
     let file = journal::journal_file(&install.update_dir);
     let installed = install.installed.to_str();
-    let set_aside = |expected| set_aside_damaged_journal(&install.update_dir, installed, expected);
+    let set_aside = |expected| {
+        hub_desktop::update::health::set_aside_damaged_journal(
+            &install.update_dir,
+            installed,
+            expected,
+        )
+    };
 
     fs::write(&file, "{").unwrap();
     assert!(set_aside(None).unwrap().is_none());
@@ -2102,6 +2108,12 @@ async fn a_damaged_journal_is_set_aside_only_without_an_old_copy() {
     let second = set_aside(None).unwrap().unwrap();
     assert_eq!(fs::read_to_string(&second).unwrap(), "[");
     assert!(!first.exists());
+
+    // Days later no transaction can be in course.
+    let days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    let copy = fs::File::options().write(true).open(&second).unwrap();
+    copy.set_modified(days_ago).unwrap();
+    assert!(!journal::has_damaged_copy(&install.update_dir));
 }
 
 /// 1.0.3 does not open while anything of an update is beside it without a journal, as the copy of a
