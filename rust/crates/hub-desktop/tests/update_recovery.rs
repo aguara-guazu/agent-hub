@@ -754,6 +754,37 @@ fn looks_at_the_bundles_once_nothing_can_move_them() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn reopens_only_its_own_unresolved_transaction() {
+    for (phase, id, reopens) in [
+        (Phase::Ambiguous, ID, true),
+        (Phase::Ambiguous, "another-transaction", false),
+        (Phase::Admitted, ID, false),
+    ] {
+        let install = build(&Case {
+            phase: Some(phase),
+            layout: "swapped",
+            running: TO,
+            watchdog: "dead",
+            state: "present",
+            extra: "",
+        });
+        let update = &install.update_dir;
+        let asked = journal::rollback_request_file(update, id);
+        fs::write(&asked, "{}").unwrap();
+        let before = install.snapshot();
+        assert_eq!(journal::reopen_exchanged(update, id).is_ok(), reopens);
+        assert_eq!(
+            install.snapshot() == before,
+            !reopens,
+            "{} {id}",
+            phase.name()
+        );
+        assert_eq!(asked.exists(), !reopens, "{} {id}", phase.name());
+    }
+}
+
 /// The old version opened again before the exchange cancels the watchdog, and discards the
 /// download as soon as it ends.
 #[cfg(target_os = "macos")]

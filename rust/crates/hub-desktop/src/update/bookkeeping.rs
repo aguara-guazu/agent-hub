@@ -563,14 +563,17 @@ impl Application {
     }
 
     /// Before the core starts: when what watched the exchange died with a cut, a version whose core
-    /// does not open has nobody to take the earlier one back.
+    /// does not open has nobody to take the earlier one back. And an exchange that this version
+    /// cancels, because the person opened it again, is only held for a while.
     #[cfg(unix)]
     pub async fn watch_again(&self) {
         let setup = &self.setup;
         let unwatched = |found: &Transaction| {
             let exchanged = found.phase.after_swap()
                 || matches!(found.phase, Phase::SwapIntent | Phase::Ambiguous);
-            exchanged && found.to.version == setup.version && !found.crosses_memory_upgrade()
+            let is_new = exchanged && found.to.version == setup.version;
+            let is_old = found.phase == Phase::SwapIntent && found.from.version == setup.version;
+            (is_new || is_old) && !found.crosses_memory_upgrade()
         };
         let pending = || {
             read_transaction(&setup.store.dir)
