@@ -384,6 +384,12 @@ fn meanwhile(what: &str, directory: &Path, stage: &Path) {
         "a_restore" => fs::write(restore_marker_path(&target).unwrap(), "x").unwrap(),
         "another_memory" => fs::write(target, "x").unwrap(),
         "the_copy_named_twice" => fs::hard_link(stage, stage.with_file_name("other")).unwrap(),
+        "a_journal_beside_the_memory" => {
+            let mut name = target.into_os_string();
+            name.push("-journal");
+            fs::write(name, "x").unwrap();
+        }
+        "no_receipt" => fs::remove_file(directory.join(".upgrade-v1.json")).unwrap(),
         #[cfg(unix)]
         "the_folder_closed" => mode(stage.parent().unwrap(), 0o500),
         other => panic!("{other}"),
@@ -796,6 +802,7 @@ fn what_changes_while_publishing_leaves_the_published_memory() {
         "a_log_beside_the_copy",
         "a_restore",
         "the_copy_named_twice",
+        "a_journal_beside_the_memory",
     ];
     // It fails at the rename of the copy, with the published memory already set aside. Root writes
     // in a closed folder.
@@ -1272,6 +1279,315 @@ fn the_status_follows_the_older_data() {
         let found = profile.result(hub, "previous", status);
         assert_eq!(found["unverified"], true, "{hub:?} {found}");
         assert_eq!(found["delete_at"], Value::Null, "{hub:?} {found}");
+    }
+}
+
+const ID: &str = "11111111-1111-4111-8111-111111111111";
+
+/// Name of the case, the field of the receipt that changes and what the upgrade answers.
+type Damaged = (String, Option<(&'static str, Value)>, &'static str);
+
+/// A receipt is read only whole: its fields, the names it records, its size and its one name.
+#[test]
+fn a_receipt_that_does_not_tell_everything_is_refused() {
+    let archive = |name: String| json!([{ "name": name, "stamps": ["1/2/3/4", null, null] }]);
+    let at = "2026-01-01T00-00-00.000Z";
+    let mut cases: Vec<Damaged> = Vec::new();
+    let invalid = "upgrade_receipt_invalid";
+    for field in ["attempt", "backup", "source", "sealed"] {
+        cases.push((
+            format!("without {field}"),
+            Some((field, Value::Null)),
+            invalid,
+        ));
+    }
+    for (name, value) in [
+        (
+            "a date with letters",
+            format!("memory-abandoned-xx-{ID}.sqlite"),
+        ),
+        ("no date", format!("memory-abandoned--{ID}.sqlite")),
+        (
+            "no identifier",
+            format!("memory-abandoned-{at}-{}.sqlite", "z".repeat(36)),
+        ),
+    ] {
+        cases.push((
+            name.to_owned(),
+            Some(("abandoned", archive(value))),
+            invalid,
+        ));
+    }
+    let named = format!("memory-abandoned-{at}-{ID}.sqlite");
+    cases.push((
+        "an archive".to_owned(),
+        Some(("abandoned", archive(named))),
+        "",
+    ));
+    cases.push((
+        "an empty deferred backup".to_owned(),
+        Some(("deferred_backups", json!([{}]))),
+        invalid,
+    ));
+    for (name, change, expected) in cases {
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            profile.upgrade(hub);
+            profile.change_receipt(|receipt| {
+                let (field, value) = change.clone().unwrap();
+                match value {
+                    Value::Null => drop(receipt.as_object_mut().unwrap().remove(field)),
+                    value => receipt[field] = value,
+                }
+            });
+            let found = profile.result(hub, "upgrade", "");
+            assert_eq!(
+                found.as_str().unwrap_or_default(),
+                expected,
+                "{hub:?} {name}"
+            );
+        }
+    }
+    for (name, size, expected) in [
+        ("the largest", 1 << 20, ""),
+        ("too large", (1 << 20) + 1, invalid),
+        ("named twice", 0, invalid),
+    ] {
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            profile.upgrade(hub);
+            let file = profile.file(".upgrade-v1.json");
+            if size == 0 {
+                fs::hard_link(&file, profile.file("other")).unwrap();
+            } else {
+                let mut text = fs::read(&file).unwrap();
+                text.resize(size, b' ');
+                fs::write(&file, text).unwrap();
+            }
+            let found = profile.result(hub, "upgrade", "");
+            assert_eq!(
+                found.as_str().unwrap_or_default(),
+                expected,
+                "{hub:?} {name}"
+            );
+        }
+    }
+}
+
+/// With a backup left to discard, a published memory that is not the one recorded is left alone.
+#[test]
+fn a_memory_that_is_not_the_published_one_is_left_with_its_deferred_backup() {
+    let cases: [(&str, Break); 3] = [
+        ("named twice", |p| {
+            fs::hard_link(p.file("memory-v1.sqlite"), p.file("other")).unwrap()
+        }),
+        ("empty", |p| {
+            fs::write(p.file("memory-v1.sqlite"), "").unwrap()
+        }),
+        ("another file", |p| {
+            p.write_older("tres");
+            let file = p.file("memory-v1.sqlite");
+            fs::copy(&file, p.file("other")).unwrap();
+            fs::rename(p.file("other"), file).unwrap();
+        }),
+    ];
+    for (name, damage) in cases {
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            profile.upgrade(hub);
+            profile.change_receipt(|receipt| {
+                receipt["deferred_backups"] =
+                    json!([{ "id": ID, "generation": ID, "identity": "x", "parent": ID }]);
+            });
+            damage(&profile);
+            assert_eq!(
+                profile.result(hub, "upgrade", ""),
+                Value::Null,
+                "{hub:?} {name}"
+            );
+            assert_eq!(profile.abandoned(), Vec::<String>::new(), "{hub:?} {name}");
+        }
+    }
+}
+
+/// A receipt that goes away while the second memory is published is not written again.
+#[test]
+fn a_receipt_that_is_gone_is_not_written_again() {
+    let profile = Profile::new(48);
+    profile.upgrade(Hub::Rust);
+    profile.write_older("tres");
+    let found = profile.result(Hub::Rust, "upgrade", "no_receipt");
+    assert_eq!(found, "upgrade_receipt_changed");
+    assert!(!profile.file(".upgrade-v1.json").exists());
+}
+
+/// The temporaries stay while a database is missing, open elsewhere, or the temporary itself is.
+#[test]
+fn temporaries_stay_while_something_is_not_known_to_be_free() {
+    for (name, expected) in [
+        ("no hub database", Some(0)),
+        ("the memory open", None),
+        ("the temporary open", Some(0)),
+    ] {
+        let mut found = Vec::new();
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            let temporary = profile.file("backups").join(format!("{ID}.json.tmp"));
+            fs::create_dir_all(profile.file("backups")).unwrap();
+            fs::write(&temporary, "12345").unwrap();
+            let mut open = None;
+            let mut held = None;
+            match name {
+                "no hub database" => fs::remove_file(profile.root.join("hub.db")).unwrap(),
+                "the memory open" => {
+                    let memory = Connection::open(profile.file("memory.sqlite")).unwrap();
+                    memory
+                        .query_row("SELECT count(*) FROM entities", [], |_| Ok(()))
+                        .unwrap();
+                    open = Some(memory);
+                }
+                _ => held = Some(fs::File::open(&temporary).unwrap()),
+            }
+            let result = profile.result(hub, "temporaries", "");
+            assert!(temporary.exists(), "{hub:?} {name}");
+            if let Some(expected) = expected {
+                assert_eq!(result, expected, "{hub:?} {name}");
+            }
+            found.push(result);
+            drop((open, held));
+        }
+        assert!(
+            found.windows(2).all(|pair| pair[0] == pair[1]),
+            "{name}: {found:?}"
+        );
+    }
+    // Another hub starts between the locks and the first file.
+    let profile = Profile::new(48);
+    let temporary = profile.file("backups").join(format!("{ID}.json.tmp"));
+    fs::create_dir_all(profile.file("backups")).unwrap();
+    fs::write(&temporary, "12345").unwrap();
+    let asked = std::cell::Cell::new(0);
+    let is_alone = || {
+        asked.set(asked.get() + 1);
+        asked.get() <= 2
+    };
+    let directory = profile.root.join("memory");
+    let freed =
+        clean_legacy_backup_temporaries(&directory, &profile.root.join("hub.db"), &is_alone)
+            .unwrap();
+    assert_eq!(freed, 0);
+    assert!(temporary.exists());
+}
+
+/// The checksum of a write-ahead log over pairs of words, from zero.
+fn checksum(bytes: &[u8], little: bool) -> [u8; 8] {
+    let (mut a, mut b) = (0_u32, 0_u32);
+    for pair in bytes.as_chunks::<8>().0 {
+        let word = |at: usize| {
+            let four = [pair[at], pair[at + 1], pair[at + 2], pair[at + 3]];
+            if little {
+                u32::from_le_bytes(four)
+            } else {
+                u32::from_be_bytes(four)
+            }
+        };
+        a = a.wrapping_add(word(0)).wrapping_add(b);
+        b = b.wrapping_add(word(4)).wrapping_add(a);
+    }
+    let mut sum = [0; 8];
+    sum[..4].copy_from_slice(&a.to_be_bytes());
+    sum[4..].copy_from_slice(&b.to_be_bytes());
+    sum
+}
+
+/// A log of one frame that commits nothing, under a header whose checksum holds.
+fn log_of(page: u32, format: u32) -> Vec<u8> {
+    let mut log = Vec::new();
+    for word in [0x377f_0682, format, page, 0, 7, 9] {
+        log.extend_from_slice(&u32::to_be_bytes(word));
+    }
+    let sum = checksum(&log, true);
+    log.extend_from_slice(&sum);
+    let mut frame = vec![0; 24 + page as usize];
+    frame[3] = 1;
+    frame[8..16].copy_from_slice(&log[16..24]);
+    log.extend_from_slice(&frame);
+    log
+}
+
+#[test]
+fn a_log_is_read_as_far_as_it_holds() {
+    let invalid = "upgrade_wal_invalid";
+    type Change = Box<dyn Fn(Vec<u8>) -> Vec<u8>>;
+    let page_of = |log: &[u8]| u32::from_be_bytes([log[8], log[9], log[10], log[11]]) as usize;
+    let torn = move |total: u8| -> Change {
+        Box::new(move |mut log| {
+            let mut frame = vec![0; 24 + page_of(&log)];
+            frame[3] = 1;
+            frame[7] = total;
+            frame[8..16].copy_from_slice(&log[16..24]);
+            log.extend_from_slice(&frame);
+            log
+        })
+    };
+    let last = move |byte: usize| -> Change {
+        Box::new(move |mut log| {
+            let at = log.len() - (24 + page_of(&log)) + byte;
+            log[at] ^= 1;
+            log
+        })
+    };
+    let replaced = |log: Vec<u8>| -> Change { Box::new(move |_| log.clone()) };
+    let cases: [(&str, Change, &str); 10] = [
+        ("whole", Box::new(|log| log), ""),
+        ("a frame cut short of its commit", torn(0), ""),
+        ("a commit that does not hold", torn(9), invalid),
+        ("the first word of a sum", last(16), invalid),
+        ("the second word of a sum", last(20), invalid),
+        ("only a header that is not one", replaced(vec![7; 32]), ""),
+        ("a small page", replaced(log_of(256, 3_007_000)), invalid),
+        (
+            "a large page",
+            replaced(log_of(131_072, 3_007_000)),
+            invalid,
+        ),
+        (
+            "a page of no power of two",
+            replaced(log_of(1000, 3_007_000)),
+            invalid,
+        ),
+        ("another format", replaced(log_of(4096, 1)), invalid),
+    ];
+    for (name, change, expected) in cases {
+        let mut sums = Vec::new();
+        let made = Profile::new(48);
+        sql(
+            &made.file("memory.sqlite"),
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        );
+        made.write_into_the_log("memory.sqlite", "en el log");
+        let log = change(fs::read(made.file("memory.sqlite-wal")).unwrap());
+        for hub in hubs() {
+            let profile = Profile::new(48);
+            for file in ["memory.sqlite", "memory.sqlite-wal"] {
+                let _ = fs::remove_file(profile.file(file));
+            }
+            fs::copy(made.file("memory.sqlite"), profile.file("memory.sqlite")).unwrap();
+            fs::write(profile.file("memory.sqlite-wal"), &log).unwrap();
+            let found = profile.result(hub, "upgrade", "");
+            assert_eq!(
+                found.as_str().unwrap_or_default(),
+                expected,
+                "{hub:?} {name}"
+            );
+            if expected.is_empty() {
+                sums.push(profile.receipt()["source_sha256"].clone());
+            }
+        }
+        assert!(
+            sums.windows(2).all(|pair| pair[0] == pair[1]),
+            "{name}: {sums:?}"
+        );
     }
 }
 
