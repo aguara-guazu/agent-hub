@@ -3073,7 +3073,13 @@ fn it_says_why_it_does_not_start() {
         let file = closed.join("memory/memory-v1.sqlite");
         // A first start makes the database of the memory.
         console(&pages.0);
-        drop(Program::start(ours(), &closed, &pages.0, free_port()));
+        let first = Program::start(ours(), &closed, &pages.0, free_port());
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !file.exists() {
+            assert!(Instant::now() < limit, "no database of the memory");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        first.leave();
         let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode));
         mode(0o200).unwrap();
         let refused = said(ours(), "closed-memory", port, |_| {});
