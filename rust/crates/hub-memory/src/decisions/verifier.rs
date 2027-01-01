@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use hub_contracts::memory::trimmed;
+use hub_contracts::memory::{is_space, trimmed};
 use regress::{Match, Regex};
 
 use crate::decisions::codes::normalize_code;
@@ -33,7 +33,6 @@ patterns! {
     FOLLOW_UP = r"^seguimiento\s+(\d{1,3})\s*:\s*(\S.{0,499})$";
     REVISE = format!(r"^{CODE_TOKEN}\s+(\d{{1,3}})\s*=\s*(\d{{1,3}}(?:[.,]\d{{1,2}})?)$");
     COMMAND = r"^(aprobar|aprueba|rechazar|rechaza)\b";
-    TRAILING = r"[.!\s]+$";
     SPACES = r"\s+";
     SEPARATOR = r"\s*,\s*|\s+";
     RANGE = r"^(\d{1,3})\s*-\s*(\d{1,3})$";
@@ -162,7 +161,9 @@ pub fn parse_reply(text: &str) -> ParsedReply {
 }
 
 fn parse_command(raw: &str) -> ParsedReply {
-    let line = replace(&SPACES, &replace(&TRAILING, raw, ""), " ");
+    // Not a pattern: `[.!\s]+$` takes quadratic time over a long run that something follows.
+    let bare = raw.trim_end_matches(|one| matches!(one, '.' | '!') || is_space(one));
+    let line = replace(&SPACES, bare, " ");
     let line = line.as_str();
     let unknown = ParsedReply::Unrecognized("no_command");
     let selected = |items: Option<&str>, all: bool| {
