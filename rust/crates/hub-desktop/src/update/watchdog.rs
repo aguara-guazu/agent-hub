@@ -5,7 +5,6 @@
 //! remnants is ambiguous and nothing is removed; a process is its pid, start time and real
 //! executable, never its arguments.
 
-use std::cell::OnceCell;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -39,9 +38,9 @@ const IDLE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const STOP_GRACE: Duration = Duration::from_secs(25);
 /// Wait for a registered new app that stopped existing, before rolling back early.
 const NEW_APP_GONE_GRACE: Duration = Duration::from_secs(5);
-/// An app opened again before the exchange cancels it as it starts. What does not in this time is
-/// another program of the bundle.
-const OPENED_AGAIN_WAIT: Duration = Duration::from_secs(30);
+/// An app opened again before the exchange cancels it as it starts, before its core. What has run
+/// longer is another program of the bundle.
+const OPENED_AGAIN_WAIT: Duration = Duration::from_secs(60);
 /// Between the start of the exchange and the first time it is seen, plus the second of `ps`.
 const SWAP_START_TOLERANCE_MS: i64 = 1_500;
 /// The restored app has this long to write its start marker.
@@ -413,7 +412,6 @@ struct Watch<'a> {
     me: Identity,
     started_ms: i64,
     swap_seen_ms: Option<i64>,
-    opened_again_at: OnceCell<Instant>,
 }
 
 fn since(milliseconds: i64) -> Duration {
@@ -535,16 +533,14 @@ impl Watch<'_> {
         let is_app = |process: &Process| {
             let is_old = process.pid == transaction.old_app.pid;
             !is_old
-                && ps_time(&process.start).is_some_and(|at| at >= seen - SWAP_START_TOLERANCE_MS)
+                && ps_time(&process.start).is_some_and(|at| {
+                    at >= seen - SWAP_START_TOLERANCE_MS && since(at) < OPENED_AGAIN_WAIT
+                })
                 && Path::new(&process.executable)
                     .canonicalize()
                     .is_ok_and(|executable| executable == app)
         };
-        if !list_processes().is_ok_and(|processes| processes.iter().any(is_app)) {
-            return false;
-        }
-        let since = self.opened_again_at.get_or_init(Instant::now);
-        since.elapsed() < OPENED_AGAIN_WAIT
+        list_processes().is_ok_and(|processes| processes.iter().any(is_app))
     }
 
     /// Only watches until there is an exchange. `Ok` is the transaction to exchange.
@@ -1057,7 +1053,6 @@ pub fn run(args: &Args) -> Result<Outcome, String> {
         me: Identity { pid, start },
         started_ms: journal::now_ms(),
         swap_seen_ms: None,
-        opened_again_at: OnceCell::new(),
     };
     watch.watch(&first)
 }
