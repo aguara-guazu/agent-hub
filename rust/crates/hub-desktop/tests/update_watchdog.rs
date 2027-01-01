@@ -113,6 +113,7 @@ mod app {
                 gone: &proven_gone,
                 no_swap: &no_swap_running,
                 patience: Duration::from_secs(5),
+                exchange: Duration::from_secs(30),
                 log: &|line| self.note(line),
             });
             self.note(&format!("recovery {}", found.unwrap().name()));
@@ -868,6 +869,7 @@ exit $code
             gone: &proven_gone,
             no_swap: &no_swap_running,
             patience: Duration::from_secs(5),
+            exchange: Duration::from_secs(30),
             log: &|_| {},
         })
         .unwrap()
@@ -1031,11 +1033,11 @@ exit $code
         println!("test opened_again ... ok");
     }
 
-    /// The same, between the last look of the watchdog and the exchange, with an app that does not
-    /// end when it is asked to.
-    fn opened_meanwhile() {
+    /// The same, between the last look of the watchdog and the exchange: with an app that does not
+    /// end when it is asked to, and with one that by then wants to cancel the exchange.
+    fn opened_meanwhile(old: &'static str) {
         let scenario = Scenario {
-            old: "stubborn",
+            old,
             health: 20_000,
             ..scenario("opened meanwhile", "healthy")
         };
@@ -1052,6 +1054,7 @@ exit $code
         wait_for("the app opened again", || {
             world.notes().contains("1.0.0 opened [] ")
         });
+        std::thread::sleep(Duration::from_secs(1));
         fs::remove_file(&hold).unwrap();
         let ended = std::thread::spawn(move || opened.wait());
         wait_exit(&watchdog);
@@ -1069,7 +1072,7 @@ exit $code
         let log = outcome["log"].to_string();
         assert!(log.contains("versión nueva confirmada"), "{log}");
         world.end();
-        println!("test opened_meanwhile ... ok");
+        println!("test opened_meanwhile::{old} ... ok");
     }
 
     /// Why the watchdog is not left running, with the texts of the port.
@@ -1187,7 +1190,8 @@ exit $code
         std::thread::scope(|scope| {
             scope.spawn(preparation_failures);
             scope.spawn(opened_again);
-            scope.spawn(opened_meanwhile);
+            scope.spawn(|| opened_meanwhile("stubborn"));
+            scope.spawn(|| opened_meanwhile("restored"));
         });
         let mut failed = Vec::new();
         let mut ported = Vec::new();

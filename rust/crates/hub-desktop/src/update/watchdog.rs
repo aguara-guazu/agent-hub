@@ -49,6 +49,8 @@ const SWAP_START_TOLERANCE_MS: i64 = 1_500;
 const RELAUNCH_CONFIRM: Duration = Duration::from_secs(60);
 const READY_WAIT: Duration = Duration::from_secs(10);
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
+/// An app opened again holds the lock while it cancels the exchange.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// How a version is opened when nobody asked for it.
 const SILENT: [&str; 2] = ["--hidden", "--updated"];
 
@@ -649,7 +651,8 @@ impl Watch<'_> {
     }
 
     /// The one forward exchange, with every destructive precondition checked again under the lock,
-    /// and the first start of the new version. `None`: the app was opened again before it.
+    /// and the first start of the new version. `None`: the app was opened again before it, and may
+    /// have cancelled it.
     fn forward(&self, transaction: &Transaction) -> Result<Option<Transaction>, String> {
         if same_process(&transaction.old_app) {
             return Err("la app vieja sigue viva".to_owned());
@@ -657,13 +660,18 @@ impl Watch<'_> {
         if inspect_sides(transaction) != Sides::NotSwapped {
             return Err("los lados no están listos para el intercambio".to_owned());
         }
-        let lock = self
-            .lock()?
-            .ok_or_else(|| "otro proceso controla el intercambio".to_owned())?;
-        let current = self
-            .read()
-            .filter(|current| current.phase == Phase::SwapIntent)
-            .ok_or_else(|| "la transacción cambió antes del intercambio".to_owned())?;
+        let limit = Instant::now() + LOCK_WAIT;
+        let lock = loop {
+            match self.lock()? {
+                Some(lock) => break lock,
+                None if Instant::now() < limit => pause(50),
+                None => return Err("otro proceso controla el intercambio".to_owned()),
+            }
+        };
+        let current = self.read();
+        let Some(current) = current.filter(|current| current.phase == Phase::SwapIntent) else {
+            return Ok(None);
+        };
         if same_process(&current.old_app) {
             return Err("la app vieja volvió a estar viva".to_owned());
         }

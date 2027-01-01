@@ -46,6 +46,9 @@ const RECORD_LIMIT: Duration = Duration::from_secs(10);
 /// A watchdog looks at its transaction every half second.
 #[cfg(unix)]
 const WATCHDOG_LEAVES: Duration = Duration::from_secs(5);
+/// More than what a watchdog takes to exchange the bundles and end the app opened meanwhile.
+#[cfg(unix)]
+const EXCHANGE_ENDS: Duration = Duration::from_secs(30);
 
 /// The windows of the observations of health.
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +264,7 @@ impl Application {
                 gone: &watchdog::proven_gone,
                 no_swap: &watchdog::no_swap_running,
                 patience: WATCHDOG_LEAVES,
+                exchange: EXCHANGE_ENDS,
                 log: &|line| log(line),
             })
         })

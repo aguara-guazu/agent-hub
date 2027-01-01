@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use super::contract::{Healthy, Identity, Phase, Started, Transaction};
 use super::journal::{
-    self, Journal, Patch, Recorded, Sides, add_to_blacklist, advance_phase, bundle_version,
-    clear_transaction_files, fsync_path, has_incoming_remnants, healthy_file, inspect_sides,
-    read_json, read_transaction, remove_durable, started_file,
+    self, Journal, Patch, Recorded, Sides, SwapLock, acquire_swap_lock, add_to_blacklist,
+    advance_phase, bundle_version, clear_transaction_files, fsync_path, has_incoming_remnants,
+    healthy_file, inspect_sides, read_json, read_transaction, remove_durable, started_file,
 };
 use super::watchdog::start_time_of;
 
@@ -72,6 +72,8 @@ pub struct RecoveryDeps<'a> {
     pub no_swap: &'a dyn Fn() -> bool,
     /// How long a watchdog that was just cancelled is given to end.
     pub patience: Duration,
+    /// How long an exchange in course is given to end.
+    pub exchange: Duration,
     pub log: &'a dyn Fn(&str),
 }
 
@@ -161,6 +163,53 @@ impl Pending<'_> {
     fn watchdog_gone(&self) -> bool {
         let watchdog = self.transaction.watchdog.as_ref();
         watchdog.is_some_and(|watchdog| (self.deps.gone)(watchdog))
+    }
+
+    /// Keeps an exchange from starting for as long as the lock is held. The watchdog holds it from
+    /// its last look at the journal until the outcome is recorded, and ends an app opened meanwhile.
+    fn exclude_exchange(&self) -> Result<Option<SwapLock>, String> {
+        let pid = self.deps.pid;
+        let start = start_time_of(pid).unwrap_or_default();
+        let owner = Identity { pid, start };
+        let limit = Instant::now() + self.deps.exchange;
+        loop {
+            let lock = acquire_swap_lock(self.deps.update_dir, &owner);
+            let lock = lock.map_err(|error| error.to_string())?;
+            if lock.is_some() || Instant::now() >= limit {
+                return Ok(lock);
+            }
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The app of before the exchange was opened again while its watchdog lives.
+    fn cancel(&self) -> Result<Recovery, String> {
+        let lock = self.exclude_exchange()?;
+        if lock.is_none() && cfg!(target_os = "macos") {
+            return Ok(self.ambiguous("hay un intercambio en curso que no termina"));
+        }
+        let now = read_transaction(self.deps.update_dir).found();
+        let phase = now
+            .filter(|now| now.id == self.transaction.id)
+            .map(|now| now.phase);
+        if phase != Some(Phase::SwapIntent) || inspect_sides(self.transaction) != Sides::NotSwapped
+        {
+            drop(lock);
+            // A watchdog that could not exchange them leaves it without an outcome and ends.
+            if phase == Some(Phase::Ambiguous) {
+                self.watchdog_ends();
+            }
+            return recover_transaction(self.deps);
+        }
+        self.advance(Phase::Ambiguous)?;
+        drop(lock);
+        let cancelled =
+            "la versión anterior volvió a abrirse después de swap_intent; el vigía fue cancelado";
+        if self.watchdog_ends() {
+            self.stuck(cancelled)
+        } else {
+            Ok(self.ambiguous(cancelled))
+        }
     }
 
     /// A watchdog that finds its transaction cancelled ends by itself.
@@ -419,13 +468,7 @@ impl Pending<'_> {
                     if transaction.watchdog.is_none() {
                         self.cleaned_or_ambiguous()?
                     } else if watchdog_alive() {
-                        self.advance(Phase::Ambiguous)?;
-                        let cancelled = "la versión anterior volvió a abrirse después de swap_intent; el vigía fue cancelado";
-                        if self.watchdog_ends() {
-                            self.stuck(cancelled)?
-                        } else {
-                            self.ambiguous(cancelled)
-                        }
+                        self.cancel()?
                     } else {
                         self.stuck("el vigía terminó después de swap_intent; se conserva el stage")?
                     }

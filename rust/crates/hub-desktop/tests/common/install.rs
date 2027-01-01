@@ -97,6 +97,10 @@ impl Install {
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
+                // 1.0.3 does not take it to cancel an exchange.
+                if path.ends_with("swap-back.lock") {
+                    continue;
+                }
                 let held = if path.is_dir() {
                     folders.push(path.clone());
                     String::new()

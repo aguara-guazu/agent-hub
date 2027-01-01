@@ -530,6 +530,7 @@ fn discards_an_exchange_that_never_happened() {
             gone: &|_| case.watchdog == "dead",
             no_swap: &|| !stuck.swapping,
             patience: Duration::ZERO,
+            exchange: Duration::ZERO,
             log: &|line| logs.borrow_mut().push(line.to_owned()),
         })
         .unwrap();
@@ -658,6 +659,7 @@ fn resolves_what_was_left_without_an_outcome() {
             gone: &|_| left.watchdog == "dead",
             no_swap: &|| !left.swapping,
             patience: Duration::ZERO,
+            exchange: Duration::ZERO,
             log: &|_| {},
         })
         .unwrap();
@@ -741,6 +743,7 @@ fn looks_at_the_bundles_once_nothing_can_move_them() {
                     true
                 },
                 patience: Duration::ZERO,
+                exchange: Duration::ZERO,
                 log: &|_| {},
             })
             .unwrap();
@@ -818,6 +821,7 @@ fn waits_for_the_watchdog_that_it_cancels() {
             },
             no_swap: &|| true,
             patience: Duration::from_millis(patience),
+            exchange: Duration::ZERO,
             log: &|_| {},
         })
         .unwrap();
@@ -826,6 +830,77 @@ fn waits_for_the_watchdog_that_it_cancels() {
         assert_eq!(journal::journal_file(update).exists(), kept);
         assert_eq!(install.incoming.exists(), kept);
         assert!(install.installed.exists());
+    }
+}
+
+/// The old version opened again while the watchdog exchanges the bundles: it waits for the outcome,
+/// and does not cancel what is being done.
+#[cfg(target_os = "macos")]
+#[test]
+fn does_not_cancel_an_exchange_in_course() {
+    for (outcome, expected, phase) in [
+        ("exchanged", "waiting_watchdog", Some(Phase::Swapped)),
+        ("refused", "cleaned", None),
+        ("endless", "ambiguous", Some(Phase::SwapIntent)),
+    ] {
+        let install = build(&Case {
+            phase: Some(Phase::SwapIntent),
+            layout: "not-swapped",
+            running: FROM,
+            watchdog: "alive",
+            state: "present",
+            extra: "",
+        });
+        let update = &install.update_dir;
+        let installed = install.installed.to_str().unwrap().to_owned();
+        let owner = journal::read_transaction(update).found().unwrap().old_app;
+        let lock = journal::acquire_swap_lock(update, &owner).unwrap().unwrap();
+        let (one, other) = (&install.installed, &install.incoming);
+        let logs = std::cell::RefCell::new(Vec::new());
+        let looks = std::cell::Cell::new(0);
+        let found = std::thread::scope(|scope| {
+            let _exchange = scope.spawn(move || {
+                let lock = lock;
+                std::thread::sleep(Duration::from_millis(600));
+                if outcome == "exchanged" {
+                    let aside = one.with_extension("aside");
+                    fs::rename(one, &aside).unwrap();
+                    fs::rename(other, one).unwrap();
+                    fs::rename(&aside, other).unwrap();
+                    journal::advance_phase(update, ID, Phase::Swapped, journal::Patch::default())
+                        .unwrap();
+                } else if outcome == "refused" {
+                    journal::advance_phase(update, ID, Phase::Ambiguous, journal::Patch::default())
+                        .unwrap();
+                } else {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                drop(lock);
+            });
+            recover_transaction(&RecoveryDeps {
+                state_dir: &install.state_dir,
+                update_dir: update,
+                installed: &installed,
+                version: FROM,
+                remove_tree: &journal::remove,
+                pid: std::process::id(),
+                alive: &|_| true,
+                gone: &|_| {
+                    looks.set(looks.get() + 1);
+                    outcome == "refused" && looks.get() > 2
+                },
+                no_swap: &|| true,
+                patience: Duration::from_secs(5),
+                exchange: Duration::from_millis(if outcome == "endless" { 200 } else { 20_000 }),
+                log: &|line| logs.borrow_mut().push(line.to_owned()),
+            })
+            .unwrap()
+        });
+        assert_eq!(found.name(), expected, "{:?}", logs.borrow());
+        let after = journal::read_transaction(update).found();
+        assert_eq!(after.map(|after| after.phase), phase, "{outcome}");
+        assert!(install.installed.exists());
+        assert_eq!(install.incoming.exists(), phase.is_some(), "{outcome}");
     }
 }
 
@@ -962,6 +1037,7 @@ fn discards_the_download_that_an_installation_by_hand_left() {
             gone: &|_| case.watchdog == "dead",
             no_swap: &|| !swapping,
             patience: Duration::ZERO,
+            exchange: Duration::ZERO,
             log: &|line| logs.borrow_mut().push(line.to_owned()),
         })
         .unwrap();
@@ -1074,6 +1150,7 @@ fn closes_what_an_installation_by_hand_left_behind() {
             gone: &|_| case.watchdog == "dead",
             no_swap: &|| true,
             patience: Duration::ZERO,
+            exchange: Duration::ZERO,
             log: &|_| {},
         })
         .unwrap();
@@ -1208,6 +1285,7 @@ fn recovers_as_the_reference() {
             gone: &|identity| case.watchdog == "dead" && identity.pid == WATCHDOG,
             no_swap: &|| true,
             patience: Duration::ZERO,
+            exchange: Duration::ZERO,
             log: &log,
         });
         let root = install.root.0.to_str().unwrap();
