@@ -287,13 +287,66 @@ fn gives_the_variables_of_main() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_damaged_secret_file_never_stops_the_start() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("jwt.secret");
+    let told = std::cell::RefCell::new(Vec::new());
+    let log = |line: &str| told.borrow_mut().push(line.to_owned());
+    let secret = || persistent_secret(&path, &log).unwrap().expose().to_owned();
+
+    let damaged: [&[u8]; 4] = [
+        b"",
+        b"0123456789abcdef",
+        &[0xC3, 0x28, 0xFF, 0x80],
+        &[0; 64],
+    ];
+    for content in damaged {
+        fs::write(&path, content).unwrap();
+        let made = secret();
+        assert_eq!(made.len(), 43);
+        assert_eq!(fs::read_to_string(&path).unwrap(), made);
+        assert_eq!(secret(), made);
+    }
+    assert!(told.borrow().is_empty());
+
+    let target = scratch.0.join("elsewhere");
+    fs::write(&target, "").unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink("elsewhere", &path).unwrap();
+    let made = secret();
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), made);
+
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "x".repeat(43)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+    assert_eq!(secret().len(), 43);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x".repeat(43));
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("kept"), "x").unwrap();
+    assert_eq!(secret().len(), 43);
+    assert!(path.join("kept").exists());
+    assert_eq!(told.borrow().len(), 2);
+}
+
 #[test]
 fn keeps_the_secret_and_the_port() {
     let scratch = Scratch::new();
     let path = scratch.0.join("data/jwt.secret");
-    let secret = persistent_secret(&path).unwrap();
+    let quiet = |line: &str| panic!("{line}");
+    let secret = persistent_secret(&path, &quiet).unwrap();
     assert_eq!(secret.expose().len(), 43);
-    assert_eq!(persistent_secret(&path).unwrap().expose(), secret.expose());
+    assert_eq!(
+        persistent_secret(&path, &quiet).unwrap().expose(),
+        secret.expose()
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

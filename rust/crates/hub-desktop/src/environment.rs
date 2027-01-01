@@ -49,28 +49,70 @@ pub fn random_secret() -> Result<Secret, Error> {
     Ok(Secret::new(URL_SAFE_NO_PAD.encode(bytes)))
 }
 
-/// The secret of the file, created for the owner alone when it is not there.
-pub fn persistent_secret(path: &Path) -> Result<Secret, Error> {
-    if let Some(folder) = path.parent() {
+/// Shortest text taken as a whole secret; the ones written here have 43 characters.
+const SECRET_LENGTH: usize = 32;
+
+/// The secret of the file, created for the owner alone when it is missing or not whole. With a
+/// file that cannot be read or written the secret lasts as the process does; only a regular file
+/// is ever replaced.
+pub fn persistent_secret(path: &Path, log: &dyn Fn(&str)) -> Result<Secret, Error> {
+    let stored = match fs::metadata(path) {
+        Ok(info) if info.is_file() => fs::read(path).map(Some),
+        Ok(_) => Err(io::ErrorKind::IsADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    if let Ok(Some(bytes)) = &stored
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && text.trim().len() >= SECRET_LENGTH
+        && !text.trim().contains(char::is_control)
+    {
+        return Ok(Secret::new(text.trim()));
+    }
+    let secret = random_secret()?;
+    if let Err(error) = stored.and_then(|_| keep_secret(path, secret.expose())) {
+        log(&format!(
+            "[desktop] {} no se puede usar ({error}); la sesión vale hasta que la app se cierre",
+            path.display()
+        ));
+    }
+    Ok(secret)
+}
+
+/// Writes a whole file beside the target of `path` and moves it into place.
+fn keep_secret(path: &Path, secret: &str) -> io::Result<()> {
+    let target = match fs::read_link(path) {
+        Ok(link) => path.parent().unwrap_or(Path::new("")).join(link),
+        Err(_) => path.to_owned(),
+    };
+    if let Some(folder) = target.parent() {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(folder)?;
     }
-    if path.exists() {
-        return Ok(Secret::new(fs::read_to_string(path)?.trim()));
-    }
-    let secret = random_secret()?;
+    let mut name = target.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = target.with_file_name(name);
+    // A leftover of this name would keep its permissions.
+    let _ = fs::remove_file(&temporary);
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(secret.expose().as_bytes())?;
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    Ok(secret)
+    let written = options.open(&temporary).and_then(|mut file| {
+        file.write_all(secret.as_bytes())?;
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &target)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// The versioned copy that the gateway runs from, once it is ready.

@@ -52,6 +52,35 @@ fn read_private(path: &Path) -> Option<Secret<String>> {
     (!value.is_empty()).then(|| Secret::new(value.to_owned()))
 }
 
+/// Shortest random part taken as a whole token; the ones written here have 43 characters.
+const TOKEN_LENGTH: usize = 32;
+
+fn new_bearer() -> Result<Secret<String>> {
+    let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
+    Ok(Secret::new(format!("Bearer {token}")))
+}
+
+fn is_bearer(value: &str) -> bool {
+    value.strip_prefix("Bearer ").is_some_and(|token| {
+        token.len() >= TOKEN_LENGTH && token.bytes().all(|byte| byte.is_ascii_graphic())
+    })
+}
+
+/// Gives the owner back the reading of a file of the hub, and closes it to the others.
+fn readable_by_owner(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o477 != 0o400 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Vault {
     directory: PathBuf,
@@ -145,13 +174,27 @@ impl Vault {
         Ok(())
     }
 
+    /// A token that is not whole is made again. With something else than a file in its place the
+    /// token lasts as the process does, and what is there stays.
     pub fn mcp_credential(&self) -> Result<McpCredential> {
         let path = self.secrets()?.join("memory-mcp");
-        if !path.exists() {
-            let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
-            durable::create_new(&path)?.write_all(format!("Bearer {token}").as_bytes())?;
-        }
-        let token = read_private(&path).ok_or_else(|| Error::rejected(UNREADABLE))?;
+        let token = match fs::metadata(&path) {
+            Ok(info) if !info.is_file() => new_bearer()?,
+            found => {
+                if found.is_ok() {
+                    readable_by_owner(&path)?;
+                }
+                match read_private(&path).filter(|token| is_bearer(token.expose())) {
+                    Some(token) => token,
+                    None => {
+                        let token = new_bearer()?;
+                        let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        durable::publish(&target, token.expose().as_bytes())?;
+                        token
+                    }
+                }
+            }
+        };
         Ok(McpCredential {
             token,
             reference: file_url(&std::path::absolute(&path)?),

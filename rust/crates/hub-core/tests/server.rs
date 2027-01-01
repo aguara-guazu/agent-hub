@@ -3046,6 +3046,25 @@ fn it_says_why_it_does_not_start() {
     });
     assert_eq!(strange, "[core] error: AGENTHUB_HUB_PORT no es un puerto\n");
     assert!(!folder.0.join("without/hub.db").exists());
+
+    let database = folder.0.join("damaged/hub.db");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    std::fs::write(&database, [0xFF; 4096]).unwrap();
+    let damaged = said(ours(), "damaged", port, |_| {});
+    let named = format!("[core] error: no se pudo abrir {}", database.display());
+    assert!(damaged.contains(&named), "{damaged}");
+    assert!(damaged.contains("no lo borres"), "{damaged}");
+    assert_eq!(std::fs::read(&database).unwrap(), [0xFF; 4096]);
+
+    for (name, part) in [("no-backups", "backups"), ("no-secrets", "secrets")] {
+        let memory = folder.0.join(name).join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(memory.join(part), "x").unwrap();
+        let said = said(ours(), name, port, |_| {});
+        let named = format!("Carpeta: {}", memory.join(part).display());
+        assert!(said.contains(&named), "{said}");
+        assert_eq!(std::fs::read_to_string(memory.join(part)).unwrap(), "x");
+    }
 }
 
 /// Any program of the person can read what another one began with.
