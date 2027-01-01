@@ -35,6 +35,8 @@ const MAX_TEXT_BYTES: usize = 5_000_000;
 /// Limit of what is sent inside an answer.
 const MAX_INLINE_BYTES: usize = 5_000_000;
 const MAX_PDF_PAGES: u32 = 200;
+/// The most fragments `IMPORT_INPUT` takes.
+const MOST_FRAGMENTS: usize = 20_000;
 const FORMAT: &str = "agenthub-file-v1";
 
 static FILENAME: LazyLock<Schema> = LazyLock::new(|| {
@@ -369,7 +371,10 @@ fn parts(input: &Value, file: &Attachment, attachment: &Data, title: &str) -> Ve
         text if input["kind"] == "meeting" => parse_transcript(text),
         text => split_text(text, FRAGMENT_UNITS),
     };
-    parts.extend(cut.into_iter().map(|part| {
+    // One more than the most is refused like any number past it, and each one costs a copy of the
+    // description of the file: a few megabytes of short lines would take gigabytes to be refused.
+    let cut = cut.into_iter().take(MOST_FRAGMENTS + 1);
+    parts.extend(cut.map(|part| {
         let mut metadata = described(&part.metadata, false);
         metadata.set("source_text", true);
         Part { metadata, ..part }
@@ -566,4 +571,17 @@ pub async fn download_page(
     let number = page_of(&input).ok_or_else(ContractError::internal)?;
     let PdfPage { image, .. } = infer.pdf_page(file.data, number, cancel).await?;
     Ok(sent(image, "image/png"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_more_fragments_are_built_than_the_import_can_refuse() {
+        let lines = "a: b\n".repeat(100_000);
+        let file = Attachment::new(lines.into_bytes(), "a.txt".to_owned());
+        let built = parts(&json!({ "kind": "meeting" }), &file, &file.describe(), "a");
+        assert_eq!(built.len(), MOST_FRAGMENTS + 2);
+    }
 }
