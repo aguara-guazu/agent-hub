@@ -21,8 +21,8 @@ const JITTER: f64 = 0.25;
 /// A source that hears nothing, as the one of Windows while nothing plays, is followed from behind.
 const FOLLOWED_AFTER: f64 = 1.0;
 const FOLLOWED_FROM: f64 = 0.5;
-/// Tries to open a device again after it goes away, or another one takes its place.
-const TRIES: usize = 3;
+/// For how long a device is opened again after it goes away, or another one takes its place.
+const OPEN_FOR: Duration = Duration::from_secs(10);
 const TRY_EVERY: Duration = Duration::from_millis(300);
 /// A device that worked for less than this did not work.
 const WORKS_AFTER: Duration = Duration::from_secs(2);
@@ -288,7 +288,8 @@ impl Worker {
 
     fn listen(&self, opened: &mut Opened, take: &mut Option<Take>) -> Result<(), String> {
         let mut looked = Instant::now();
-        let mut failures = 0;
+        // Since when there is no device that works.
+        let mut without = None;
         while !self.shared.is_stopping() {
             let mut lost = None;
             match opened.said.recv_timeout(TICK) {
@@ -320,11 +321,10 @@ impl Worker {
                 if let Some(take) = take {
                     self.flush(take, &opened.said, opened.rate)?;
                 }
-                failures = match opened.at.elapsed() > WORKS_AFTER {
-                    true => 0,
-                    false => failures + 1,
-                };
-                self.open_again(opened, why, failures)?;
+                if opened.at.elapsed() > WORKS_AFTER {
+                    without = None;
+                }
+                self.open_again(opened, why, *without.get_or_insert_with(Instant::now))?;
             }
             if let Some(take) = take {
                 if let Some(level) = take.voice.loudest() {
@@ -340,8 +340,8 @@ impl Worker {
     }
 
     /// The time without a device stays as silence.
-    fn open_again(&self, opened: &mut Opened, why: String, failures: usize) -> Result<(), String> {
-        for _ in failures..TRIES {
+    fn open_again(&self, opened: &mut Opened, why: String, since: Instant) -> Result<(), String> {
+        while since.elapsed() < OPEN_FOR {
             std::thread::sleep(TRY_EVERY);
             if self.shared.is_stopping() {
                 return Ok(());

@@ -324,7 +324,7 @@ async fn a_device_that_goes_away_is_opened_again() {
     let first = plays(48_000, Duration::from_millis(400), |line| {
         line.broken("unplugged".to_owned());
     });
-    let second = plays(24_000, Duration::from_secs(9), |_| {});
+    let second = plays(24_000, Duration::from_secs(12), |_| {});
     let again = move |line| match count.fetch_add(1, Ordering::SeqCst) {
         0 => (first.open)(line),
         1 => Err("not yet".to_owned()),
@@ -347,10 +347,10 @@ async fn a_device_that_goes_away_is_opened_again() {
         open: Box::new(once),
         waits: false,
     };
-    let notes = recorded(mic, system, Duration::from_millis(2500)).await;
+    let notes = recorded(mic, system, Duration::from_millis(10_800)).await;
 
     assert_eq!(opened.load(Ordering::SeqCst), 3);
-    assert_eq!(gone.load(Ordering::SeqCst), 3);
+    assert!(gone.load(Ordering::SeqCst) > 25);
     let told = notes.0.lock().unwrap();
     assert_eq!(told.failed, [(Track::System, "gone".to_owned())]);
     drop(told);
@@ -564,4 +564,58 @@ async fn what_was_heard_is_told_before_a_device_is_opened_again() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(kept(&notes) > 0.95, "{}", kept(&notes));
     assert_eq!(recorder.stop().await, Err("timeout".to_owned()));
+}
+
+#[tokio::test]
+async fn a_device_that_takes_seconds_to_come_back_is_still_recorded() {
+    let first = plays(48_000, Duration::from_millis(200), |line| {
+        line.broken("unplugged".to_owned());
+    });
+    let second = plays(48_000, Duration::from_secs(1), |_| {});
+    let lost = Mutex::new(None);
+    let open = move |line| {
+        let mut lost = lost.lock().unwrap();
+        match *lost {
+            None => {
+                *lost = Some(Instant::now());
+                (first.open)(line)
+            }
+            Some(at) if at.elapsed() < Duration::from_secs(4) => Err("not yet".to_owned()),
+            Some(_) => (second.open)(line),
+        }
+    };
+    let mic = Input {
+        open: Box::new(open),
+        waits: false,
+    };
+    let system = plays(48_000, Duration::from_millis(20), |_| {});
+    let notes = recorded(mic, system, Duration::from_millis(5600)).await;
+
+    assert_eq!(notes.0.lock().unwrap().failed, []);
+    assert!(kept(&notes) > 1.1, "{}", kept(&notes));
+}
+
+#[tokio::test]
+async fn a_recording_ends_at_once_while_a_device_is_opened_again() {
+    let opens = AtomicUsize::new(0);
+    let open = move |line: Line| {
+        if opens.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Err("no device".to_owned());
+        }
+        line.broken("unplugged".to_owned());
+        Ok(Box::new(Rate(48_000)) as Box<dyn Source>)
+    };
+    let mic = Input {
+        open: Box::new(open),
+        waits: false,
+    };
+    let system = plays(48_000, Duration::from_millis(20), |_| {});
+    let notes = Arc::new(Notes::default());
+    let recorder = Recorder::with(notes.clone(), Inputs { mic, system });
+    recorder.start();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let asked = Instant::now();
+    recorder.stop().await.unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(700));
+    assert_eq!(notes.0.lock().unwrap().failed, []);
 }
