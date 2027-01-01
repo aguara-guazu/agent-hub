@@ -74,11 +74,13 @@ fn split_units(text: &[u16], size: usize) -> Vec<Part> {
     let part = |units: &[u16]| Part::new(JsString::from_units(units.to_vec()));
     let mut out = Vec::new();
     let mut pending: Vec<u16> = Vec::new();
-    let flush = |pending: &mut Vec<u16>, out: &mut Vec<Part>| {
-        let kept = trim(pending);
-        if !kept.is_empty() {
-            out.push(part(kept));
+    // Blank lines pile up in `pending`: looking for text in all of it at every line is quadratic.
+    let mut written = false;
+    let flush = |pending: &mut Vec<u16>, written: &mut bool, out: &mut Vec<Part>| {
+        if *written {
+            out.push(part(trim(pending)));
             pending.clear();
+            *written = false;
         }
     };
     let mut lines = text.split(|unit| *unit == NEWLINE).peekable();
@@ -89,18 +91,19 @@ fn split_units(text: &[u16], size: usize) -> Vec<Part> {
             .filter(|_| ended)
             .unwrap_or(line);
         if pending.len() + line.len() > size {
-            flush(&mut pending, &mut out);
+            flush(&mut pending, &mut written, &mut out);
         }
         for piece in line.chunks(size) {
             if piece.len() == size {
                 out.push(part(piece));
             } else {
+                written |= !trim(piece).is_empty();
                 pending.extend(piece);
                 pending.push(NEWLINE);
             }
         }
     }
-    flush(&mut pending, &mut out);
+    flush(&mut pending, &mut written, &mut out);
     out
 }
 

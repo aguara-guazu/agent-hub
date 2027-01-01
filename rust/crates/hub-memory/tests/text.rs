@@ -264,3 +264,10 @@ fn captions_made_to_be_read_again_and_again_are_read_once() {
         assert!(from.elapsed() < ONCE, "{:?}", &text[..40]);
     }
 }
+
+#[test]
+fn blank_lines_without_end_are_read_once() {
+    let from = Instant::now();
+    split_text(&" \n".repeat(200_000), 4_000);
+    assert!(from.elapsed() < ONCE);
+}
