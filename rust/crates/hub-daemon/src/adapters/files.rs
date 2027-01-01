@@ -247,7 +247,14 @@ impl History {
         name.into()
     }
 
-    /// Whether the hub created the file.
+    pub(crate) fn mark_created(&self) -> io::Result<()> {
+        if let Some(parent) = self.base.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(self.file(".created"), "")
+    }
+
+    /// Whether the hub created the file or folder.
     pub(crate) fn created(&self) -> bool {
         self.file(".created").exists()
     }

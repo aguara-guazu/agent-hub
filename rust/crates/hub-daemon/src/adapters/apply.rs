@@ -275,10 +275,20 @@ fn carry_out(
                 ));
             }
         }
-        Action::Write(edit) => write(change, edit, manifest, applied)?,
-        Action::Symlink(target) => {
-            link(change, target, manifest, applied)?;
-            applied.written.push(shown(&change.path));
+        Action::Write(_) | Action::Symlink(_) => {
+            let missing = change.skills_root.as_ref().filter(|root| !root.exists());
+            match &change.action {
+                Action::Write(edit) => write(change, edit, manifest, applied)?,
+                Action::Symlink(target) => {
+                    link(change, target, manifest, applied)?;
+                    applied.written.push(shown(&change.path));
+                }
+                Action::Delete | Action::Adopt => {}
+            }
+            // A root that the hub made is removed with the last of its skills.
+            if let Some(root) = missing {
+                files::History::of(&change.home, root).mark_created()?;
+            }
         }
         Action::Delete => {
             if !delete(change, manifest, applied)? {

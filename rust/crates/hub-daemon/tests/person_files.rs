@@ -470,3 +470,19 @@ fn a_client_with_an_emptied_file_is_disconnected_without_a_record_left() {
         std::fs::remove_dir_all(home).unwrap();
     }
 }
+
+#[test]
+fn only_the_skill_folders_the_hub_made_are_removed() {
+    for had_one in [false, true] {
+        let home = fresh("roots");
+        let root = home.join(".claude/skills");
+        if had_one {
+            std::fs::create_dir_all(&root).unwrap();
+        }
+        sync(&home, "claude_code", &["alpha"], "/hub");
+        assert!(root.join("alpha").exists());
+        assert!(disconnect(&home).is_empty());
+        assert_eq!(root.exists(), had_one);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

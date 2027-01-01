@@ -533,6 +533,16 @@ pub fn cleanup(
     for (root, slug) in gone {
         manifest.drop_skill(&root, &slug);
     }
+    let every_root = CLI_KINDS
+        .iter()
+        .flat_map(|kind| skills_roots(system, kind, home));
+    for root in every_root.filter(|root| !kept.roots.contains(root)) {
+        let history = History::of(home, &root);
+        // Only an empty folder is removed.
+        if history.created() && (std::fs::remove_dir(&root).is_ok() || !root.exists()) {
+            history.close()?;
+        }
+    }
     if manifest_exists(home) {
         manifest.save()?;
     }
