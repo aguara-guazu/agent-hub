@@ -22,6 +22,7 @@ use hub_memory::engines::{Engines, LocalModel};
 use hub_memory::transcriptions::runtime::{Embedded, MediaEngines, PageUse, Region, Tool};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 const TEXT: LocalModel = LocalModel::Embeddings;
 
@@ -69,6 +70,8 @@ struct Behaviour {
     /// What it says instead of the file.
     instead: Mutex<Option<&'static str>>,
     changed: Mutex<Option<u8>>,
+    /// It sends this many bytes and the rest once it is told to.
+    held: Mutex<Option<(usize, Arc<Notify>)>>,
 }
 
 fn content(path: &str) -> Vec<u8> {
@@ -132,6 +135,14 @@ async fn serve() -> (String, Arc<Behaviour>) {
                 let head = format!("{head}connection: close\r\n\r\n");
                 let part = range.map_or(&whole[..], |(a, b)| &whole[a..=b]);
                 stream.write_all(head.as_bytes()).await.unwrap();
+                let held = behaviour.held.lock().unwrap().clone();
+                if let Some((first, rest)) = held {
+                    stream.write_all(&part[..first]).await.unwrap();
+                    stream.flush().await.unwrap();
+                    rest.notified().await;
+                    let _ = stream.write_all(&part[first..]).await;
+                    return;
+                }
                 if count >= behaviour.stuck_from.load(Ordering::SeqCst) {
                     let _ = stream.write_all(&part[..part.len() / 2]).await;
                     let _ = stream.flush().await;
@@ -158,6 +169,11 @@ impl Here {
     async fn with(idle: Duration, assets: &'static [Asset]) -> Self {
         let folder = std::env::temp_dir().join(format!("hub-infer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
+        Self::over(folder, idle, assets).await
+    }
+
+    /// Another one over the same folder, as the app beside the core, with a server of its own.
+    async fn over(folder: PathBuf, idle: Duration, assets: &'static [Asset]) -> Self {
         let (origin, server) = serve().await;
         let shared = Shared {
             program: Program {
@@ -952,4 +968,85 @@ async fn the_reader_of_pdf_keeps_the_last_document() {
         (refused.status, refused.message.as_str()),
         (422, "El lector PDF se cerró antes de terminar")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_left_without_its_permission_gets_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let decoder = LocalModel::Decoder;
+    let here = Here::new(Duration::from_secs(30)).await;
+    // As a download cut between the place of the file and its permission leaves it.
+    let folder = here.models().join("ffmpeg-b6.1.1");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(ASSETS[0].name);
+    std::fs::write(&path, "listo").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    here.local.install(decoder).unwrap();
+    assert_eq!(here.settled(decoder).await["state"], "ready");
+    assert!(here.asked().is_empty());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_that_download_the_same_do_not_mix_their_files() {
+    let decoder = LocalModel::Decoder;
+    let core = Here::new(Duration::from_secs(30)).await;
+    let rest = Arc::new(Notify::new());
+    *core.server.held.lock().unwrap() = Some((2, rest.clone()));
+    // What a process that was killed left.
+    let folder = core.models().join("ffmpeg-b6.1.1");
+    std::fs::create_dir_all(&folder).unwrap();
+    let left = folder.join(format!("{}.1-0.download", ASSETS[0].name));
+    let ago = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let file = std::fs::File::create(&left).unwrap();
+    file.set_modified(ago).unwrap();
+    drop(file);
+    core.local.install(decoder).unwrap();
+    core.until(decoder, |status| status["loaded"] == 2).await;
+
+    let app = std::mem::ManuallyDrop::new(
+        Here::over(core.folder.clone(), Duration::from_secs(30), &ASSETS).await,
+    );
+    *app.server.held.lock().unwrap() = Some((0, Arc::new(Notify::new())));
+    app.local.install(decoder).unwrap();
+    // Its request leaves once its file is open.
+    for _ in 0..1500 {
+        if !app.server.asked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    rest.notify_one();
+    assert_eq!(core.settled(decoder).await["state"], "ready");
+    assert_eq!(
+        std::fs::read(folder.join(ASSETS[0].name)).unwrap(),
+        b"listo"
+    );
+    assert!(!left.exists());
+    // The one that still downloads keeps its own file.
+    let downloads = std::fs::read_dir(&folder).unwrap().filter(|entry| {
+        let path = entry.as_ref().unwrap().path();
+        path.extension().is_some_and(|it| it == "download")
+    });
+    assert_eq!(downloads.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shorter_file_that_is_not_the_start_is_downloaded_whole() {
+    let here = Here::new(Duration::from_secs(30)).await;
+    std::fs::create_dir_all(here.weights().parent().unwrap()).unwrap();
+    std::fs::write(here.weights(), "xxxxx").unwrap();
+    here.local.install(TEXT).unwrap();
+    let refused = "La descarga del modelo no coincide con su huella. Reintentá desde Ajustes.";
+    assert_eq!(here.settled(TEXT).await["error"], refused);
+    here.asked();
+    here.local.install(TEXT).unwrap();
+    let status = here.settled(TEXT).await;
+    assert_eq!(status["state"], "ready", "{status:?}");
+    assert_eq!(here.asked()[0], "model.onnx_data 0-8388607");
 }
