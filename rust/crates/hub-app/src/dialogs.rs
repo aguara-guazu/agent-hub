@@ -15,6 +15,30 @@ pub async fn ask(app: &AppHandle, dialog: Dialog) -> usize {
     answered.await.unwrap_or(cancel)
 }
 
+/// A message with one button, from the main thread and before there is a shell.
+#[cfg(target_os = "macos")]
+pub fn tell(title: &str, message: &str) {
+    if let Some(thread) = objc2::MainThreadMarker::new() {
+        let dialog = Dialog {
+            title: title.to_owned(),
+            message: title.to_owned(),
+            detail: message.to_owned(),
+            buttons: vec!["Cerrar".to_owned()],
+            default: 0,
+            cancel: 0,
+        };
+        crate::system::macos::alert(&dialog, thread);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn tell(title: &str, message: &str) {
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(message)
+        .show();
+}
+
 #[cfg(target_os = "macos")]
 fn show(dialog: Dialog, answer: oneshot::Sender<usize>) {
     let answered = objc2::MainThreadMarker::new().map_or(dialog.cancel, |thread| {

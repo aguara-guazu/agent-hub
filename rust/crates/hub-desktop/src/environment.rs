@@ -49,6 +49,24 @@ pub fn random_secret() -> Result<Secret, Error> {
     Ok(Secret::new(URL_SAFE_NO_PAD.encode(bytes)))
 }
 
+/// Makes the folder of the data. The error is what the person is told, with the path and what to
+/// do about it.
+pub fn prepare_state_dir(path: &Path) -> Result<(), String> {
+    let made = fs::create_dir_all(path);
+    // A file in its place makes `create_dir_all` fail with an error that does not say so.
+    let why = match fs::metadata(path) {
+        Ok(found) if found.is_dir() => return Ok(()),
+        Ok(_) => "hay un archivo en su lugar".to_owned(),
+        Err(error) => made.err().unwrap_or(error).to_string(),
+    };
+    Err(format!(
+        "No se pudo preparar la carpeta de datos de Agent Hub: {} ({why}).\n\nSi en esa ruta hay \
+         un archivo, movelo a otro lugar sin borrarlo. Revisá que tengas permiso de escritura en la \
+         carpeta que la contiene y que quede espacio en el disco, y volvé a abrir Agent Hub.",
+        path.display()
+    ))
+}
+
 /// Shortest text taken as a whole secret; the ones written here have 43 characters.
 const SECRET_LENGTH: usize = 32;
 

@@ -111,7 +111,11 @@ fn open(app: &mut tauri::App, facts: Facts) -> Result<(), Box<dyn std::error::Er
         });
     }
     crate::notices::prepare();
-    std::fs::create_dir_all(&facts.state_dir)?;
+    if let Err(message) = hub_desktop::environment::prepare_state_dir(&facts.state_dir) {
+        eprintln!("{message}");
+        crate::dialogs::tell(crate::facts::APP_NAME, &message);
+        std::process::exit(1);
+    }
     let launch = facts.launch(app.package_info().version.to_string());
     let shell = Shell::new(app.handle().clone(), facts);
     let desktop = Desktop::new(launch, shell.texts.clone(), shell.clone())?;

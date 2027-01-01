@@ -13,7 +13,9 @@ use hub_contracts::Secret;
 use hub_contracts::core::UpgradeStatus;
 use hub_desktop::Error;
 use hub_desktop::autostart::{Autostart, LoginItem, Target, linux_entry, linux_path};
-use hub_desktop::environment::{Environment, Runtime, core_port, persistent_secret};
+use hub_desktop::environment::{
+    Environment, Runtime, core_port, persistent_secret, prepare_state_dir,
+};
 use hub_desktop::login_item::{Entry, RUN_VALUE, approved, migration, quoted, run_command, starts};
 use hub_desktop::paths::resolve;
 use hub_desktop::upgrade_text::{percent, time_line};
@@ -334,6 +336,23 @@ fn a_damaged_secret_file_never_stops_the_start() {
     assert_eq!(secret().len(), 43);
     assert!(path.join("kept").exists());
     assert_eq!(told.borrow().len(), 2);
+}
+
+#[test]
+fn a_data_folder_that_cannot_be_made_is_told_with_its_path() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("data");
+    prepare_state_dir(&folder).unwrap();
+    prepare_state_dir(&folder).unwrap();
+
+    let file = scratch.0.join("taken");
+    fs::write(&file, "kept").unwrap();
+    for path in [file.clone(), file.join("data")] {
+        let told = prepare_state_dir(&path).unwrap_err();
+        assert!(told.contains(&path.display().to_string()), "{told}");
+        assert!(told.contains("sin borrarlo"), "{told}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
 }
 
 #[test]
