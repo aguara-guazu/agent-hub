@@ -566,6 +566,47 @@ async fn what_was_heard_is_told_before_a_device_is_opened_again() {
     assert_eq!(recorder.stop().await, Err("timeout".to_owned()));
 }
 
+/// Eight seconds of a tone that sounds half of each one, in pieces of 20 ms. It says nothing from
+/// the second `stalls` to three seconds later, and then all that waited at once.
+fn talks(stalls: Option<u64>) -> Input {
+    let open = move |line: Line| {
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            for turn in 0..400_u32 {
+                let mut next = Duration::from_millis(20) * (turn + 1);
+                if let Some(at) = stalls.map(Duration::from_secs)
+                    && next > at
+                {
+                    next = next.max(at + Duration::from_secs(3));
+                }
+                std::thread::sleep((began + next).saturating_duration_since(Instant::now()));
+                let sounds = turn % 50 < 25;
+                let piece = tone(48_000, turn as usize * 960, 960);
+                line.hear(if sounds { piece } else { vec![0.0; 960] });
+            }
+            std::mem::forget(line);
+        });
+        Ok(Box::new(Rate(48_000)) as Box<dyn Source>)
+    };
+    Input {
+        open: Box::new(open),
+        waits: false,
+    }
+}
+
+#[tokio::test]
+async fn a_burst_after_a_stall_leaves_the_tracks_aligned() {
+    let notes = recorded(talks(Some(2)), talks(None), Duration::from_millis(8200)).await;
+
+    let seconds = |track: Track| decoded(&notes.file(track)).0.len() as f64 / OPUS as f64;
+    let apart = seconds(Track::Mic) - seconds(Track::System);
+    assert!(apart.abs() < 0.25, "{apart}");
+    let (sound, _) = decoded(&notes.file(Track::Mic));
+    let pieces = sound.chunks(480).filter(|some| loudness(some) > 0.1);
+    let sounded = pieces.count() as f64 / 100.0;
+    assert!(sounded > 3.9, "{sounded}");
+}
+
 #[tokio::test]
 async fn a_device_that_takes_seconds_to_come_back_is_still_recorded() {
     let first = plays(48_000, Duration::from_millis(200), |line| {
