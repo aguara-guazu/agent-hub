@@ -381,16 +381,16 @@ mod tests {
             is_early: false,
         };
         let (voice, silence) = ([0.3; 4800], [0.0; 4800]);
-        // Three hours in pieces of 100 ms, from a device that is 100 ppm fast.
-        for turn in 1..=108_000_u32 {
-            let at = began + Duration::from_secs_f64(f64::from(turn) * 0.1 * 0.999_9);
+        // Half an hour in pieces of 100 ms, as far ahead as three hours of a device 100 ppm fast.
+        for turn in 1..=18_000_u32 {
+            let at = began + Duration::from_secs_f64(f64::from(turn) * 0.1 * 0.999_4);
             let piece = if turn % 10 < 7 { &voice } else { &silence };
             take.hear(at, piece, 48_000).expect("heard");
             if turn % 50 == 0 {
                 take.voice.take();
             }
         }
-        let ahead = take.written - 10_800.0 * 0.999_9;
+        let ahead = take.written - 1_800.0 * 0.999_4;
         assert!(ahead.abs() <= JITTER, "{ahead}");
     }
 }
