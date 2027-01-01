@@ -251,7 +251,8 @@ fn scenario(kind: &str) -> Vec<Value> {
 
 /// The TOML writers lay the file out differently, so it is compared as `@iarna` reads it: by the
 /// digests of the manifest, which both record alike. The byte order mark and the final line break
-/// are left out: the Rust daemon keeps those of the person.
+/// are left out: the Rust daemon keeps those of the person. A JSON file is compared by what it
+/// says, as the Rust daemon also keeps how the person wrote it.
 fn comparable(mut outcome: Value) -> Value {
     if let Some(tree) = outcome["tree"].as_object_mut() {
         for (path, entry) in tree.iter_mut() {
@@ -259,7 +260,10 @@ fn comparable(mut outcome: Value) -> Value {
                 entry["text"] = Value::Null;
             } else if let Some(text) = entry["text"].as_str() {
                 let text = text.trim_start_matches('\u{feff}').trim_end_matches('\n');
-                entry["text"] = json!(text);
+                let said = hub_js::parse(text).ok().map(|said| {
+                    Value::String(hub_js::canonical(&said, hub_js::KeyOrder::CodeUnits))
+                });
+                entry["text"] = said.unwrap_or_else(|| json!(text));
             }
         }
     }

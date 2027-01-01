@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use hub_daemon::adapters::{
-    Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, plan, read_drift,
+    Applied, Edit, Endpoint, Manifest, Region, RegionKind, apply_changes, cleanup, plan, read_drift,
 };
 use hub_daemon::config::System;
 use hub_js::JsValue;
@@ -87,10 +87,10 @@ fn big_integers_repeated_keys_and_permissions_stay() {
     let written = read(&config);
     for kept in [
         "12345678901234567890",
-        "\"a\": 1,",
-        "\"a\": 2,",
-        "\"small\": 1.5,",
-        "\"x\": 1",
+        "\"a\":1,",
+        "\"a\":2,",
+        "\"small\":1.50,",
+        "\"x\":1",
     ] {
         assert!(written.contains(kept), "{kept} in {written}");
     }
@@ -156,9 +156,7 @@ fn what_changes_between_the_plan_and_the_write_is_kept() {
     assert!(applied.drift.is_empty(), "{:?}", applied.drift);
     let written = read(&config);
     assert!(
-        written.contains("\"a\": 2")
-            && written.contains("\"new\": true")
-            && written.contains("/hub")
+        written.contains("\"a\":2") && written.contains("\"new\":true") && written.contains("/hub")
     );
 
     // What changes under the managed key is not overwritten.
@@ -294,5 +292,77 @@ fn a_broken_or_foreign_toml_is_left() {
         assert!(!drift.join(" ").contains("s3cr3t"));
         assert_eq!(read(&config), content);
     }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// What a person may write that a rewrite of the whole file would change.
+const UNUSUAL: [(&str, &str); 5] = [
+    (
+        "tabs",
+        "{\n\t\"z\": 1.50,\n\t\"7\": 1E400,\n\t\"name\": \"caf\\u00e9 \\/\",\n\t\"list\": [1,2, 3],\n\t\"mcpServers\": {\n\t\t\"mine\": {\"command\":\"x\"}\n\t}\n}\n",
+    ),
+    (
+        "one line",
+        r#"{"b":0.10000000000000000001,"a":{ },"mcpServers":{}}"#,
+    ),
+    ("empty", "{}\n"),
+    (
+        "windows",
+        "\u{feff}{\r\n    \"mcpServers\": {},\r\n    \"k\": [ ]\r\n}",
+    ),
+    (
+        "spaced",
+        "\n{ \"k\" : \"v\" ,\n\n  \"other\"  :  [ { \"a\":1 } ]   }\n\n",
+    ),
+];
+
+fn disconnect(home: &Path) -> Vec<String> {
+    let none = |_: &str| None;
+    let system = System {
+        env: &none,
+        home: "/nonexistent".into(),
+    };
+    let applied = cleanup(&system, home, &[], cfg!(windows)).unwrap();
+    applied.drift.iter().map(|item| item.describe()).collect()
+}
+
+#[test]
+fn only_the_entries_of_the_hub_change_in_a_json_file() {
+    for (name, original) in UNUSUAL {
+        let home = fresh(name);
+        let config = write(&home, ".claude.json", original, 0o600);
+        for turn in 0..10 {
+            let (_, drift) = sync(&home, "claude_code", &[], "/hub");
+            assert!(drift.is_empty(), "{name}: {drift:?}");
+            let written = read(&config);
+            assert!(written.contains("\"/hub\""), "{name}: {written}");
+            // Every line but the ones where the entry went stays.
+            let lines: Vec<&str> = original.split_inclusive('\n').collect();
+            let kept = lines.iter().filter(|line| written.contains(**line));
+            assert!(kept.count() + 3 >= lines.len(), "{name}: {written}");
+            for token in ["1.50", "1E400", "\\u00e9 \\/", "[1,2, 3]"] {
+                assert_eq!(
+                    written.contains(token),
+                    original.contains(token),
+                    "{written}"
+                );
+            }
+            assert!(disconnect(&home).is_empty(), "{name}");
+            assert_eq!(read(&config), original, "{name}, turn {turn}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn what_the_person_adds_while_connected_stays_as_they_wrote_it() {
+    let home = fresh("edited");
+    let original = "{\n\t\"z\": 1.50,\n\t\"mcpServers\": {\n\t\t\"mine\": {}\n\t}\n}\n";
+    let config = write(&home, ".claude.json", original, 0o600);
+    sync(&home, "claude_code", &[], "/hub");
+    let edit = |text: &str| text.replace("\t\"z\": 1.50,", "\t\"z\": 1.50,\n\t\"new\":[ 2.0 ],");
+    std::fs::write(&config, edit(&read(&config))).unwrap();
+    assert!(disconnect(&home).is_empty());
+    assert_eq!(read(&config), edit(original));
     std::fs::remove_dir_all(home).unwrap();
 }

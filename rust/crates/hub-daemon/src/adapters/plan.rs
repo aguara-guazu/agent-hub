@@ -176,8 +176,12 @@ impl Edit {
             return Ok(document.to_string());
         }
         let mut document = root_object(path, current)?;
+        let written = |document: &Document| match current {
+            Some(original) => document.to_text_over(original),
+            None => document.to_text(),
+        };
         let Some((last, keys)) = region.key_path.split_last() else {
-            return Ok(document.to_text());
+            return Ok(written(&document));
         };
         match self {
             Self::Content(_) | Self::Toml(_) => {}
@@ -245,7 +249,7 @@ impl Edit {
                 }
             }
         }
-        Ok(document.to_text())
+        Ok(written(&document))
     }
 }
 

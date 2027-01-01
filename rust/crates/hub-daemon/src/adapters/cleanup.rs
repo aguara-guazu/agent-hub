@@ -210,7 +210,7 @@ fn without(
     };
     let original = original.and_then(parse);
     prune(&before, &mut after, original.as_ref(), &mut Vec::new());
-    Ok(after.to_text())
+    Ok(after.to_text_over(&content))
 }
 
 /// The document with its keys in one order and the last value of each, as `JSON.parse` takes

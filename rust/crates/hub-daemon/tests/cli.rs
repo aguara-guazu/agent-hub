@@ -79,7 +79,7 @@ impl Stage {
         let home = self.root.join("home");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(self.root.join("state"));
-        write(home.join(".claude.json"), "{\"mine\": 1}\n");
+        write(home.join(".claude.json"), "{\n  \"mine\": 1\n}\n");
         write(home.join(".gemini/settings.json"), "{}");
         write(home.join(".gemini/antigravity/installed"), "");
         write(

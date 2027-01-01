@@ -27,7 +27,7 @@ fn write(path: PathBuf, content: &str) {
 fn populate(root: &Path) {
     let _ = std::fs::remove_dir_all(root.join("home"));
     let _ = std::fs::remove_dir_all(root.join("state"));
-    write(root.join("home/.claude.json"), "{\"mine\": 1}\n");
+    write(root.join("home/.claude.json"), "{\n  \"mine\": 1\n}\n");
     write(root.join("home/.codex/config.toml"), "model = 'x'\n");
     write(root.join("home/.gemini/settings.json"), "{}");
     write(root.join("home/.gemini/antigravity/installed"), "");
