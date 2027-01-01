@@ -1382,7 +1382,7 @@ fn both_servers_let_the_agents_talk() {
 /// Without what depends on the moment or on the system: the minute, which of the targets of a
 /// delivery is first, and the name of the zone, that 1.0.3 takes from ICU.
 fn scheduled(answer: &str) -> String {
-    let minute = Regex::new(r"(?<=(?:\d\d/\d\d ·|datos al) )\d\d:\d\d").unwrap();
+    let minute = Regex::new(r"(?<=(?:\d\d?/\d\d? ·|datos al) )\d\d:\d\d").unwrap();
     let deliveries = Regex::new(r#"(?<="deliveries":)\[[^\]]*\]"#).unwrap();
     let answer = answer.replace("America/Buenos_Aires", "America/Argentina/Buenos_Aires");
     let answer = minute.replace_all(&answer, "MINUTE");
