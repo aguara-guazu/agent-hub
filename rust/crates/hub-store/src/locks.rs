@@ -127,6 +127,10 @@ const HEADER: &[u8] = b"SQLite format 3\0";
 
 /// A lock database holds nothing: a file in its place that is not one is emptied, which keeps its
 /// inode and so the locks of whoever has it, and an empty folder is removed.
+///
+/// Closing a descriptor of a file drops every POSIX lock that the process has on it. This opens the
+/// file outside SQLite, so it is only to be called with the key of `path` reserved in [`STATES`],
+/// as `begin_shared` and `begin_exclusive` are: then nothing else here has it open.
 fn mend_lock_database(path: &Path) -> Result<()> {
     let Ok(info) = fs::symlink_metadata(path) else {
         return Ok(());
