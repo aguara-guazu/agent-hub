@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use flate2::read::GzDecoder;
 use hub_infer::wire::{Ask, Layout, Part, Reading, Told};
@@ -12,6 +13,9 @@ use crate::picture::{Pictures, Pixels};
 use crate::{Answer, Failure, Model};
 
 const LANGUAGES: [&str; 2] = ["eng", "spa"];
+const UNPACKED: &str = "agenthub-ocr-";
+/// Far longer than a load takes.
+const LEFT: Duration = Duration::from_secs(10 * 60);
 /// Only the network, which is what the languages that are downloaded have.
 const NETWORK: i32 = 1;
 const LONGEST_SIDE: f64 = 2400.0;
@@ -34,11 +38,34 @@ fn create(folder: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 use std::fs::create_dir as create;
 
+/// Removes the languages of processes that were ended while they loaded, when nothing of theirs
+/// could remove them.
+fn sweep(temporary: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(temporary) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|name| name.starts_with(UNPACKED)) {
+            continue;
+        }
+        // Of the entry itself: a link is not a folder.
+        let is_left = entry.metadata().is_ok_and(|found| {
+            let age = |at| now.duration_since(at).is_ok_and(|age| age > LEFT);
+            found.is_dir() && found.modified().is_ok_and(age)
+        });
+        if is_left {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 impl Languages {
     fn open(models: &Path) -> Result<Self, Failure> {
+        sweep(&std::env::temp_dir(), SystemTime::now());
         let mut number = 0;
         let languages = loop {
-            let name = format!("agenthub-ocr-{}-{number}", std::process::id());
+            let name = format!("{UNPACKED}{}-{number}", std::process::id());
             let path = std::env::temp_dir().join(name);
             match create(&path) {
                 Ok(()) => break Self(path),
@@ -171,5 +198,29 @@ impl Model for Ocr {
             }
             _ => Err("El motor local recibió imagen inválido".to_owned()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn the_languages_left_by_an_ended_process_are_removed_later() {
+        let temporary = std::env::temp_dir().join(format!("hub-sweep-{}", std::process::id()));
+        let left = temporary.join("agenthub-ocr-1-0");
+        let other = temporary.join("another");
+        for folder in [&left, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("eng.traineddata"), b"data").unwrap();
+        }
+        super::sweep(&temporary, SystemTime::now());
+        assert!(left.is_dir(), "one that may be loading");
+        super::sweep(&temporary, SystemTime::now() + Duration::from_secs(3600));
+        assert!(!left.exists());
+        assert!(other.is_dir());
+        std::fs::remove_dir_all(&temporary).unwrap();
     }
 }
