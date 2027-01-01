@@ -262,13 +262,22 @@ impl Worker {
             take = Some(self.begin(Instant::now())?);
         }
         let heard = self.listen(&mut opened, &mut take);
-        drop(opened.source);
         let Some(mut take) = take else {
             return heard;
         };
+        // The file ends before the device closes: closing one may not answer.
         take.rest(&opened.said, opened.rate)?;
         self.tell(take.voice.end()?);
+        drop(opened.source);
         heard
+    }
+
+    /// Tells all that was heard so far: opening a device may not answer.
+    fn flush(&self, take: &mut Take, said: &Receiver<Said>, rate: u32) -> Result<(), String> {
+        take.rest(said, rate)?;
+        take.cut = Instant::now();
+        self.tell(take.voice.take());
+        Ok(())
     }
 
     fn tell(&self, audio: Vec<u8>) {
@@ -309,7 +318,7 @@ impl Worker {
             }
             if let Some(why) = lost {
                 if let Some(take) = take {
-                    take.rest(&opened.said, opened.rate)?;
+                    self.flush(take, &opened.said, opened.rate)?;
                 }
                 failures = match opened.at.elapsed() > WORKS_AFTER {
                     true => 0,

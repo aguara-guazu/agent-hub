@@ -504,3 +504,64 @@ async fn a_device_without_a_rate_is_told_as_failed() {
     let why = "the device does not tell its rate".to_owned();
     assert_eq!(told.failed, [(Track::Mic, why)]);
 }
+
+/// A device that takes longer to let go than a recording waits for its end.
+struct Stuck(Duration);
+
+impl Source for Stuck {
+    fn rate(&self) -> Option<u32> {
+        Some(48_000)
+    }
+}
+
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        std::thread::sleep(self.0);
+    }
+}
+
+#[tokio::test]
+async fn what_was_heard_does_not_wait_for_a_device_to_let_go() {
+    let open = |line: Line| {
+        line.hear(tone(48_000, 0, 48_000));
+        std::mem::forget(line);
+        Ok(Box::new(Stuck(Duration::from_secs(10))) as Box<dyn Source>)
+    };
+    let mic = Input {
+        open: Box::new(open),
+        waits: true,
+    };
+    let system = plays(48_000, Duration::from_millis(20), |_| {});
+    let notes = Arc::new(Notes::default());
+    let recorder = Recorder::with(notes.clone(), Inputs { mic, system });
+    recorder.start();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(recorder.stop().await, Err("timeout".to_owned()));
+    assert!(kept(&notes) > 0.95, "{}", kept(&notes));
+}
+
+#[tokio::test]
+async fn what_was_heard_is_told_before_a_device_is_opened_again() {
+    let opens = AtomicUsize::new(0);
+    let open = move |line: Line| {
+        if opens.fetch_add(1, Ordering::SeqCst) > 0 {
+            // An open that does not answer.
+            std::thread::sleep(Duration::from_secs(10));
+            return Err("no device".to_owned());
+        }
+        line.hear(tone(48_000, 0, 48_000));
+        line.broken("unplugged".to_owned());
+        Ok(Box::new(Rate(48_000)) as Box<dyn Source>)
+    };
+    let mic = Input {
+        open: Box::new(open),
+        waits: true,
+    };
+    let system = plays(48_000, Duration::from_millis(20), |_| {});
+    let notes = Arc::new(Notes::default());
+    let recorder = Recorder::with(notes.clone(), Inputs { mic, system });
+    recorder.start();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(kept(&notes) > 0.95, "{}", kept(&notes));
+    assert_eq!(recorder.stop().await, Err("timeout".to_owned()));
+}
