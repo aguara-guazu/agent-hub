@@ -599,7 +599,8 @@ async fn gets_the_session_as_the_reference() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_said_last_is_noted_before_the_end() {
-    let script = "exec >&-; (sleep 0.05; echo late >&2) & exit 0";
+    // It speaks as soon as the process is gone, without another program to start.
+    let script = "exec >&-; (while kill -0 $$ 2>/dev/null; do :; done; echo late >&2) & exit 0";
     let mut options = Options::new("/bin/sh".into(), vec!["-c".into(), script.into()]);
     options.max_restarts = 0;
     let heard = Arc::new(Mutex::new(Vec::new()));
