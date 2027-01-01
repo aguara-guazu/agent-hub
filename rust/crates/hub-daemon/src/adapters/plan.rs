@@ -322,6 +322,14 @@ impl Planner<'_> {
             Err(error) => return self.blocked(path, &region, error),
         };
         let recorded = self.manifest.digest_for(path, &region);
+        // What a program leaves while it rewrites the file: writing over it would drop the rest.
+        if recorded.is_some() && content.as_ref().is_some_and(|it| it.trim().is_empty()) {
+            let reason = format!(
+                "{} está vacío y el hub había escrito en él; no lo toca",
+                path.display()
+            );
+            return self.blocked(path, &region, Unreadable(reason));
+        }
         let expected = self.manifest.expected(path, &region, current.as_deref());
         let trusted = recorded.is_none()
             && current.is_some()

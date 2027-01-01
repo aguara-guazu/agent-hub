@@ -366,3 +366,24 @@ fn what_the_person_adds_while_connected_stays_as_they_wrote_it() {
     assert_eq!(read(&config), edit(original));
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_file_found_empty_where_the_hub_had_written_is_left() {
+    for empty in ["", " \n"] {
+        let home = fresh("emptied");
+        let config = write(&home, ".claude.json", "{\"mine\":1}", 0o600);
+        sync(&home, "claude_code", &[], "/hub");
+        std::fs::write(&config, empty).unwrap();
+        let (applied, drift) = sync(&home, "claude_code", &[], "/hub");
+        assert_eq!(read(&config), empty);
+        assert!(
+            !applied.written.contains(&config.display().to_string()),
+            "{applied:?}"
+        );
+        assert!(
+            drift.iter().any(|item| item.contains("está vacío")),
+            "{drift:?}"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
