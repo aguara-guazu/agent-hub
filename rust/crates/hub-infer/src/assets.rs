@@ -2,6 +2,7 @@
 //! the models of the voices. Each file is checked again before it is used.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -23,6 +24,9 @@ const REQUEST: Duration = Duration::from_secs(20 * 60);
 /// Of a file whose size nobody published.
 const MOST: u64 = 30_000_000;
 const CANCELLED: &str = "Descarga cancelada. Podés reintentar.";
+/// A download that still goes on writes far more often than this.
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -272,6 +276,8 @@ struct State {
 pub struct Assets {
     kind: Kind,
     folder: PathBuf,
+    /// Of its temporary files: the core and the app share folders and download at the same time.
+    own_name: String,
     shared: Arc<Shared>,
     state: Mutex<State>,
     /// Told when an installation ends.
@@ -293,6 +299,11 @@ impl Assets {
         Arc::new_cyclic(|own| Self {
             kind,
             folder,
+            own_name: format!(
+                "{}-{}",
+                std::process::id(),
+                INSTANCES.fetch_add(1, Ordering::Relaxed)
+            ),
             shared,
             state: Mutex::default(),
             ended: watch::Sender::new(()),
@@ -400,7 +411,26 @@ impl Assets {
 
     /// Where a file is until it is known to be the published one.
     fn fresh(&self, file: &Asset) -> PathBuf {
-        self.folder.join(format!("{}.download", file.name))
+        let name = format!("{}.{}.download", file.name, self.own_name);
+        self.folder.join(name)
+    }
+
+    /// Removes what processes that were killed left of their downloads.
+    async fn sweep(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.folder).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().is_none_or(|it| it != "download") {
+                continue;
+            }
+            let written = entry.metadata().await.and_then(|it| it.modified());
+            let age = written.ok().and_then(|at| at.elapsed().ok());
+            if age.is_some_and(|age| age > ABANDONED) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
     }
 
     async fn download(&self) -> Result<(), String> {
@@ -410,6 +440,7 @@ impl Assets {
         #[cfg(unix)]
         folder.mode(0o700);
         folder.create(&self.folder).await.map_err(written)?;
+        self.sweep().await;
         for file in self.files() {
             let path = self.folder.join(file.name);
             if !digest(&path).await.is_ok_and(|hash| hash == file.sha256) {
