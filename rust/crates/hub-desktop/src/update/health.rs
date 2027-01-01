@@ -195,10 +195,10 @@ mod legacy {
 
     use tokio::time::Instant;
 
-    use super::super::contract::{Healthy, Phase, Transaction};
+    use super::super::contract::{Healthy, Phase, Transaction, dir_name, incoming_prefix};
     use super::super::journal::{
-        self, Journal, Patch, Sides, has_incoming_remnants, healthy_file, inspect_sides,
-        read_transaction, rollback_request_file,
+        self, Journal, Patch, Sides, bundle_version, healthy_file, inspect_sides, read_transaction,
+        rollback_request_file,
     };
     use super::super::watchdog::{Settled, settled};
     use super::advance;
@@ -225,6 +225,20 @@ mod legacy {
         )
     }
 
+    /// Whether what is beside the bundle may be the only copy of a version from before the upgrade of
+    /// the memory. A copy of a download that was cut leaves the same name, with a later version or
+    /// without one, and it does not keep the app from opening.
+    fn has_old_backup(installed: &str) -> bool {
+        let prefix = incoming_prefix(installed);
+        let beside = std::fs::read_dir(dir_name(installed));
+        beside
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .any(|entry| bundle_version(&entry.path()).is_some_and(|found| found.starts_with("0.")))
+    }
+
     /// The watchdog of 0.15 only knows the health marker: before changing data its window to take
     /// the version back is closed. Admission, journal and backup stay pending until
     /// `confirm_when_healthy` ends its checks.
@@ -233,8 +247,9 @@ mod legacy {
         let initial = match read_transaction(update_dir) {
             Journal::Found(initial) => *initial,
             other => {
-                let remnants = options.installed.is_some_and(has_incoming_remnants);
-                if options.expected_id.is_some() || matches!(other, Journal::Corrupt(_)) || remnants
+                if options.expected_id.is_some()
+                    || matches!(other, Journal::Corrupt(_))
+                    || options.installed.is_some_and(has_old_backup)
                 {
                     return Err(failure());
                 }

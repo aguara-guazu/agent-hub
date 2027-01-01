@@ -1908,6 +1908,8 @@ fn legacy_cases() -> Vec<Legacy> {
         "expected",
         "expected-other",
         "no-journal",
+        // The version of a bundle can only be read on macOS.
+        #[cfg(target_os = "macos")]
         "no-journal-remnants",
         "no-journal-expected",
         "corrupt",
@@ -2051,6 +2053,37 @@ async fn closes_the_rollback_of_0_15_as_the_reference() {
         assert!(taken >= 5, "the window was closed only {taken} times");
     } else {
         assert_eq!(taken, 0);
+    }
+}
+
+/// 1.0.3 does not open while anything of an update is beside it without a journal, as the copy of a
+/// download that was cut.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn opens_beside_a_copy_that_was_cut() {
+    for (version, opens) in [
+        (Some("1.1.0"), true),
+        (None, true),
+        (Some("0.15.11"), false),
+    ] {
+        let install = swapped_install("1.0.0", "1.0.0");
+        fs::remove_dir_all(&install.incoming).unwrap();
+        match version {
+            Some(version) => bundle(&install.incoming, version),
+            None => fs::create_dir_all(install.incoming.join("Contents/MacOS")).unwrap(),
+        }
+        let found = close_legacy_rollback(&LegacyRollback {
+            update_dir: &install.update_dir,
+            state_dir: &install.state_dir,
+            installed: install.installed.to_str(),
+            version: "1.0.0",
+            expected_id: None,
+            runtime_ready: &|_| Box::pin(async { true }),
+            runner: &System,
+        })
+        .await;
+        assert_eq!(found.ok(), opens.then_some(false), "{version:?}");
+        assert!(install.incoming.exists());
     }
 }
 
